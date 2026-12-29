@@ -2,6 +2,10 @@
 
 #[allow(dead_code)]
 mod view_lww;
+#[path = "support/ports.rs"]
+mod ports;
+#[path = "support/raft_snapshot.rs"]
+mod raft_snapshot;
 #[path = "support/require.rs"]
 mod require;
 
@@ -12,8 +16,14 @@ mod columnar_open_ranges;
 mod crash_recovery;
 #[path = "custom_table_delete_rows_and_cleanup.rs"]
 mod custom_table_delete_rows_and_cleanup;
+#[path = "custom_table_post_manifest_wal_reset.rs"]
+mod custom_table_post_manifest_wal_reset;
 #[path = "custom_table_recovery_fail_closed.rs"]
 mod custom_table_recovery_fail_closed;
+#[path = "fulltext_tombstone_compaction.rs"]
+mod fulltext_tombstone_compaction;
+#[path = "sql_tx_staging_and_savepoints.rs"]
+mod sql_tx_staging_and_savepoints;
 #[path = "e2e_seg_stats_and_bloom.rs"]
 mod e2e_seg_stats_and_bloom;
 #[path = "e2e_backup_tape_and_query_regressions.rs"]
@@ -24,6 +34,18 @@ mod e2e_embedded_memory_symlink_and_cli_jsonl;
 mod e2e_lww_equal_version_tiebreak;
 #[path = "e2e_merkle_lww_reclaim.rs"]
 mod e2e_merkle_lww_reclaim;
+#[path = "e2e_merkle_remote_watermark_and_windowing.rs"]
+mod e2e_merkle_remote_watermark_and_windowing;
+#[path = "e2e_merkle_crash_gap_ram_cap_multipart.rs"]
+mod e2e_merkle_crash_gap_ram_cap_multipart;
+#[path = "e2e_merkle_pack_rotation_fault.rs"]
+mod e2e_merkle_pack_rotation_fault;
+#[path = "e2e_gc_retired_segments_delete_errors.rs"]
+mod e2e_gc_retired_segments_delete_errors;
+#[path = "e2e_unreferenced_segment_gc.rs"]
+mod e2e_unreferenced_segment_gc;
+#[path = "e2e_gcs_conditional_create_keepalive.rs"]
+mod e2e_gcs_conditional_create_keepalive;
 #[path = "e2e_non_finite_float_preservation.rs"]
 mod e2e_non_finite_float_preservation;
 #[path = "e2e_object_store_timed_publisher.rs"]
@@ -232,5 +254,13 @@ mod span_view_lww_replay;
 mod e2e_object_store_primary_manifest_refresh;
 #[path = "e2e_vector_hnsw_ivf_lww_erasure.rs"]
 mod e2e_vector_hnsw_ivf_lww_erasure;
+#[path = "iceberg_timestamp_monotonicity.rs"]
+mod iceberg_timestamp_monotonicity;
 #[path = "whole_row_lww_property.rs"]
 mod whole_row_lww_property;
+#[path = "e2e_mv_legacy_unsupported_expression_diagnostics.rs"]
+mod e2e_mv_legacy_unsupported_expression_diagnostics;
+#[path = "e2e_span_compaction_write_order_and_partial_merge.rs"]
+mod e2e_span_compaction_write_order_and_partial_merge;
+#[path = "e2e_delete_spans_lww_merged.rs"]
+mod e2e_delete_spans_lww_merged;

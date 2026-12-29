@@ -121,9 +121,13 @@ fn linked_visibility_and_catalog_pruning() -> Result<()> {
         let cat = reader("SELECT attr_key FROM attribute_catalog")?;
         if !remote && !versioned {
             // A trace spans both projects, but only the tenant's segment
-            // is needed for a non-versioned catalog.
-            assert_eq!(cat.segments_scanned, 1);
-            assert_eq!(cat.segments_pruned, 1);
+            // is needed for a non-versioned catalog. Scoped replies zero scan
+            // counters; verify physical pruning through query_log.
+            assert_eq!(cat.segments_scanned, 0);
+            assert_eq!(cat.segments_pruned, 0);
+            let logged = db.recent_queries(1)?;
+            assert_eq!(logged[0].segments_scanned, 1);
+            assert_eq!(logged[0].segments_pruned, 1);
         }
         let own = autocomplete(&db, "ll");
         assert_eq!(own.status, 200);
@@ -261,8 +265,11 @@ fn broad_catalog_checks_updates_outside_the_policy_segment() -> Result<()> {
             Some("tenant_reader"),
         )?;
         assert_eq!(cat.rows, vec![vec![JsonValue::Int(4096)]]);
-        assert_eq!(cat.segments_scanned, 2);
-        assert_eq!(cat.segments_pruned, 1);
+        assert_eq!(cat.segments_scanned, 0);
+        assert_eq!(cat.segments_pruned, 0);
+        let logged = db.recent_queries(1)?;
+        assert_eq!(logged[0].segments_scanned, 2);
+        assert_eq!(logged[0].segments_pruned, 1);
     }
     Ok(())
 }
@@ -393,6 +400,10 @@ fn stateless_lookup_does_not_open_unrelated_objects() -> Result<()> {
         let result = db.query_as_role(&format!("SELECT * FROM {table}"), Some("tenant_reader"))?;
         assert!(result.rows.is_empty(), "{table}");
         assert_eq!(result.segments_scanned, 0, "{table}");
+        assert_eq!(result.segments_pruned, 0, "{table}");
+        let logged = db.recent_queries(1)?;
+        assert_eq!(logged[0].segments_scanned, 0, "{table}");
+        assert_eq!(logged[0].segments_pruned, 0, "{table}");
     }
     assert!(store.take_reads().is_empty());
     Ok(())
@@ -978,5 +989,1583 @@ fn tenant_owner_can_read_own_aggregated_snapshot_mv_while_other_tenants_fail_clo
         .expect_err("non-owner tenant_b must be denied reading tenant_a_admin aggregated snapshot MV");
     assert!(matches!(err_b_admin, DbError::PermissionDenied(_)), "got {err_b_admin:?}");
 
+    Ok(())
+}
+
+
+#[test]
+fn replies_hide_scan_counters() -> Result<()> {
+    use std::collections::{HashMap, HashSet};
+    use trajectdb::model::ids::now_unix_nanos;
+    use trajectdb::security::RoleDef;
+
+    let dir = Dir::default();
+    let db = TrajectDb::open(DbConfig::new(dir.0.join("db")))?;
+
+    let acme_tid = TraceId([0xa1; 16]);
+    let globex_tid = TraceId([0xb2; 16]);
+    let absent_tid = TraceId([0xcc; 16]);
+
+    let mut sp_acme = span(acme_tid, 1, "acme");
+    sp_acme.user_id = "acme@acme.test".into();
+    sp_acme.cost_usd = 1.0;
+    sp_acme.output_text = "acme output".into();
+
+    let mut sp_globex = span(globex_tid, 2, "globex");
+    sp_globex.user_id = "alice@globex.com".into();
+    sp_globex.cost_usd = 9.0;
+    sp_globex.output_text = "zebra quartz".into();
+
+    db.ingest_spans(vec![sp_acme, sp_globex])?;
+    db.flush()?;
+    db.put_scores(vec![score(globex_tid, None, "globex_score")])?;
+
+    roles(&db)?;
+    for sql in [
+        "CREATE ROLE plain_reader API_KEY 'test_plain_reader'",
+        "GRANT SELECT ON * TO plain_reader",
+        "CREATE ROLE scores_only API_KEY 'test_scores_only'",
+        "GRANT SELECT ON scores TO scores_only",
+    ] {
+        db.query_as_role(sql, Some("owner_su"))?;
+    }
+    db.create_role(RoleDef {
+        role_name: "ops".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".to_string()]),
+        api_key: Some("test_ops".into()),
+        created_ns: now_unix_nanos(),
+    })?;
+
+    let post_query = |api_key: &str, sql: &str| -> Result<JsonValue> {
+        let mut body = std::collections::BTreeMap::new();
+        body.insert("query".into(), JsonValue::String(sql.into()));
+        let resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                headers: HashMap::from([("x-api-key".into(), api_key.into())]),
+                body: JsonValue::Object(body).to_canonical_string().into_bytes(),
+            },
+        );
+        assert_eq!(
+            resp.status,
+            200,
+            "query failed for key={api_key} sql={sql}: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        json::parse(&String::from_utf8_lossy(&resp.body))
+    };
+
+    let json_counter = |v: &JsonValue, key: &str| -> i64 {
+        v.get(key)
+            .and_then(JsonValue::as_i64)
+            .unwrap_or_else(|| panic!("missing integer field {key} in {v:?}"))
+    };
+
+    let first_count = |v: &JsonValue| -> i64 {
+        v.get("rows")
+            .and_then(JsonValue::as_array)
+            .and_then(|rows| rows.first())
+            .and_then(JsonValue::as_object)
+            .and_then(|obj| obj.values().next())
+            .and_then(JsonValue::as_i64)
+            .unwrap_or_else(|| panic!("missing count cell in {v:?}"))
+    };
+
+    let user_present = "SELECT count(*) FROM spans WHERE user_id = 'alice@globex.com'";
+    let user_absent = "SELECT count(*) FROM spans WHERE user_id = 'nobody@x.test'";
+    let cost_below = "SELECT count(*) FROM spans WHERE cost_usd > 8";
+    let cost_above = "SELECT count(*) FROM spans WHERE cost_usd > 10";
+    let text_present = "SELECT count(*) FROM spans WHERE output_text LIKE '%zebra quartz%'";
+    let text_absent = "SELECT count(*) FROM spans WHERE output_text LIKE '%never stored%'";
+
+    // Scoped tenant_reader sees 0/0 in replies (first run and cached repeat), while query_log keeps real counts.
+    for (label, sql_a, sql_b) in [
+        ("user_id", user_present, user_absent),
+        ("cost_usd", cost_below, cost_above),
+        ("output_text", text_present, text_absent),
+    ] {
+        let r_a = post_query("test_reader", sql_a)?;
+        assert_eq!(first_count(&r_a), 0, "{label} present row count");
+        assert_eq!(json_counter(&r_a, "segments_scanned"), 0, "{label} present scanned");
+        assert_eq!(json_counter(&r_a, "segments_pruned"), 0, "{label} present pruned");
+        let log_a = db.recent_queries(1)?;
+        assert_eq!(log_a[0].segments_scanned, 1, "{label} present query_log scanned");
+
+        let r_a_repeat = post_query("test_reader", sql_a)?;
+        assert_eq!(json_counter(&r_a_repeat, "segments_scanned"), 0, "{label} present repeat scanned");
+        assert_eq!(json_counter(&r_a_repeat, "segments_pruned"), 0, "{label} present repeat pruned");
+
+        let r_b = post_query("test_reader", sql_b)?;
+        assert_eq!(first_count(&r_b), 0, "{label} absent row count");
+        assert_eq!(json_counter(&r_b, "segments_scanned"), 0, "{label} absent scanned");
+        assert_eq!(json_counter(&r_b, "segments_pruned"), 0, "{label} absent pruned");
+        let log_b = db.recent_queries(1)?;
+        assert_eq!(log_b[0].segments_scanned, 0, "{label} absent query_log scanned");
+
+        let r_b_repeat = post_query("test_reader", sql_b)?;
+        assert_eq!(json_counter(&r_b_repeat, "segments_scanned"), 0, "{label} absent repeat scanned");
+        assert_eq!(json_counter(&r_b_repeat, "segments_pruned"), 0, "{label} absent repeat pruned");
+    }
+
+    // Non-admin scores_only role (no row policy, granted only scores) also receives 0/0 in replies.
+    let scores_present = format!(
+        "SELECT name FROM scores WHERE trace_id = '{}'",
+        globex_tid.to_hex()
+    );
+    let scores_absent = format!(
+        "SELECT name FROM scores WHERE trace_id = '{}'",
+        absent_tid.to_hex()
+    );
+    for (label, sql, expected_log_scanned) in [
+        ("scores_only present", scores_present.as_str(), 1usize),
+        ("scores_only absent", scores_absent.as_str(), 0usize),
+    ] {
+        let r1 = post_query("test_scores_only", sql)?;
+        assert_eq!(json_counter(&r1, "segments_scanned"), 0, "{label} scanned");
+        assert_eq!(json_counter(&r1, "segments_pruned"), 0, "{label} pruned");
+        let log = db.recent_queries(1)?;
+        assert_eq!(log[0].segments_scanned, expected_log_scanned, "{label} query_log scanned");
+
+        let r2 = post_query("test_scores_only", sql)?;
+        assert_eq!(json_counter(&r2, "segments_scanned"), 0, "{label} repeat scanned");
+        assert_eq!(json_counter(&r2, "segments_pruned"), 0, "{label} repeat pruned");
+    }
+
+    // Non-admin plain_reader (no row policy, SELECT ON *) also receives 0/0 in replies.
+    for (label, sql, expected_log_scanned) in [
+        ("plain_reader present", user_present, 1usize),
+        ("plain_reader absent", user_absent, 0usize),
+    ] {
+        let r1 = post_query("test_plain_reader", sql)?;
+        assert_eq!(json_counter(&r1, "segments_scanned"), 0, "{label} scanned");
+        assert_eq!(json_counter(&r1, "segments_pruned"), 0, "{label} pruned");
+        let log = db.recent_queries(1)?;
+        assert_eq!(log[0].segments_scanned, expected_log_scanned, "{label} query_log scanned");
+
+        let r2 = post_query("test_plain_reader", sql)?;
+        assert_eq!(json_counter(&r2, "segments_scanned"), 0, "{label} repeat scanned");
+        assert_eq!(json_counter(&r2, "segments_pruned"), 0, "{label} repeat pruned");
+    }
+
+    // Positive controls: superuser (`owner_su`) and unscoped admin (`ops`) retain real counters.
+    for (label, key) in [("owner_su", "test_owner"), ("ops", "test_ops")] {
+        let r_present = post_query(key, user_present)?;
+        assert_eq!(json_counter(&r_present, "segments_scanned"), 1, "{label} present scanned");
+        let r_absent = post_query(key, user_absent)?;
+        assert_eq!(json_counter(&r_absent, "segments_scanned"), 0, "{label} absent scanned");
+    }
+
+    // MCP `trajectdb_query_sql` returns 0/0 for tenant_reader.
+    for (label, sql) in [("mcp present", user_present), ("mcp absent", user_absent)] {
+        let mut args = std::collections::BTreeMap::new();
+        args.insert("query".into(), JsonValue::String(sql.into()));
+        let mut params = std::collections::BTreeMap::new();
+        params.insert("name".into(), JsonValue::String("trajectdb_query_sql".into()));
+        params.insert("arguments".into(), JsonValue::Object(args));
+        let mut rpc = std::collections::BTreeMap::new();
+        rpc.insert("jsonrpc".into(), JsonValue::String("2.0".into()));
+        rpc.insert("id".into(), JsonValue::Int(1));
+        rpc.insert("method".into(), JsonValue::String("tools/call".into()));
+        rpc.insert("params".into(), JsonValue::Object(params));
+        let resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/mcp".into(),
+                query: String::new(),
+                headers: HashMap::from([("x-api-key".into(), "test_reader".into())]),
+                body: JsonValue::Object(rpc).to_canonical_string().into_bytes(),
+            },
+        );
+        assert_eq!(resp.status, 200, "{label}");
+        let parsed = json::parse(&String::from_utf8_lossy(&resp.body))?;
+        let text = parsed
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .and_then(JsonValue::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|item| item.get("text"))
+            .and_then(JsonValue::as_str)
+            .expect("MCP content text");
+        let payload = json::parse(text)?;
+        assert_eq!(json_counter(&payload, "segments_scanned"), 0, "{label} scanned");
+        assert_eq!(json_counter(&payload, "segments_pruned"), 0, "{label} pruned");
+    }
+
+    // TDBR binary frame (`Accept: application/x-trajectdb-bin`) encodes 0/0 for tenant_reader.
+    let parse_tdbr_counters = |body: &[u8]| -> (u64, u64) {
+        assert!(body.len() >= 29, "TDBR frame too short: {}", body.len());
+        assert_eq!(&body[0..4], b"TDBR", "expected TDBR magic");
+        let scanned = u64::from_le_bytes(body[13..21].try_into().unwrap());
+        let pruned = u64::from_le_bytes(body[21..29].try_into().unwrap());
+        (scanned, pruned)
+    };
+    for (label, sql) in [("tdbr present", user_present), ("tdbr absent", user_absent)] {
+        let mut body = std::collections::BTreeMap::new();
+        body.insert("query".into(), JsonValue::String(sql.into()));
+        let resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                headers: HashMap::from([
+                    ("x-api-key".into(), "test_reader".into()),
+                    ("accept".into(), "application/x-trajectdb-bin".into()),
+                ]),
+                body: JsonValue::Object(body).to_canonical_string().into_bytes(),
+            },
+        );
+        assert_eq!(resp.status, 200, "{label}");
+        assert_eq!(parse_tdbr_counters(&resp.body), (0, 0), "{label}");
+    }
+
+    // ClickHouse HTTP `FORMAT Pretty` renders `segments scanned=0, pruned=0` for tenant_reader.
+    for (label, sql) in [("pretty present", user_present), ("pretty absent", user_absent)] {
+        let resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/".into(),
+                query: String::new(),
+                headers: HashMap::from([("x-api-key".into(), "test_reader".into())]),
+                body: format!("{sql} FORMAT Pretty").into_bytes(),
+            },
+        );
+        assert_eq!(resp.status, 200, "{label}");
+        let body = String::from_utf8_lossy(&resp.body);
+        assert!(
+            body.contains("segments scanned=0, pruned=0"),
+            "{label} expected zeroed counters in Pretty output, got: {body}"
+        );
+    }
+
+    // Live view query returns 0/0 for tenant_reader while query_log keeps real counts.
+    db.query_as_role(
+        "CREATE VIEW live_spans AS SELECT user_id, project_id FROM spans",
+        Some("owner_su"),
+    )?;
+    db.query_as_role("GRANT SELECT ON live_spans TO tenant_reader", Some("owner_su"))?;
+    let view_present = "SELECT count(*) FROM live_spans WHERE user_id = 'alice@globex.com'";
+    let view_absent = "SELECT count(*) FROM live_spans WHERE user_id = 'nobody@x.test'";
+    for (label, sql, expected_log_scanned) in [
+        ("live view present", view_present, 1usize),
+        ("live view absent", view_absent, 0usize),
+    ] {
+        let r = post_query("test_reader", sql)?;
+        assert_eq!(first_count(&r), 0, "{label} row count");
+        assert_eq!(json_counter(&r, "segments_scanned"), 0, "{label} scanned");
+        assert_eq!(json_counter(&r, "segments_pruned"), 0, "{label} pruned");
+        let log = db.recent_queries(1)?;
+        assert_eq!(log[0].segments_scanned, expected_log_scanned, "{label} query_log scanned");
+    }
+
+    // Prepared statement EXECUTE returns 0/0; outer query_log entry holds 0 and inner entry holds the real count.
+    db.query_as_role(
+        "PREPARE p_user_count AS SELECT count(*) FROM spans WHERE user_id = $1",
+        Some("tenant_reader"),
+    )?;
+    for (label, param, expected_inner_scanned) in [
+        ("execute present", "alice@globex.com", 1usize),
+        ("execute absent", "nobody@x.test", 0usize),
+    ] {
+        let res = db.query_as_role(
+            &format!("EXECUTE p_user_count('{param}')"),
+            Some("tenant_reader"),
+        )?;
+        assert_eq!(res.rows, vec![vec![JsonValue::Int(0)]], "{label} count");
+        assert_eq!(res.segments_scanned, 0, "{label} scanned");
+        assert_eq!(res.segments_pruned, 0, "{label} pruned");
+        let log = db.recent_queries(2)?;
+        assert_eq!(log.len(), 2, "{label} expected two query_log rows for EXECUTE");
+        assert_eq!(log[0].segments_scanned, 0, "{label} outer EXECUTE log scanned");
+        assert_eq!(log[1].segments_scanned, expected_inner_scanned, "{label} inner EXECUTE log scanned");
+    }
+
+    // Custom table with its own row policy and flushed mixed segment returns 0/0 for tenant_reader.
+    db.query_as_role(
+        "CREATE TABLE scoped_events (project_id String, user_id String) ENGINE = MergeTree ORDER BY (project_id, user_id)",
+        Some("owner_su"),
+    )?;
+    db.query_as_role(
+        "INSERT INTO scoped_events VALUES ('acme', 'acme@acme.test'), ('globex', 'alice@globex.com')",
+        Some("owner_su"),
+    )?;
+    db.custom_tables().flush_table("scoped_events")?;
+    db.query_as_role("GRANT SELECT ON scoped_events TO tenant_reader", Some("owner_su"))?;
+    db.query_as_role(
+        "CREATE POLICY scoped_events_pol ON scoped_events FOR tenant_reader USING (project_id = 'acme')",
+        Some("owner_su"),
+    )?;
+    let ct_present = "SELECT count(*) FROM scoped_events WHERE user_id = 'alice@globex.com'";
+    let ct_absent = "SELECT count(*) FROM scoped_events WHERE user_id = 'nobody@x.test'";
+    for (label, sql, expected_log_scanned) in [
+        ("custom table present", ct_present, 1usize),
+        ("custom table absent", ct_absent, 0usize),
+    ] {
+        let r = post_query("test_reader", sql)?;
+        assert_eq!(first_count(&r), 0, "{label} count");
+        assert_eq!(json_counter(&r, "segments_scanned"), 0, "{label} scanned");
+        assert_eq!(json_counter(&r, "segments_pruned"), 0, "{label} pruned");
+        let log = db.recent_queries(1)?;
+        assert_eq!(log[0].segments_scanned, expected_log_scanned, "{label} query_log scanned");
+    }
+    let ct_su_present = post_query("test_owner", ct_present)?;
+    assert_eq!(json_counter(&ct_su_present, "segments_scanned"), 1);
+    let ct_su_absent = post_query("test_owner", ct_absent)?;
+    assert_eq!(json_counter(&ct_su_absent, "segments_scanned"), 0);
+
+    Ok(())
+}
+
+#[test]
+fn scoped_admin_explain_is_redacted() -> Result<()> {
+    use std::collections::HashSet;
+    use trajectdb::model::ids::now_unix_nanos;
+    use trajectdb::security::RoleDef;
+
+    let dir = Dir::default();
+    let db = TrajectDb::open(DbConfig::new(dir.0.join("db")))?;
+
+    let mut sp_acme = span(TraceId([0xc1; 16]), 1, "acme");
+    sp_acme.user_id = "acme@acme.test".into();
+    let mut sp_globex = span(TraceId([0xd2; 16]), 2, "globex");
+    sp_globex.user_id = "alice@globex.com".into();
+    db.ingest_spans(vec![sp_acme, sp_globex])?;
+    db.flush()?;
+
+    db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'test_owner'")?;
+    db.create_role(RoleDef {
+        role_name: "scoped_admin".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".to_string()]),
+        api_key: Some("test_scoped_admin".into()),
+        created_ns: now_unix_nanos(),
+    })?;
+    db.query_as_role(
+        "CREATE POLICY scoped_admin_spans ON spans FOR scoped_admin USING (project_id = 'acme')",
+        Some("owner_su"),
+    )?;
+    db.create_role(RoleDef {
+        role_name: "unscoped_ops".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".to_string()]),
+        api_key: Some("test_unscoped_ops".into()),
+        created_ns: now_unix_nanos(),
+    })?;
+
+    let present = "SELECT count(*) FROM spans WHERE user_id = 'alice@globex.com'";
+    let absent = "SELECT count(*) FROM spans WHERE user_id = 'nobody@x.test'";
+
+    // EXPLAIN and EXPLAIN ANALYZE redact segment counts for policy-bound can_admin.
+    for (label, sql) in [("present", present), ("absent", absent)] {
+        let exp = db.query_as_role(&format!("EXPLAIN {sql}"), Some("scoped_admin"))?;
+        let exp_txt = exp.text_output.as_deref().unwrap_or("");
+        assert!(exp_txt.contains("redacted"), "EXPLAIN {label} should redact counts: {exp_txt}");
+        assert!(!exp_txt.contains("scanned=1"), "EXPLAIN {label} must not show scanned=1: {exp_txt}");
+        assert!(!exp_txt.contains("scanned=0"), "EXPLAIN {label} must not show scanned=0: {exp_txt}");
+
+        let exp_an = db.query_as_role(&format!("EXPLAIN ANALYZE {sql}"), Some("scoped_admin"))?;
+        let exp_an_txt = exp_an.text_output.as_deref().unwrap_or("");
+        assert!(
+            exp_an_txt.contains("segments_scanned=redacted, segments_pruned=redacted"),
+            "EXPLAIN ANALYZE {label} should redact counts: {exp_an_txt}"
+        );
+        assert_eq!(exp_an.segments_scanned, 0, "EXPLAIN ANALYZE {label} result scanned");
+        assert_eq!(exp_an.segments_pruned, 0, "EXPLAIN ANALYZE {label} result pruned");
+    }
+
+    // EXPLAIN ESTIMATE on spans returns only the policy-visible row count (1, not 2).
+    let est = db.query_as_role("EXPLAIN ESTIMATE SELECT * FROM spans", Some("scoped_admin"))?;
+    assert_eq!(est.rows.len(), 1);
+    assert_eq!(est.rows[0][3], JsonValue::Int(1), "scoped_admin EXPLAIN ESTIMATE rows: {:?}", est.rows);
+
+    // A can_admin role with a row policy on another table also receives zeroed/redacted counters on spans.
+    db.query_as_role(
+        "CREATE TABLE other_tbl (project_id String) ENGINE = MergeTree ORDER BY project_id",
+        Some("owner_su"),
+    )?;
+    db.create_role(RoleDef {
+        role_name: "other_tbl_admin".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".to_string()]),
+        api_key: Some("test_other_tbl_admin".into()),
+        created_ns: now_unix_nanos(),
+    })?;
+    db.query_as_role(
+        "CREATE POLICY other_tbl_pol ON other_tbl FOR other_tbl_admin USING (project_id = 'acme')",
+        Some("owner_su"),
+    )?;
+    let other_sel = db.query_as_role(present, Some("other_tbl_admin"))?;
+    assert_eq!(other_sel.segments_scanned, 0);
+    assert_eq!(other_sel.segments_pruned, 0);
+    let other_exp = db.query_as_role(&format!("EXPLAIN {present}"), Some("other_tbl_admin"))?;
+    assert!(
+        other_exp.text_output.as_deref().unwrap_or("").contains("redacted"),
+        "can_admin with policy on another table should see redacted EXPLAIN"
+    );
+
+    // Positive control: unscoped can_admin (`unscoped_ops`) retains full EXPLAIN counts and estimate.
+    let ops_exp_p = db.query_as_role(&format!("EXPLAIN {present}"), Some("unscoped_ops"))?;
+    assert!(ops_exp_p.text_output.as_deref().unwrap_or("").contains("scanned=1"));
+    let ops_exp_a = db.query_as_role(&format!("EXPLAIN {absent}"), Some("unscoped_ops"))?;
+    assert!(ops_exp_a.text_output.as_deref().unwrap_or("").contains("scanned=0"));
+    let ops_est = db.query_as_role("EXPLAIN ESTIMATE SELECT * FROM spans", Some("unscoped_ops"))?;
+    assert_eq!(ops_est.rows[0][3], JsonValue::Int(2));
+
+    Ok(())
+}
+
+#[test]
+fn replicated_apply_dml_and_mv_match_at_levels_1_and_2() -> Result<()> {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+
+    for level in [1u32, 2u32] {
+        let dir = Dir::default();
+        let db = TrajectDb::open(DbConfig::new(dir.0.join("db")))?;
+
+        let mut sp_acme = span(TraceId([0xe1; 16]), 1, "acme");
+        sp_acme.user_id = "acme@acme.test".into();
+        let mut sp_globex = span(TraceId([0xf2; 16]), 2, "globex");
+        sp_globex.user_id = "alice@globex.com".into();
+        db.ingest_spans(vec![sp_acme, sp_globex])?;
+        db.flush()?;
+
+        db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'test_owner'")?;
+        for sql in [
+            "CREATE ROLE tenant_writer WRITE API_KEY 'test_writer'",
+            "GRANT SELECT ON * TO tenant_writer",
+            "GRANT WRITE ON * TO tenant_writer",
+            "CREATE POLICY tw_spans ON spans FOR tenant_writer USING (project_id = 'acme')",
+        ] {
+            db.query_as_role(sql, Some("owner_su"))?;
+        }
+        db.query_as_role(
+            "CREATE TABLE copied_spans (project_id String, user_id String) ENGINE = MergeTree ORDER BY (project_id, user_id)",
+            Some("tenant_writer"),
+        )?;
+        db.query_as_role(
+            "CREATE POLICY tw_copied ON copied_spans FOR tenant_writer USING (project_id = 'acme')",
+            Some("owner_su"),
+        )?;
+        db.query_as_role(
+            "INSERT INTO copied_spans VALUES ('acme', 'acme@acme.test'), ('acme', 'keep@acme.test'), ('globex', 'alice@globex.com')",
+            Some("owner_su"),
+        )?;
+
+        let _scope = ApplyLevelScope::enter(level);
+        db.query_as_role_replicated_apply(
+            "DELETE FROM copied_spans WHERE user_id IN (SELECT user_id FROM spans)",
+            Some("tenant_writer"),
+        )?;
+        db.query_as_role_replicated_apply(
+            "CREATE MATERIALIZED VIEW copied_mv AS SELECT project_id, user_id FROM spans",
+            Some("tenant_writer"),
+        )?;
+        drop(_scope);
+
+        let remaining = db
+            .query_as_role(
+                "SELECT project_id, user_id FROM copied_spans ORDER BY project_id, user_id",
+                Some("owner_su"),
+            )?
+            .rows;
+        assert_eq!(
+            remaining,
+            vec![
+                vec![JsonValue::String("acme".into()), JsonValue::String("keep@acme.test".into())],
+                vec![JsonValue::String("globex".into()), JsonValue::String("alice@globex.com".into())],
+            ],
+            "apply level {level} replicated DELETE ... WHERE IN (SELECT) rows"
+        );
+
+        let mv_rows = db
+            .query_as_role(
+                "SELECT project_id, user_id FROM copied_mv ORDER BY project_id, user_id",
+                Some("owner_su"),
+            )?
+            .rows;
+        assert_eq!(
+            mv_rows,
+            vec![vec![
+                JsonValue::String("acme".into()),
+                JsonValue::String("acme@acme.test".into()),
+            ]],
+            "apply level {level} replicated CREATE MATERIALIZED VIEW rows"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn scores_from_column_aliases_keep_stored_trace_id_for_row_policy() -> Result<()> {
+    for remote in [false, true] {
+        let dir = Dir::default();
+        let mut db = TrajectDb::open(DbConfig::new(dir.0.join("db")))?;
+        let acme_tid = TraceId([0xa1; 16]);
+        let globex_tid = TraceId([0xb2; 16]);
+        let human_tid = TraceId::parse_flexible("HUMAN")?;
+
+        let populate = |db: &TrajectDb| -> Result<()> {
+            let mut human_sp = span(human_tid, 1, "acme");
+            human_sp.set_raw_ids(Some("HUMAN"), None, None);
+            db.ingest_spans(vec![
+                human_sp,
+                span(acme_tid, 2, "acme"),
+                span(globex_tid, 3, "globex"),
+            ])?;
+            db.flush()
+        };
+        if remote {
+            let cfg = StatelessS3Config::new("scores-alias-rls", dir.0.join("cache"));
+            db.attach_stateless_s3(Arc::new(StatelessS3ServerEngine::new(
+                Arc::new(InMemoryObjectStore::new()),
+                cfg,
+                None,
+            )?));
+        }
+        populate(&db)?;
+        db.put_scores(vec![
+            score(acme_tid, None, "acme_score"),
+            score(globex_tid, None, "globex_score"),
+        ])?;
+        roles(&db)?;
+
+        let sql = "SELECT * FROM scores AS s(score_id, real_trace, real_span, name, value_num, value_bool, value_cat, trace_id, experiment_id, dataset_item_id, rationale, created_ns)";
+        assert_eq!(
+            db.query_as_role(sql, Some("owner_su"))?.rows.len(),
+            2,
+            "remote={remote}: superuser must see both scores"
+        );
+        let res = db.query_as_role(sql, Some("tenant_reader"))?;
+        assert_eq!(
+            res.columns,
+            vec![
+                "score_id",
+                "real_trace",
+                "real_span",
+                "name",
+                "value_num",
+                "value_bool",
+                "value_cat",
+                "trace_id",
+                "experiment_id",
+                "dataset_item_id",
+                "rationale",
+                "created_ns",
+            ],
+            "remote={remote}: output columns must reflect FROM aliases"
+        );
+        let names: Vec<JsonValue> = res.rows.iter().map(|r| r[0].clone()).collect();
+        assert_eq!(
+            names,
+            vec![JsonValue::String("acme_score".into())],
+            "remote={remote}: row policy on scores must evaluate stored trace_id before alias rename"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn second_name_policy_filters_reads() -> trajectdb::Result<()> {
+    use std::collections::BTreeMap;
+    use trajectdb::model::eval::{EvalScore, ScoreSource};
+    use trajectdb::model::ids::SpanId;
+    use trajectdb::model::span::Span;
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_second_name_policy_reads_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = TrajectDb::open(DbConfig::new(&dir))?;
+    let now = trajectdb::model::ids::now_unix_nanos();
+
+    let tid_a = TraceId::new_random();
+    let tid_b = TraceId::new_random();
+    let mut attrs_a = BTreeMap::new();
+    attrs_a.insert("project_id".into(), JsonValue::String("a".into()));
+    let mut attrs_b = BTreeMap::new();
+    attrs_b.insert("project_id".into(), JsonValue::String("b".into()));
+    db.ingest_spans(vec![
+        Span {
+            trace_id: tid_a,
+            span_id: SpanId::new_random(),
+            name: "span_a".into(),
+            start_ns: now,
+            end_ns: now + 10,
+            attributes: attrs_a,
+            ..Span::default()
+        },
+        Span {
+            trace_id: tid_b,
+            span_id: SpanId::new_random(),
+            name: "span_b".into(),
+            start_ns: now,
+            end_ns: now + 10,
+            attributes: attrs_b,
+            ..Span::default()
+        },
+    ])?;
+    db.put_score(EvalScore {
+        score_id: "sc_a".into(),
+        trace_id: tid_a,
+        span_id: None,
+        name: "quality".into(),
+        value_num: Some(0.9),
+        value_bool: None,
+        value_cat: None,
+        source: ScoreSource::Api,
+        evaluator_version: "1".into(),
+        rationale: r#"{"project_id":"a"}"#.into(),
+        experiment_id: String::new(),
+        dataset_item_id: String::new(),
+        created_ns: now,
+        version_ns: now,
+    })?;
+    db.put_score(EvalScore {
+        score_id: "sc_b".into(),
+        trace_id: tid_b,
+        span_id: None,
+        name: "quality".into(),
+        value_num: Some(0.2),
+        value_bool: None,
+        value_cat: None,
+        source: ScoreSource::Api,
+        evaluator_version: "1".into(),
+        rationale: r#"{"project_id":"b"}"#.into(),
+        experiment_id: String::new(),
+        dataset_item_id: String::new(),
+        created_ns: now,
+        version_ns: now,
+    })?;
+
+    db.query("CREATE ROLE r_obs")?;
+    db.query("GRANT SELECT ON spans TO r_obs")?;
+    db.query("CREATE POLICY p_obs ON observations FOR r_obs USING (project_id = 'a')")?;
+
+    let obs_rows = db
+        .query_as_role(
+            "SELECT project_id, count(*) FROM observations GROUP BY project_id",
+            Some("r_obs"),
+        )?
+        .rows;
+    assert_eq!(
+        obs_rows,
+        vec![vec![JsonValue::String("a".into()), JsonValue::Int(1)]],
+        "policy on observations must filter SELECT FROM observations"
+    );
+    let span_rows = db
+        .query_as_role(
+            "SELECT project_id, count(*) FROM spans GROUP BY project_id",
+            Some("r_obs"),
+        )?
+        .rows;
+    assert_eq!(
+        span_rows,
+        vec![vec![JsonValue::String("a".into()), JsonValue::Int(1)]],
+        "policy on observations must filter SELECT FROM spans"
+    );
+
+    db.query("CREATE ROLE r_ann")?;
+    db.query("GRANT SELECT ON scores TO r_ann")?;
+    db.query("CREATE POLICY p_ann ON annotations FOR r_ann USING (project_id = 'a')")?;
+    let score_rows = db
+        .query_as_role("SELECT score_id FROM scores ORDER BY score_id", Some("r_ann"))?
+        .rows;
+    assert_eq!(
+        score_rows,
+        vec![vec![JsonValue::String("sc_a".into())]],
+        "policy on annotations must filter SELECT FROM scores"
+    );
+    let ann_rows = db
+        .query_as_role(
+            "SELECT score_id FROM annotations ORDER BY score_id",
+            Some("r_ann"),
+        )?
+        .rows;
+    assert_eq!(
+        ann_rows,
+        vec![vec![JsonValue::String("sc_a".into())]],
+        "policy on annotations must filter SELECT FROM annotations"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn experiments_from_column_aliases_keep_stored_experiment_id_for_row_policy() -> Result<()> {
+    for remote in [false, true] {
+        let dir = Dir::default();
+        let mut db = TrajectDb::open(DbConfig::new(dir.0.join("db")))?;
+        let acme_tid = TraceId([0xc3; 16]);
+        let populate = |db: &TrajectDb| -> Result<()> {
+            let mut own = span(acme_tid, 1, "acme");
+            own.experiment_id = "gpt-4o".into();
+            db.ingest_spans(vec![own])?;
+            db.flush()
+        };
+        if remote {
+            let cfg = StatelessS3Config::new("exp-alias-rls", dir.0.join("cache"));
+            db.attach_stateless_s3(Arc::new(StatelessS3ServerEngine::new(
+                Arc::new(InMemoryObjectStore::new()),
+                cfg,
+                None,
+            )?));
+        }
+        populate(&db)?;
+        let exp_json = json::parse(
+            r#"{"experiment_id":"globex_run","name":"globex_run","model":"gpt-4o"}"#,
+        )?;
+        db.put_experiment(Experiment::from_json(&exp_json)?)?;
+        roles(&db)?;
+
+        let sql = "SELECT * FROM experiments AS e(real_id, name, dataset_name, agent_name, agent_version, experiment_id)";
+        assert_eq!(
+            db.query_as_role(sql, Some("owner_su"))?.rows.len(),
+            1,
+            "remote={remote}: superuser must see globex_run"
+        );
+        let res = db.query_as_role(sql, Some("tenant_reader"))?;
+        assert!(
+            res.rows.is_empty(),
+            "remote={remote}: row policy on experiments must evaluate stored experiment_id before alias rename, got {:?}",
+            res.rows
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn second_names_match_own_names() -> trajectdb::Result<()> {
+    use std::collections::BTreeMap;
+    use trajectdb::model::eval::{DatasetSnapshot, EvalScore, Experiment, ScoreSource};
+    use trajectdb::model::ids::{SpanId, now_unix_nanos};
+    use trajectdb::model::span::{ChatMessage, Span, SpanKind, SpanStatus};
+    use trajectdb::query::dag_algebra::FactorizedMerkleDag;
+
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_second_names_match_own_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let now = now_unix_nanos();
+
+    let tid_a = TraceId::new_random();
+    let tid_b = TraceId::new_random();
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir))?;
+
+        let mut attrs_a = BTreeMap::new();
+        attrs_a.insert("project_id".into(), JsonValue::String("a".into()));
+        attrs_a.insert("user_id".into(), JsonValue::String("user_a".into()));
+        attrs_a.insert("session_id".into(), JsonValue::String("sess_a".into()));
+        attrs_a.insert("env".into(), JsonValue::String("prod_a".into()));
+
+        let mut attrs_b = BTreeMap::new();
+        attrs_b.insert("project_id".into(), JsonValue::String("b".into()));
+        attrs_b.insert("user_id".into(), JsonValue::String("user_b".into()));
+        attrs_b.insert("session_id".into(), JsonValue::String("sess_b".into()));
+        attrs_b.insert("env".into(), JsonValue::String("prod_b".into()));
+
+        db.query(
+            "CREATE MATERIALIZED VIEW inc_spans_proj ENGINE = SummingMergeTree ORDER BY (project_id) AS SELECT project_id, count() AS cnt FROM spans GROUP BY project_id",
+        )?;
+
+        db.ingest_spans(vec![
+            Span {
+                trace_id: tid_a,
+                span_id: SpanId::new_random(),
+                name: "span_a".into(),
+                session_id: "sess_a".into(),
+                conversation_id: "sess_a".into(),
+                user_id: "user_a".into(),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Error,
+                start_ns: now,
+                end_ns: now + 100,
+                model: "gpt-4".into(),
+                output_text: "timeout connecting to upstream service a".into(),
+                input_messages: vec![ChatMessage::new("user", "prompt alpha")],
+                attributes: attrs_a,
+                ..Span::default()
+            },
+            Span {
+                trace_id: tid_b,
+                span_id: SpanId::new_random(),
+                name: "span_b".into(),
+                session_id: "sess_b".into(),
+                conversation_id: "sess_b".into(),
+                user_id: "user_b".into(),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Error,
+                start_ns: now + 200,
+                end_ns: now + 300,
+                model: "gpt-4".into(),
+                output_text: "memory limit exceeded in worker b".into(),
+                input_messages: vec![ChatMessage::new("user", "prompt beta")],
+                attributes: attrs_b,
+                ..Span::default()
+            },
+        ])?;
+
+        for (sid, tid, proj) in [("sc_a", tid_a, "a"), ("sc_b", tid_b, "b")] {
+            db.put_score(EvalScore {
+                score_id: sid.into(),
+                trace_id: tid,
+                span_id: None,
+                name: "quality".into(),
+                value_num: Some(0.9),
+                value_bool: None,
+                value_cat: None,
+                source: ScoreSource::Api,
+                evaluator_version: "1".into(),
+                rationale: format!(r#"{{"project_id":"{proj}"}}"#),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                created_ns: now,
+                version_ns: now,
+            })?;
+        }
+
+        for ds_name in ["ds_a", "ds_b"] {
+            db.put_dataset(DatasetSnapshot {
+                name: ds_name.into(),
+                version: 0,
+                parent_version: None,
+                description: format!("dataset {ds_name}"),
+                created_ns: now,
+                items: Vec::new(),
+            })?;
+        }
+
+        for (eid, ename, ds) in [("exp_a", "run_a", "ds_a"), ("exp_b", "run_b", "ds_b")] {
+            db.put_experiment(Experiment {
+                experiment_id: eid.into(),
+                name: ename.into(),
+                dataset_name: ds.into(),
+                dataset_version: 1,
+                agent_name: "agent".into(),
+                agent_version: "1".into(),
+                model: "gpt-4".into(),
+                prompt_hash: "h1".into(),
+                config: BTreeMap::new(),
+                created_ns: now,
+            })?;
+        }
+
+        // Snapshot MV and live view over spans (incremental MV was created before ingest).
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_spans_proj AS SELECT project_id, count(*) AS cnt FROM spans GROUP BY project_id",
+        )?;
+        db.query("CREATE VIEW lv_spans_proj AS SELECT project_id, name FROM spans")?;
+
+        // Every (second_name, own_name, filter_col, filter_val, select_cols, expect_nonempty).
+        let pairs: &[(&str, &str, &str, &str, &str, bool)] = &[
+            ("observations", "spans", "project_id", "a", "project_id, name", true),
+            ("tracer_observation_span", "spans", "project_id", "a", "project_id, name", true),
+            ("tracer_observation_span_v2", "spans", "project_id", "a", "project_id, name", true),
+            ("tracer_trace", "traces", "project_id", "a", "project_id", true),
+            ("sessions", "conversations", "session_id", "sess_a", "session_id", true),
+            ("trace_sessions", "conversations", "session_id", "sess_a", "session_id", true),
+            ("end_users", "users", "user_id", "user_a", "user_id", true),
+            ("eval_results", "scores", "project_id", "a", "score_id", true),
+            ("annotations", "scores", "project_id", "a", "score_id", true),
+            ("tracer_eval_logger", "scores", "project_id", "a", "score_id", true),
+            ("tracer_eval_logger_v2", "scores", "project_id", "a", "score_id", true),
+            ("model_hub_score", "scores", "project_id", "a", "score_id", true),
+            ("dataset", "datasets", "name", "ds_a", "name", true),
+            ("dataset_runs", "experiments", "experiment_id", "exp_a", "experiment_id", true),
+            ("experiment", "experiments", "experiment_id", "exp_a", "experiment_id", true),
+            ("observed_attribute_keys", "attribute_catalog", "key", "project_id", "key", false),
+            ("property_definition_catalog", "attribute_catalog", "key", "project_id", "key", false),
+            ("media", "media_assets", "mime_type", "image/png", "asset_id", false),
+            ("computer_use", "computer_actions", "action_type", "click", "action_id", false),
+            ("calls", "voice_sessions", "session_id", "sess_a", "session_id", false),
+            ("streams", "media_tracks", "track_id", "t_a", "track_id", false),
+            ("tiers", "storage_tiers", "tier", "hot", "tier", false),
+            ("pg_stats", "table_stats", "table_name", "spans", "table_name", false),
+            ("system.query_log", "query_log", "status", "ok", "status", false),
+        ];
+
+        for (idx, (second, own, col, val, cols, expect_nonempty)) in pairs.iter().enumerate() {
+            let r_own = format!("r_own_{idx}");
+            let r_sec = format!("r_sec_{idx}");
+            for r in [&r_own, &r_sec] {
+                db.query(&format!("CREATE ROLE {r}"))?;
+                db.query(&format!("GRANT SELECT ON {own} TO {r}"))?;
+                if *own == "spans" {
+                    db.query(&format!("GRANT SELECT ON mv_spans_proj TO {r}"))?;
+                    db.query(&format!("GRANT SELECT ON inc_spans_proj TO {r}"))?;
+                    db.query(&format!("GRANT SELECT ON lv_spans_proj TO {r}"))?;
+                }
+                if *own == "conversations" {
+                    db.query(&format!("GRANT SELECT ON spans TO {r}"))?;
+                }
+
+            }
+            db.query(&format!(
+                "CREATE POLICY p_own_{idx} ON {own} FOR {r_own} USING ({col} = '{val}')"
+            ))?;
+            if *second == "system.query_log" {
+                db.create_policy(trajectdb::security::RlsPolicy {
+                    policy_name: format!("p_sec_{idx}"),
+                    table_name: (*second).to_string(),
+                    role_name: r_sec.clone(),
+                    filter_column: (*col).to_string(),
+                    filter_value: (*val).to_string(),
+                    created_ns: now,
+                })?;
+            } else {
+                db.query(&format!(
+                    "CREATE POLICY p_sec_{idx} ON {second} FOR {r_sec} USING ({col} = '{val}')"
+                ))?;
+            }
+
+            // 1. Rows from own name and second name match identically.
+            let q_own = format!("SELECT {cols} FROM {own} ORDER BY 1");
+            let q_sec = format!("SELECT {cols} FROM {second} ORDER BY 1");
+            let rows_own_a = db.query_as_role(&q_own, Some(&r_own))?.rows;
+            let rows_sec_a = db.query_as_role(&q_own, Some(&r_sec))?.rows;
+            assert_eq!(
+                rows_sec_a, rows_own_a,
+                "SELECT FROM {own} must match for policy on {second} vs {own}"
+            );
+            if *second != "system.query_log" {
+                let rows_own_b = db.query_as_role(&q_sec, Some(&r_own))?.rows;
+                let rows_sec_b = db.query_as_role(&q_sec, Some(&r_sec))?.rows;
+                assert_eq!(
+                    rows_sec_b, rows_own_b,
+                    "SELECT FROM {second} must match for policy on {second} vs {own}"
+                );
+            }
+            if *expect_nonempty {
+                assert_eq!(
+                    rows_sec_a.len(),
+                    1,
+                    "expected 1 filtered row for ({second} -> {own}), got {rows_sec_a:?}"
+                );
+            }
+
+            // 2. EXPLAIN matches identically.
+            let exp_sql = format!("EXPLAIN SELECT {cols} FROM {own}");
+            let exp_own = db.query_as_role(&exp_sql, Some(&r_own))?.rows;
+            let exp_sec = db.query_as_role(&exp_sql, Some(&r_sec))?.rows;
+            assert_eq!(
+                exp_sec, exp_own,
+                "EXPLAIN on {own} must match for policy on {second} vs {own}"
+            );
+
+            // 3. Views, autocomplete, clustering, and Merkle DAG for spans pairs.
+            if *own == "spans" {
+                for vq in [
+                    "SELECT project_id, cnt FROM mv_spans_proj ORDER BY project_id",
+                    "SELECT project_id, cnt FROM inc_spans_proj ORDER BY project_id",
+                    "SELECT project_id, name FROM lv_spans_proj ORDER BY name",
+                ] {
+                    let v_own = db.query_as_role(vq, Some(&r_own))?.rows;
+                    let v_sec = db.query_as_role(vq, Some(&r_sec))?.rows;
+                    assert_eq!(
+                        v_sec, v_own,
+                        "view query `{vq}` must match for policy on {second} vs {own}"
+                    );
+                    assert_eq!(v_sec.len(), 1, "view query `{vq}` must filter to 1 project");
+                }
+
+                let ac_own = db.autocomplete_attribute_values("project_id", "", 10, Some(&r_own))?;
+                let ac_sec = db.autocomplete_attribute_values("project_id", "", 10, Some(&r_sec))?;
+                assert_eq!(ac_sec, ac_own, "autocomplete must match for {second} vs {own}");
+                assert_eq!(ac_sec, vec!["a".to_string()]);
+
+                let cl_own = db.cluster_entities("spans", 2, None, None, Some(&r_own))?;
+                let cl_sec = db.cluster_entities("spans", 2, None, None, Some(&r_sec))?;
+                let cnt_own: usize = cl_own.iter().map(|c| c.count).sum();
+                let cnt_sec: usize = cl_sec.iter().map(|c| c.count).sum();
+                assert_eq!(cnt_sec, cnt_own, "clustering span count must match for {second}");
+                assert_eq!(cnt_sec, 1, "clustering must see only project a for {second}");
+
+                let dag_own = FactorizedMerkleDag::from_db_with_role(&db, None, Some(&r_own))?;
+                let dag_sec = FactorizedMerkleDag::from_db_with_role(&db, None, Some(&r_sec))?;
+                assert_eq!(
+                    dag_sec.trajectory_count(),
+                    dag_own.trajectory_count(),
+                    "Merkle trajectory count must match for {second}"
+                );
+                assert_eq!(
+                    dag_sec.node_count(),
+                    dag_own.node_count(),
+                    "Merkle node count must match for {second}"
+                );
+                assert_eq!(dag_sec.trajectory_count(), 1);
+            }
+
+            if *own == "conversations" {
+                let cl_own = db.cluster_entities("conversations", 2, None, None, Some(&r_own))?;
+                let cl_sec = db.cluster_entities("conversations", 2, None, None, Some(&r_sec))?;
+                let cnt_own: usize = cl_own.iter().map(|c| c.count).sum();
+                let cnt_sec: usize = cl_sec.iter().map(|c| c.count).sum();
+                assert_eq!(cnt_sec, cnt_own, "conversation clustering must match for {second}");
+                assert_eq!(cnt_sec, 1);
+            }
+        }
+
+        // Guard: creating a custom table named `eval_results` never lifts the `eval_results`
+        // policy from built-in `scores`, and the policy covers both tables.
+        db.query(
+            "CREATE TABLE eval_results (id UInt64, project_id String) ENGINE = MergeTree() ORDER BY id",
+        )?;
+        db.query("INSERT INTO eval_results VALUES (1, 'a'), (2, 'b')")?;
+        db.query("GRANT SELECT ON eval_results TO r_sec_7")?;
+        let scores_after_custom = db
+            .query_as_role("SELECT score_id FROM scores ORDER BY score_id", Some("r_sec_7"))?
+            .rows;
+        assert_eq!(
+            scores_after_custom,
+            vec![vec![JsonValue::String("sc_a".into())]],
+            "custom table `eval_results` must not lift policy from built-in `scores`"
+        );
+        let custom_rows = db
+            .query_as_role("SELECT id FROM eval_results ORDER BY id", Some("r_sec_7"))?
+            .rows;
+        assert_eq!(
+            custom_rows,
+            vec![vec![JsonValue::Int(1)]],
+            "policy on `eval_results` must also filter custom table `eval_results`"
+        );
+    }
+
+    // Reopen from disk and verify stored second-name policies keep matching own-name policies.
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir))?;
+        for (idx, own, col_expr) in [
+            (0usize, "spans", "project_id, name"),
+            (3usize, "traces", "project_id"),
+            (5usize, "conversations", "session_id"),
+            (6usize, "users", "user_id"),
+            (8usize, "scores", "score_id"),
+        ] {
+            let r_own = format!("r_own_{idx}");
+            let r_sec = format!("r_sec_{idx}");
+            let q = format!("SELECT {col_expr} FROM {own} ORDER BY 1");
+            let a = db.query_as_role(&q, Some(&r_own))?.rows;
+            let b = db.query_as_role(&q, Some(&r_sec))?.rows;
+            assert_eq!(b, a, "reopened SELECT on {own} must match for {r_sec} vs {r_own}");
+            assert_eq!(b.len(), 1);
+            let exp = format!("EXPLAIN SELECT {col_expr} FROM {own}");
+            assert_eq!(
+                db.query_as_role(&exp, Some(&r_sec))?.rows,
+                db.query_as_role(&exp, Some(&r_own))?.rows,
+                "reopened EXPLAIN on {own} must match"
+            );
+        }
+        assert_eq!(
+            db.query_as_role("SELECT score_id FROM scores ORDER BY score_id", Some("r_sec_7"))?.rows,
+            vec![vec![JsonValue::String("sc_a".into())]],
+            "reopened scores must stay filtered with custom `eval_results` present"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn promote_refuses_foreign_dataset() -> Result<()> {
+    use std::collections::HashMap;
+    for remote in [false, true] {
+        let dir = Dir::default();
+        let mut db = TrajectDb::open(DbConfig::new(dir.0.join("db")))?;
+        let tid_a = TraceId([0xaa; 16]);
+        let sp_a = span(tid_a, 1, "proj_a");
+        if remote {
+            let cfg = StatelessS3Config::new("promote-foreign", dir.0.join("cache"));
+            let engine = Arc::new(StatelessS3ServerEngine::new(
+                Arc::new(InMemoryObjectStore::new()),
+                cfg,
+                None,
+            )?);
+            engine.ingest_sync(vec![sp_a])?;
+            db.attach_stateless_s3(engine);
+        } else {
+            db.ingest_spans(vec![sp_a])?;
+            db.flush()?;
+        }
+        let ds_json = json::parse(&format!(
+            r#"{{"name":"golden","items":[{{"item_id":"item-a","input":"alpha_prompt_payload","expected":"alpha_expected","source_trace_id":"{}"}}]}}"#,
+            tid_a.to_hex()
+        ))?;
+        db.put_dataset(DatasetSnapshot::from_json(&ds_json)?)?;
+
+        db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")?;
+        for sql in [
+            "CREATE ROLE tenant_b WRITE API_KEY 'tb_key'",
+            "GRANT SELECT ON traces TO tenant_b",
+            "GRANT SELECT ON spans TO tenant_b",
+            "CREATE POLICY p_tb ON spans FOR tenant_b USING (project_id = 'proj_b')",
+        ] {
+            db.query_as_role(sql, Some("owner_su"))?;
+        }
+
+        let post_query = |sql: &str| {
+            handle_request(
+                &db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    headers: HashMap::from([("x-api-key".into(), "tb_key".into())]),
+                    body: format!(r#"{{"query":"{sql}"}}"#).into_bytes(),
+                },
+            )
+        };
+
+        let resp = post_query("PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'");
+        let body = String::from_utf8_lossy(&resp.body);
+        assert_eq!(resp.status, 403, "remote={remote}: expected 403, got {} {body}", resp.status);
+        assert!(!body.contains("alpha_prompt_payload"), "remote={remote}: {body}");
+        assert!(!body.contains("golden"), "remote={remote}: error must omit dataset name: {body}");
+        assert_eq!(db.get_dataset("golden", None)?.unwrap().version, 1, "remote={remote}");
+
+        // EXECUTE prepared statement
+        let prep_resp = post_query("PREPARE p_prom AS PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'");
+        assert_eq!(prep_resp.status, 200, "remote={remote}: {}", String::from_utf8_lossy(&prep_resp.body));
+        let exec_resp = post_query("EXECUTE p_prom");
+        let exec_body = String::from_utf8_lossy(&exec_resp.body);
+        assert_eq!(exec_resp.status, 403, "remote={remote}: EXECUTE expected 403, got {} {exec_body}", exec_resp.status);
+        assert!(!exec_body.contains("alpha_prompt_payload"), "remote={remote}: {exec_body}");
+        assert_eq!(db.get_dataset("golden", None)?.unwrap().version, 1, "remote={remote}");
+
+        // MCP trajectdb_query_sql
+        let mcp_body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"trajectdb_query_sql","arguments":{"query":"PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'"}}}"#;
+        let mcp_resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/mcp".into(),
+                query: String::new(),
+                headers: HashMap::from([("x-api-key".into(), "tb_key".into())]),
+                body: mcp_body.as_bytes().to_vec(),
+            },
+        );
+        let mcp_txt = String::from_utf8_lossy(&mcp_resp.body);
+        let mcp_doc = json::parse(&mcp_txt)?;
+        assert_eq!(
+            mcp_doc.get("result").and_then(|r| r.get("isError")).and_then(|v| v.as_bool()),
+            Some(true),
+            "remote={remote}: MCP must return tool error, got {mcp_txt}"
+        );
+        assert!(!mcp_txt.contains("alpha_prompt_payload"), "remote={remote}: {mcp_txt}");
+        assert_eq!(db.get_dataset("golden", None)?.unwrap().version, 1, "remote={remote}");
+
+        // EXPLAIN ANALYZE
+        let ea_resp = post_query("EXPLAIN ANALYZE PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'");
+        let ea_body = String::from_utf8_lossy(&ea_resp.body);
+        assert_eq!(ea_resp.status, 403, "remote={remote}: EXPLAIN ANALYZE expected 403, got {} {ea_body}", ea_resp.status);
+        assert!(!ea_body.contains("alpha_prompt_payload"), "remote={remote}: {ea_body}");
+        assert_eq!(db.get_dataset("golden", None)?.unwrap().version, 1, "remote={remote}");
+    }
+    Ok(())
+}
+
+#[test]
+fn promote_own_dataset_keeps_working() -> Result<()> {
+    use std::collections::HashMap;
+    for remote in [false, true] {
+        let dir = Dir::default();
+        let mut db = TrajectDb::open(DbConfig::new(dir.0.join("db")))?;
+        let tid_own1 = TraceId([0xb1; 16]);
+        let tid_own2 = TraceId([0xb2; 16]);
+        let tid_shared = TraceId([0xb3; 16]);
+
+        let sp_own1 = span(tid_own1, 1, "proj_b");
+        let sp_own2 = span(tid_own2, 2, "proj_b");
+        let mut sp_shared_a = span(tid_shared, 3, "proj_a");
+        sp_shared_a.agent_name = "alpha_internal_agent".into();
+        sp_shared_a.model = "alpha_private_model".into();
+        let mut sp_shared_b = span(tid_shared, 4, "proj_b");
+        sp_shared_b.agent_name = "beta_agent".into();
+
+        if remote {
+            let cfg = StatelessS3Config::new("promote-own", dir.0.join("cache"));
+            let engine = Arc::new(StatelessS3ServerEngine::new(
+                Arc::new(InMemoryObjectStore::new()),
+                cfg,
+                None,
+            )?);
+            engine.ingest_sync(vec![sp_own1, sp_own2, sp_shared_a, sp_shared_b])?;
+            db.attach_stateless_s3(engine);
+        } else {
+            db.ingest_spans(vec![sp_own1, sp_own2, sp_shared_a, sp_shared_b])?;
+            db.flush()?;
+        }
+
+        db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")?;
+        for sql in [
+            "CREATE ROLE tenant_b WRITE API_KEY 'tb_key'",
+            "GRANT SELECT ON traces TO tenant_b",
+            "GRANT SELECT ON spans TO tenant_b",
+            "CREATE POLICY p_tb ON spans FOR tenant_b USING (project_id = 'proj_b')",
+        ] {
+            db.query_as_role(sql, Some("owner_su"))?;
+        }
+
+        let post_query = |sql: &str| {
+            handle_request(
+                &db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    headers: HashMap::from([("x-api-key".into(), "tb_key".into())]),
+                    body: format!(r#"{{"query":"{sql}"}}"#).into_bytes(),
+                },
+            )
+        };
+
+        // Create own dataset with own traces + shared trace.
+        let r1 = post_query("PROMOTE TO DATASET 'beta_ds' FROM TRACES");
+        let b1 = String::from_utf8_lossy(&r1.body);
+        assert_eq!(r1.status, 200, "remote={remote}: {b1}");
+        assert!(!b1.contains("alpha_internal_agent"), "remote={remote}: {b1}");
+        assert!(!b1.contains("alpha_private_model"), "remote={remote}: {b1}");
+        let d1 = json::parse(&b1)?;
+        let items1 = d1
+            .get("detail")
+            .and_then(|d| d.get("items"))
+            .and_then(|v| v.as_array())
+            .expect("detail.items array");
+        assert_eq!(items1.len(), 2, "remote={remote}: only the two Visible items in reply: {b1}");
+        assert_eq!(db.get_dataset("beta_ds", None)?.unwrap().items.len(), 3, "remote={remote}");
+
+        // Promote again onto existing dataset with own + shared traces: still allowed, only Visible items returned.
+        let r2 = post_query("PROMOTE TO DATASET 'beta_ds' FROM TRACES WHERE trace_id = 'none'");
+        let b2 = String::from_utf8_lossy(&r2.body);
+        assert_eq!(r2.status, 200, "remote={remote}: {b2}");
+        assert!(!b2.contains("alpha_internal_agent"), "remote={remote}: {b2}");
+        let d2 = json::parse(&b2)?;
+        assert_eq!(
+            d2.get("detail").and_then(|d| d.get("version")).and_then(|v| v.as_u64()),
+            Some(2),
+            "remote={remote}: {b2}"
+        );
+        let items2 = d2
+            .get("detail")
+            .and_then(|d| d.get("items"))
+            .and_then(|v| v.as_array())
+            .expect("detail.items array");
+        assert_eq!(items2.len(), 2, "remote={remote}: {b2}");
+
+        // Delete one of tenant_b's own traces so its dataset item becomes Unknown while another Visible item remains.
+        if let Some(engine) = db.stateless_s3() {
+            let mut del_sp = span(tid_own2, 2, "proj_b");
+            del_sp.attributes.insert("is_deleted".into(), JsonValue::Bool(true));
+            del_sp.attributes.insert("_version".into(), JsonValue::Int(2));
+            engine.ingest_sync(vec![del_sp])?;
+        } else {
+            let del_sql = format!("DELETE FROM spans WHERE trace_id = '{}'", tid_own2.to_hex());
+            db.query_as_role(&del_sql, Some("owner_su"))?;
+        }
+
+        let r3 = post_query("PROMOTE TO DATASET 'beta_ds' FROM TRACES WHERE trace_id = 'none'");
+        let b3 = String::from_utf8_lossy(&r3.body);
+        assert_eq!(r3.status, 200, "remote={remote}: {b3}");
+        assert!(!b3.contains("alpha_internal_agent"), "remote={remote}: {b3}");
+        let d3 = json::parse(&b3)?;
+        assert_eq!(
+            d3.get("detail").and_then(|d| d.get("version")).and_then(|v| v.as_u64()),
+            Some(3),
+            "remote={remote}: {b3}"
+        );
+        let items3 = d3
+            .get("detail")
+            .and_then(|d| d.get("items"))
+            .and_then(|v| v.as_array())
+            .expect("detail.items array");
+        assert_eq!(items3.len(), 1, "remote={remote}: only the remaining live Visible item: {b3}");
+        assert_eq!(
+            items3[0].get("source_trace_id").and_then(|v| v.as_str()),
+            Some(tid_own1.to_hex().as_str()),
+            "remote={remote}: {b3}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn promote_with_datasets_grant() -> Result<()> {
+    use std::collections::HashMap;
+    for remote in [false, true] {
+        let dir = Dir::default();
+        let mut db = TrajectDb::open(DbConfig::new(dir.0.join("db")))?;
+        let tid_a = TraceId([0xc1; 16]);
+        let tid_b = TraceId([0xc2; 16]);
+        let sp_a = span(tid_a, 1, "proj_a");
+        let sp_b = span(tid_b, 2, "proj_b");
+        if remote {
+            let cfg = StatelessS3Config::new("promote-grant", dir.0.join("cache"));
+            let engine = Arc::new(StatelessS3ServerEngine::new(
+                Arc::new(InMemoryObjectStore::new()),
+                cfg,
+                None,
+            )?);
+            engine.ingest_sync(vec![sp_a, sp_b])?;
+            db.attach_stateless_s3(engine);
+        } else {
+            db.ingest_spans(vec![sp_a, sp_b])?;
+            db.flush()?;
+        }
+        let ds_json = json::parse(&format!(
+            r#"{{"name":"golden","items":[{{"item_id":"item-a","input":"alpha_prompt_payload","source_trace_id":"{}"}}]}}"#,
+            tid_a.to_hex()
+        ))?;
+        db.put_dataset(DatasetSnapshot::from_json(&ds_json)?)?;
+
+        db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")?;
+        for sql in [
+            "CREATE ROLE tenant_b WRITE API_KEY 'tb_key'",
+            "GRANT SELECT ON traces TO tenant_b",
+            "GRANT SELECT ON spans TO tenant_b",
+            "GRANT SELECT ON datasets TO tenant_b",
+            "CREATE POLICY p_tb ON spans FOR tenant_b USING (project_id = 'proj_b')",
+        ] {
+            db.query_as_role(sql, Some("owner_su"))?;
+        }
+
+        // GRANT SELECT ON datasets alone (even on a WRITE role) must NOT switch off the check.
+        let select_only_resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                headers: HashMap::from([("x-api-key".into(), "tb_key".into())]),
+                body: br#"{"query":"PROMOTE TO DATASET 'golden' FROM TRACES"}"#.to_vec(),
+            },
+        );
+        assert_eq!(
+            select_only_resp.status,
+            403,
+            "remote={remote}: GRANT SELECT ON datasets alone must return 403: {}",
+            String::from_utf8_lossy(&select_only_resp.body)
+        );
+        assert_eq!(db.get_dataset("golden", None)?.unwrap().version, 1);
+
+        // Explicit GRANT WRITE ON datasets opens append access.
+        db.query_as_role("GRANT WRITE ON datasets TO tenant_b", Some("owner_su"))?;
+
+        let resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                headers: HashMap::from([("x-api-key".into(), "tb_key".into())]),
+                body: br#"{"query":"PROMOTE TO DATASET 'golden' FROM TRACES"}"#.to_vec(),
+            },
+        );
+        let body = String::from_utf8_lossy(&resp.body);
+        assert_eq!(resp.status, 200, "remote={remote}: {body}");
+        assert!(!body.contains("alpha_prompt_payload"), "remote={remote}: {body}");
+        let doc = json::parse(&body)?;
+        assert_eq!(
+            doc.get("detail").and_then(|d| d.get("version")).and_then(|v| v.as_u64()),
+            Some(2),
+            "remote={remote}: {body}"
+        );
+        let items = doc
+            .get("detail")
+            .and_then(|d| d.get("items"))
+            .and_then(|v| v.as_array())
+            .expect("detail.items");
+        assert_eq!(items.len(), 1, "remote={remote}: only tenant_b Visible item in reply: {body}");
+        assert_eq!(
+            items[0].get("source_trace_id").and_then(|v| v.as_str()),
+            Some(tid_b.to_hex().as_str()),
+            "remote={remote}: {body}"
+        );
+        let stored = db.get_dataset("golden", None)?.unwrap();
+        assert_eq!(stored.version, 2, "remote={remote}");
+        assert_eq!(stored.items.len(), 2, "remote={remote}");
+
+        // Revoking WRITE ON datasets restores the 403 refusal.
+        db.query_as_role("REVOKE WRITE ON datasets FROM tenant_b", Some("owner_su"))?;
+        let revoked_resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                headers: HashMap::from([("x-api-key".into(), "tb_key".into())]),
+                body: br#"{"query":"PROMOTE TO DATASET 'golden' FROM TRACES"}"#.to_vec(),
+            },
+        );
+        assert_eq!(
+            revoked_resp.status,
+            403,
+            "remote={remote}: REVOKE WRITE ON datasets must return 403: {}",
+            String::from_utf8_lossy(&revoked_resp.body)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn promote_refuses_no_source_trace_and_vanished_spans() -> Result<()> {
+    use std::collections::HashMap;
+    let dir = Dir::default();
+    let db = TrajectDb::open(DbConfig::new(dir.0.join("db")))?;
+    let tid_b = TraceId([0xe3; 16]);
+    db.ingest_spans(vec![span(tid_b, 1, "proj_b")])?;
+    db.flush()?;
+
+    // 1. Dataset with an item that has NO source_trace_id (manually uploaded).
+    let no_src_json = json::parse(
+        r#"{"name":"manual_ds","items":[{"item_id":"manual-1","input":"manual_payload"}]}"#,
+    )?;
+    db.put_dataset(DatasetSnapshot::from_json(&no_src_json)?)?;
+
+    // 2. Dataset whose source spans are all gone (Unknown trace ID not present in store).
+    let vanished_tid = TraceId([0xe4; 16]);
+    let vanished_json = json::parse(&format!(
+        r#"{{"name":"vanished_ds","items":[{{"item_id":"gone-1","input":"gone_payload","source_trace_id":"{}"}}]}}"#,
+        vanished_tid.to_hex()
+    ))?;
+    db.put_dataset(DatasetSnapshot::from_json(&vanished_json)?)?;
+
+    db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")?;
+    for sql in [
+        "CREATE ROLE tenant_b WRITE API_KEY 'tb_key'",
+        "GRANT SELECT ON traces TO tenant_b",
+        "GRANT SELECT ON spans TO tenant_b",
+        "GRANT SELECT ON datasets TO tenant_b",
+        "CREATE POLICY p_tb ON spans FOR tenant_b USING (project_id = 'proj_b')",
+    ] {
+        db.query_as_role(sql, Some("owner_su"))?;
+    }
+
+    for ds in ["manual_ds", "vanished_ds"] {
+        let resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                headers: HashMap::from([("x-api-key".into(), "tb_key".into())]),
+                body: format!(r#"{{"query":"PROMOTE TO DATASET '{ds}' FROM TRACES"}}"#)
+                    .into_bytes(),
+            },
+        );
+        let body = String::from_utf8_lossy(&resp.body);
+        assert_eq!(resp.status, 403, "{ds}: expected 403, got {body}");
+        assert!(
+            body.contains("live visible source spans") && body.contains("GRANT WRITE ON datasets"),
+            "{ds}: error message should explain missing live visible source spans: {body}"
+        );
+        assert!(
+            !body.contains(ds),
+            "{ds}: error message must omit dataset name: {body}"
+        );
+        assert_eq!(db.get_dataset(ds, None)?.unwrap().version, 1);
+    }
+
+    // Explicit GRANT WRITE ON datasets allows appending to both.
+    db.query_as_role("GRANT WRITE ON datasets TO tenant_b", Some("owner_su"))?;
+    for ds in ["manual_ds", "vanished_ds"] {
+        let resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                headers: HashMap::from([("x-api-key".into(), "tb_key".into())]),
+                body: format!(r#"{{"query":"PROMOTE TO DATASET '{ds}' FROM TRACES"}}"#)
+                    .into_bytes(),
+            },
+        );
+        let body = String::from_utf8_lossy(&resp.body);
+        assert_eq!(
+            resp.status, 200,
+            "{ds}: expected 200 with grant, got {body}"
+        );
+        assert!(!body.contains("manual_payload") && !body.contains("gone_payload"));
+        assert_eq!(db.get_dataset(ds, None)?.unwrap().version, 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn promote_unrestricted_roles_unchanged() -> Result<()> {
+    use std::collections::HashMap;
+    for remote in [false, true] {
+        let dir = Dir::default();
+        let mut db = TrajectDb::open(DbConfig::new(dir.0.join("db")))?;
+        let tid_a = TraceId([0xd1; 16]);
+        let sp_a = span(tid_a, 1, "proj_a");
+        if remote {
+            let cfg = StatelessS3Config::new("promote-guard", dir.0.join("cache"));
+            let engine = Arc::new(StatelessS3ServerEngine::new(
+                Arc::new(InMemoryObjectStore::new()),
+                cfg,
+                None,
+            )?);
+            engine.ingest_sync(vec![sp_a])?;
+            db.attach_stateless_s3(engine);
+        } else {
+            db.ingest_spans(vec![sp_a])?;
+            db.flush()?;
+        }
+        let ds_json = json::parse(&format!(
+            r#"{{"name":"golden","items":[{{"item_id":"item-a","input":"alpha_prompt_payload","source_trace_id":"{}"}}]}}"#,
+            tid_a.to_hex()
+        ))?;
+        db.put_dataset(DatasetSnapshot::from_json(&ds_json)?)?;
+
+        db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")?;
+        for sql in [
+            "CREATE ROLE plain_writer WRITE API_KEY 'plain_key'",
+            "GRANT SELECT ON traces TO plain_writer",
+            "CREATE ROLE traces_only_policy WRITE API_KEY 'traces_pol_key'",
+            "GRANT SELECT ON traces TO traces_only_policy",
+            "CREATE POLICY p_traces_only ON traces FOR traces_only_policy USING (project_id = 'proj_b')",
+        ] {
+            db.query_as_role(sql, Some("owner_su"))?;
+        }
+
+        for (expected_ver, key) in [(2u64, "su_key"), (3u64, "plain_key"), (4u64, "traces_pol_key")] {
+            let resp = handle_request(
+                &db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    headers: HashMap::from([("x-api-key".into(), key.into())]),
+                    body: br#"{"query":"PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'"}"#.to_vec(),
+                },
+            );
+            let body = String::from_utf8_lossy(&resp.body);
+            assert_eq!(resp.status, 200, "remote={remote} key={key}: {body}");
+            assert!(body.contains("alpha_prompt_payload"), "remote={remote} key={key}: {body}");
+            let doc = json::parse(&body)?;
+            assert_eq!(
+                doc.get("detail").and_then(|d| d.get("version")).and_then(|v| v.as_u64()),
+                Some(expected_ver),
+                "remote={remote} key={key}: {body}"
+            );
+        }
+    }
     Ok(())
 }

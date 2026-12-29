@@ -712,6 +712,94 @@ fn test_insecure_bind_reports_peer_auth_none_and_warns() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Spans are not replicated to other regions from a Multi-Raft shard, so `serve` says so on stderr
+/// when `--wan-bind` and the Multi-Raft options are both set. The server still starts all its
+/// listeners, and each option set alone starts without that warning.
+#[test]
+fn test_wan_bind_with_multi_raft_warns() {
+    const WARNING: &str = "WAN replication does not work on Multi-Raft shards";
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    for (multi_raft, wan) in [(true, true), (true, false), (false, true)] {
+        let dir = make_temp_dir("mr_wan_warning");
+        let ports = crate::ports::reserve_ports(3);
+        let [http_addr, mr_addr, wan_addr] =
+            [ports[0], ports[1], ports[2]].map(|port| format!("127.0.0.1:{port}"));
+        // The HTTP listener starts before these.
+        let mut other_listeners: Vec<&str> = Vec::new();
+        let mut args: Vec<String> = [
+            "serve",
+            "--data",
+            dir.join("d").to_str().unwrap(),
+            "--bind",
+            http_addr.as_str(),
+            "--drain-secs",
+            "0",
+            "--scrub-interval-secs",
+            "0",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        if multi_raft {
+            other_listeners.push(&mr_addr);
+            args.extend([
+                "--multi-raft-shard-id".to_string(),
+                "0".to_string(),
+                "--multi-raft-node-id".to_string(),
+                "1".to_string(),
+                "--multi-raft-bind".to_string(),
+                mr_addr.clone(),
+                "--multi-raft-peers".to_string(),
+                format!("1={mr_addr}"),
+            ]);
+        }
+        if wan {
+            other_listeners.push(&wan_addr);
+            args.extend([
+                "--region-id".to_string(),
+                "eu-west-1".to_string(),
+                "--wan-bind".to_string(),
+                wan_addr.clone(),
+            ]);
+        }
+        let mut child = Command::new(bin)
+            .args(&args)
+            .env_remove("TRAJECTDB_WAN_BIND")
+            .env_remove("TRAJECTDB_WAN_PEERS")
+            .env_remove("TRAJECTDB_REGION_ID")
+            .env_remove("TRAJECTDB_MULTI_RAFT_SHARD_ID")
+            .env_remove("TRAJECTDB_MULTI_RAFT_NODE_ID")
+            .env_remove("TRAJECTDB_MULTI_RAFT_BIND")
+            .env_remove("TRAJECTDB_MULTI_RAFT_PEERS")
+            .env_remove("TRAJECTDB_MULTI_RAFT_SHARDS")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn serve");
+        let start = Instant::now();
+        let mut started = false;
+        while start.elapsed() < Duration::from_secs(30) {
+            if matches!(http_req_plain(&http_addr, "GET", "/metrics", &[], &[]), Ok((200, _)))
+                && other_listeners.iter().all(|addr| TcpStream::connect(addr).is_ok())
+            {
+                started = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let out = child.wait_with_output().expect("collect serve output");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(started, "serve must start (multi_raft={multi_raft}, wan={wan}): {stderr}");
+        assert_eq!(
+            stderr.contains(WARNING),
+            multi_raft && wan,
+            "multi_raft={multi_raft}, wan={wan}: {stderr}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
 /// Server TLS (`--tls-cert`/`--tls-key`) without `--tls-client-ca`, plus `--raft-peer-token`,
 /// runs the Multi-Raft listener in `tls_token` mode: TLS without client certificates, with peers
 /// authenticated by the shared token. `/raft/status` and `/metrics` report the mode, a TLS
@@ -1109,7 +1197,7 @@ fn test_mtls_peer_identity_and_sender_node_id_binding_on_serve_binary() {
     });
 
     // Allowlist `2=n2.tdb.test` rejects leader_id=3 (403) and accepts leader_id=2 (200)
-    let (st_al_forge, _) = http_req_tls(
+    let (st_al_forge, body_al_forge) = http_req_tls(
         &mr_addr_b,
         &tls_host_n2,
         "POST",
@@ -1117,7 +1205,14 @@ fn test_mtls_peer_identity_and_sender_node_id_binding_on_serve_binary() {
         forged_ae,
     )
     .expect("allowlist forged ae");
-    assert_eq!(st_al_forge, 403, "allowlist 2=n2.tdb.test MUST reject leader_id=3");
+    assert_eq!(
+        st_al_forge, 403,
+        "allowlist 2=n2.tdb.test MUST reject leader_id=3: {body_al_forge}"
+    );
+    assert!(
+        body_al_forge.contains("node binding {2} does not match RPC leader_id=3"),
+        "allowlist 2=n2.tdb.test mismatch must report sender binding error, got: {body_al_forge}"
+    );
     let (st_al_ok, _) = http_req_tls(
         &mr_addr_b,
         &tls_host_n2,
@@ -1200,6 +1295,22 @@ fn test_cross_group_mtls_and_allowlist_sender_rejected() {
     ncfg.heartbeat_ms = 500;
     ncfg.election_timeout_ms = 5000;
     let node = MultiRaftClusterNode::spawn(ncfg).unwrap();
+    let addr = node.addr().to_string();
+
+    // Before the first shard group is attached, an mTLS peer must receive retryable 503 rather
+    // than 403 (peer tables are still empty until a shard is attached).
+    let ae2 = br#"{"term":2,"leader_id":2,"prev_log_index":0,"prev_log_term":0,"entries":[],"leader_commit":0}"#;
+    let (st_before_attach, body_before_attach) =
+        http_req_tls(&addr, &tls_n2, "POST", "/raft/group/0/append_entries", ae2).unwrap();
+    assert_eq!(
+        st_before_attach, 503,
+        "mTLS append_entries before first add_shard must return 503, got {st_before_attach}: {body_before_attach}"
+    );
+    assert!(
+        body_before_attach.contains("\"processed\":false")
+            && body_before_attach.contains("\"reason\":\"unavailable\""),
+        "pre-attach 503 body must include processed=false and reason=unavailable, got: {body_before_attach}"
+    );
 
     let db0 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db0"))).unwrap());
     let db1 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db1"))).unwrap());
@@ -1211,8 +1322,6 @@ fn test_cross_group_mtls_and_allowlist_sender_rejected() {
     peers_g1.insert(5u64, "n5.tdb.test:7200".to_string());
     node.add_shard(0, peers_g0, db0, None).unwrap();
     node.add_shard(1, peers_g1, db1, None).unwrap();
-
-    let addr = node.addr().to_string();
 
     // 1. Node 4 (legitimate peer of group 1) MUST be accepted on group 1...
     let ae4 = br#"{"term":2,"leader_id":4,"prev_log_index":0,"prev_log_term":0,"entries":[],"leader_commit":0}"#;

@@ -50,7 +50,7 @@ use super::{
     expr_references_any_col_in, expr_references_raw_id_cols, extract_dotted_attr_col,
     is_hidden_span_attr, is_vec_non_null_core_col, merge_attr_type_str,
     resolve_group_by_exprs, seg_may_have_lww_attrs_fast, seg_may_have_raw_id_attrs_fast,
-    span_is_lww_deleted, span_lww_version, span_to_row_with_exts,
+    span_is_lww_deleted, span_lww_version, span_to_row_with_exts_with_raw_maps,
 };
 
 const MEMTABLE_RANK: u32 = 0x3FFF_FFFF;
@@ -642,6 +642,9 @@ impl AggAcc {
             }
             (Self::MinFloat(opt), AggSpec::Min { num_idx, .. }) => {
                 let v = f64::from_bits(num_vals[num_idx]);
+                if v.is_nan() {
+                    return;
+                }
                 *opt = Some(match *opt {
                     Some(cur)
                         if compare_json_total(&JsonValue::Float(cur), &JsonValue::Float(v))
@@ -654,6 +657,9 @@ impl AggAcc {
             }
             (Self::MaxFloat(opt), AggSpec::Max { num_idx, .. }) => {
                 let v = f64::from_bits(num_vals[num_idx]);
+                if v.is_nan() {
+                    return;
+                }
                 *opt = Some(match *opt {
                     Some(cur)
                         if compare_json_total(&JsonValue::Float(cur), &JsonValue::Float(v))
@@ -909,11 +915,11 @@ fn parse_lww_agg_plan(
 
     let mut order_by = Vec::with_capacity(stmt.order_by.len());
     for ob in &stmt.order_by {
-        let col_idx = if let Some(Expr::Literal(Literal::Int(ord))) = &ob.expr
+        let col_idx = if let Some(Expr::Ordinal(ord)) = &ob.expr
             && *ord >= 1
-            && (*ord as usize) <= columns.len()
+            && *ord <= columns.len()
         {
-            (*ord as usize) - 1
+            *ord - 1
         } else if let Some(idx) = columns
             .iter()
             .position(|c| c.eq_ignore_ascii_case(&ob.column))
@@ -1899,6 +1905,7 @@ pub(super) fn try_lww_fast_agg(
         crate::engine::LwwTombstoneSnapshot,
         Option<crate::crypto::aead::KeyRing>,
     )>,
+    write_order: bool,
     ctx: &EvalContext,
     plan: &QueryPlan,
     start: Instant,
@@ -1929,7 +1936,8 @@ pub(super) fn try_lww_fast_agg(
 
     let mut filter_attrs = Vec::new();
     let pred = if let Some(ref w) = stmt.where_clause {
-        let Some(p) = compile_vec_pred(w, &mut filter_attrs, Some(ctx)) else {
+        let w_defaults = super::where_with_defaults(w, ctx);
+        let Some(p) = compile_vec_pred(&w_defaults, &mut filter_attrs, Some(ctx)) else {
             if let Some(err) = ctx.take_eval_error() {
                 return Err(err);
             }
@@ -1946,9 +1954,12 @@ pub(super) fn try_lww_fast_agg(
     // Bail out if any WHERE attribute may require full-span hydration on any segment.
     if !filter_attrs.is_empty()
         && segs.iter().any(|seg| {
-            filter_attrs
-                .iter()
-                .any(|k| seg.attr_requires_fast_path_fallback(k))
+            filter_attrs.iter().any(|k| {
+                seg.attr_requires_fast_path_fallback(k)
+                    || (ctx.attr_maps.is_some()
+                        && (k.contains('.') || k.starts_with('$'))
+                        && seg.incomplete_attr_index())
+            })
         })
     {
         return Ok(None);
@@ -1967,9 +1978,14 @@ pub(super) fn try_lww_fast_agg(
         col_mask.add(nc.col_mask_bit());
     }
 
-    // Sort segments by `segment_id ASC` so `seg_rank` matches `insert_span_lww` tie-breaking.
+    // Sort segments by `(max_lsn, replaces_segment_id.unwrap_or(segment_id), segment_id) ASC` when write-order is enabled, or by
+    // `segment_id ASC` otherwise, so `seg_rank` matches `insert_span_lww` tie-breaking.
     let mut ordered_segs: Vec<&ColumnarSegment> = segs.iter().map(Arc::as_ref).collect();
-    ordered_segs.sort_by_key(|s| s.zonemap.segment_id);
+    if write_order {
+        ordered_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+    } else {
+        ordered_segs.sort_by_key(|s| s.zonemap.segment_id);
+    }
 
     let lww_key_vec: Vec<String> = LWW_ATTR_KEYS.iter().map(|s| (*s).to_string()).collect();
     let scope_key_vec: Vec<String> = SCOPE_KEYS.iter().map(|s| (*s).to_string()).collect();
@@ -2252,7 +2268,7 @@ pub(super) fn try_lww_fast_agg(
                 continue;
             }
             let keep = stmt.where_clause.as_ref().is_none_or(|w| {
-                eval_bool(w, &span_to_row_with_exts(sp, span_extensions), ctx)
+                eval_bool(w, &span_to_row_with_exts_with_raw_maps(sp, span_extensions, ctx.span_raw_attr_map_mask), ctx)
             });
             if let Some(err) = ctx.take_eval_error() {
                 return Err(err);
@@ -2793,7 +2809,7 @@ pub(super) fn attribute_catalog_lww_bounded(
     } else {
         qctx
     };
-    let (segs, memtable, tombstones, tomb_kr) = {
+    let (segs, memtable, tombstones, tomb_kr, write_order) = {
         let g = db
             .inner
             .read()
@@ -2804,7 +2820,8 @@ pub(super) fn attribute_catalog_lww_bounded(
             .has_active_lww_tombstones()
             .then(|| g.active_lww_tombstone_snapshot());
         let kr = g.columnar.key_ring_clone();
-        (segs, mem, tombs, kr)
+        let wo = g.columnar.write_order();
+        (segs, mem, tombs, kr, wo)
     };
 
     if segs.len() >= MEMTABLE_RANK as usize {
@@ -2812,7 +2829,11 @@ pub(super) fn attribute_catalog_lww_bounded(
     }
 
     let mut ordered_segs: Vec<&ColumnarSegment> = segs.iter().map(Arc::as_ref).collect();
-    ordered_segs.sort_by_key(|s| s.zonemap.segment_id);
+    if write_order {
+        ordered_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+    } else {
+        ordered_segs.sort_by_key(|s| s.zonemap.segment_id);
+    }
     let total_segs = ordered_segs.len();
 
     let lww_key_vec: Vec<String> = LWW_ATTR_KEYS.iter().map(|s| (*s).to_string()).collect();

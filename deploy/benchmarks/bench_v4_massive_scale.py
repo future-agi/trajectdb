@@ -55,12 +55,40 @@ def dir_size_bytes(path: Path) -> int:
     return total
 
 
-def rss_mb(pid: int) -> float:
+def rss_mb(pid: int) -> float | None:
+    proc_status = Path(f"/proc/{pid}/status")
+    try:
+        if proc_status.is_file():
+            for line in proc_status.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        kb = int(parts[1])
+                        if kb > 0:
+                            return kb / 1024.0
+                    break
+    except Exception:
+        pass
     try:
         out = subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)], text=True).strip()
-        return int(out) / 1024.0
+        kb = int(out)
+        if kb > 0:
+            return kb / 1024.0
     except Exception:
-        return 0.0
+        pass
+    return None
+
+
+def _max_rss(cur: float | None, sample: float | None) -> float | None:
+    if sample is None:
+        return cur
+    if cur is None:
+        return sample
+    return max(cur, sample)
+
+
+def _fmt_rss(val: float | None) -> str:
+    return "n/a" if val is None else f"{val:.1f} MiB"
 
 
 def wait_ready(port: int, timeout: float = 20.0):
@@ -233,11 +261,11 @@ def bench_suite_1_and_2_one_million_spans():
             return ingested, raw_bytes, kept_tids
 
         t0 = time.perf_counter()
-        peak_rss = 0.0
+        peak_rss: float | None = None
         with concurrent.futures.ThreadPoolExecutor(max_workers=writers) as ex:
             futs = [ex.submit(writer_worker, w) for w in range(writers)]
             while any(not f.done() for f in futs):
-                peak_rss = max(peak_rss, rss_mb(proc.pid))
+                peak_rss = _max_rss(peak_rss, rss_mb(proc.pid))
                 time.sleep(0.15)
             total_ing = 0
             total_json_bytes = 0
@@ -249,12 +277,12 @@ def bench_suite_1_and_2_one_million_spans():
         ingest_sec = time.perf_counter() - t0
         if total_ing != total_spans:
             raise RuntimeError(f"Expected {total_spans} spans, sent {total_ing}")
-        peak_rss = max(peak_rss, rss_mb(proc.pid))
+        peak_rss = _max_rss(peak_rss, rss_mb(proc.pid))
 
         t_flush0 = time.perf_counter()
         http_json(http_port, "POST", "/api/v1/admin/flush", {})
         flush_sec = time.perf_counter() - t_flush0
-        peak_rss = max(peak_rss, rss_mb(proc.pid))
+        peak_rss = _max_rss(peak_rss, rss_mb(proc.pid))
 
         _, stats_raw = http_json(http_port, "GET", "/api/v1/stats")
         stats = json.loads(stats_raw)
@@ -281,7 +309,7 @@ def bench_suite_1_and_2_one_million_spans():
         print(f"  WAL Group Commit:  {gc_batches:,} fsync batches coalescing {gc_writers:,} writers")
         print(f"  Flush time:        {flush_sec:.2f}s  |  Segments: {stats['columnar_segments']}")
         print(f"  Columnar on-disk:  {seg_disk_bytes / (1024*1024):.2f} MiB ({seg_disk_bytes / total_ing:.1f} B/span, {total_json_bytes / max(seg_disk_bytes, 1):.1f}x vs raw JSON)")
-        print(f"  Total DB dir:      {db_disk_bytes / (1024*1024):.2f} MiB  |  Peak RSS: {peak_rss:.1f} MiB")
+        print(f"  Total DB dir:      {db_disk_bytes / (1024*1024):.2f} MiB  |  Peak RSS: {_fmt_rss(peak_rss)}")
         print(f"  Kernel caps:       hw_crc32c={caps.get('hw_crc32c')} mmap_segs={caps.get('mmap_active_segments')} io_uring={caps.get('io_uring_available')}")
 
         # Suite 2: Analytical SQL queries (Cold first run + Warm Column-Buffer-Pool runs,
@@ -325,6 +353,15 @@ def bench_suite_1_and_2_one_million_spans():
             p50 = pct(warm_lat, 0.50)
             p99 = pct(warm_lat, 0.99)
             rows_per_sec = total_ing / (p50 / 1000.0) if p50 > 0 else 0
+            if qname == "Q1_meta_count_minmax":
+                if not sample_rows:
+                    raise RuntimeError("Q1_meta_count_minmax returned 0 rows")
+                r0 = sample_rows[0]
+                q1_cnt = int(next(iter(r0.values())) if isinstance(r0, dict) else r0[0])
+                if q1_cnt != total_spans:
+                    raise RuntimeError(
+                        f"Q1_meta_count_minmax COUNT(*) mismatch: stored={q1_cnt} != sent={total_spans}"
+                    )
             query_results[qname] = {"cold_ms": cold_ms, "warm_p50_ms": p50, "warm_p99_ms": p99, "rows_per_sec": rows_per_sec}
             print(f"  {qname:26s}  cold={cold_ms:6.2f} ms | warm p50={p50:5.2f} ms | p99={p99:5.2f} ms | {rows_per_sec/1e6:6.1f}M rows/s | rows={len(sample_rows)}")
 
@@ -562,6 +599,7 @@ def bench_suite_4_multitenant_100k_sparse_keys():
         total_unique_keys = num_customers * attrs_per_customer  # 100,000 distinct custom keys!
 
         t0 = time.perf_counter()
+        peak_rss: float | None = rss_mb(proc.pid)
         conn = http.client.HTTPConnection("127.0.0.1", http_port, timeout=180)
         for c_idx in range(num_customers):
             pid = f"cust_{c_idx:04d}"
@@ -597,12 +635,21 @@ def bench_suite_4_multitenant_100k_sparse_keys():
             b = r.read()
             if r.status != 201:
                 raise RuntimeError(f"tenant {pid} ingest HTTP {r.status}: {b[:200]}")
+            if c_idx % 25 == 0:
+                peak_rss = _max_rss(peak_rss, rss_mb(proc.pid))
         ingest_sec = time.perf_counter() - t0
+        peak_rss = _max_rss(peak_rss, rss_mb(proc.pid))
 
         t_f0 = time.perf_counter()
-        http_json(http_port, "POST", "/api/v1/admin/flush", {})
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as fl_ex:
+            fl_fut = fl_ex.submit(http_json, http_port, "POST", "/api/v1/admin/flush", {})
+            while not fl_fut.done():
+                peak_rss = _max_rss(peak_rss, rss_mb(proc.pid))
+                time.sleep(0.15)
+            fl_fut.result()
         flush_sec = time.perf_counter() - t_f0
-        peak_rss = rss_mb(proc.pid)
+        rss_after_flush = rss_mb(proc.pid)
+        peak_rss = _max_rss(peak_rss, rss_after_flush)
 
         _, stats_raw = http_json(http_port, "GET", "/api/v1/stats")
         stats = json.loads(stats_raw)
@@ -654,7 +701,10 @@ def bench_suite_4_multitenant_100k_sparse_keys():
         print(f"  Ingest + Flush:    ingest={ingest_sec:.2f}s  |  affinity-partitioned flush={flush_sec:.2f}s -> {segs_total} segments ({seg_mb:.2f} MiB)")
         print(f"  O(1) Bloom Prune:  {prune_pct:.1f}% of irrelevant tenant segments pruned per query!")
         print(f"  Custom Attr Query: p50={pct(q_lats, 0.50):.2f} ms | p99={pct(q_lats, 0.99):.2f} ms (100k unique global keys!)")
-        print(f"  Tenant GROUP BY:   p50={pct(t_proj_lats, 0.50):.2f} ms | p99={pct(t_proj_lats, 0.99):.2f} ms | Peak RSS={peak_rss:.1f} MiB")
+        print(
+            f"  Tenant GROUP BY:   p50={pct(t_proj_lats, 0.50):.2f} ms | p99={pct(t_proj_lats, 0.99):.2f} ms "
+            f"| Peak RSS={_fmt_rss(peak_rss)} (post-flush={_fmt_rss(rss_after_flush)})"
+        )
 
         return {
             "customers": num_customers,
@@ -669,6 +719,7 @@ def bench_suite_4_multitenant_100k_sparse_keys():
             "custom_attr_p99_ms": pct(q_lats, 0.99),
             "tenant_groupby_p50_ms": pct(t_proj_lats, 0.50),
             "peak_rss_mb": peak_rss,
+            "rss_after_flush_mb": rss_after_flush,
         }
     finally:
         stop_server(proc)

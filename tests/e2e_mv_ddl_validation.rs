@@ -258,8 +258,18 @@ fn rejects_group_keys_and_aggregate_args_the_view_cannot_compute() {
         ),
         (
             "mv_nested_attr",
-            "SELECT coalesce(attributes['team'], 'none') AS b, countState() AS c FROM spans GROUP BY b",
+            "SELECT coalesce(attributes['a']['b'], 'none') AS b, countState() AS c FROM spans GROUP BY b",
+            "arrayelement",
+        ),
+        (
+            "mv_arrow_json_path",
+            "SELECT coalesce(attributes->'a'->'b', 'none') AS b, countState() AS c FROM spans GROUP BY b",
             "attributes",
+        ),
+        (
+            "mv_bad_if_neq_attr",
+            "SELECT if(attributes['region'] != 'eu', 'other', 'europe') AS b, countState() AS c FROM spans GROUP BY b",
+            "!=",
         ),
         (
             "mv_if_and",
@@ -314,6 +324,13 @@ fn rejects_group_keys_and_aggregate_args_the_view_cannot_compute() {
         );
     }
 
+    // Positive control: single-level bracket subscript inside `coalesce` is computed per row.
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_coalesce_attr TO mv_coalesce_attr_t \
+         AS SELECT coalesce(attributes['team'], 'none') AS b, countState() AS c \
+         FROM spans GROUP BY b",
+    )
+    .expect("single-level attributes['team'] inside coalesce() must create");
     // Positive control: an `if` on one comparison and `+ - * /` arithmetic are computed per row.
     db.query(
         "CREATE MATERIALIZED VIEW mv_if TO mv_if_t \
@@ -509,8 +526,18 @@ fn migrations_dir_refuses_every_view_body_the_query_path_refuses() {
         ),
         (
             "mv_nested_attr",
-            "SELECT coalesce(attributes['team'], 'none') AS b, countState() AS c FROM spans GROUP BY b",
+            "SELECT coalesce(attributes['a']['b'], 'none') AS b, countState() AS c FROM spans GROUP BY b",
+            "arrayelement",
+        ),
+        (
+            "mv_arrow_json_path",
+            "SELECT coalesce(attributes->'a'->'b', 'none') AS b, countState() AS c FROM spans GROUP BY b",
             "attributes",
+        ),
+        (
+            "mv_bad_if_neq_attr",
+            "SELECT if(attributes['region'] != 'eu', 'other', 'europe') AS b, countState() AS c FROM spans GROUP BY b",
+            "!=",
         ),
         (
             "mv_if_and",
@@ -896,4 +923,732 @@ fn custom_table_mv_rename_column_guard_handles_case_only_and_temporal_column_nam
         .expect("renaming unreferenced `is` column must not be blocked by IS NOT NULL");
     db.query("ALTER TABLE ev_kw_neg RENAME COLUMN `not` TO not_renamed")
         .expect("renaming unreferenced `not` column must not be blocked by IS NOT NULL");
+}
+
+#[test]
+fn incremental_mv_rejects_unevaluable_where_and_if_conditions() {
+    let dir = TempDirGuard::new("tdb_mv_where_if_validation");
+    let db = TrajectDb::open(DbConfig::new(dir.0.clone())).expect("open db");
+
+    let mut spans = Vec::new();
+    for i in 1..=10u64 {
+        let mut s = make_span(i, "gpt-4", "core", 1_700_000_000_000_000_000 + i);
+        s.input_tokens = i;
+        s.cost_usd = i as f64;
+        s.provider = "openai".to_string();
+        s.step_index = i as u32;
+        s.attributes.insert(
+            "http_status".to_string(),
+            JsonValue::String(if i > 5 { "503" } else { "200" }.into()),
+        );
+        s.attributes
+            .insert("score".to_string(), JsonValue::String("0.9".into()));
+        spans.push(s);
+    }
+    db.ingest_spans(spans).expect("ingest spans");
+
+    // Positive controls: evaluable WHERE and -If conditions succeed and match base SELECT.
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_ok_where TO mv_ok_where_t POPULATE AS \
+         SELECT model, countState() AS c, countIfState(input_tokens > 7) AS hi \
+         FROM spans WHERE input_tokens > 5 GROUP BY model",
+    )
+    .expect("evaluable WHERE and countIfState must succeed");
+    let ok_rows = db
+        .query("SELECT model, countMerge(c), countMerge(hi) FROM mv_ok_where_t GROUP BY model")
+        .expect("query mv_ok_where_t")
+        .rows;
+    assert_eq!(
+        ok_rows,
+        vec![vec![
+            JsonValue::String("gpt-4".into()),
+            JsonValue::Int(5),
+            JsonValue::Int(3),
+        ]]
+    );
+
+    // Every unevaluable WHERE or -If condition must be rejected at CREATE time.
+    let bad_views = [
+        (
+            "mv_bad_mod_eq",
+            "SELECT model, countState() AS c FROM spans WHERE input_tokens % 2 = 0 GROUP BY model",
+        ),
+        (
+            "mv_bad_mod_neq",
+            "SELECT model, countState() AS c FROM spans WHERE input_tokens % 2 != 0 GROUP BY model",
+        ),
+        (
+            "mv_bad_toint64ornull",
+            "SELECT model, countState() AS c FROM spans WHERE toInt64OrNull(http_status) >= 500 GROUP BY model",
+        ),
+        (
+            "mv_bad_cast",
+            "SELECT model, countState() AS c FROM spans WHERE CAST(input_tokens AS Int64) > 5 GROUP BY model",
+        ),
+        (
+            "mv_bad_if_like",
+            "SELECT model, countState() AS c FROM spans WHERE if(model LIKE 'gpt%', 1, 0) = 1 GROUP BY model",
+        ),
+        (
+            "mv_bad_concat",
+            "SELECT model, countState() AS c FROM spans WHERE model || provider = 'gpt-4openai' GROUP BY model",
+        ),
+        (
+            "mv_bad_countif_mod",
+            "SELECT model, countIfState(input_tokens % 2 = 0) AS c FROM spans GROUP BY model",
+        ),
+        (
+            "mv_bad_sumif_mod",
+            "SELECT model, sumIfState(input_tokens, input_tokens % 2 = 0) AS s FROM spans GROUP BY model",
+        ),
+        (
+            "mv_bad_countif_toint64ornull",
+            "SELECT model, countIfState(toInt64OrNull(http_status) >= 500) AS c FROM spans GROUP BY model",
+        ),
+        (
+            "mv_bad_nested_attr_fn",
+            "SELECT model, countState() AS c FROM spans WHERE toFloat64OrZero(attributes['score']) > 0.5 GROUP BY model",
+        ),
+        (
+            "mv_bad_or_zero_lt_attr",
+            "SELECT model, countState() AS c FROM spans WHERE toFloat64OrZero(attributes['score']) < 0.5 GROUP BY model",
+        ),
+        (
+            "mv_bad_nested_attr_deep",
+            "SELECT model, countState() AS c FROM spans WHERE toFloat64OrZero(attributes['a']['b']) > 0.5 GROUP BY model",
+        ),
+        (
+            "mv_bad_arrow_json_path",
+            "SELECT model, countState() AS c FROM spans WHERE toFloat64OrZero(attributes->'a'->'b') > 0.5 GROUP BY model",
+        ),
+        (
+            "mv_bad_if_neq_attr_where",
+            "SELECT if(attributes['region'] != 'eu', 'other', 'europe') AS r, countState() AS c FROM spans GROUP BY r",
+        ),
+        (
+            "mv_bad_where_coalesce_attr_neq",
+            "SELECT model, countState() AS c FROM spans WHERE coalesce(attributes['region'], attributes['geo']) != 'eu' GROUP BY model",
+        ),
+        (
+            "mv_bad_where_not_tofloat64_attr_gt",
+            "SELECT model, countState() AS c FROM spans WHERE NOT (toFloat64(attributes['score']) > 0.5) GROUP BY model",
+        ),
+        (
+            "mv_bad_countif_tostring_attr_neq",
+            "SELECT model, countIfState(toString(attributes['region']) != 'eu') AS c FROM spans GROUP BY model",
+        ),
+        (
+            "mv_bad_cast_attr",
+            "SELECT model, countState() AS c FROM spans WHERE CAST(http_status AS Int64) >= 500 GROUP BY model",
+        ),
+        (
+            "mv_bad_step_mod",
+            "SELECT model, countState() AS c FROM spans WHERE step_index % 10 = 0 GROUP BY model",
+        ),
+    ];
+
+    for (name, body) in bad_views {
+        let sql = format!("CREATE MATERIALIZED VIEW {name} TO {name}_t POPULATE AS {body}");
+        let err = match db.query(&sql) {
+            Ok(ok) => panic!("{name} must be rejected at CREATE time, got Ok({ok:?}) for: {sql}"),
+            Err(err) => err,
+        };
+        let msg = err.to_string().to_lowercase();
+        assert!(
+            msg.contains("unsupported") || msg.contains("cannot compute"),
+            "{name} must fail with an unsupported MV expression error, got: {err}"
+        );
+    }
+
+    // Verify direct SQL query semantics for the three rejected filter forms on spans missing the
+    // attribute keys (SQL three-valued NULL evaluates all three to 0 matches, whereas a per-row
+    // MV filter would over-count absent keys), plus a positive-control equality filter over
+    // `coalesce(attributes['region'], 'none') = 'eu'` that MV and direct SQL agree on.
+    assert!(
+        db.query("SELECT model, count() AS c FROM spans WHERE coalesce(attributes['region'], attributes['geo']) != 'eu' GROUP BY model")
+            .expect("direct coalesce != query")
+            .rows
+            .is_empty(),
+        "direct SQL query over spans without region/geo must match 0 rows"
+    );
+    assert!(
+        db.query("SELECT model, count() AS c FROM spans WHERE NOT (toFloat64(attributes['score']) > 0.5) GROUP BY model")
+            .expect("direct NOT(toFloat64 >) query")
+            .rows
+            .is_empty(),
+        "direct SQL query over spans without score must match 0 rows"
+    );
+    assert_eq!(
+        db.query("SELECT sum(cnt) FROM (SELECT model, countIf(toString(attributes['region']) != 'eu') AS cnt FROM spans GROUP BY model) s")
+            .expect("direct countIf(toString !=) query")
+            .rows,
+        vec![vec![JsonValue::Int(0)]],
+        "direct SQL countIf(toString(attributes['region']) != 'eu') over spans without region must be 0"
+    );
+
+    let mut sp_eu = make_span(98, "gpt-4", "core", 1_700_000_000_000_000_098);
+    sp_eu.input_tokens = 4;
+    sp_eu
+        .attributes
+        .insert("region".into(), JsonValue::String("eu".into()));
+    db.ingest_spans(vec![sp_eu]).expect("ingest eu span");
+
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_ok_where_coalesce_eq TO mv_ok_where_coalesce_eq_t POPULATE AS \
+         SELECT model, countState() AS c FROM spans \
+         WHERE coalesce(attributes['region'], 'none') = 'eu' GROUP BY model",
+    )
+    .expect("positive control: WHERE coalesce(attributes['region'], 'none') = 'eu' must succeed");
+    let mv_eq_rows = db
+        .query("SELECT model, countMerge(c) AS c FROM mv_ok_where_coalesce_eq_t GROUP BY model")
+        .expect("query mv_ok_where_coalesce_eq_t")
+        .rows;
+    let direct_eq_rows = db
+        .query("SELECT model, count() AS c FROM spans WHERE coalesce(attributes['region'], 'none') = 'eu' GROUP BY model")
+        .expect("query direct coalesce = eu")
+        .rows;
+    assert_eq!(mv_eq_rows, direct_eq_rows);
+    assert_eq!(
+        mv_eq_rows,
+        vec![vec![JsonValue::String("gpt-4".into()), JsonValue::Int(1)]]
+    );
+
+    // Positive control: span attributes whose keys contain spaces or brackets must still
+    // resolve cleanly at POPULATE and live ingest time.
+    let mut sp_attr = make_span(99, "gpt-4", "core", 1_700_000_000_000_000_099);
+    sp_attr.input_tokens = 5;
+    sp_attr.provider = "openai".to_string();
+    sp_attr
+        .attributes
+        .insert("user name".into(), JsonValue::String("ann".into()));
+    sp_attr
+        .attributes
+        .insert("gen_ai.prompt[0]".into(), JsonValue::String("hi".into()));
+    db.ingest_spans(vec![sp_attr])
+        .expect("ingest special-key span");
+
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_ok_attr_space TO mv_ok_attr_space_t POPULATE AS \
+         SELECT model, countState() AS c FROM spans \
+         WHERE attributes['user name'] = 'ann' AND attributes['gen_ai.prompt[0]'] = 'hi' \
+         GROUP BY model",
+    )
+    .expect("MV over attributes with spaces/brackets must succeed");
+    let special_rows = db
+        .query("SELECT model, countMerge(c) AS c FROM mv_ok_attr_space_t GROUP BY model")
+        .expect("query mv_ok_attr_space_t");
+    assert_eq!(
+        special_rows.rows,
+        vec![vec![JsonValue::String("gpt-4".into()), JsonValue::Int(1)]]
+    );
+}
+
+#[test]
+fn incremental_mv_custom_table_array_element_map_columns_and_aliases() {
+    let dir = TempDirGuard::new("tdb_mv_custom_map_array_elem");
+    let db = TrajectDb::open(DbConfig::new(dir.0.clone())).expect("open db");
+
+    db.query(
+        "CREATE TABLE ev_maps (\
+            id Int64, \
+            region String, \
+            team String, \
+            metadata Map(String, String), \
+            resource_attrs Map(String, String), \
+            attr Map(String, String), \
+            attrs_num Map(String, String), \
+            labels Map(String, String)\
+         ) ENGINE = MergeTree ORDER BY id",
+    )
+    .expect("create ev_maps");
+
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_meta TO mv_meta_t AS \
+         SELECT metadata['region'] AS r, countState() AS c FROM ev_maps GROUP BY r",
+    )
+    .expect("create mv_meta");
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_res_attrs TO mv_res_attrs_t AS \
+         SELECT resource_attrs['region'] AS r, countState() AS c FROM ev_maps GROUP BY r",
+    )
+    .expect("create mv_res_attrs");
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_attr TO mv_attr_t AS \
+         SELECT attr['region'] AS r, countState() AS c FROM ev_maps GROUP BY r",
+    )
+    .expect("create mv_attr");
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_attrs_num TO mv_attrs_num_t AS \
+         SELECT attrs_num['region'] AS r, countState() AS c FROM ev_maps GROUP BY r",
+    )
+    .expect("create mv_attrs_num");
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_alias_labels TO mv_alias_labels_t AS \
+         SELECT e.labels['team'] AS t, countState() AS c FROM ev_maps AS e GROUP BY t",
+    )
+    .expect("create mv_alias_labels");
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_alias_meta_where TO mv_alias_meta_where_t AS \
+         SELECT e.metadata['region'] AS r, countState() AS c \
+         FROM ev_maps AS e WHERE e.metadata['region'] = 'eu' GROUP BY r",
+    )
+    .expect("create mv_alias_meta_where");
+
+    db.query(
+        "INSERT INTO ev_maps VALUES \
+         (1, 'top_wrong', 'top_wrong', map('region', 'eu'), map('region', 'eu'), map('region', 'eu'), map('region', 'eu'), map('team', 'core')), \
+         (2, 'top_wrong', 'top_wrong', map('region', 'us'), map('region', 'us'), map('region', 'us'), map('region', 'us'), map('team', 'ml')), \
+         (3, 'top_wrong', 'top_wrong', map('region', 'eu'), map('region', 'eu'), map('region', 'eu'), map('region', 'eu'), map('team', 'core'))",
+    )
+    .expect("insert ev_maps");
+
+    let expected_regions = vec![
+        vec![JsonValue::String("eu".into()), JsonValue::Int(2)],
+        vec![JsonValue::String("us".into()), JsonValue::Int(1)],
+    ];
+    for target in ["mv_meta_t", "mv_res_attrs_t", "mv_attr_t", "mv_attrs_num_t"] {
+        let got = db
+            .query(&format!(
+                "SELECT r, countMerge(c) FROM {target} GROUP BY r ORDER BY r"
+            ))
+            .expect("query region MV")
+            .rows;
+        assert_eq!(got, expected_regions, "{target} must read its Map column, not top-level region");
+    }
+
+    let got_labels = db
+        .query("SELECT t, countMerge(c) FROM mv_alias_labels_t GROUP BY t ORDER BY t")
+        .expect("query mv_alias_labels_t")
+        .rows;
+    assert_eq!(
+        got_labels,
+        vec![
+            vec![JsonValue::String("core".into()), JsonValue::Int(2)],
+            vec![JsonValue::String("ml".into()), JsonValue::Int(1)],
+        ],
+        "alias-qualified e.labels['team'] must read labels Map, not top-level team"
+    );
+
+    let got_where = db
+        .query("SELECT r, countMerge(c) FROM mv_alias_meta_where_t GROUP BY r ORDER BY r")
+        .expect("query mv_alias_meta_where_t")
+        .rows;
+    assert_eq!(
+        got_where,
+        vec![vec![JsonValue::String("eu".into()), JsonValue::Int(2)]],
+        "alias-qualified WHERE e.metadata['region'] = 'eu' must filter on metadata Map"
+    );
+
+    // Positive control: POPULATE over existing custom rows matches live ingest.
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_meta_pop TO mv_meta_pop_t POPULATE AS \
+         SELECT e.metadata['region'] AS r, countState() AS c FROM ev_maps AS e GROUP BY r",
+    )
+    .expect("create mv_meta_pop");
+    let got_pop = db
+        .query("SELECT r, countMerge(c) FROM mv_meta_pop_t GROUP BY r ORDER BY r")
+        .expect("query mv_meta_pop_t")
+        .rows;
+    assert_eq!(got_pop, expected_regions, "POPULATE must match live ingest");
+
+    // Positive control: spans MV using arrayElement(metadata, 'env') keeps reading span attributes.
+    let mut sp = make_span(10, "gpt-4", "core", 1_700_000_000_000_000_010);
+    sp.input_tokens = 10;
+    sp.cost_usd = 1.0;
+    sp.attributes
+        .insert("env".to_string(), JsonValue::String("prod".into()));
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_span_meta TO mv_span_meta_t AS \
+         SELECT arrayElement(metadata, 'env') AS env, countState() AS c FROM spans GROUP BY env",
+    )
+    .expect("create mv_span_meta");
+    db.ingest_spans(vec![sp]).expect("ingest span");
+    let got_span = db
+        .query("SELECT env, countMerge(c) FROM mv_span_meta_t GROUP BY env ORDER BY env")
+        .expect("query mv_span_meta_t")
+        .rows;
+    assert_eq!(
+        got_span,
+        vec![vec![JsonValue::String("prod".into()), JsonValue::Int(1)]],
+        "span MV must keep reading span attributes"
+    );
+}
+
+fn has_seen_sst(data_dir: &std::path::Path, mv_name: &str) -> bool {
+    let states_dir = data_dir.join("mv_states");
+    let prefix = format!("{mv_name}.seen.");
+    fs::read_dir(&states_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".sst"))
+        })
+}
+
+#[test]
+fn one_value_array_join_mv_reopen_without_flush_does_not_double_count() {
+    let base_ns = 1_765_533_600_000_000_000u64;
+
+    // Trigger 1: POPULATE + 1 span + drop without flush + reopen -> 1 (control ['x', 'y'] stays 1).
+    {
+        let dir = TempDirGuard::new("mv_aj1_pop_reopen");
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+            db.ingest_spans(vec![make_span(1, "gpt-4o", "core", base_ns)])
+                .expect("ingest span");
+            db.query(
+                "CREATE MATERIALIZED VIEW one TO one_t POPULATE AS SELECT k, countState() AS c FROM spans ARRAY JOIN ['x'] AS k GROUP BY k",
+            )
+            .expect("create one-value ARRAY JOIN MV with POPULATE");
+            db.query(
+                "CREATE MATERIALIZED VIEW two TO two_t POPULATE AS SELECT k, countState() AS c FROM spans ARRAY JOIN ['x', 'y'] AS k GROUP BY k",
+            )
+            .expect("create control two-value ARRAY JOIN MV with POPULATE");
+
+            assert!(has_seen_sst(&dir.0, "one"), "POPULATE must spill seen SST for `one`");
+            assert_eq!(
+                db.query("SELECT k, countMerge(c) FROM one_t GROUP BY k ORDER BY k")
+                    .expect("query one_t")
+                    .rows,
+                vec![vec![JsonValue::String("x".into()), JsonValue::Int(1)]]
+            );
+            assert_eq!(
+                db.query("SELECT k, countMerge(c) FROM two_t GROUP BY k ORDER BY k")
+                    .expect("query two_t")
+                    .rows,
+                vec![
+                    vec![JsonValue::String("x".into()), JsonValue::Int(1)],
+                    vec![JsonValue::String("y".into()), JsonValue::Int(1)],
+                ]
+            );
+            // Drop without calling db.flush() to simulate crash recovery replay.
+        }
+        let reopened = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen db");
+        assert_eq!(
+            reopened
+                .query("SELECT k, countMerge(c) FROM one_t GROUP BY k ORDER BY k")
+                .expect("query one_t after reopen")
+                .rows,
+            vec![vec![JsonValue::String("x".into()), JsonValue::Int(1)]],
+            "POPULATE one-value ARRAY JOIN MV must stay 1 after reopen without flush"
+        );
+        assert_eq!(
+            reopened
+                .query("SELECT k, countMerge(c) FROM two_t GROUP BY k ORDER BY k")
+                .expect("query two_t after reopen")
+                .rows,
+            vec![
+                vec![JsonValue::String("x".into()), JsonValue::Int(1)],
+                vec![JsonValue::String("y".into()), JsonValue::Int(1)],
+            ],
+            "control two-value ARRAY JOIN MV must stay 1 per value after reopen"
+        );
+    }
+
+    // Trigger 2: without POPULATE + 64 single-span inserts + drop without flush + reopen -> 64.
+    {
+        let dir = TempDirGuard::new("mv_aj1_64_reopen");
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+            db.query(
+                "CREATE MATERIALIZED VIEW one TO one_t AS SELECT k, countState() AS c FROM spans ARRAY JOIN ['x'] AS k GROUP BY k",
+            )
+            .expect("create one-value ARRAY JOIN MV");
+            db.query(
+                "CREATE MATERIALIZED VIEW two TO two_t AS SELECT k, countState() AS c FROM spans ARRAY JOIN ['x', 'y'] AS k GROUP BY k",
+            )
+            .expect("create control two-value ARRAY JOIN MV");
+
+            for i in 1..=64u64 {
+                db.ingest_spans(vec![make_span(
+                    i,
+                    "gpt-4o",
+                    "core",
+                    base_ns + i * 1_000_000,
+                )])
+                .expect("ingest single span");
+            }
+            assert!(
+                has_seen_sst(&dir.0, "one"),
+                "64 single-span batches must auto-checkpoint seen SST for `one`"
+            );
+            assert_eq!(
+                db.query("SELECT k, countMerge(c) FROM one_t GROUP BY k ORDER BY k")
+                    .expect("query one_t before reopen")
+                    .rows,
+                vec![vec![JsonValue::String("x".into()), JsonValue::Int(64)]]
+            );
+            assert_eq!(
+                db.query("SELECT k, countMerge(c) FROM two_t GROUP BY k ORDER BY k")
+                    .expect("query two_t before reopen")
+                    .rows,
+                vec![
+                    vec![JsonValue::String("x".into()), JsonValue::Int(64)],
+                    vec![JsonValue::String("y".into()), JsonValue::Int(64)],
+                ]
+            );
+            // Drop without calling db.flush() to simulate crash recovery replay.
+        }
+        let reopened = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen db");
+        assert_eq!(
+            reopened
+                .query("SELECT k, countMerge(c) FROM one_t GROUP BY k ORDER BY k")
+                .expect("query one_t after reopen")
+                .rows,
+            vec![vec![JsonValue::String("x".into()), JsonValue::Int(64)]],
+            "64-batch one-value ARRAY JOIN MV must stay 64 after reopen without flush"
+        );
+        assert_eq!(
+            reopened
+                .query("SELECT k, countMerge(c) FROM two_t GROUP BY k ORDER BY k")
+                .expect("query two_t after reopen")
+                .rows,
+            vec![
+                vec![JsonValue::String("x".into()), JsonValue::Int(64)],
+                vec![JsonValue::String("y".into()), JsonValue::Int(64)],
+            ],
+            "control two-value ARRAY JOIN MV must stay 64 per value after reopen"
+        );
+    }
+}
+
+#[test]
+fn one_value_array_join_mv_updates_and_deletes_after_flush() {
+    let base_ns = 1_765_533_600_000_000_000u64;
+    let dir = TempDirGuard::new("mv_aj1_updates_deletes");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+
+    db.query(
+        "CREATE MATERIALIZED VIEW one TO one_t AS SELECT k, countState() AS c FROM spans ARRAY JOIN ['x'] AS k GROUP BY k",
+    )
+    .expect("create one-list MV");
+    db.query(
+        "CREATE MATERIALIZED VIEW two_lists TO two_lists_t AS SELECT k1, k2, countState() AS c FROM spans ARRAY JOIN ['x'] AS k1 ARRAY JOIN ['y'] AS k2 GROUP BY k1, k2",
+    )
+    .expect("create two-one-value-lists MV");
+    db.query(
+        "CREATE MATERIALIZED VIEW two_lists_comma TO two_lists_comma_t AS SELECT k1, k2, countState() AS c FROM spans ARRAY JOIN ['x'] AS k1, ['y'] AS k2 GROUP BY k1, k2",
+    )
+    .expect("create comma two-one-value-lists MV");
+
+    let make_ver_span = |ver: i64, deleted: bool| {
+        let mut sp = make_span(42, "gpt-4o", "core", base_ns);
+        sp.cost_usd = ver as f64;
+        sp.attributes.insert("_version".into(), JsonValue::Int(ver));
+        if deleted {
+            sp.attributes.insert("is_deleted".into(), JsonValue::Int(1));
+        }
+        sp
+    };
+
+    // _version 1 -> count 1
+    db.ingest_spans(vec![make_ver_span(1, false)])
+        .expect("ingest v1");
+    assert_eq!(
+        db.query("SELECT k, countMerge(c) FROM one_t GROUP BY k ORDER BY k")
+            .expect("v1 one_t")
+            .rows,
+        vec![vec![JsonValue::String("x".into()), JsonValue::Int(1)]]
+    );
+    for target in ["two_lists_t", "two_lists_comma_t"] {
+        assert_eq!(
+            db.query(&format!(
+                "SELECT k1, k2, countMerge(c) FROM {target} GROUP BY k1, k2 ORDER BY k1, k2"
+            ))
+            .expect("v1 two_lists")
+            .rows,
+            vec![vec![
+                JsonValue::String("x".into()),
+                JsonValue::String("y".into()),
+                JsonValue::Int(1),
+            ]]
+        );
+    }
+
+    // flush, _version 2 -> count stays 1
+    db.flush().expect("flush after v1");
+    assert!(has_seen_sst(&dir.0, "one"));
+    assert!(has_seen_sst(&dir.0, "two_lists"));
+    assert!(has_seen_sst(&dir.0, "two_lists_comma"));
+
+    db.ingest_spans(vec![make_ver_span(2, false)])
+        .expect("ingest v2");
+    assert_eq!(
+        db.query("SELECT k, countMerge(c) FROM one_t GROUP BY k ORDER BY k")
+            .expect("v2 one_t")
+            .rows,
+        vec![vec![JsonValue::String("x".into()), JsonValue::Int(1)]],
+        "v2 after flush must keep count 1 for single one-value list"
+    );
+    for target in ["two_lists_t", "two_lists_comma_t"] {
+        assert_eq!(
+            db.query(&format!(
+                "SELECT k1, k2, countMerge(c) FROM {target} GROUP BY k1, k2 ORDER BY k1, k2"
+            ))
+            .expect("v2 two_lists")
+            .rows,
+            vec![vec![
+                JsonValue::String("x".into()),
+                JsonValue::String("y".into()),
+                JsonValue::Int(1),
+            ]],
+            "v2 after flush must keep count 1 for {target}"
+        );
+    }
+
+    // flush, delete with _version 3 -> no 'x'
+    db.flush().expect("flush after v2");
+    db.ingest_spans(vec![make_ver_span(3, true)])
+        .expect("ingest v3 delete");
+    assert!(
+        db.query("SELECT k, countMerge(c) FROM one_t GROUP BY k ORDER BY k")
+            .expect("v3 one_t")
+            .rows
+            .is_empty(),
+        "delete with _version 3 after flush must remove 'x' from one_t"
+    );
+    for target in ["two_lists_t", "two_lists_comma_t"] {
+        assert!(
+            db.query(&format!(
+                "SELECT k1, k2, countMerge(c) FROM {target} GROUP BY k1, k2 ORDER BY k1, k2"
+            ))
+            .expect("v3 two_lists")
+            .rows
+            .is_empty(),
+            "delete with _version 3 after flush must remove ('x','y') from {target}"
+        );
+    }
+}
+
+#[test]
+fn incremental_mv_reads_attribute_keys_with_spaces_and_punctuation() {
+    let dir = TempDirGuard::new("tdb_mv_attr_keys_punct");
+    let keys: &[(&str, &str)] = &[
+        ("time_in_queue", "time in queue"),
+        ("end_user", "end user"),
+        ("cpu_pct", "cpu %"),
+        ("p95_ms", "p95 latency (ms)"),
+        ("user_role", "user,role"),
+        ("a_colons_b", "a::b"),
+        ("users_score", "user's score"),
+    ];
+
+    let assert_all = |db: &TrajectDb, stage: &str| {
+        for &(slug, key) in keys {
+            let sum_rows = db
+                .query(&format!(
+                    "SELECT model, sumMerge(s) FROM mv_sum_{slug}_t GROUP BY model"
+                ))
+                .unwrap_or_else(|e| panic!("[{stage}] sumMerge for key `{key}` failed: {e}"))
+                .rows;
+            assert_eq!(
+                sum_rows.len(),
+                1,
+                "[{stage}] expected 1 sumMerge row for key `{key}`, got {sum_rows:?}"
+            );
+            assert_eq!(sum_rows[0][0], JsonValue::String("gpt-4".into()));
+            assert_eq!(
+                sum_rows[0][1].as_f64(),
+                Some(7.0),
+                "[{stage}] expected sumMerge = 7 for key `{key}`, got {:?}",
+                sum_rows[0][1]
+            );
+
+            let where_rows = db
+                .query(&format!(
+                    "SELECT model, countMerge(c) FROM mv_where_{slug}_t GROUP BY model"
+                ))
+                .unwrap_or_else(|e| {
+                    panic!("[{stage}] WHERE MV read for key `{key}` failed: {e}")
+                })
+                .rows;
+            assert_eq!(
+                where_rows,
+                vec![vec![JsonValue::String("gpt-4".into()), JsonValue::Int(1)]],
+                "[{stage}] expected WHERE count = 1 for key `{key}`"
+            );
+
+            let countif_rows = db
+                .query(&format!(
+                    "SELECT model, countIfMerge(c) FROM mv_countif_{slug}_t GROUP BY model"
+                ))
+                .unwrap_or_else(|e| {
+                    panic!("[{stage}] countIfMerge for key `{key}` failed: {e}")
+                })
+                .rows;
+            assert_eq!(
+                countif_rows,
+                vec![vec![JsonValue::String("gpt-4".into()), JsonValue::Int(1)]],
+                "[{stage}] expected countIfMerge = 1 for key `{key}`"
+            );
+        }
+    };
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+
+        for &(slug, key) in keys {
+            let sql_key = key.replace('\'', "''");
+            db.query(&format!(
+                "CREATE MATERIALIZED VIEW mv_sum_{slug} TO mv_sum_{slug}_t AS \
+                 SELECT model, sumState(attributes['{sql_key}']) AS s \
+                 FROM spans GROUP BY model"
+            ))
+            .unwrap_or_else(|e| panic!("create sumState MV for key `{key}` failed: {e}"));
+
+            db.query(&format!(
+                "CREATE MATERIALIZED VIEW mv_where_{slug} TO mv_where_{slug}_t AS \
+                 SELECT model, countState() AS c \
+                 FROM spans WHERE attributes['{sql_key}'] > 5 GROUP BY model"
+            ))
+            .unwrap_or_else(|e| panic!("create WHERE MV for key `{key}` failed: {e}"));
+
+            db.query(&format!(
+                "CREATE MATERIALIZED VIEW mv_countif_{slug} TO mv_countif_{slug}_t AS \
+                 SELECT model, countIfState(attributes['{sql_key}'] > 5) AS c \
+                 FROM spans GROUP BY model"
+            ))
+            .unwrap_or_else(|e| panic!("create countIfState MV for key `{key}` failed: {e}"));
+        }
+
+        let mut sp_with = make_span(1, "gpt-4", "core", 1_700_000_000_000_000_000);
+        for &(_, key) in keys {
+            sp_with
+                .attributes
+                .insert(key.to_string(), JsonValue::Int(7));
+        }
+        let sp_without = make_span(2, "gpt-4", "core", 1_700_000_000_000_000_001);
+        db.ingest_spans(vec![sp_with, sp_without])
+            .expect("ingest spans with and without special attribute keys");
+
+        assert_all(&db, "live");
+        db.flush().expect("flush db before reopen");
+    }
+
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen db");
+    let show_views = db.query("SHOW VIEWS").expect("SHOW VIEWS after reopen");
+    for &(slug, key) in keys {
+        for prefix in ["mv_sum", "mv_where", "mv_countif"] {
+            let name = format!("{prefix}_{slug}");
+            let row = show_views
+                .rows
+                .iter()
+                .find(|r| r.first().and_then(|v| v.as_str()) == Some(name.as_str()))
+                .unwrap_or_else(|| panic!("missing {name} in SHOW VIEWS"));
+            assert!(
+                !row[3]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_ascii_uppercase()
+                    .contains("REBUILD"),
+                "view {name} for key `{key}` must not be marked REBUILD after reopen: {row:?}"
+            );
+        }
+    }
+    assert_all(&db, "reopen");
 }

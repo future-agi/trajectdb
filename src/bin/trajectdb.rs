@@ -17,8 +17,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use trajectdb::cluster::coordinator::{
-    parse_api_keys_file_for_coordinator, parse_shard_spec, spawn_coordinator_with_config,
-    CoordinatorConfig, ReadRoutingPolicy,
+    coordinator_api_key_scope_warnings, parse_api_keys_file_for_coordinator, parse_shard_spec,
+    spawn_coordinator_with_config, CoordinatorConfig, ReadRoutingPolicy,
 };
 use trajectdb::cluster::multi_raft::{
     MultiRaftClusterNode, MultiRaftNodeConfig, ShardLeaderRouter, ShardReplicaEndpoint,
@@ -40,8 +40,8 @@ use trajectdb::query::executor::QueryResult;
 use trajectdb::robotics::{PlanGraph, PlanStep, SensorFrame};
 use trajectdb::security::compliance::{verify_compliance_bundle_strict, ComplianceEvidenceBundle};
 use trajectdb::security::{
-    AwsKmsProvider, GcpKmsProvider, JwkKey, KmsProvider, LocalKmsProvider, OidcConfig,
-    OidcVerifier, VaultTransitKmsProvider,
+    AwsKmsProvider, GcpKmsProvider, JwkKey, KmsEnvelopeManager, KmsProvider, LocalKmsProvider,
+    OidcConfig, OidcVerifier, VaultTransitKmsProvider,
 };
 use trajectdb::server::clickhouse_tcp::{
     spawn_clickhouse_tcp_server_with_config, spawn_clickhouse_tcp_server_with_handler, ChType,
@@ -284,6 +284,7 @@ fn usage_text() -> String {
                                  [--target-url URL | --data DIR] [--compat-columns peerdb|native]\n\
                                  [--checkpoint PATH] [--metrics-bind ADDR] [--verify-parity]\n\
            trajectdb gc          --object-store URI [--object-store-prefix P] [--kms-key-file PATH] [--gc-grace-secs N] [--keep-manifests N] [--finalize-stateless-manifest]\n\
+                                 [--list-missing-segments | --drop-missing-segment KEY[,KEY]] [--data DIR --kms-provider local|vault|aws|gcp --kms-key-id ID [--kms-endpoint URL]]\n\
            trajectdb healthcheck --url URL [--ca-cert PEM] [--client-cert PEM --client-key PEM] [--timeout-secs N]\n\
            trajectdb flush       --url URL [--ca-cert PEM] [--client-cert PEM --client-key PEM] [--api-key-file PATH] [--timeout-secs N]\n\
            trajectdb migrate     <plan|up|status|validate> --dir DIR [--url URL | --data-dir DIR] [--api-key KEY]\n\
@@ -560,13 +561,20 @@ fn lake_policy(parsed: &ParsedArgs) -> Result<ExternalAccessPolicy> {
     Ok(policy)
 }
 
-fn open_local_sql(parsed: &ParsedArgs, data_dir: &Path) -> Result<TrajectDb> {
+fn open_local_sql(
+    parsed: &ParsedArgs,
+    data_dir: &Path,
+    single_server: bool,
+) -> Result<TrajectDb> {
     let mut cfg = DbConfig::new(data_dir).with_external_access_policy(lake_policy(parsed)?);
     cfg.wal_sync_mode = trajectdb::storage::wal::SyncMode::Always;
+    cfg.single_server = single_server;
     let db = TrajectDb::open(cfg)?;
     // Statements run here (including migration files) on one node only. On a Multi-Raft
-    // replica's directory, custom-table compaction therefore merges and sorts segments without
-    // applying TTL or dropping delete rows, so this node keeps the rows its peers keep.
+    // replica's directory, custom-table compaction therefore compacts layout only (no TTL, delete
+    // rows kept) and leaves `SummingMergeTree`, `CollapsingMergeTree`, and
+    // `VersionedCollapsingMergeTree` untouched, so this node keeps the same row order and files as
+    // its peers.
     if data_dir_is_multi_raft_member(data_dir) {
         db.custom_tables().set_multi_raft_member(true);
         db.dictionaries().set_multi_raft_member(true);
@@ -581,8 +589,10 @@ fn data_dir_is_multi_raft_member(data_dir: &Path) -> bool {
 }
 
 /// Compact one custom table from an offline CLI command. On a Multi-Raft replica's directory
-/// the compaction is layout-only: TTL and delete-row cleanup are applied only through the Raft
-/// log, so this node does not remove rows the other replicas keep.
+/// (with `set_multi_raft_member(true)` set by `cmd_compact`), compaction is layout-only for
+/// `MergeTree`, `AggregatingMergeTree`, and `ReplacingMergeTree`, and leaves `SummingMergeTree`,
+/// `CollapsingMergeTree`, and `VersionedCollapsingMergeTree` untouched (`merge_left_to_log: true`)
+/// so only replicated compactions through the Raft log rewrite those tables.
 fn compact_custom_table_offline(
     db: &TrajectDb,
     table: &str,
@@ -596,6 +606,28 @@ fn compact_custom_table_offline(
     } else {
         db.custom_tables().compact_table(table)
     }
+}
+
+fn compact_merge_left_to_log_message(table: &str) -> String {
+    format!(
+        "nothing was changed on this replica; run OPTIMIZE TABLE {table} (without FINAL) through the coordinator. It runs on every replica, needs free space for a second copy of the table and applies the table TTL. If this directory no longer belongs to a shard group, start it as a single server and run OPTIMIZE there."
+    )
+}
+
+fn format_compact_url_merge_left_to_log(
+    resp: &str,
+    requested_table: Option<&str>,
+) -> Option<String> {
+    let v = trajectdb::codec::json::parse(resp).ok()?;
+    if v.get("merge_left_to_log").and_then(|x| x.as_bool()) != Some(true) {
+        return None;
+    }
+    let table = v
+        .get("table")
+        .and_then(|x| x.as_str())
+        .or(requested_table)
+        .unwrap_or("");
+    Some(compact_merge_left_to_log_message(table))
 }
 
 fn is_loopback_bind(addr: &str) -> bool {
@@ -1641,6 +1673,8 @@ fn print_serve_usage() {
            --copy-allowed-dir DIR               Server root for backup/tape/PITR (default: <data_dir>/backups), COPY/Iceberg (default: <data_dir>/exports) and DLPack rings (default: <data_dir>/dlpack; e.g. /dev/shm for shared-memory rings). Overrides TRAJECTDB_COPY_ALLOWED_DIR on this start.\n\
            --dictionary-allowed-file-dirs DIRS  Allowlist directories for admin FILE(...) dictionaries on standalone (non-Multi-Raft) servers (repeatable or comma-separated; unset disables new FILE dictionary creation; refused when Multi-Raft is enabled because file paths are node-local; env: TRAJECTDB_DICTIONARY_ALLOWED_FILE_DIRS)\n\
            --cors-allow-origin ORIGIN           Explicit CORS allowlist origin(s) (repeatable or comma-separated, '*' forbidden; env: TRAJECTDB_CORS_ALLOW_ORIGINS)\n\
+           --compaction-index-max-mb N          Total compaction edge index memory budget in MiB (no limit by default; a total alone gives each tenant a quarter; env: TRAJECTDB_COMPACTION_INDEX_MAX_MB)\n\
+           --compaction-index-per-tenant-max-mb N  Per-tenant compaction edge index memory budget in MiB (no limit by default; defaults to a quarter of --compaction-index-max-mb when only the total is set; env: TRAJECTDB_COMPACTION_INDEX_PER_TENANT_MAX_MB)\n\
            --run-crypto-post                    Run FIPS 140-3 style 11-engine Crypto POST on startup (env: TRAJECTDB_RUN_CRYPTO_POST)\n\
            --disable-query-cache                Disable the SQL query result cache (env: TRAJECTDB_DISABLE_QUERY_CACHE)\n\
            --iceberg-refresh-interval-secs N    Scheduled Iceberg v2 incremental refresh interval in seconds (env: TRAJECTDB_ICEBERG_REFRESH_INTERVAL_SECS)\n\
@@ -1704,6 +1738,8 @@ fn print_reader_usage() {
            --oidc-jwks-uri URL                  Live OIDC JWKS URI with TTL & unknown-kid auto-refresh (env: TRAJECTDB_OIDC_JWKS_URI)\n\
            --max-query-ms N                     Per-query deadline in milliseconds (env: TRAJECTDB_MAX_QUERY_MS)\n\
            --max-query-memory-mb N              Per-query memory budget in MiB (env: TRAJECTDB_MAX_QUERY_MEMORY_MB)\n\
+           --compaction-index-max-mb N          Total compaction edge index memory budget in MiB (no limit by default; a total alone gives each tenant a quarter; env: TRAJECTDB_COMPACTION_INDEX_MAX_MB)\n\
+           --compaction-index-per-tenant-max-mb N  Per-tenant compaction edge index memory budget in MiB (no limit by default; defaults to a quarter of --compaction-index-max-mb when only the total is set; env: TRAJECTDB_COMPACTION_INDEX_PER_TENANT_MAX_MB)\n\
            --rate-limit-rps N                   Per-key/peer rate limit in req/sec (env: TRAJECTDB_RATE_LIMIT_RPS)\n\
            --cors-allow-origin ORIGIN           Explicit CORS allowlist origin(s) (repeatable or comma-separated, '*' forbidden; env: TRAJECTDB_CORS_ALLOW_ORIGINS)\n\
            --cors-allowed-origins CSV           Comma-separated explicit cross-origin browser origins (env: TRAJECTDB_CORS_ALLOWED_ORIGINS)\n\
@@ -3552,6 +3588,7 @@ fn spawn_coordinator_pgwire_server_with_fd_budget(
                         cc.fetch_add(1, Ordering::AcqRel);
                         let spawned = thread::Builder::new()
                             .name("trajectdb-coord-pgwire-sess".into())
+                            .stack_size(8 * 1024 * 1024)
                             .spawn(move || {
                                 // Held until the session returns and its socket is closed.
                                 let _fd_permit = fd_permit;
@@ -3740,6 +3777,8 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             "--nvme-cache-gb",
             "--max-query-ms",
             "--max-query-memory-mb",
+            "--compaction-index-max-mb",
+            "--compaction-index-per-tenant-max-mb",
             "--rate-limit-rps",
             "--cors-allow-origin",
             "--cors-allow-origins",
@@ -4151,6 +4190,14 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         ));
     }
 
+    // Writes applied from a Multi-Raft log entry are never queued for WAN peers, and a batch from
+    // another region is stored outside the log, on the replica that received it.
+    if multi_raft_enabled && wan_bind.is_some() {
+        eprintln!(
+            "[trajectdb] warning: WAN replication does not work on Multi-Raft shards: this server queues no new spans, updates or erasures for other regions, and what it receives from another region is stored on this replica only; do not combine --wan-bind with --multi-raft-* options, and run DELETE USER, PURGE TRACE and DELETE FROM spans in each region"
+        );
+    }
+
     let wal_fsync_every: u64 =
         match parsed.val_or_env("--wal-fsync-every", "TRAJECTDB_WAL_FSYNC_EVERY") {
             Some(raw) => raw.trim().parse::<u64>().map_err(|_| {
@@ -4245,6 +4292,24 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     {
         let mb = parse_guardrail_uint::<usize>(&raw, "--max-query-memory-mb", "megabytes")?;
         cfg.max_query_memory_bytes = mb.saturating_mul(1024 * 1024);
+    }
+    if let Some(raw) = parsed.val_or_env(
+        "--compaction-index-max-mb",
+        "TRAJECTDB_COMPACTION_INDEX_MAX_MB",
+    ) {
+        let mb = parse_guardrail_uint::<usize>(&raw, "--compaction-index-max-mb", "megabytes")?;
+        cfg.compaction_index_max_bytes = Some(mb.saturating_mul(1024 * 1024));
+    }
+    if let Some(raw) = parsed.val_or_env(
+        "--compaction-index-per-tenant-max-mb",
+        "TRAJECTDB_COMPACTION_INDEX_PER_TENANT_MAX_MB",
+    ) {
+        let mb = parse_guardrail_uint::<usize>(
+            &raw,
+            "--compaction-index-per-tenant-max-mb",
+            "megabytes",
+        )?;
+        cfg.compaction_index_per_tenant_max_bytes = Some(mb.saturating_mul(1024 * 1024));
     }
     let rate_limit_rps = match parsed.val_or_env("--rate-limit-rps", "TRAJECTDB_RATE_LIMIT_RPS") {
         Some(raw) => {
@@ -4455,6 +4520,8 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         false
     };
 
+    cfg.multi_raft_member = multi_raft_setup.is_some();
+    cfg.single_server = multi_raft_setup.is_none();
     let db = match TrajectDb::open_with_canonical_mv_non_finite(
         cfg,
         canonical_mv_non_finite_on_open,
@@ -4496,10 +4563,12 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         .val_or_env("--scrub-interval-secs", "TRAJECTDB_SCRUB_INTERVAL_SECS")
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(3600);
-    // Enforce fail-closed external-write guard BEFORE spawning stream consumers or HTTP/OTLP/PG/
-    // gRPC/CH-TCP listeners whenever this node participates in a Multi-Raft shard group.
+    // Enforce fail-closed external-write guard and initialize attestation keys BEFORE spawning
+    // stream consumers or HTTP/OTLP/PG/gRPC/CH-TCP listeners whenever this node participates in
+    // a Multi-Raft shard group.
     if multi_raft_setup.is_some() {
         db.set_multi_raft_replica_guard(true);
+        db.init_multi_raft_attestation_keys();
     }
 
     let scrub_shutdown = Arc::new(AtomicBool::new(false));
@@ -5059,6 +5128,8 @@ fn cmd_reader(args: &[String]) -> Result<()> {
             "--raft-peer-token",
             "--max-query-ms",
             "--max-query-memory-mb",
+            "--compaction-index-max-mb",
+            "--compaction-index-per-tenant-max-mb",
             "--rate-limit-rps",
             "--cors-allow-origin",
             "--cors-allow-origins",
@@ -5259,6 +5330,30 @@ fn cmd_reader(args: &[String]) -> Result<()> {
             }
             None => None,
         };
+    let compaction_index_max_bytes = match parsed.val_or_env(
+        "--compaction-index-max-mb",
+        "TRAJECTDB_COMPACTION_INDEX_MAX_MB",
+    ) {
+        Some(raw) => {
+            let mb = parse_guardrail_uint::<usize>(&raw, "--compaction-index-max-mb", "megabytes")?;
+            Some(mb.saturating_mul(1024 * 1024))
+        }
+        None => None,
+    };
+    let compaction_index_per_tenant_max_bytes = match parsed.val_or_env(
+        "--compaction-index-per-tenant-max-mb",
+        "TRAJECTDB_COMPACTION_INDEX_PER_TENANT_MAX_MB",
+    ) {
+        Some(raw) => {
+            let mb = parse_guardrail_uint::<usize>(
+                &raw,
+                "--compaction-index-per-tenant-max-mb",
+                "megabytes",
+            )?;
+            Some(mb.saturating_mul(1024 * 1024))
+        }
+        None => None,
+    };
     let rate_limit_rps = match parsed.val_or_env("--rate-limit-rps", "TRAJECTDB_RATE_LIMIT_RPS") {
         Some(raw) => {
             Some(parse_guardrail_uint::<u64>(&raw, "--rate-limit-rps", "requests per second")?)
@@ -5422,6 +5517,12 @@ fn cmd_reader(args: &[String]) -> Result<()> {
         }
         if let Some(bytes) = max_query_memory_bytes {
             cfg.max_query_memory_bytes = bytes;
+        }
+        if let Some(bytes) = compaction_index_max_bytes {
+            cfg.compaction_index_max_bytes = Some(bytes);
+        }
+        if let Some(bytes) = compaction_index_per_tenant_max_bytes {
+            cfg.compaction_index_per_tenant_max_bytes = Some(bytes);
         }
         if let Some(ref reg) = region_id {
             cfg = cfg.with_region_id(reg.clone());
@@ -5807,6 +5908,9 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
                 trajectdb::cluster::coordinator::extract_first_admin_api_key(&normalized);
         }
         cfg = cfg.with_api_key_policies(combined);
+    }
+    for warning in coordinator_api_key_scope_warnings(&cfg.api_key_policies) {
+        eprintln!("[SECURITY WARNING] {warning}");
     }
 
     let startup_oidc = load_oidc_config(&parsed)?;
@@ -6739,23 +6843,57 @@ fn cmd_compactor(args: &[String]) -> Result<()> {
     }
 
     if parsed.bools.contains("--once") {
+        let gc_grace_ns = gc_grace_secs.saturating_mul(1_000_000_000);
+        let mut first_err: Option<DbError> = None;
         for (pfx, compactor) in &compactors {
-            let (merged, rows, orphans) = compactor.maintain_stateless_ingest(gc_grace_secs)?;
-            let rep = compactor.compact_once(max_segments, max_rows)?;
-            let deleted = compactor.gc_retired_segments(gc_grace_secs.saturating_mul(1_000_000_000))?;
-            let pruned = compactor
-                .catalog()
-                .prune_manifests(keep_manifests, gc_grace_secs.saturating_mul(1_000_000_000))?;
+            let mut record_err = |step: &str, e: DbError| {
+                eprintln!("Compactor '{worker_id}' prefix='{pfx}' {step} error: {e}");
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            };
+            let (merged, rows, orphans) = match compactor.maintain_stateless_ingest(gc_grace_secs) {
+                Ok(v) => v,
+                Err(e) => {
+                    record_err("stateless_maintain", e);
+                    (0, 0, 0)
+                }
+            };
+            let rep = match compactor.compact_once(max_segments, max_rows) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    record_err("compact", e);
+                    None
+                }
+            };
+            let deleted_count = match compactor.gc_retired_segments(gc_grace_ns) {
+                Ok(d) => d.len(),
+                Err(e) => {
+                    record_err("gc_retired_segments", e);
+                    0
+                }
+            };
+            let pruned = match compactor.catalog().prune_manifests(keep_manifests, gc_grace_ns) {
+                Ok(p) => p,
+                Err(e) => {
+                    record_err("prune_manifests", e);
+                    0
+                }
+            };
+            let (new_epoch, input_segments, compacted_rows) = rep
+                .map(|r| (r.new_epoch, r.input_segments, r.compacted_rows))
+                .unwrap_or((None, 0, 0));
             println!(
-                "Compactor '{worker_id}' prefix='{pfx}' cycle complete: epoch={:?}, merged_segments={}, rows={}, gc_deleted={}, manifests_pruned={}",
-                rep.new_epoch,
-                rep.input_segments + merged,
-                rep.compacted_rows + rows,
-                deleted.len() + orphans,
-                pruned
+                "Compactor '{worker_id}' prefix='{pfx}' cycle complete: epoch={new_epoch:?}, merged_segments={}, rows={}, gc_deleted={}, manifests_pruned={pruned}",
+                input_segments + merged,
+                compacted_rows + rows,
+                deleted_count + orphans,
             );
         }
-        return Ok(());
+        return match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        };
     }
 
     // A prefix with no error-free cycle inside this window reports not ready, which catches a
@@ -6934,12 +7072,27 @@ fn cmd_gc(args: &[String]) -> Result<()> {
             "--gcs-endpoint",
             "--gcs-ca-cert",
             "--gcs-access-token",
+            "--data",
+            "--data-dir",
             "--kms-key-file",
             "--kms-key-env",
+            "--kms-provider",
+            "--kms-key-id",
+            "--kms-endpoint",
+            "--kms-local-secret",
+            "--kms-ca-cert",
+            "--kms-client-cert",
+            "--kms-client-key",
+            "--kms-cache-ttl-secs",
             "--gc-grace-secs",
             "--keep-manifests",
+            "--drop-missing-segment",
         ],
-        &["--gcs-use-gcloud-auth", "--finalize-stateless-manifest"],
+        &[
+            "--gcs-use-gcloud-auth",
+            "--finalize-stateless-manifest",
+            "--list-missing-segments",
+        ],
     )?;
     if !parsed.positionals.is_empty() {
         return Err(DbError::InvalidArgument(format!(
@@ -6952,11 +7105,6 @@ fn cmd_gc(args: &[String]) -> Result<()> {
             "gc requires --object-store (gs://..., s3://..., or file:///...) or --s3-bucket".into(),
         )
     })?;
-    let prefixes =
-        with_stateless_env_prefix(resolve_object_store_prefixes(&parsed, default_prefix)?)?;
-    // Wire KMS KeyRing into both StatelessCompactor and ManifestCatalog so GC can
-    // decrypt KMS-encrypted CATV3 roots and reclaim obsolete CATL3 leaves!
-    let keyring = load_keyring(&parsed)?;
     let gc_grace_secs = parsed
         .val_or_env("--gc-grace-secs", "TRAJECTDB_GC_GRACE_SECS")
         .and_then(|s| s.parse::<u64>().ok())
@@ -6968,36 +7116,300 @@ fn cmd_gc(args: &[String]) -> Result<()> {
     // One-way switch of each stateless manifest to the format with the retired-segment queue.
     // Releases that predate the format cannot read the prefix afterwards.
     let finalize_stateless = parsed.bools.contains("--finalize-stateless-manifest");
+    let list_missing = parsed.bools.contains("--list-missing-segments");
+    let drop_missing_raw = parsed.vals("--drop-missing-segment");
+    let missing_segment_mode = list_missing || !drop_missing_raw.is_empty();
+    let prefixes = resolve_object_store_prefixes(&parsed, default_prefix)?;
+    let prefixes = if missing_segment_mode {
+        prefixes
+    } else {
+        with_stateless_env_prefix(prefixes)?
+    };
+    if !missing_segment_mode {
+        for flag in [
+            "--data",
+            "--data-dir",
+            "--kms-provider",
+            "--kms-key-id",
+            "--kms-endpoint",
+            "--kms-local-secret",
+            "--kms-ca-cert",
+            "--kms-client-cert",
+            "--kms-client-key",
+            "--kms-cache-ttl-secs",
+        ] {
+            if parsed.val(flag).is_some() {
+                return Err(DbError::InvalidArgument(format!(
+                    "{flag} is only supported with --list-missing-segments or --drop-missing-segment"
+                )));
+            }
+        }
+    }
+    // Wire KMS KeyRing into both StatelessCompactor and ManifestCatalog so GC can
+    // decrypt KMS-encrypted CATV3 roots and reclaim obsolete CATL3 leaves!
+    let mut keyring = load_keyring(&parsed)?;
+    if missing_segment_mode {
+        if list_missing && !drop_missing_raw.is_empty() {
+            return Err(DbError::InvalidArgument(
+                "--list-missing-segments cannot be combined with --drop-missing-segment".into(),
+            ));
+        }
+        let mode_flag = if list_missing {
+            "--list-missing-segments"
+        } else {
+            "--drop-missing-segment"
+        };
+        if finalize_stateless {
+            return Err(DbError::InvalidArgument(format!(
+                "{mode_flag} cannot be combined with --finalize-stateless-manifest"
+            )));
+        }
+        let mut drop_keys: Vec<String> = Vec::new();
+        for raw in &drop_missing_raw {
+            for part in raw.split(',') {
+                let key = part.trim();
+                if key.is_empty() {
+                    return Err(DbError::InvalidArgument(
+                        "--drop-missing-segment requires non-empty segment object keys".into(),
+                    ));
+                }
+                if !drop_keys.iter().any(|k| k == key) {
+                    drop_keys.push(key.to_string());
+                }
+            }
+        }
+        if prefixes.len() != 1 {
+            return Err(DbError::InvalidArgument(format!(
+                "{mode_flag} requires exactly one object-store prefix, got {} ({prefixes:?})",
+                prefixes.len()
+            )));
+        }
+        if let Some((provider, key_id)) = load_kms_provider(&parsed)? {
+            let data_dir = resolve_cli_data_dir(&parsed)
+                .or_else(|| {
+                    env::var("TRAJECTDB_DATA_DIR")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(PathBuf::from)
+                })
+                .ok_or_else(|| {
+                    DbError::InvalidArgument(
+                        "--kms-provider requires --data <DIR> (or --data-dir / TRAJECTDB_DATA_DIR)"
+                            .into(),
+                    )
+                })?;
+            let cache_ttl_secs = parsed
+                .val_or_env("--kms-cache-ttl-secs", "TRAJECTDB_KMS_CACHE_TTL_SECS")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(300)
+                .max(1);
+            let env_path = data_dir.join("kms").join("envelopes.json");
+            let mgr = KmsEnvelopeManager::open_existing(
+                provider,
+                key_id,
+                &env_path,
+                Duration::from_secs(cache_ttl_secs),
+            )?;
+            if keyring.is_none() {
+                keyring = Some(mgr.bootstrap_keyring()?);
+            }
+        }
+        let prefix = &prefixes[0];
+        let catalog = ManifestCatalog::new(store.clone(), prefix.clone()).with_key_ring(keyring);
+        let Some(manifest) = catalog.load_latest()? else {
+            return Err(DbError::NotFound(format!(
+                "no object-store manifest found under prefix '{prefix}'"
+            )));
+        };
+        let all_segments = manifest.all_segments(store.as_ref())?;
+        let listed_keys: HashSet<&str> = all_segments
+            .iter()
+            .map(|entry| entry.object_key.as_str())
+            .collect();
+        let mut missing_entries = Vec::new();
+        let mut missing_keys: HashSet<&str> = HashSet::new();
+        if !all_segments.is_empty() {
+            let workers = all_segments.len().min(16);
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let cancel = AtomicBool::new(false);
+            let exists_results: Vec<std::sync::Mutex<Option<bool>>> = (0..all_segments.len())
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
+            let first_exists_err: std::sync::Mutex<Option<DbError>> = std::sync::Mutex::new(None);
+            let store_ref = &store;
+            let segs_ref = &all_segments;
+            thread::scope(|s| {
+                let mut handles = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    let next_ref = &next_idx;
+                    let cancel_ref = &cancel;
+                    let results_ref = &exists_results;
+                    let err_ref = &first_exists_err;
+                    handles.push(s.spawn(move || loop {
+                        if cancel_ref.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= segs_ref.len() {
+                            break;
+                        }
+                        let key = &segs_ref[idx].object_key;
+                        let probe: std::result::Result<bool, DbError> = (|| {
+                            Ok(!store_ref.exists(key)? && store_ref.head_size(key)?.is_none())
+                        })();
+                        match probe {
+                            Ok(missing) => {
+                                if let Ok(mut slot) = results_ref[idx].lock() {
+                                    *slot = Some(!missing);
+                                }
+                            }
+                            Err(e) => {
+                                cancel_ref.store(true, Ordering::Release);
+                                if let Ok(mut eg) = err_ref.lock()
+                                    && eg.is_none()
+                                {
+                                    *eg = Some(e);
+                                }
+                                break;
+                            }
+                        }
+                    }));
+                }
+                for h in handles {
+                    if h.join().is_err() {
+                        cancel.store(true, Ordering::Release);
+                        if let Ok(mut eg) = first_exists_err.lock()
+                            && eg.is_none()
+                        {
+                            *eg = Some(DbError::Io(io::Error::other(
+                                "missing-segment probe worker panicked",
+                            )));
+                        }
+                    }
+                }
+            });
+            if let Some(e) = first_exists_err.into_inner().ok().flatten() {
+                return Err(e);
+            }
+            for (idx, slot) in exists_results.into_iter().enumerate() {
+                if matches!(slot.into_inner().ok().flatten(), Some(false)) {
+                    let entry = &all_segments[idx];
+                    missing_keys.insert(entry.object_key.as_str());
+                    missing_entries.push(entry);
+                }
+            }
+        }
+        if missing_entries.is_empty() {
+            println!("TrajectDB GC prefix='{prefix}': no missing listed segments found");
+        } else {
+            println!(
+                "TrajectDB GC prefix='{prefix}': missing listed segments ({}):",
+                missing_entries.len()
+            );
+            for entry in &missing_entries {
+                println!(
+                    "  key={} rows={} first_start_ns={} last_start_ns={}",
+                    entry.object_key, entry.row_count, entry.min_start_ns, entry.max_start_ns
+                );
+            }
+        }
+        if list_missing {
+            return Ok(());
+        }
+        for key in &drop_keys {
+            if !listed_keys.contains(key.as_str()) {
+                return Err(DbError::InvalidArgument(format!(
+                    "segment key '{key}' is not listed in the manifest for prefix '{prefix}'"
+                )));
+            }
+            if !missing_keys.contains(key.as_str()) {
+                return Err(DbError::InvalidArgument(format!(
+                    "segment object '{key}' is present in object store for prefix '{prefix}'; refusing to drop"
+                )));
+            }
+        }
+        let dropped = catalog.drop_missing_segments(&drop_keys)?;
+        if dropped.len() != drop_keys.len() {
+            return Err(DbError::Storage(format!(
+                "expected to drop {} missing segment(s) under prefix '{prefix}', dropped {}",
+                drop_keys.len(),
+                dropped.len()
+            )));
+        }
+        println!(
+            "TrajectDB GC prefix='{prefix}': dropped {} missing segment(s) from manifest",
+            dropped.len()
+        );
+        println!(
+            "this cannot be undone; an object that is restored under this key later is deleted by the next gc"
+        );
+        return Ok(());
+    }
 
+    let gc_grace_ns = gc_grace_secs.saturating_mul(1_000_000_000);
     let mut total_deleted = 0usize;
     let mut total_pruned = 0usize;
+    let mut first_err: Option<DbError> = None;
     for (idx, prefix) in prefixes.iter().enumerate() {
+        let mut record_err = |step: &str, e: DbError| {
+            eprintln!("TrajectDB GC prefix='{prefix}' {step} error: {e}");
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        };
         let scratch = env::temp_dir().join(format!("trajectdb_gc_scratch_{idx}"));
-        let compactor = StatelessCompactor::new_with_keyring(
+        let compactor = match StatelessCompactor::new_with_keyring(
             format!("gc-job-{idx}"),
             store.clone(),
             prefix.clone(),
             scratch,
             keyring.clone(),
-        )?;
-        if finalize_stateless
-            && let Some(version) = compactor.finalize_stateless_manifest(gc_grace_secs)?
-        {
-            println!(
-                "TrajectDB GC prefix='{prefix}': stateless manifest uses the retired-segment queue format from v{version}"
-            );
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                record_err("init", e);
+                continue;
+            }
+        };
+        if finalize_stateless {
+            match compactor.finalize_stateless_manifest(gc_grace_secs) {
+                Ok(Some(version)) => {
+                    println!(
+                        "TrajectDB GC prefix='{prefix}': stateless manifest uses the retired-segment queue format from v{version}"
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => record_err("finalize_stateless_manifest", e),
+            }
         }
-        let (merged, _, orphans) = compactor.maintain_stateless_ingest(gc_grace_secs)?;
-        let deleted = compactor.gc_retired_segments(gc_grace_secs.saturating_mul(1_000_000_000))?;
+        let (merged, _, orphans) = match compactor.maintain_stateless_ingest(gc_grace_secs) {
+            Ok(v) => v,
+            Err(e) => {
+                record_err("maintain_stateless_ingest", e);
+                (0, 0, 0)
+            }
+        };
+        let deleted_count = match compactor.gc_retired_segments(gc_grace_ns) {
+            Ok(deleted) => deleted.len(),
+            Err(e) => {
+                record_err("gc_retired_segments", e);
+                0
+            }
+        };
         let catalog = ManifestCatalog::new(store.clone(), prefix.clone())
             .with_key_ring(keyring.clone());
-        let pruned =
-            catalog.prune_manifests(keep_manifests, gc_grace_secs.saturating_mul(1_000_000_000))?;
-        total_deleted += deleted.len() + orphans;
+        let pruned = match catalog.prune_manifests(keep_manifests, gc_grace_ns) {
+            Ok(p) => p,
+            Err(e) => {
+                record_err("prune_manifests", e);
+                0
+            }
+        };
+        total_deleted += deleted_count + orphans;
         total_pruned += pruned;
         println!(
             "TrajectDB GC prefix='{prefix}': retired_segments_deleted={}, old_manifests_pruned={}, stateless_merged_segments={merged}, stateless_orphans_deleted={orphans}",
-            deleted.len() + orphans,
+            deleted_count + orphans,
             pruned
         );
     }
@@ -7005,7 +7417,10 @@ fn cmd_gc(args: &[String]) -> Result<()> {
         "TrajectDB GC complete ({} prefixes): retired_segments_deleted={total_deleted}, old_manifests_pruned={total_pruned}",
         prefixes.len()
     );
-    Ok(())
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// Native HTTP/HTTPS request helper for `healthcheck` and `flush` (eliminates bash `/dev/tcp`!).
@@ -8651,11 +9066,19 @@ fn cmd_migrate(args: &[String]) -> Result<()> {
                         mig.version,
                         short_checksum(&mig.checksum, 12)
                     );
+                    if let Ok(resp_json) = trajectdb::codec::json::parse(&resp_body)
+                        && let Some(warnings) =
+                            resp_json.get("warnings").and_then(|v| v.as_array())
+                    {
+                        for warning in warnings.iter().filter_map(|v| v.as_str()) {
+                            println!("  [WARNING] {}: {warning}", mig.version);
+                        }
+                    }
                 }
                 println!("Applied {applied_count} migration(s) cleanly against {url}.");
                 Ok(())
             } else {
-                let db = open_local_sql(&parsed, &data_dir)?;
+                let db = open_local_sql(&parsed, &data_dir, false)?;
                 let applied_now = db.apply_migrations_dir(&dir, None)?;
                 db.flush()?;
                 if applied_now.is_empty() {
@@ -9465,7 +9888,7 @@ fn cmd_query(args: &[String]) -> Result<()> {
         }
         Ok(())
     } else {
-        let db = open_local_sql(&parsed, &data_dir)?;
+        let db = open_local_sql(&parsed, &data_dir, false)?;
         for stmt in &statements {
             let qres = db.query(stmt)?;
             let res = CliTableResult {
@@ -9973,7 +10396,11 @@ fn cmd_compact(args: &[String]) -> Result<()> {
                 "compact failed with HTTP {status}: {resp}"
             )));
         }
-        println!("Compacted cleanly: {resp}");
+        if let Some(msg) = format_compact_url_merge_left_to_log(&resp, table_opt.as_deref()) {
+            println!("{msg}");
+        } else {
+            println!("Compacted cleanly: {resp}");
+        }
         Ok(())
     } else if tenant_part {
         // Support both single-node `--data-dir` and sharded parent dirs containing `shard_0`, `shard_1`, ...
@@ -10101,11 +10528,15 @@ fn cmd_compact(args: &[String]) -> Result<()> {
             && !tbl.eq_ignore_ascii_case("spans")
         {
             let rep = compact_custom_table_offline(&db, &tbl, multi_raft_member)?;
-            println!("Compacted custom table '{tbl}': {rep:?}");
-            if rep.ttl_skipped {
-                println!(
-                    "TTL not applied: this directory belongs to a Multi-Raft replica, so TTL runs only through the Raft log (OPTIMIZE TABLE, VACUUM or SYSTEM COMPACT sent to the cluster)."
-                );
+            if rep.merge_left_to_log {
+                println!("{}", compact_merge_left_to_log_message(&rep.table));
+            } else {
+                println!("Compacted custom table '{tbl}': {rep:?}");
+                if rep.ttl_skipped {
+                    println!(
+                        "TTL not applied: this directory belongs to a Multi-Raft replica, so TTL runs only through the Raft log (OPTIMIZE TABLE, VACUUM or SYSTEM COMPACT sent to the cluster)."
+                    );
+                }
             }
             return Ok(());
         }
@@ -10636,7 +11067,7 @@ fn cmd_shell(args: &[String]) -> Result<()> {
     let (url_opt, data_dir) = resolve_cli_target_url_or_dir(&parsed)?;
     let http = CliHttpOpts::from_parsed(&parsed, 60)?;
     let local_db = if url_opt.is_none() {
-        Some(open_local_sql(&parsed, &data_dir)?)
+        Some(open_local_sql(&parsed, &data_dir, false)?)
     } else {
         None
     };
@@ -11538,7 +11969,7 @@ fn cmd_quickstart(args: &[String]) -> Result<()> {
         ));
     }
 
-    let db = open_local_sql(&parsed, &data_dir)?;
+    let db = open_local_sql(&parsed, &data_dir, true)?;
     if parsed.bool_or_env(
         "--allow-private-stream-brokers",
         "TRAJECTDB_ALLOW_PRIVATE_STREAM_BROKERS",
@@ -12515,6 +12946,7 @@ fn cmd_pg_mirror(args: &[String]) -> Result<()> {
         {
             let mut db_cfg = DbConfig::new(&data_dir);
             db_cfg.key_ring = keyring_opt;
+            db_cfg.single_server = true;
             Arc::new(LocalTrajectDbSink::new(Arc::new(TrajectDb::open(db_cfg)?)))
         } else {
             return Err(DbError::InvalidArgument(
@@ -13012,7 +13444,7 @@ mod tests {
             // `trajectdb query` / `trajectdb migrate --data-dir <dir>`.
             let sql_left = {
                 let parsed = ParsedArgs::parse(&[], &[], &[])?;
-                let db = open_local_sql(&parsed, &dir)?;
+                let db = open_local_sql(&parsed, &dir, false)?;
                 db.query(&format!("INSERT INTO ev VALUES (3, {old_ts})"))?;
                 db.query("OPTIMIZE TABLE ev FINAL")?;
                 db.query("SELECT id FROM ev")?.rows.len()
@@ -13022,6 +13454,86 @@ mod tests {
         };
         assert_eq!(run(true)?, ((2, true), 3), "replica dir: expired rows stay");
         assert_eq!(run(false)?, ((1, false), 1), "plain dir: TTL applies");
+        Ok(())
+    }
+
+    #[test]
+    fn offline_compaction_on_a_multi_raft_replica_dir_keeps_collapsing_rows_unmerged() -> Result<()> {
+        let run = |member: bool| -> Result<(usize, bool, usize, usize)> {
+            let dir = env::temp_dir().join(format!(
+                "offline_compact_cmt_{}",
+                SpanId::new_random().to_hex()
+            ));
+            if member {
+                fs::create_dir_all(dir.join("multi_raft").join("shard_0"))?;
+            }
+            let create = "CREATE TABLE cmt (id Int64, sign Int8) ENGINE = CollapsingMergeTree(sign) ORDER BY id";
+            // `trajectdb compact --data-dir <dir> --table cmt`.
+            let (cli_stored, cli_left_to_log) = {
+                let db = TrajectDb::open_path(&dir)?;
+                db.query(create)?;
+                db.query("INSERT INTO cmt VALUES (1, 1)")?;
+                db.query("INSERT INTO cmt VALUES (1, 1)")?;
+                let is_member = data_dir_is_multi_raft_member(&dir);
+                if is_member {
+                    db.custom_tables().set_multi_raft_member(true);
+                    db.dictionaries().set_multi_raft_member(true);
+                }
+                let rep = compact_custom_table_offline(&db, "cmt", is_member)?;
+                (
+                    db.custom_tables().scan_rows("cmt", false)?.len(),
+                    rep.merge_left_to_log,
+                )
+            };
+            // `trajectdb query` / `trajectdb migrate --data-dir <dir>` running `OPTIMIZE TABLE`.
+            let (sql_stored, final_after_neg) = {
+                let parsed = ParsedArgs::parse(&[], &[], &[])?;
+                let db = open_local_sql(&parsed, &dir, false)?;
+                let res = db.query("OPTIMIZE TABLE cmt FINAL")?;
+                let extra_flag = res
+                    .extra_json
+                    .as_ref()
+                    .and_then(|v| v.get("merge_left_to_log"))
+                    .and_then(|v| v.as_bool());
+                assert_eq!(
+                    extra_flag,
+                    member.then_some(true),
+                    "SQL extra_json must include merge_left_to_log: true only when skipped on a replica"
+                );
+                let stored = db.custom_tables().scan_rows("cmt", false)?.len();
+                db.query("INSERT INTO cmt VALUES (1, -1)")?;
+                let final_rows = db.query("SELECT id FROM cmt FINAL")?.rows.len();
+                (stored, final_rows)
+            };
+            let _ = fs::remove_dir_all(&dir);
+            Ok((cli_stored, cli_left_to_log, sql_stored, final_after_neg))
+        };
+        assert_eq!(
+            run(true)?,
+            (2, true, 2, 1),
+            "replica dir: local offline compaction leaves table untouched so +1,+1,-1 stays visible under FINAL"
+        );
+        assert_eq!(
+            run(false)?,
+            (1, false, 1, 0),
+            "plain standalone dir: compaction merges +1,+1 into one +1 row"
+        );
+        let expected_msg = "nothing was changed on this replica; run OPTIMIZE TABLE cmt (without FINAL) through the coordinator. It runs on every replica, needs free space for a second copy of the table and applies the table TTL. If this directory no longer belongs to a shard group, start it as a single server and run OPTIMIZE there.";
+        assert_eq!(compact_merge_left_to_log_message("cmt"), expected_msg);
+        assert_eq!(
+            format_compact_url_merge_left_to_log(
+                r#"{"merge_left_to_log":true,"status":"compacted","table":"cmt","ttl_skipped":false}"#,
+                Some("cmt"),
+            ),
+            Some(expected_msg.to_string())
+        );
+        assert_eq!(
+            format_compact_url_merge_left_to_log(
+                r#"{"status":"compacted","table":"cmt","ttl_skipped":false}"#,
+                Some("cmt"),
+            ),
+            None
+        );
         Ok(())
     }
 

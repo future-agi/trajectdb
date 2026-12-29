@@ -292,24 +292,50 @@ class RssSampler:
         return self.sample_now()
 
 
+def _merge_interval_duration(intervals: list[tuple[float, float]]) -> float:
+    """Compute union wall-clock duration of overlapping (start, end) intervals."""
+    if not intervals:
+        return 0.0
+    ordered = sorted(intervals)
+    cur_s, cur_e = ordered[0]
+    total = 0.0
+    for s, e in ordered[1:]:
+        if s <= cur_e:
+            if e > cur_e:
+                cur_e = e
+        else:
+            total += max(0.0, cur_e - cur_s)
+            cur_s, cur_e = s, e
+    total += max(0.0, cur_e - cur_s)
+    return total
+
+
 def ingest_batches_parallel(
     port: int,
     batch_iter,
     workers: int = 12,
-    endpoint: str = "/api/v1/spans/batch",
+    endpoint: str = "/api/v1/spans",
+    timing_out: dict | None = None,
 ) -> tuple[int, int]:
-    """Stream encoded JSON batches from generator into concurrent HTTP keep-alive workers."""
+    """Stream encoded JSON batches from generator into concurrent HTTP keep-alive workers.
+
+    When `timing_out` is provided, populates `client_prep_s` (time spent in the producer
+    generator decoding/encoding batches) and `server_ingest_s` (union wall-clock time during
+    which at least one HTTP ingest request was active on the server).
+    """
     q: queue.Queue = queue.Queue(maxsize=workers * 3)
     errors: list[BaseException] = []
     totals_lock = threading.Lock()
     total_records = 0
     total_json_bytes = 0
+    req_intervals: list[tuple[float, float]] = []
 
     def worker():
         nonlocal total_records, total_json_bytes
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=240)
         local_rec = 0
         local_bytes = 0
+        local_intervals: list[tuple[float, float]] = []
         try:
             while True:
                 item = q.get()
@@ -318,16 +344,18 @@ def ingest_batches_parallel(
                     break
                 count, payload = item
                 try:
+                    rt0 = time.perf_counter()
                     conn.request("POST", endpoint, body=payload, headers={"Content-Type": "application/json"})
                     resp = conn.getresponse()
                     raw = resp.read()
+                    rt1 = time.perf_counter()
                     if resp.status >= 400:
                         raise RuntimeError(f"POST {endpoint} HTTP {resp.status}: {raw.decode('utf-8','replace')[:300]}")
                     local_rec += count
                     local_bytes += len(payload)
+                    local_intervals.append((rt0, rt1))
                 except Exception as e:
                     errors.append(e)
-                    # Drain queue cleanly on fatal error
                     conn.close()
                     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=240)
                 finally:
@@ -337,12 +365,22 @@ def ingest_batches_parallel(
             with totals_lock:
                 total_records += local_rec
                 total_json_bytes += local_bytes
+                req_intervals.extend(local_intervals)
 
     threads = [threading.Thread(target=worker, daemon=True) for _ in range(workers)]
     for t in threads:
         t.start()
 
-    for batch in batch_iter:
+    client_prep_s = 0.0
+    it = iter(batch_iter)
+    while True:
+        pt0 = time.perf_counter()
+        try:
+            batch = next(it)
+        except StopIteration:
+            client_prep_s += time.perf_counter() - pt0
+            break
+        client_prep_s += time.perf_counter() - pt0
         if errors:
             break
         q.put(batch)
@@ -351,6 +389,10 @@ def ingest_batches_parallel(
         q.put(None)
     for t in threads:
         t.join()
+
+    if timing_out is not None:
+        timing_out["client_prep_s"] = round(client_prep_s, 4)
+        timing_out["server_ingest_s"] = round(_merge_interval_duration(req_intervals), 4)
 
     if errors:
         raise errors[0]
@@ -484,13 +526,14 @@ def benchmark_ghcp(cache_dir: Path, max_shards: int = 10) -> dict:
 
     try:
         uncompressed_jsonl_bytes = 0
+        ingested_compressed_bytes = 0
         sessions_seen = 0
         turns_seen = 0
         sample_session_id = ""
         sample_trace_id = ""
 
         def ghcp_batch_gen():
-            nonlocal uncompressed_jsonl_bytes, sessions_seen, turns_seen, sample_session_id, sample_trace_id
+            nonlocal uncompressed_jsonl_bytes, ingested_compressed_bytes, sessions_seen, turns_seen, sample_session_id, sample_trace_id
             batch: list[dict] = []
             batch_size = 1000
             fallback_ns = 1_780_704_000_000_000_000  # 2026-06-06T00:00:00Z
@@ -501,6 +544,7 @@ def benchmark_ghcp(cache_dir: Path, max_shards: int = 10) -> dict:
                     fobj = tf.extractfile(m)
                     if fobj is None:
                         continue
+                    ingested_compressed_bytes += int(m.size)
                     with gzip.open(fobj, "rb") as gz:
                         for raw_line in gz:
                             uncompressed_jsonl_bytes += len(raw_line)
@@ -625,10 +669,15 @@ def benchmark_ghcp(cache_dir: Path, max_shards: int = 10) -> dict:
                 payload = json.dumps({"spans": batch}).encode("utf-8")
                 yield len(batch), payload
 
+        ghcp_timing: dict = {}
         t0 = time.perf_counter()
-        total_spans, ingested_json_bytes = ingest_batches_parallel(port, ghcp_batch_gen(), workers=12)
+        total_spans, ingested_json_bytes = ingest_batches_parallel(
+            port, ghcp_batch_gen(), workers=12, timing_out=ghcp_timing
+        )
         ingest_s = time.perf_counter() - t0
         ingest_rate = total_spans / ingest_s
+        server_ingest_s = ghcp_timing.get("server_ingest_s") or ingest_s
+        server_ingest_rate = total_spans / max(server_ingest_s, 1e-6)
 
         t_fl = time.perf_counter()
         http_req(port, "POST", "/api/v1/admin/flush", {})
@@ -638,7 +687,9 @@ def benchmark_ghcp(cache_dir: Path, max_shards: int = 10) -> dict:
         _, st_raw = http_req(port, "GET", "/api/v1/stats")
         stats_before = json.loads(st_raw)
         cache_hits_before = stats_before.get("query_cache_hits", 0)
-        storage = collect_storage_report(tmp / "db", src_bytes, uncompressed_jsonl_bytes, ingested_json_bytes, total_spans)
+        ghcp_src_bytes = ingested_compressed_bytes if ingested_compressed_bytes > 0 else src_bytes
+        storage = collect_storage_report(tmp / "db", ghcp_src_bytes, uncompressed_jsonl_bytes, ingested_json_bytes, total_spans)
+        storage["full_archive_bytes"] = src_bytes
 
         print(
             f"  Ingest       : {total_spans:,} real spans ({sessions_seen:,} sessions, {turns_seen:,} turns, {max_shards} shards) "
@@ -772,6 +823,9 @@ def benchmark_ghcp(cache_dir: Path, max_shards: int = 10) -> dict:
             "turns": turns_seen,
             "ingest_s": round(ingest_s, 2),
             "ingest_records_per_sec": round(ingest_rate, 1),
+            "server_ingest_s": round(server_ingest_s, 2),
+            "server_ingest_records_per_sec": round(server_ingest_rate, 1),
+            "client_prep_s": round(ghcp_timing.get("client_prep_s", 0.0), 2),
             "flush_s": round(flush_s, 2),
             "segments": stats_before.get("columnar_segments"),
             "storage": storage,
@@ -950,10 +1004,15 @@ def benchmark_swe_smith(cache_dir: Path) -> dict:
                 payload = json.dumps({"spans": batch}).encode("utf-8")
                 yield len(batch), payload
 
+        swe_timing: dict = {}
         t0 = time.perf_counter()
-        total_spans, ingested_json_bytes = ingest_batches_parallel(port, swe_batch_gen(), workers=12)
+        total_spans, ingested_json_bytes = ingest_batches_parallel(
+            port, swe_batch_gen(), workers=12, timing_out=swe_timing
+        )
         ingest_s = time.perf_counter() - t0
         ingest_rate = total_spans / ingest_s
+        server_ingest_s = swe_timing.get("server_ingest_s") or ingest_s
+        server_ingest_rate = total_spans / max(server_ingest_s, 1e-6)
 
         t_fl = time.perf_counter()
         http_req(port, "POST", "/api/v1/admin/flush", {})
@@ -1119,6 +1178,9 @@ def benchmark_swe_smith(cache_dir: Path) -> dict:
             "trajectories": num_trajs,
             "ingest_s": round(ingest_s, 2),
             "ingest_records_per_sec": round(ingest_rate, 1),
+            "server_ingest_s": round(server_ingest_s, 2),
+            "server_ingest_records_per_sec": round(server_ingest_rate, 1),
+            "client_prep_s": round(swe_timing.get("client_prep_s", 0.0), 2),
             "flush_s": round(flush_s, 2),
             "segments": stats_before.get("columnar_segments"),
             "merkle": {
@@ -1286,10 +1348,15 @@ def benchmark_droid(cache_dir: Path, native_sensor_frames: int = 2500) -> dict:
                 payload = json.dumps({"spans": batch}).encode("utf-8")
                 yield len(batch), payload
 
+        droid_timing: dict = {}
         t0 = time.perf_counter()
-        total_spans, ingested_json_bytes = ingest_batches_parallel(port, droid_span_batch_gen(), workers=12)
+        total_spans, ingested_json_bytes = ingest_batches_parallel(
+            port, droid_span_batch_gen(), workers=12, timing_out=droid_timing
+        )
         ingest_s = time.perf_counter() - t0
         ingest_rate = total_spans / ingest_s
+        server_ingest_s = droid_timing.get("server_ingest_s") or ingest_s
+        server_ingest_rate = total_spans / max(server_ingest_s, 1e-6)
 
         # Part B: Ingest real complete episodes into native robotics `SensorFrame` (`POST /api/v1/robotics/frames`)
         # Select complete episodes starting from episode 0 until >= native_sensor_frames
@@ -1537,6 +1604,9 @@ def benchmark_droid(cache_dir: Path, native_sensor_frames: int = 2500) -> dict:
             "native_sensor_episodes": len(sf_episodes),
             "ingest_s": round(ingest_s, 2),
             "ingest_records_per_sec": round(ingest_rate, 1),
+            "server_ingest_s": round(server_ingest_s, 2),
+            "server_ingest_records_per_sec": round(server_ingest_rate, 1),
+            "client_prep_s": round(droid_timing.get("client_prep_s", 0.0), 2),
             "sensor_frame_ingest_s": round(sf_ingest_s, 2),
             "sensor_frame_records_per_sec": round(sf_rate, 1),
             "flush_s": round(flush_s, 2),

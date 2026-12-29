@@ -65,7 +65,7 @@ spec:
       containers:
         - name: trajectdb
           # Pin to immutable @sha256:<digest> in release CI
-          image: ghcr.io/future-agi/trajectdb:v1.13.2
+          image: ghcr.io/future-agi/trajectdb:v1.14.0
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false

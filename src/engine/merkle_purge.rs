@@ -96,6 +96,27 @@ mod reclaim_lock_audit {
     }
 }
 
+#[cfg(test)]
+mod exclusive_trace_scan_audit {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COMPUTES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn reset() {
+        COMPUTES.set(0);
+    }
+
+    pub(super) fn record_compute() {
+        COMPUTES.set(COMPUTES.get() + 1);
+    }
+
+    pub(super) fn count() -> usize {
+        COMPUTES.get()
+    }
+}
+
 #[inline]
 fn record_reclaim_scan() {
     #[cfg(test)]
@@ -125,8 +146,20 @@ pub(super) struct MerkleReplayPositions<'a> {
 
 #[derive(Clone, Copy)]
 pub(super) struct MerkleExtraLinks<'a> {
-    pub(super) exclusive_traces: &'a HashSet<TraceId>,
+    pub(super) exclusive_traces: Option<&'a HashSet<TraceId>>,
     pub(super) erased_spans: &'a HashSet<(TraceId, SpanId)>,
+    pub(super) planned_media_keys: Option<&'a HashSet<String>>,
+}
+
+/// Extract composite `10:` (`MediaAsset`) and `20:` (`MediaTrack`) keys from a planned or
+/// WAL-logged tombstone list so payload purging and media ACL revocation erase the exact same
+/// rows that Eval LSM tombstones across live, replay, stateless-redrive, and follower paths.
+pub(super) fn collect_planned_media_keys(tombstones: &[(String, u64)]) -> HashSet<String> {
+    tombstones
+        .iter()
+        .filter(|(k, _)| k.starts_with("10:") || k.starts_with("20:"))
+        .map(|(k, _)| k.clone())
+        .collect()
 }
 
 /// Plan composite `4:<lsm_key>` checkpoint tombstones matching `target` (including remote-only
@@ -166,6 +199,23 @@ pub(super) fn plan_checkpoint_tombstones(
         }
     }
     Ok(out)
+}
+
+/// Journal and release all edge-sync chunks currently recorded for `user_id`, in the
+/// same order as [`MerklePurgeTarget::replay`] so a failure between steps leaves the
+/// chunks protected and re-pushed chunks after a failed erasure receive fresh records.
+pub(super) fn erase_edge_owner_chunks(merkle: &mut MerkleDagStore, user_id: &str) -> Result<()> {
+    let owner = MerkleDagStore::edge_owner_digest(user_id);
+    let chunks = merkle.edge_owner_hashes(&owner, None);
+    if chunks.is_empty() {
+        return Ok(());
+    }
+    let roots = MerkleRoots {
+        chunks,
+        ..Default::default()
+    };
+    merkle.queue_purge(roots, &HashSet::new(), HashMap::new(), HashMap::new())?;
+    merkle.release_edge_owner(&owner, None)
 }
 
 pub(super) fn queue_extended_blobs_for_keys(
@@ -470,8 +520,16 @@ impl DbInner {
         if !staged.is_empty() {
             self.merkle.invalidate_visibility();
         }
+        let apply_stamp = super::current_tape_apply_stamp();
         for (record, hash) in staged {
             self.tier_manager.tape_hashes.insert(record.segment_id, hash);
+            if let Some(stamp) = apply_stamp {
+                self.tier_manager
+                    .tape_apply_steps
+                    .insert(record.segment_id, stamp);
+            } else {
+                self.tier_manager.tape_apply_steps.remove(&record.segment_id);
+            }
             self.tier_manager.records.insert(record.segment_id, record);
         }
     }
@@ -560,12 +618,26 @@ impl DbInner {
                 match entry.record_type {
                     WalRecordType::GdprPurgeUser => {
                         if let Some(purge) = decode_gdpr_wal_payload(&entry.payload)? {
+                            if purge.branch_only {
+                                return Err(DbError::Corruption(
+                                    "branch-only erase marker is invalid on GdprPurgeUser WAL record"
+                                        .into(),
+                                ));
+                            }
                             p.users.insert(purge.target.to_owned(), entry.lsn);
                         }
                     }
                     WalRecordType::GdprPurgeTrace => {
                         if let Some(purge) = decode_gdpr_wal_payload(&entry.payload)? {
-                            p.traces.insert(TraceId::parse_lossless(purge.target).0, entry.lsn);
+                            if purge.trace_linked_media_erase {
+                                return Err(DbError::Corruption(
+                                    "trace-linked media erase marker is invalid on GdprPurgeTrace WAL record"
+                                        .into(),
+                                ));
+                            }
+                            if !purge.branch_only {
+                                p.traces.insert(TraceId::parse_lossless(purge.target).0, entry.lsn);
+                            }
                         }
                     }
                     _ => {}
@@ -612,8 +684,88 @@ struct PayloadPurge {
     spans: HashSet<(TraceId, SpanId)>,
 }
 
+struct LazyExclusiveTraces<'a> {
+    target: MerklePurgeTarget<'a>,
+    spans: Option<(&'a ColumnarStore, &'a [Arc<Span>])>,
+    precomputed: Option<&'a HashSet<TraceId>>,
+    computed: Option<HashSet<TraceId>>,
+}
+
+impl<'a> LazyExclusiveTraces<'a> {
+    fn new(
+        target: MerklePurgeTarget<'a>,
+        spans: Option<(&'a ColumnarStore, &'a [Arc<Span>])>,
+        precomputed: Option<&'a HashSet<TraceId>>,
+    ) -> Self {
+        Self {
+            target,
+            spans,
+            precomputed,
+            computed: None,
+        }
+    }
+
+    fn contains(
+        &mut self,
+        trace_id: &TraceId,
+        candidate_traces: &HashSet<TraceId>,
+    ) -> Result<bool> {
+        if trace_id.is_zero() || !candidate_traces.contains(trace_id) {
+            return Ok(false);
+        }
+        if let Some(traces) = self.precomputed {
+            return Ok(traces.contains(trace_id));
+        }
+        if let Some(traces) = self.computed.as_ref() {
+            return Ok(traces.contains(trace_id));
+        }
+        #[cfg(test)]
+        exclusive_trace_scan_audit::record_compute();
+        let computed = match self.target {
+            MerklePurgeTarget::Trace(_) => candidate_traces.clone(),
+            MerklePurgeTarget::User(uid) => {
+                let mut shared = HashSet::new();
+                if let Some((columnar, memtable)) = self.spans {
+                    let target = SpanUserMatch::purge(uid);
+                    for sp in memtable {
+                        if candidate_traces.contains(&sp.trace_id)
+                            && !target.matches(sp)
+                            && !span_is_deleted(sp)
+                        {
+                            shared.insert(sp.trace_id);
+                        }
+                    }
+                    for seg in &columnar.segments {
+                        if candidate_traces
+                            .iter()
+                            .any(|t| seg.zonemap.may_match_trace(t))
+                        {
+                            for sp in seg.read_all_spans()? {
+                                if candidate_traces.contains(&sp.trace_id)
+                                    && !target.matches(&sp)
+                                    && !span_is_deleted(&sp)
+                                {
+                                    shared.insert(sp.trace_id);
+                                }
+                            }
+                        }
+                    }
+                }
+                candidate_traces
+                    .iter()
+                    .copied()
+                    .filter(|t| !shared.contains(t))
+                    .collect()
+            }
+        };
+        let matched = computed.contains(trace_id);
+        self.computed = Some(computed);
+        Ok(matched)
+    }
+}
+
 impl MerklePurgeTarget<'_> {
-    fn matches(self, user: &str, trace: TraceId) -> bool {
+    fn matches_media(self, user: &str, trace: TraceId) -> bool {
         match self {
             Self::User(id) => user == id,
             Self::Trace(id) => trace == id,
@@ -728,38 +880,66 @@ impl MerklePurgeTarget<'_> {
             None => PayloadPurge::default(),
         };
         if let Some(extra) = extra_links {
-            purge.traces.extend(extra.exclusive_traces.iter().copied());
+            if let Some(traces) = extra.exclusive_traces {
+                purge.traces.extend(traces.iter().copied());
+            }
             purge.spans.extend(extra.erased_spans.iter().copied());
         }
+        let planned_media_keys = extra_links.and_then(|e| e.planned_media_keys);
+        let mut exclusive_traces = LazyExclusiveTraces::new(
+            self,
+            spans,
+            extra_links.and_then(|e| e.exclusive_traces),
+        );
         let assets = lsm.media_assets_for_purge()?;
-        let tracks = lsm.all_media_tracks()?;
+        let all_tracks = lsm.all_media_tracks()?;
         let mut removed = Vec::new();
         let mut kept = HashSet::new();
-        for (a, version) in &assets {
-            let kept_by_filter =
-                key_filter.is_overlay_protected(lsm, &format!("10:{}", a.lsm_key()));
-            if !kept_by_filter
-                && self.matches(&a.user_id, a.trace_id)
-                && !recovery.is_some_and(|r| {
-                    !r.media_puts.is_empty()
-                        && r.media_puts
-                            .get(&MediaAclStore::asset_key(a))
-                            .is_some_and(|&lsn| lsn > r.cursor)
-                })
-            {
+        for (asset_ck, a, version) in &assets {
+            let kept_by_filter = key_filter.is_overlay_protected(lsm, asset_ck);
+            let planned_match =
+                planned_media_keys.is_some_and(|keys| keys.contains(asset_ck));
+            let written_after = recovery.is_some_and(|r| {
+                (!r.media_puts.is_empty()
+                    && r.media_puts
+                        .get(&MediaAclStore::asset_key(a))
+                        .is_some_and(|&lsn| lsn > r.cursor))
+                    || r.eval_latest
+                        .get(asset_ck)
+                        .is_some_and(|&lsn| lsn > r.cursor)
+            });
+            let matched = if kept_by_filter || written_after {
+                false
+            } else if planned_match {
+                true
+            } else {
+                self.matches_media(&a.user_id, a.trace_id)
+            };
+            if matched {
                 purge.roots.chunks.insert(a.blob_hash);
                 removed.push((a, ver.max(*version).max(a.timestamp_ns)));
             } else {
                 kept.insert(a.blob_hash);
             }
         }
-        let tracks: Vec<_> = tracks
-            .iter()
-            .filter(|t| {
-                self.matches(&t.user_id, t.trace_id)
-                    && !key_filter.is_overlay_protected(lsm, &format!("20:{}", t.lsm_key()))
-            })
-            .collect();
+        let mut tracks = Vec::new();
+        for t in &all_tracks {
+            let track_ck = format!("20:{}", t.lsm_key());
+            let kept_by_filter = key_filter.is_overlay_protected(lsm, &track_ck);
+            let written_after = recovery.is_some_and(|r| {
+                r.eval_latest
+                    .get(&track_ck)
+                    .is_some_and(|&lsn| lsn > r.cursor)
+            });
+            if kept_by_filter || written_after {
+                continue;
+            }
+            let planned_match =
+                planned_media_keys.is_some_and(|keys| keys.contains(&track_ck));
+            if planned_match || self.matches_media(&t.user_id, t.trace_id) {
+                tracks.push(t);
+            }
+        }
         for track in &tracks {
             mark_track(&mut purge.roots, track);
         }
@@ -769,72 +949,33 @@ impl MerklePurgeTarget<'_> {
                 .into_iter()
                 .filter(|f| !f.modal_blob_refs.is_empty())
                 .collect();
-            if !frames.is_empty() {
-                let exclusive_traces: HashSet<TraceId> = match self {
-                    Self::Trace(_) => purge.traces.clone(),
+            for frame in &frames {
+                let frame_ck = format!("8:{}", frame.lsm_key());
+                let kept_by_filter = key_filter.is_overlay_protected(lsm, &frame_ck);
+                let written_after = recovery.is_some_and(|r| {
+                    r.eval_latest.get(&frame_ck).is_some_and(|&lsn| lsn > r.cursor)
+                });
+                if kept_by_filter || written_after {
+                    continue;
+                }
+                let matches_frame = match self {
+                    Self::Trace(tid) => !tid.is_zero() && frame.trace_id == tid,
                     Self::User(uid) => {
-                        if let Some(extra) = extra_links {
-                            extra.exclusive_traces.clone()
+                        if let Some(owner) =
+                            frame.attributes.get("user_id").and_then(JsonValue::as_str)
+                            && !owner.is_empty()
+                        {
+                            owner == uid
                         } else {
-                            let mut shared = HashSet::new();
-                            if let Some((columnar, memtable)) = spans {
-                                let target = SpanUserMatch::purge(uid);
-                                for sp in memtable {
-                                    if purge.traces.contains(&sp.trace_id)
-                                        && !target.matches(sp)
-                                        && !span_is_deleted(sp)
-                                    {
-                                        shared.insert(sp.trace_id);
-                                    }
-                                }
-                                for seg in &columnar.segments {
-                                    if purge.traces.iter().any(|t| seg.zonemap.may_match_trace(t)) {
-                                        for sp in seg.read_all_spans()? {
-                                            if purge.traces.contains(&sp.trace_id)
-                                                && !target.matches(&sp)
-                                                && !span_is_deleted(&sp)
-                                            {
-                                                shared.insert(sp.trace_id);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            purge
-                                .traces
-                                .iter()
-                                .copied()
-                                .filter(|t| !shared.contains(t))
-                                .collect()
+                            exclusive_traces.contains(&frame.trace_id, &purge.traces)?
                         }
                     }
                 };
-                for frame in &frames {
-                    let frame_ck = format!("8:{}", frame.lsm_key());
-                    let kept_by_filter = key_filter.is_overlay_protected(lsm, &frame_ck);
-                    let written_after = recovery.is_some_and(|r| {
-                        r.eval_latest.get(&frame_ck).is_some_and(|&lsn| lsn > r.cursor)
-                    });
-                    let matches_frame = match self {
-                        Self::Trace(tid) => !tid.is_zero() && frame.trace_id == tid,
-                        Self::User(uid) => {
-                            if let Some(owner) =
-                                frame.attributes.get("user_id").and_then(JsonValue::as_str)
-                                && !owner.is_empty()
-                            {
-                                owner == uid
-                            } else {
-                                !frame.trace_id.is_zero()
-                                    && exclusive_traces.contains(&frame.trace_id)
-                            }
-                        }
-                    };
-                    if !kept_by_filter && !written_after && matches_frame {
-                        purge
-                            .roots
-                            .chunks
-                            .extend(frame.modal_blob_refs.values().copied());
-                    }
+                if matches_frame {
+                    purge
+                        .roots
+                        .chunks
+                        .extend(frame.modal_blob_refs.values().copied());
                 }
             }
         }
@@ -1149,9 +1290,11 @@ impl TrajectDb {
             PurgeKeyFilter::All,
             include_trace_linked,
             extra_links,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn purge_payloads_except(
         &self,
         db: &mut DbInner,
@@ -1160,19 +1303,26 @@ impl TrajectDb {
         key_filter: PurgeKeyFilter<'_>,
         include_trace_linked: bool,
         extra_links: Option<MerkleExtraLinks<'_>>,
+        written_before: Option<u64>,
     ) -> Result<usize> {
         db.wal.sync()?;
         let memtable = match target {
             MerklePurgeTarget::Trace(id) => db.span_memtable.spans_for_trace(&id),
             MerklePurgeTarget::User(_) => db.snapshot_all_memtable(),
         };
+        let empty = HashMap::new();
+        let recovery = written_before.map(|cursor| MerkleReplayPositions {
+            media_puts: &empty,
+            eval_latest: &empty,
+            cursor,
+        });
         let count = target.replay(
             Some((&db.columnar, memtable.as_slice())),
             &mut db.eval_lsm,
             &mut db.merkle,
             &self.media_acl,
             ver,
-            None,
+            recovery,
             key_filter,
             include_trace_linked,
             extra_links,
@@ -1771,6 +1921,7 @@ impl TrajectDb {
                 #[cfg(test)]
                 _audit_scope.set_publish_lock_us(publish_start.elapsed().as_micros() as u64);
                 result?;
+                self.clear_rebalance_export_snapshots();
                 return Ok("reclaimed_local");
             }
             #[cfg(test)]
@@ -2426,6 +2577,259 @@ mod tests {
             "completing deferred legacy migration must execute scans off-lock"
         );
         assert!(dir.join("legacy_uploads.migrated").is_file());
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exclusive_traces_computed_lazily_only_for_candidate_unattributed_frames() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_lazy_exclusive_traces_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let now = now_unix_nanos();
+
+        // Case 1: DELETE USER with flushed spans and zero media assets/tracks/frames must perform
+        // 0 exclusive-trace segment scans under inner.write().
+        let alice_tid = TraceId::new_random();
+        let bob_tid = TraceId::new_random();
+        db.ingest_spans(vec![
+            Span {
+                trace_id: alice_tid,
+                span_id: SpanId::new_random(),
+                name: "alice_span".into(),
+                user_id: "alice".into(),
+                start_ns: now,
+                end_ns: now + 1000,
+                ..Span::default()
+            },
+            Span {
+                trace_id: bob_tid,
+                span_id: SpanId::new_random(),
+                name: "bob_span".into(),
+                user_id: "bob".into(),
+                start_ns: now + 10,
+                end_ns: now + 1010,
+                ..Span::default()
+            },
+        ])
+        .unwrap();
+        db.flush().unwrap();
+
+        exclusive_trace_scan_audit::reset();
+        db.delete_user_data("alice").unwrap();
+        assert_eq!(
+            exclusive_trace_scan_audit::count(),
+            0,
+            "DELETE USER without unattributed media or sensor frames must not scan segments for exclusive_traces"
+        );
+
+        // Case 2: sensor frames on an exclusive and on a shared trace; media without a user stay
+        // when no keys are passed.
+        let carol_tid = TraceId::new_random();
+        let shared_tid = TraceId::new_random();
+        db.ingest_spans(vec![
+            Span {
+                trace_id: carol_tid,
+                span_id: SpanId::new_random(),
+                name: "carol_only".into(),
+                user_id: "carol".into(),
+                start_ns: now + 20,
+                end_ns: now + 1020,
+                ..Span::default()
+            },
+            Span {
+                trace_id: shared_tid,
+                span_id: SpanId::new_random(),
+                name: "shared_carol".into(),
+                user_id: "carol".into(),
+                start_ns: now + 30,
+                end_ns: now + 1030,
+                ..Span::default()
+            },
+            Span {
+                trace_id: shared_tid,
+                span_id: SpanId::new_random(),
+                name: "shared_dave".into(),
+                user_id: "dave".into(),
+                start_ns: now + 40,
+                end_ns: now + 1040,
+                ..Span::default()
+            },
+        ])
+        .unwrap();
+        db.flush().unwrap();
+
+        let mk_asset = |id: &str, tid: TraceId| MediaAsset {
+            asset_id: id.into(),
+            trace_id: tid,
+            span_id: None,
+            user_id: String::new(),
+            step_index: 0,
+            timestamp_ns: now + 50,
+            modality: crate::MediaModality::Screenshot,
+            mime_type: "image/png".into(),
+            blob_hash: Hash256::ZERO,
+            byte_len: 0,
+            width: None,
+            height: None,
+            duration_ms: None,
+            sample_rate_hz: None,
+            fps: None,
+            codec: String::new(),
+            transcript: String::new(),
+            caption: String::new(),
+            storage_tier: "hot".into(),
+            attributes: BTreeMap::new(),
+        };
+        let carol_asset = db
+            .put_media_blob_scoped(
+                b"carol-unattr-lazy-scan-asset",
+                mk_asset("asset_carol_lazy", carol_tid),
+                &["team_c".into()],
+            )
+            .unwrap();
+        let shared_asset = db
+            .put_media_blob_scoped(
+                b"shared-unattr-lazy-scan-asset",
+                mk_asset("asset_shared_lazy", shared_tid),
+                &["team_s".into()],
+            )
+            .unwrap();
+        let bob_asset = db
+            .put_media_blob_scoped(
+                b"bob-unattr-lazy-scan-asset",
+                mk_asset("asset_bob_lazy", bob_tid),
+                &["team_b".into()],
+            )
+            .unwrap();
+
+        let (carol_sf_blob, shared_sf_blob) = {
+            let mut inner = db.inner.write().unwrap();
+            let c = inner
+                .merkle
+                .intern_blob(b"carol-unattr-sensor-blob")
+                .unwrap();
+            let s = inner
+                .merkle
+                .intern_blob(b"shared-unattr-sensor-blob")
+                .unwrap();
+            (c, s)
+        };
+        let mk_sensor = |id: &str, tid: TraceId, hash: Hash256| SensorFrame {
+            frame_id: id.into(),
+            embodiment_id: "bot_lazy".into(),
+            episode_id: "ep_lazy".into(),
+            trace_id: tid,
+            step_index: 0,
+            timestamp_ns: now + 55,
+            control_hz: 50.0,
+            joint_positions: vec![],
+            joint_velocities: vec![],
+            joint_torques: vec![],
+            ee_pose: [0.0; 7],
+            action_chunk: vec![],
+            modal_blob_refs: [("rgb".into(), hash)].into(),
+            task_instruction: String::new(),
+            vla_latency_ms: 1.0,
+            safety_interlock_triggered: false,
+            battery_pct: 99.0,
+            thermal_c: 30.0,
+            reward: None,
+            is_terminal: false,
+            attributes: BTreeMap::new(),
+        };
+        db.put_sensor_frame(mk_sensor("sf_carol_lazy", carol_tid, carol_sf_blob))
+            .unwrap();
+        db.put_sensor_frame(mk_sensor("sf_shared_lazy", shared_tid, shared_sf_blob))
+            .unwrap();
+
+        // Direct replay with `extra_links = None` for an unrelated user whose trace set is empty
+        // must still perform 0 exclusive-trace scans even though unattributed frames/assets exist.
+        exclusive_trace_scan_audit::reset();
+        {
+            let mut inner = db.inner.write().unwrap();
+            let mem = inner.snapshot_all_memtable();
+            let DbInner {
+                columnar,
+                eval_lsm,
+                merkle,
+                ..
+            } = &mut *inner;
+            MerklePurgeTarget::User("nonexistent_user")
+                .replay(
+                    Some((columnar, mem.as_slice())),
+                    eval_lsm,
+                    merkle,
+                    &db.media_acl,
+                    now + 60,
+                    None,
+                    PurgeKeyFilter::All,
+                    true,
+                    None,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            exclusive_trace_scan_audit::count(),
+            0,
+            "replay must not scan for exclusive_traces when no candidate trace matches"
+        );
+
+        // Direct replay with `extra_links = None` for `carol` must compute exclusive_traces
+        // lazily exactly once across sensor frames (erasing carol_sf_blob and keeping
+        // shared_sf_blob), while leaving unattributed media ACLs intact when no
+        // `planned_media_keys` are passed.
+        exclusive_trace_scan_audit::reset();
+        {
+            let mut inner = db.inner.write().unwrap();
+            let mem = inner.snapshot_all_memtable();
+            let DbInner {
+                columnar,
+                eval_lsm,
+                merkle,
+                ..
+            } = &mut *inner;
+            MerklePurgeTarget::User("carol")
+                .replay(
+                    Some((columnar, mem.as_slice())),
+                    eval_lsm,
+                    merkle,
+                    &db.media_acl,
+                    now + 70,
+                    None,
+                    PurgeKeyFilter::All,
+                    true,
+                    None,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            exclusive_trace_scan_audit::count(),
+            1,
+            "replay without precomputed links must compute exclusive_traces at most once across candidate sensor frames"
+        );
+        {
+            let inner = db.inner.read().unwrap();
+            assert!(
+                inner.merkle.payload_erased(&carol_sf_blob),
+                "exclusive-trace sensor frame modal blob must be queued for erasure"
+            );
+            assert!(
+                !inner.merkle.payload_erased(&shared_sf_blob),
+                "shared-trace sensor frame modal blob must remain unerased"
+            );
+        }
+        assert!(
+            db.media_acl.has_entry(&carol_asset.blob_hash.to_hex()),
+            "unattributed media must keep its ACL when no planned_media_keys are passed"
+        );
+        assert!(db.media_acl.has_entry(&shared_asset.blob_hash.to_hex()));
+        assert!(db.media_acl.has_entry(&bob_asset.blob_hash.to_hex()));
+
         drop(db);
         fs::remove_dir_all(dir).unwrap();
     }

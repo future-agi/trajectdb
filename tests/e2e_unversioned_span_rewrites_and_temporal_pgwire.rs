@@ -1386,3 +1386,500 @@ fn test_malformed_temporal_strings_rejected_in_casts_pgwire_binds_and_inserts() 
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn post_http_json(db: &TrajectDb, path: &str, body: &str) -> trajectdb::server::http::HttpResponse {
+    let mut headers = std::collections::HashMap::new();
+    headers.insert("content-type".to_string(), "application/json".to_string());
+    trajectdb::server::routes::handle_request(
+        db,
+        &trajectdb::server::http::HttpRequest {
+            method: "POST".into(),
+            path: path.into(),
+            query: String::new(),
+            headers,
+            body: body.as_bytes().to_vec(),
+        },
+    )
+}
+
+fn get_http(db: &TrajectDb, path: &str) -> trajectdb::server::http::HttpResponse {
+    trajectdb::server::routes::handle_request(
+        db,
+        &trajectdb::server::http::HttpRequest {
+            method: "GET".into(),
+            path: path.into(),
+            query: String::new(),
+            headers: std::collections::HashMap::new(),
+            body: Vec::new(),
+        },
+    )
+}
+
+fn list_tseg_names(dir: &Path) -> Vec<String> {
+    let seg_dir = dir.join("segments");
+    let mut names: Vec<String> = fs::read_dir(&seg_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let p = e.path();
+            (p.extension().and_then(|x| x.to_str()) == Some("tseg"))
+                .then(|| e.file_name().to_string_lossy().into_owned())
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// Test 1: Flushing two copies of the same span where the later copy carries an earlier
+/// `start_ns` preserves write order across SELECT, trace read, GROUP BY, reopen, single-file
+/// rewrite (delete a neighbour + VACUUM), and OTLP ingest.
+#[test]
+fn flush_keeps_later_copy() {
+    let dir = make_temp_dir("flush_keeps_later_copy");
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    let neighbor_sid = SpanId::new_random();
+    let tid_hex = tid.to_hex();
+    let sid_hex = sid.to_hex();
+    let neighbor_sid_hex = neighbor_sid.to_hex();
+
+    let p1 = format!(
+        r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","name":"chat","status":"ERROR","start_ns":1700000009000000000}}"#
+    );
+    let p2 = format!(
+        r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","output":"4","status":"OK","start_ns":1700000001000000000}}"#
+    );
+    let neighbor = format!(
+        r#"{{"trace_id":"{tid_hex}","span_id":"{neighbor_sid_hex}","name":"neighbor","status":"OK","start_ns":1700000005000000000}}"#
+    );
+
+    let assert_ok_everywhere = |db: &TrajectDb, q_tid: TraceId, q_sid: SpanId, stage: &str| {
+        let qt = q_tid.to_hex();
+        let qs = q_sid.to_hex();
+
+        let sel = db
+            .query(&format!(
+                "SELECT name, output_text, status FROM spans WHERE trace_id = '{qt}' AND span_id = '{qs}'"
+            ))
+            .unwrap();
+        assert_eq!(sel.rows.len(), 1, "{stage}: SELECT row count");
+        assert_eq!(sel.rows[0][0], JsonValue::String("chat".into()), "{stage}: SELECT name");
+        assert_eq!(sel.rows[0][1], JsonValue::String("4".into()), "{stage}: SELECT output_text");
+        assert_eq!(sel.rows[0][2], JsonValue::String("OK".into()), "{stage}: SELECT status");
+
+        let trace_spans = db.get_trace_spans_hydrated(&q_tid).unwrap();
+        let matched: Vec<&Span> = trace_spans.iter().filter(|s| s.span_id == q_sid).collect();
+        assert_eq!(matched.len(), 1, "{stage}: get_trace_spans reconciled count");
+        assert_eq!(matched[0].name, "chat", "{stage}: get_trace_spans name");
+        assert_eq!(matched[0].output_text, "4", "{stage}: get_trace_spans output_text");
+        assert_eq!(matched[0].status, SpanStatus::Ok, "{stage}: get_trace_spans status");
+
+        let http_trace = get_http(db, &format!("/api/v1/traces/{qt}"));
+        assert_eq!(
+            http_trace.status,
+            200,
+            "{stage}: GET /api/v1/traces failed: {}",
+            String::from_utf8_lossy(&http_trace.body)
+        );
+        let trace_json =
+            trajectdb::codec::json::parse(&String::from_utf8_lossy(&http_trace.body)).unwrap();
+        let http_spans = trace_json
+            .get("spans")
+            .and_then(|v| v.as_array())
+            .expect("trace response must contain spans array");
+        let http_matched: Vec<&JsonValue> = http_spans
+            .iter()
+            .filter(|sp| sp.get("span_id").and_then(|v| v.as_str()) == Some(qs.as_str()))
+            .collect();
+        assert_eq!(http_matched.len(), 1, "{stage}: HTTP trace span count");
+        assert_eq!(
+            http_matched[0].get("name").and_then(|v| v.as_str()),
+            Some("chat"),
+            "{stage}: HTTP trace name"
+        );
+        assert_eq!(
+            http_matched[0].get("output_text").and_then(|v| v.as_str()),
+            Some("4"),
+            "{stage}: HTTP trace output_text"
+        );
+        assert_eq!(
+            http_matched[0].get("status").and_then(|v| v.as_str()),
+            Some("OK"),
+            "{stage}: HTTP trace status"
+        );
+
+        let grp = db
+            .query(&format!(
+                "SELECT status, COUNT(*) FROM spans WHERE trace_id = '{qt}' AND span_id = '{qs}' GROUP BY status ORDER BY status"
+            ))
+            .unwrap();
+        assert_eq!(
+            grp.rows,
+            vec![vec![JsonValue::String("OK".into()), JsonValue::Int(1)]],
+            "{stage}: GROUP BY status"
+        );
+    };
+
+    {
+        let mut cfg = test_cfg(&dir);
+        cfg.span_memtable_flush_rows = 10_000_000;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        for (label, payload) in [("P1", &p1), ("P2", &p2), ("neighbor", &neighbor)] {
+            let resp = post_http_json(&db, "/api/v1/spans", payload);
+            assert!(
+                resp.status == 200 || resp.status == 201,
+                "{label} ingest failed ({}): {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            );
+        }
+
+        assert_ok_everywhere(&db, tid, sid, "before flush");
+        db.flush().unwrap();
+        assert_eq!(list_tseg_names(&dir).len(), 1, "P1, P2, and neighbor share one segment");
+        assert_ok_everywhere(&db, tid, sid, "after flush");
+    }
+
+    // Reopen, then exercise one-file rewrite (delete neighbour + VACUUM), then OTLP.
+    {
+        let mut cfg = test_cfg(&dir);
+        cfg.span_memtable_flush_rows = 10_000_000;
+        let db = TrajectDb::open(cfg).unwrap();
+        assert_ok_everywhere(&db, tid, sid, "after reopen");
+
+        let before_segs = list_tseg_names(&dir);
+        assert_eq!(before_segs.len(), 1);
+        db.query(&format!(
+            "DELETE FROM spans WHERE trace_id = '{tid_hex}' AND span_id = '{neighbor_sid_hex}'"
+        ))
+        .unwrap();
+        db.query("VACUUM").unwrap();
+        let after_segs = list_tseg_names(&dir);
+        assert_eq!(after_segs.len(), 1, "one-file rewrite keeps one segment");
+        assert_ne!(after_segs, before_segs, "VACUUM must rewrite the segment file");
+        assert_ok_everywhere(&db, tid, sid, "after one-file rewrite VACUUM");
+
+        let grp_all = db
+            .query("SELECT status, COUNT(*) FROM spans GROUP BY status ORDER BY status")
+            .unwrap();
+        assert_eq!(
+            grp_all.rows,
+            vec![vec![JsonValue::String("OK".into()), JsonValue::Int(1)]],
+            "unfiltered GROUP BY after neighbour delete + VACUUM"
+        );
+
+        // OTLP path: P1 (ERROR, later start_ns) then P2 (OK, output "4", earlier start_ns).
+        let otlp_tid = TraceId::new_random();
+        let otlp_sid = SpanId::new_random();
+        let otlp_tid_hex = otlp_tid.to_hex();
+        let otlp_sid_hex = otlp_sid.to_hex();
+        let otlp_p1 = format!(
+            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{otlp_tid_hex}","spanId":"{otlp_sid_hex}","name":"chat","startTimeUnixNano":"1700000009000000000","endTimeUnixNano":"1700000009001000000","status":{{"code":2}}}}]}}]}}]}}"#
+        );
+        let otlp_p2 = format!(
+            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{otlp_tid_hex}","spanId":"{otlp_sid_hex}","name":"chat","startTimeUnixNano":"1700000001000000000","endTimeUnixNano":"1700000001001000000","status":{{"code":1}},"attributes":[{{"key":"output.value","value":{{"stringValue":"4"}}}}]}}]}}]}}]}}"#
+        );
+        for (label, body) in [("OTLP P1", &otlp_p1), ("OTLP P2", &otlp_p2)] {
+            let resp = post_http_json(&db, "/v1/traces", body);
+            assert!(
+                resp.status == 200 || resp.status == 201,
+                "{label} ingest failed ({}): {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            );
+        }
+        db.flush().unwrap();
+        assert_ok_everywhere(&db, otlp_tid, otlp_sid, "OTLP after flush");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Test 2: Flushing P1 and P2 keeps both raw rows in write order without joining them, so
+/// `DELETE FROM spans WHERE status = 'OK'` removes the span on the flushed leader and ships
+/// exact row hashes that also remove both copies on a WAL follower that never flushed.
+#[test]
+fn delete_reaches_unflushed_follower() {
+    let base = make_temp_dir("delete_reaches_unflushed_follower");
+    let leader_dir = base.join("leader");
+    let follower_dir = base.join("follower");
+    fs::create_dir_all(&leader_dir).unwrap();
+    fs::create_dir_all(&follower_dir).unwrap();
+
+    let mut l_cfg = test_cfg(&leader_dir);
+    l_cfg.span_memtable_flush_rows = 10_000_000;
+    let mut f_cfg = test_cfg(&follower_dir);
+    f_cfg.span_memtable_flush_rows = 10_000_000;
+
+    let leader = TrajectDb::open(l_cfg).unwrap();
+    let follower = TrajectDb::open(f_cfg).unwrap();
+
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    let tid_hex = tid.to_hex();
+    let sid_hex = sid.to_hex();
+
+    let p1 = format!(
+        r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","name":"chat","status":"ERROR","start_ns":1700000009000000000}}"#
+    );
+    let p2 = format!(
+        r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","output":"4","status":"OK","start_ns":1700000001000000000}}"#
+    );
+    for (label, payload) in [("P1", &p1), ("P2", &p2)] {
+        let resp = post_http_json(&leader, "/api/v1/spans", payload);
+        assert!(
+            resp.status == 200 || resp.status == 201,
+            "{label} ingest failed ({}): {}",
+            resp.status,
+            String::from_utf8_lossy(&resp.body)
+        );
+    }
+
+    // Replicate the pre-flush span writes to the follower and keep the follower unflushed.
+    let initial_entries = leader.wal_entries_since(0, 10_000).unwrap();
+    let cursor = initial_entries.last().expect("leader WAL entries").lsn;
+    follower.apply_replicated_wal_entries(initial_entries).unwrap();
+    assert!(
+        list_tseg_names(&follower_dir).is_empty(),
+        "WAL follower must remain unflushed"
+    );
+
+    // Flush only the leader, then delete by the winning status 'OK'.
+    leader.flush().unwrap();
+    leader
+        .query("DELETE FROM spans WHERE status = 'OK'")
+        .unwrap();
+
+    // Ship the delete WAL entry to the unflushed follower.
+    let delete_entries = leader.wal_entries_since(cursor, 10_000).unwrap();
+    assert!(
+        !delete_entries.is_empty(),
+        "leader DELETE must produce at least one WAL entry after flush"
+    );
+    follower.apply_replicated_wal_entries(delete_entries).unwrap();
+    assert!(
+        list_tseg_names(&follower_dir).is_empty(),
+        "WAL follower must still have never flushed"
+    );
+
+    for (label, db) in [("leader", &leader), ("unflushed WAL follower", &follower)] {
+        let rows = db.query("SELECT name, output_text, status FROM spans").unwrap();
+        assert!(
+            rows.rows.is_empty(),
+            "{label}: expected no remaining rows after DELETE, got {:?}",
+            rows.rows
+        );
+        let cnt = db.query("SELECT COUNT(*) FROM spans").unwrap();
+        assert_eq!(cnt.rows, vec![vec![JsonValue::Int(0)]], "{label}: COUNT(*)");
+        assert!(
+            db.get_trace_spans(&tid).unwrap().is_empty(),
+            "{label}: trace read must be empty"
+        );
+    }
+
+    drop(follower);
+    drop(leader);
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Test 3: Two spans in the same trace that share `(trace_id, span_id)` across different projects
+/// have distinct `Span::lww_key()` values, leave read-time dedup off (`lww_unreconciled` absent),
+/// and must keep pure `start_ns` order so hourly `uniq(trace_id)` matches before and after flush.
+#[test]
+fn shared_ids_keep_start_order() {
+    let dir = make_temp_dir("shared_ids_keep_start_order");
+    let mut cfg = test_cfg(&dir);
+    cfg.span_memtable_flush_rows = 10_000_000;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    const HOUR_NS: u64 = 3_600_000_000_000;
+    const MIN_NS: u64 = 60_000_000_000;
+    let day_base: u64 = 1_700_006_400_000_000_000; // aligned to a whole hour
+    assert_eq!(day_base % HOUR_NS, 0);
+    let h08 = day_base + 8 * HOUR_NS;
+    let h09_30 = day_base + 9 * HOUR_NS + 30 * MIN_NS;
+    let h09_45 = day_base + 9 * HOUR_NS + 45 * MIN_NS;
+    let h10_30 = day_base + 10 * HOUR_NS + 30 * MIN_NS;
+
+    let tid = TraceId::new_random();
+    let shared_sid = SpanId::new_random();
+
+    let make_proj_span = |trace_id: TraceId, span_id: SpanId, proj: &str, start_ns: u64| {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("project_id".to_string(), JsonValue::String(proj.to_string()));
+        Span {
+            trace_id,
+            span_id,
+            name: format!("sp_{proj}"),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns,
+            end_ns: start_ns + 1_000,
+            attributes: attrs,
+            ..Span::default()
+        }
+    };
+
+    let mut batch = Vec::with_capacity(303);
+    // A (p1, 10:30), B (p2, same IDs, 09:30), C (09:45), plus 300 other spans in hour 08:00.
+    batch.push(make_proj_span(tid, shared_sid, "p1", h10_30));
+    batch.push(make_proj_span(tid, shared_sid, "p2", h09_30));
+    batch.push(make_proj_span(tid, SpanId::new_random(), "p1", h09_45));
+    for i in 0u64..300 {
+        batch.push(make_proj_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            "p_other",
+            h08 + i * 1_000_000,
+        ));
+    }
+
+    db.ingest_spans_dedup(batch).unwrap();
+    assert!(
+        !dir.join("lww_unreconciled").exists(),
+        "distinct-project shared IDs must not create lww_unreconciled before flush"
+    );
+
+    let hourly_sql =
+        "SELECT toStartOfHour(start_time) AS hr, uniq(trace_id) AS traces FROM spans GROUP BY hr ORDER BY hr ASC";
+    let before = db.query(hourly_sql).unwrap();
+    assert_eq!(before.rows.len(), 3, "expected hours 08:00, 09:00, 10:00 before flush: {:?}", before.rows);
+    assert_eq!(before.rows[2][1], JsonValue::Int(1), "hour 10:00 must count trace A before flush");
+
+    db.flush().unwrap();
+    assert!(
+        !dir.join("lww_unreconciled").exists(),
+        "distinct-project shared IDs must not create lww_unreconciled after flush"
+    );
+
+    let after = db.query(hourly_sql).unwrap();
+    assert_eq!(
+        after.rows, before.rows,
+        "hourly uniq(trace_id) must match before and after flush"
+    );
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Standalone verification of Step 4: when `stores_in_write_order()` is true and a multi-tenant
+/// affinity split triggers (1,024 spans, 32 projects, 2,048 attribute keys), two copies sharing
+/// one write-RLS policy stamp with different `project_id`s land in the first copy's bucket so the
+/// later copy wins after flush.
+#[test]
+fn affinity_split_keeps_later_copy_in_first_bucket() {
+    let dir = make_temp_dir("affinity_split_keeps_later_copy");
+    let mut cfg = test_cfg(&dir);
+    cfg.span_memtable_flush_rows = 10_000_000;
+    cfg.span_memtable_flush_bytes = usize::MAX;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    db.query("CREATE ROLE af_writer API_KEY 'k_af_writer'").unwrap();
+    db.query("GRANT WRITE ON spans TO af_writer").unwrap();
+    db.query("CREATE POLICY p_af_writer ON spans FOR af_writer USING (org_id = 'org_af')")
+        .unwrap();
+
+    let bucket_of = |pid: &str| -> usize {
+        let h = trajectdb::crypto::blake3::hash(pid.as_bytes());
+        (u32::from_le_bytes([h[0], h[1], h[2], h[3]]) as usize) % 2
+    };
+    let projects: Vec<String> = (0..32).map(|i| format!("proj_{i:02}")).collect();
+    let pid_b1 = projects.iter().find(|p| bucket_of(p) == 1).unwrap().clone();
+    let pid_b0 = projects.iter().find(|p| bucket_of(p) == 0).unwrap().clone();
+
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    let tid_hex = tid.to_hex();
+    let sid_hex = sid.to_hex();
+
+    let mut items: Vec<String> = Vec::with_capacity(1_024);
+    // Copy 1 maps to bucket 1 (higher segment ID), Copy 2 maps to bucket 0 (lower segment ID).
+    items.push(format!(
+        r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","name":"chat","status":"ERROR","start_ns":1700000009000000000,"attributes":{{"org_id":"org_af","project_id":"{pid_b1}"}}}}"#
+    ));
+    items.push(format!(
+        r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","output":"4","status":"OK","start_ns":1700000001000000000,"attributes":{{"org_id":"org_af","project_id":"{pid_b0}"}}}}"#
+    ));
+    for i in 0..1_022usize {
+        let pid = &projects[i % 32];
+        let k0 = format!("ak_{i}_0");
+        let k1 = format!("ak_{i}_1");
+        let k2 = format!("ak_{i}_2");
+        items.push(format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"fill_{i}","status":"OK","start_ns":{},"attributes":{{"org_id":"org_af","project_id":"{pid}","{k0}":"v","{k1}":"v","{k2}":"v"}}}}"#,
+            TraceId::new_random().to_hex(),
+            SpanId::new_random().to_hex(),
+            1_700_000_010_000_000_000u64 + i as u64,
+        ));
+    }
+    assert_eq!(items.len(), 1_024);
+
+    for chunk in items.chunks(256) {
+        let mut headers = std::collections::HashMap::new();
+        headers.insert("content-type".to_string(), "application/json".to_string());
+        headers.insert("authorization".to_string(), "Bearer k_af_writer".to_string());
+        let body = format!("[{}]", chunk.join(","));
+        let resp = trajectdb::server::routes::handle_request(
+            &db,
+            &trajectdb::server::http::HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/spans".into(),
+                query: String::new(),
+                headers,
+                body: body.into_bytes(),
+            },
+        );
+        assert!(
+            resp.status == 200 || resp.status == 201,
+            "affinity ingest chunk failed ({}): {}",
+            resp.status,
+            String::from_utf8_lossy(&resp.body)
+        );
+    }
+
+    db.flush().unwrap();
+    let seg_names = list_tseg_names(&dir);
+    assert_eq!(seg_names.len(), 2, "affinity split must emit 2 bucket segments: {seg_names:?}");
+
+    // Verify both copies landed in bucket 1's segment (seg_00000002.tseg) and Copy 2 wins.
+    let seg_dir = dir.join("segments");
+    let seg0 = trajectdb::storage::columnar_seg::ColumnarSegment::open(seg_dir.join(&seg_names[0]))
+    .unwrap();
+    let seg1 = trajectdb::storage::columnar_seg::ColumnarSegment::open(seg_dir.join(&seg_names[1]))
+    .unwrap();
+    let s0_matches: Vec<Span> = seg0
+        .read_all_spans()
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.trace_id == tid && s.span_id == sid)
+        .collect();
+    let s1_matches: Vec<Span> = seg1
+        .read_all_spans()
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.trace_id == tid && s.span_id == sid)
+        .collect();
+    assert!(s0_matches.is_empty(), "bucket 0 must not receive Copy 2 when Copy 1 went to bucket 1");
+    assert_eq!(s1_matches.len(), 2, "bucket 1 must hold both copies in write order");
+    assert_eq!(s1_matches[0].status, SpanStatus::Error);
+    assert_eq!(s1_matches[1].status, SpanStatus::Ok);
+
+    let sel = db
+        .query(&format!(
+            "SELECT name, output_text, status FROM spans WHERE trace_id = '{tid_hex}' AND span_id = '{sid_hex}'"
+        ))
+        .unwrap();
+    assert_eq!(
+        sel.rows,
+        vec![vec![
+            JsonValue::String("chat".into()),
+            JsonValue::String("4".into()),
+            JsonValue::String("OK".into()),
+        ]]
+    );
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+

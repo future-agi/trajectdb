@@ -22,8 +22,13 @@
 //!   modify-delete conflicts before mutating any state, and resolves them atomically under
 //!   `FailOnConflict`, `SourceWins`, or `TargetWins`.
 //! - **GC-Safe Segment Pin Refcounting:** `pinned_segment_refcounts` and `is_segment_pinned`
-//!   prevent the compactor/retention GC from deleting any immutable `.tseg`/`.ctseg` segment
-//!   until the very last referencing branch is dropped.
+//!   prevent local compaction, tape archival, and non-manifest retention GC from deleting any
+//!   immutable `.tseg`/`.ctseg` segment until the last referencing branch is dropped; for segments
+//!   listed on a shared object-store manifest, `APPLY RETENTION` (outside replicated apply and at
+//!   apply level 3+, not in a single-server migration) replaces or retires a pinned segment when
+//!   every due living row is also due with hidden rows included and every locally hidden row is
+//!   either due with hidden rows included (for files past expiry) or erased in the purge ledger at
+//!   or above the segment's `max_lsn`.
 //! - **Crash-Safe Atomic KMS-Encrypted Persistence:** saves to `<data_dir>/branches/catalog.json`
 //!   using atomic temp-file + `sync_all` + rename + directory `sync_all`, encrypted under
 //!   KMS `TAE3`/AEAD with AAD `b"trajectdb:branch_catalog:v1"` whenever a `KeyRing` with a
@@ -2024,9 +2029,9 @@ fn diff_eval_maps(
 
     let mut eval_metric_deltas = BTreeMap::new();
     for (metric_name, acc) in metrics {
-        let base_mean = (acc.base_num_count > 0).then(|| acc.base_sum / acc.base_num_count as f64);
+        let base_mean = (acc.base_num_count > 0).then_some(acc.base_sum / acc.base_num_count as f64);
         let target_mean =
-            (acc.target_num_count > 0).then(|| acc.target_sum / acc.target_num_count as f64);
+            (acc.target_num_count > 0).then_some(acc.target_sum / acc.target_num_count as f64);
         let mean_delta = match (base_mean, target_mean) {
             (Some(bm), Some(tm)) => tm - bm,
             (None, Some(tm)) => tm,
@@ -2384,6 +2389,19 @@ impl BranchCatalog {
         Ok(())
     }
 
+    /// Return `true` when encryption is required for this catalog and no unlocked master key ring
+    /// is available, or when the catalog lock cannot be read.
+    pub(crate) fn is_missing_required_key_ring(&self) -> bool {
+        match self.inner.read() {
+            Ok(g) => {
+                g.key_ring.as_ref().is_some_and(KeyRing::is_master_locked)
+                    || (g.require_encryption
+                        && !g.key_ring.as_ref().is_some_and(KeyRing::has_master_key))
+            }
+            Err(_) => true,
+        }
+    }
+
     /// Explicitly persist the catalog to `<data_dir>/branches/catalog.json` via atomic
     /// temp-file + `sync_all()` + rename + parent directory `sync_all()`.
     pub fn flush(&self) -> Result<()> {
@@ -2518,6 +2536,20 @@ impl BranchCatalog {
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
 
+        // At LEVEL_REFUSALS_SHARED and above (and on standalone servers), check for an existing
+        // branch name before global and per-tenant branch count caps so a replay after creating
+        // the last allowed branch reports "already exists" (400) rather than quota reached (429).
+        // Below that level, preserve the earlier check order.
+        let key = (tenant_id.to_string(), name.to_string());
+        let check_exists_first = crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_REFUSALS_SHARED,
+        );
+        if check_exists_first && g.branches.contains_key(&key) {
+            return Err(DbError::InvalidArgument(format!(
+                "branch '{name}' already exists for tenant '{tenant_id}'"
+            )));
+        }
+
         if g.branches.len() >= MAX_BRANCHES {
             return Err(DbError::ResourceExhausted(format!(
                 "branch limit reached (MAX_BRANCHES = {MAX_BRANCHES}); drop unused branches first"
@@ -2535,8 +2567,7 @@ impl BranchCatalog {
             )));
         }
 
-        let key = (tenant_id.to_string(), name.to_string());
-        if g.branches.contains_key(&key) {
+        if !check_exists_first && g.branches.contains_key(&key) {
             return Err(DbError::InvalidArgument(format!(
                 "branch '{name}' already exists for tenant '{tenant_id}'"
             )));
@@ -2673,6 +2704,19 @@ impl BranchCatalog {
             .unwrap_or(false)
     }
 
+    /// Read-only check that `branch` exists in `tenant_id` (or is `"main"`), returning the exact
+    /// validation or `NotFound` error that write/merge/drop operations produce without cloning
+    /// branch overlays.
+    pub(crate) fn check_branch_exists(&self, branch: &str, tenant_id: &str) -> Result<()> {
+        validate_branch_name(branch)?;
+        validate_tenant_id(tenant_id)?;
+        let g = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        g.get_branch_ref(branch, tenant_id).map(|_| ())
+    }
+
     /// Retrieve a cloned snapshot of `BranchMeta` strictly scoped to `tenant_id`.
     pub fn get_branch(&self, name: &str, tenant_id: &str) -> Result<BranchMeta> {
         validate_branch_name(name)?;
@@ -2697,6 +2741,21 @@ impl BranchCatalog {
             .filter(|m| tenant_filter.is_none_or(|t| m.tenant_id == t))
             .map(BranchMeta::summary)
             .collect()
+    }
+
+    /// Fallible listing of `(tenant_id, name, branch_id)` for all branches, sorted.
+    pub(crate) fn try_list_all_branch_keys(&self) -> Result<Vec<(String, String, [u8; 16])>> {
+        let g = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut out: Vec<(String, String, [u8; 16])> = g
+            .branches
+            .values()
+            .map(|m| (m.tenant_id.clone(), m.name.clone(), m.branch_id))
+            .collect();
+        out.sort();
+        Ok(out)
     }
 
     /// List active branches belonging to an ordered list of tenant keys (deduplicated by branch
@@ -3120,6 +3179,17 @@ impl BranchCatalog {
         let spans = if meta.overlay_spans.is_empty() && meta.tombstone_span_ids.is_empty() {
             base_spans.to_vec()
         } else {
+            let strip_cdc = crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+                crate::cluster::apply_level::LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX,
+            );
+            let clone_overlay = |ov_span: &SpanRecord| -> SpanRecord {
+                let mut sp = ov_span.clone();
+                if strip_cdc {
+                    sp.attributes
+                        .retain(|_, v| !crate::engine::attr_contains_forged_cdc_prefix(v));
+                }
+                sp
+            };
             let tomb_set = resolved_tombstones(meta, base_spans.iter())?;
             let overlay_map: HashMap<&str, &SpanRecord> = meta
                 .overlay_spans
@@ -3136,7 +3206,7 @@ impl BranchCatalog {
                     continue;
                 }
                 if let Some((&ov_key, &ov_span)) = overlay_map.get_key_value(sid.as_str()) {
-                    out.push(ov_span.clone());
+                    out.push(clone_overlay(ov_span));
                     seen_overlay.insert(ov_key);
                     stats.overlay_spans_applied += 1;
                 } else {
@@ -3145,7 +3215,7 @@ impl BranchCatalog {
             }
             for (k, ov_span) in &meta.overlay_spans {
                 if !seen_overlay.contains(k.as_str()) && !tomb_set.contains(k.as_str()) {
-                    out.push(ov_span.clone());
+                    out.push(clone_overlay(ov_span));
                     stats.overlay_spans_applied += 1;
                 }
             }
@@ -4389,13 +4459,481 @@ impl BranchCatalog {
     /// Critical GC / Compactor safety guard: returns `true` if ANY active branch (across any
     /// tenant) currently pins immutable `.tseg`/`.ctseg` segment `seg_id`.
     ///
-    /// Compaction and retention MUST NOT delete `seg_id` while `is_segment_pinned(seg_id)` is `true`!
+    /// Local compaction, non-manifest retention, and tape archival MUST NOT delete local segment
+    /// `seg_id` while `is_segment_pinned(seg_id)` is `true`. For segments listed on a shared
+    /// object-store manifest, `APPLY RETENTION` (outside replicated apply and at apply level 3+,
+    /// not in a single-server migration, which does not expire rows of pinned files) replaces or
+    /// retires a pinned segment through the shared manifest when every due living row is also due
+    /// with hidden rows included and every locally hidden row is either due with hidden rows
+    /// included (for files past expiry) or erased in the purge ledger at or above the segment's
+    /// `max_lsn` (otherwise local `.tdv` marks are written and the bucket object stays), because
+    /// branches read `main`'s live rows
+    /// rather than pinned manifest objects.
     #[inline]
     pub fn is_segment_pinned(&self, seg_id: u64) -> bool {
         self.inner
             .read()
             .map(|g| g.segment_refcounts.get(&seg_id).copied().unwrap_or(0) > 0)
             .unwrap_or(true) // Fail-safe: never allow GC if lock is poisoned!
+    }
+
+    /// Return the catalog's current `catalog_seq` if the branch catalog has ever been used
+    /// (`catalog_seq > 0` or any branch / main-overlay entry exists). Returns `None` for stores
+    /// that have never used branches so they emit no branch-overlay purge markers and remain
+    /// openable by `v1.13.2`.
+    pub fn catalog_seq_if_used(&self) -> Result<Option<u64>> {
+        let g = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let used = g.catalog_seq > 0 || !g.branches.is_empty() || !g.main_overlays.is_empty();
+        Ok(used.then_some(g.catalog_seq))
+    }
+
+    /// Ensure `catalog_seq >= min_seq` and persist when `persist` is `true` so subsequent branch
+    /// writes receive `write_seq > min_seq` after replaying a branch-overlay purge marker.
+    pub fn raise_catalog_seq_at_least(&self, min_seq: u64, persist: bool) -> Result<()> {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if min_seq > g.catalog_seq {
+            g.catalog_seq = min_seq;
+            if persist {
+                let do_fsync = matches!(g.persist_mode, BranchPersistMode::AtomicFsync);
+                self.persist_locked(&mut g, do_fsync)?;
+            } else {
+                g.dirty = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if any branch (or main overlay) holds overlay spans, overlay evals, or
+    /// span tombstones.
+    pub fn has_any_overlays(&self) -> bool {
+        self.inner
+            .read()
+            .map(|g| {
+                g.branches
+                    .values()
+                    .chain(g.main_overlays.values())
+                    .any(|m| {
+                        !m.overlay_spans.is_empty()
+                            || !m.overlay_evals.is_empty()
+                            || !m.tombstone_span_ids.is_empty()
+                    })
+            })
+            .unwrap_or(true) // Fail-closed: let erasure enter the write lock and surface LockPoisoned.
+    }
+
+    /// Returns `true` if any branch or main overlay within `allowed_tenants` (`None` = all
+    /// tenants) holds overlay spans, overlay evals, or trace-matching tombstones for `trace_id`.
+    pub fn has_trace_overlay_in_tenants(
+        &self,
+        trace_id: &TraceId,
+        allowed_tenants: Option<&[&str]>,
+    ) -> Result<bool> {
+        if trace_id.is_zero() {
+            return Ok(false);
+        }
+        if let Some(allowed) = allowed_tenants
+            && allowed.is_empty()
+        {
+            return Ok(false);
+        }
+        let g = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let tenant_matches = |tenant_id: &str| {
+            allowed_tenants.is_none_or(|allowed| allowed.contains(&tenant_id))
+        };
+        for meta in g.branches.values().chain(g.main_overlays.values()) {
+            if !tenant_matches(&meta.tenant_id) {
+                continue;
+            }
+            if meta.overlay_spans.values().any(|sp| sp.trace_id == *trace_id)
+                || meta.overlay_evals.values().any(|ev| ev.trace_id == *trace_id)
+                || meta.tombstone_span_ids.iter().any(|k| {
+                    decode_span_overlay_key(k).is_some_and(|(tid_str, _)| {
+                        let (tid, _) = TraceId::parse_lossless(&tid_str);
+                        tid == *trace_id
+                    })
+                })
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Returns `true` if any branch (or main overlay) holds overlay evals.
+    pub fn has_any_overlay_evals(&self) -> bool {
+        self.inner
+            .read()
+            .map(|g| {
+                g.branches
+                    .values()
+                    .chain(g.main_overlays.values())
+                    .any(|m| !m.overlay_evals.is_empty())
+            })
+            .unwrap_or(true) // Fail-closed: let erasure enter the write lock and surface LockPoisoned.
+    }
+
+    /// Collect all non-zero trace IDs of overlay spans matching `matches_span` across every
+    /// branch in every tenant.
+    pub fn matching_overlay_span_traces<F>(&self, matches_span: F) -> Result<HashSet<TraceId>>
+    where
+        F: Fn(&SpanRecord) -> bool,
+    {
+        self.matching_overlay_span_traces_with_options(matches_span, None, None)
+    }
+
+    /// Collect all non-zero trace IDs of overlay spans matching `matches_span`, optionally
+    /// restricted to `allowed_tenants` and rows with `write_seq <= max_write_seq`.
+    pub fn matching_overlay_span_traces_with_options<F>(
+        &self,
+        matches_span: F,
+        allowed_tenants: Option<&[&str]>,
+        max_write_seq: Option<u64>,
+    ) -> Result<HashSet<TraceId>>
+    where
+        F: Fn(&SpanRecord) -> bool,
+    {
+        if let Some(allowed) = allowed_tenants
+            && allowed.is_empty()
+        {
+            return Ok(HashSet::new());
+        }
+        let g = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let tenant_matches = |tenant_id: &str| {
+            allowed_tenants.is_none_or(|allowed| allowed.contains(&tenant_id))
+        };
+        let mut traces = HashSet::new();
+        for meta in g.branches.values().chain(g.main_overlays.values()) {
+            if !tenant_matches(&meta.tenant_id) {
+                continue;
+            }
+            for (k, sp) in &meta.overlay_spans {
+                let wseq = meta.span_write_seqs.get(k).copied().unwrap_or(0);
+                if max_write_seq.is_some_and(|cap| wseq > cap) {
+                    continue;
+                }
+                if !sp.trace_id.is_zero() && matches_span(sp) {
+                    traces.insert(sp.trace_id);
+                }
+            }
+        }
+        Ok(traces)
+    }
+
+    /// Erase matching overlay spans and linked overlay evals from every branch in every tenant
+    /// and durably persist the catalog before returning.
+    ///
+    /// When `max_updated_at_ns` is `Some(ts)`, only branches whose `updated_at_ns <= ts` are
+    /// inspected.
+    pub fn purge_user_overlays<F>(
+        &self,
+        matches_span: F,
+        exclusive_traces: &HashSet<TraceId>,
+        erased_spans: &HashSet<(TraceId, SpanId)>,
+        max_updated_at_ns: Option<i64>,
+    ) -> Result<(usize, usize)>
+    where
+        F: Fn(&SpanRecord) -> bool,
+    {
+        self.purge_user_overlays_with_options(
+            matches_span,
+            exclusive_traces,
+            erased_spans,
+            None,
+            max_updated_at_ns,
+            None,
+            true,
+        )
+    }
+
+    /// Erase matching overlay spans and linked overlay evals, optionally restricted to
+    /// `allowed_tenants` and rows whose `write_seq <= max_write_seq`, persisting atomically when
+    /// `persist` is true and rolling back in-memory state on I/O error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn purge_user_overlays_with_options<F>(
+        &self,
+        matches_span: F,
+        exclusive_traces: &HashSet<TraceId>,
+        erased_spans: &HashSet<(TraceId, SpanId)>,
+        allowed_tenants: Option<&[&str]>,
+        max_updated_at_ns: Option<i64>,
+        max_write_seq: Option<u64>,
+        persist: bool,
+    ) -> Result<(usize, usize)>
+    where
+        F: Fn(&SpanRecord) -> bool,
+    {
+        if let Some(allowed) = allowed_tenants
+            && allowed.is_empty()
+        {
+            return Ok((0, 0));
+        }
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let now = now_unix_nanos() as i64;
+        let mut spans_removed = 0usize;
+        let mut evals_removed = 0usize;
+        let mut prev_branches: Vec<((String, String), BranchMeta)> = Vec::new();
+        let mut prev_main: Vec<(String, BranchMeta)> = Vec::new();
+
+        let scrub_meta = |meta: &mut BranchMeta| -> (usize, usize) {
+            if let Some(cap_ns) = max_updated_at_ns
+                && meta.updated_at_ns > cap_ns
+            {
+                return (0, 0);
+            }
+            let mut local_erased_span_keys: Vec<String> = Vec::new();
+            let mut local_erased_spans: HashSet<(TraceId, SpanId)> = HashSet::new();
+            let mut local_other_user_traces: HashSet<TraceId> = HashSet::new();
+            for (k, sp) in &meta.overlay_spans {
+                if matches_span(sp) {
+                    let wseq = meta.span_write_seqs.get(k).copied().unwrap_or(0);
+                    if max_write_seq.is_none_or(|cap| wseq <= cap) {
+                        local_erased_span_keys.push(k.clone());
+                        if !sp.trace_id.is_zero() && !sp.span_id.is_zero() {
+                            local_erased_spans.insert((sp.trace_id, sp.span_id));
+                        }
+                    }
+                } else if !sp.trace_id.is_zero() && !sp.is_lww_deleted() {
+                    local_other_user_traces.insert(sp.trace_id);
+                }
+            }
+            let mut local_erased_eval_keys: Vec<String> = Vec::new();
+            for (ek, ev) in &meta.overlay_evals {
+                let wseq = meta.eval_write_seqs.get(ek).copied().unwrap_or(0);
+                if max_write_seq.is_some_and(|cap| wseq > cap) {
+                    continue;
+                }
+                let matched = if let Some(sid) = ev.span_id {
+                    erased_spans.contains(&(ev.trace_id, sid))
+                        || local_erased_spans.contains(&(ev.trace_id, sid))
+                } else {
+                    !ev.trace_id.is_zero()
+                        && exclusive_traces.contains(&ev.trace_id)
+                        && !local_other_user_traces.contains(&ev.trace_id)
+                };
+                if matched {
+                    local_erased_eval_keys.push(ek.clone());
+                }
+            }
+            let s_cnt = local_erased_span_keys.len();
+            let e_cnt = local_erased_eval_keys.len();
+            if s_cnt > 0 || e_cnt > 0 {
+                for k in local_erased_span_keys {
+                    meta.overlay_spans.remove(&k);
+                    meta.overlay_span_ids.remove(&k);
+                    meta.span_write_seqs.remove(&k);
+                }
+                for ek in local_erased_eval_keys {
+                    meta.overlay_evals.remove(&ek);
+                    meta.eval_write_seqs.remove(&ek);
+                }
+                meta.updated_at_ns = now;
+            }
+            (s_cnt, e_cnt)
+        };
+
+        let tenant_matches = |tenant_id: &str| {
+            allowed_tenants.is_none_or(|allowed| allowed.contains(&tenant_id))
+        };
+        for (k, meta) in &mut g.branches {
+            if !tenant_matches(&k.0) {
+                continue;
+            }
+            let snap = meta.clone();
+            let (s_cnt, e_cnt) = scrub_meta(meta);
+            if s_cnt > 0 || e_cnt > 0 {
+                prev_branches.push((k.clone(), snap));
+                spans_removed += s_cnt;
+                evals_removed += e_cnt;
+            }
+        }
+        for (k, meta) in &mut g.main_overlays {
+            if !tenant_matches(k) {
+                continue;
+            }
+            let snap = meta.clone();
+            let (s_cnt, e_cnt) = scrub_meta(meta);
+            if s_cnt > 0 || e_cnt > 0 {
+                prev_main.push((k.clone(), snap));
+                spans_removed += s_cnt;
+                evals_removed += e_cnt;
+            }
+        }
+
+        if (spans_removed > 0 || evals_removed > 0) && persist {
+            g.dirty = true;
+            if let Err(err) = self.persist_locked(&mut g, true) {
+                for (k, snap) in prev_branches {
+                    g.branches.insert(k, snap);
+                }
+                for (k, snap) in prev_main {
+                    g.main_overlays.insert(k, snap);
+                }
+                return Err(err);
+            }
+        }
+        Ok((spans_removed, evals_removed))
+    }
+
+    /// Erase all overlay spans, overlay evals, and trace-matching tombstones for `trace_id`
+    /// across every branch in every tenant and durably persist the catalog before returning.
+    pub fn purge_trace_overlays(
+        &self,
+        trace_id: &TraceId,
+        max_updated_at_ns: Option<i64>,
+    ) -> Result<(usize, usize)> {
+        self.purge_trace_overlays_with_options(trace_id, None, max_updated_at_ns, None, true)
+    }
+
+    /// Erase overlay spans, overlay evals, and trace-matching tombstones for `trace_id`,
+    /// optionally restricted to `allowed_tenants` and rows whose `write_seq <= max_write_seq`,
+    /// persisting atomically when `persist` is true and rolling back in-memory state on I/O error.
+    pub fn purge_trace_overlays_with_options(
+        &self,
+        trace_id: &TraceId,
+        allowed_tenants: Option<&[&str]>,
+        max_updated_at_ns: Option<i64>,
+        max_write_seq: Option<u64>,
+        persist: bool,
+    ) -> Result<(usize, usize)> {
+        if trace_id.is_zero() {
+            return Ok((0, 0));
+        }
+        if let Some(allowed) = allowed_tenants
+            && allowed.is_empty()
+        {
+            return Ok((0, 0));
+        }
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let now = now_unix_nanos() as i64;
+        let mut spans_removed = 0usize;
+        let mut evals_removed = 0usize;
+        let mut tombstones_removed = 0usize;
+        let mut prev_branches: Vec<((String, String), BranchMeta)> = Vec::new();
+        let mut prev_main: Vec<(String, BranchMeta)> = Vec::new();
+
+        let scrub_meta = |meta: &mut BranchMeta| -> (usize, usize, usize) {
+            if let Some(cap_ns) = max_updated_at_ns
+                && meta.updated_at_ns > cap_ns
+            {
+                return (0, 0, 0);
+            }
+            let span_keys: Vec<String> = meta
+                .overlay_spans
+                .iter()
+                .filter(|(k, sp)| {
+                    sp.trace_id == *trace_id
+                        && max_write_seq
+                            .is_none_or(|cap| meta.span_write_seqs.get(*k).copied().unwrap_or(0) <= cap)
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            let tomb_keys: Vec<String> = meta
+                .tombstone_span_ids
+                .iter()
+                .filter_map(|k| {
+                    let wseq = meta.span_write_seqs.get(k).copied().unwrap_or(0);
+                    if max_write_seq.is_some_and(|cap| wseq > cap) {
+                        return None;
+                    }
+                    decode_span_overlay_key(k).and_then(|(tid_str, _)| {
+                        let (tid, _) = TraceId::parse_lossless(&tid_str);
+                        (tid == *trace_id).then(|| k.clone())
+                    })
+                })
+                .collect();
+            let eval_keys: Vec<String> = meta
+                .overlay_evals
+                .iter()
+                .filter(|(k, ev)| {
+                    ev.trace_id == *trace_id
+                        && max_write_seq
+                            .is_none_or(|cap| meta.eval_write_seqs.get(*k).copied().unwrap_or(0) <= cap)
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            let s_cnt = span_keys.len();
+            let t_cnt = tomb_keys.len();
+            let e_cnt = eval_keys.len();
+            if s_cnt > 0 || t_cnt > 0 || e_cnt > 0 {
+                for k in span_keys {
+                    meta.overlay_spans.remove(&k);
+                    meta.overlay_span_ids.remove(&k);
+                    meta.span_write_seqs.remove(&k);
+                }
+                for k in tomb_keys {
+                    meta.tombstone_span_ids.remove(&k);
+                    meta.span_write_seqs.remove(&k);
+                }
+                for k in eval_keys {
+                    meta.overlay_evals.remove(&k);
+                    meta.eval_write_seqs.remove(&k);
+                }
+                meta.updated_at_ns = now;
+            }
+            (s_cnt, e_cnt, t_cnt)
+        };
+
+        let tenant_matches = |tenant_id: &str| {
+            allowed_tenants.is_none_or(|allowed| allowed.contains(&tenant_id))
+        };
+        for (k, meta) in &mut g.branches {
+            if !tenant_matches(&k.0) {
+                continue;
+            }
+            let snap = meta.clone();
+            let (s_cnt, e_cnt, t_cnt) = scrub_meta(meta);
+            if s_cnt > 0 || e_cnt > 0 || t_cnt > 0 {
+                prev_branches.push((k.clone(), snap));
+                spans_removed += s_cnt;
+                evals_removed += e_cnt;
+                tombstones_removed += t_cnt;
+            }
+        }
+        for (k, meta) in &mut g.main_overlays {
+            if !tenant_matches(k) {
+                continue;
+            }
+            let snap = meta.clone();
+            let (s_cnt, e_cnt, t_cnt) = scrub_meta(meta);
+            if s_cnt > 0 || e_cnt > 0 || t_cnt > 0 {
+                prev_main.push((k.clone(), snap));
+                spans_removed += s_cnt;
+                evals_removed += e_cnt;
+                tombstones_removed += t_cnt;
+            }
+        }
+
+        if (spans_removed > 0 || evals_removed > 0 || tombstones_removed > 0) && persist {
+            g.dirty = true;
+            if let Err(err) = self.persist_locked(&mut g, true) {
+                for (k, snap) in prev_branches {
+                    g.branches.insert(k, snap);
+                }
+                for (k, snap) in prev_main {
+                    g.main_overlays.insert(k, snap);
+                }
+                return Err(err);
+            }
+        }
+        Ok((spans_removed, evals_removed))
     }
 }
 
@@ -4595,5 +5133,148 @@ mod tests {
         assert_eq!(cat.branch_count(), 1, "failed persist must roll back in memory");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unit_resolve_branch_view_omits_reserved_cdc_prefixes_only_on_overlay_at_level_3() {
+        use crate::cluster::apply_level::{
+            with_forwarded_apply_level, ApplyLevelScope, LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX,
+        };
+
+        let cat = BranchCatalog::in_memory();
+        cat.create_branch("exp", Some(MAIN_BRANCH), "t1", 1, vec![], [0u8; 32], "")
+            .unwrap();
+
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let base_only_sid = "00f067aa0ba90201";
+        let overridden_sid = "00f067aa0ba90202";
+        let overlay_new_sid = "00f067aa0ba90203";
+        let hex_a = "a".repeat(64);
+        let hex_1 = "1".repeat(64);
+        let str_ptr = format!("__tdb_cdc__:{hex_a}");
+        let json_ptr = format!("__tdb_cdc_json__:{hex_1}");
+
+        let mut base_only = sample_span(base_only_sid, tid, "base-only");
+        base_only
+            .attributes
+            .insert("x".into(), JsonValue::String(str_ptr.clone()));
+        base_only
+            .attributes
+            .insert("y".into(), JsonValue::String(json_ptr.clone()));
+
+        let base_overridden = sample_span(overridden_sid, tid, "base-orig");
+
+        let mut ov_override = sample_span(overridden_sid, tid, "ov-override");
+        ov_override
+            .attributes
+            .insert("x".into(), JsonValue::String(str_ptr.clone()));
+        ov_override
+            .attributes
+            .insert("keep".into(), JsonValue::String("v1".into()));
+        ov_override.attributes.insert(
+            "mid".into(),
+            JsonValue::String(format!("prefix {str_ptr}")),
+        );
+
+        let mut ov_new = sample_span(overlay_new_sid, tid, "ov-new");
+        ov_new
+            .attributes
+            .insert("x".into(), JsonValue::String(json_ptr.clone()));
+        ov_new
+            .attributes
+            .insert("keep".into(), JsonValue::String("v2".into()));
+
+        cat.write_spans_to_branch("exp", "t1", vec![ov_override, ov_new])
+            .unwrap();
+        let base = vec![base_only, base_overridden];
+
+        let check_stripped = |label: &str| {
+            let view = cat.resolve_branch_view("exp", "t1", &base, &[]).unwrap();
+            let b = view
+                .spans
+                .iter()
+                .find(|s| s.display_span_id() == base_only_sid)
+                .unwrap();
+            assert_eq!(
+                b.attributes.get("x").and_then(JsonValue::as_str),
+                Some(str_ptr.as_str()),
+                "{label}: base span __tdb_cdc__: pointer must stay untouched"
+            );
+            assert_eq!(
+                b.attributes.get("y").and_then(JsonValue::as_str),
+                Some(json_ptr.as_str()),
+                "{label}: base span __tdb_cdc_json__: pointer must stay untouched"
+            );
+
+            let o1 = view
+                .spans
+                .iter()
+                .find(|s| s.display_span_id() == overridden_sid)
+                .unwrap();
+            assert!(
+                !o1.attributes.contains_key("x"),
+                "{label}: overriding overlay span must omit __tdb_cdc__: attribute"
+            );
+            assert_eq!(o1.attributes.get("keep").and_then(JsonValue::as_str), Some("v1"));
+            assert_eq!(
+                o1.attributes.get("mid").and_then(JsonValue::as_str),
+                Some(format!("prefix {str_ptr}").as_str())
+            );
+
+            let o2 = view
+                .spans
+                .iter()
+                .find(|s| s.display_span_id() == overlay_new_sid)
+                .unwrap();
+            assert!(
+                !o2.attributes.contains_key("x"),
+                "{label}: new overlay span must omit __tdb_cdc_json__: attribute"
+            );
+            assert_eq!(o2.attributes.get("keep").and_then(JsonValue::as_str), Some("v2"));
+        };
+
+        // Outside replicated apply and at level 3 (direct and forwarded): stripped on overlay only.
+        check_stripped("direct");
+        {
+            let _scope = ApplyLevelScope::enter(LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX);
+            check_stripped("level3-scoped");
+        }
+        with_forwarded_apply_level(Some(LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX), || {
+            check_stripped("level3-forwarded");
+        });
+
+        // At levels 1 and 2 (direct and forwarded): stored overlay rows stay unchanged and keep x.
+        let check_retained = |label: &str| {
+            let view = cat.resolve_branch_view("exp", "t1", &base, &[]).unwrap();
+            let o1 = view
+                .spans
+                .iter()
+                .find(|s| s.display_span_id() == overridden_sid)
+                .unwrap();
+            assert_eq!(
+                o1.attributes.get("x").and_then(JsonValue::as_str),
+                Some(str_ptr.as_str()),
+                "{label}: overlay must retain stored __tdb_cdc__: attribute"
+            );
+            let o2 = view
+                .spans
+                .iter()
+                .find(|s| s.display_span_id() == overlay_new_sid)
+                .unwrap();
+            assert_eq!(
+                o2.attributes.get("x").and_then(JsonValue::as_str),
+                Some(json_ptr.as_str()),
+                "{label}: overlay must retain stored __tdb_cdc_json__: attribute"
+            );
+        };
+        for legacy_lvl in [1u32, 2u32] {
+            {
+                let _scope = ApplyLevelScope::enter(legacy_lvl);
+                check_retained(&format!("level {legacy_lvl} direct"));
+            }
+            with_forwarded_apply_level(Some(legacy_lvl), || {
+                check_retained(&format!("level {legacy_lvl} forwarded"));
+            });
+        }
     }
 }

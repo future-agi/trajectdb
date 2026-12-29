@@ -41,6 +41,11 @@ class RouteIndexTests(unittest.TestCase):
             table,
         )
         self.assertIn(
+            "| `GET` | `/api/v1/internal/shard/rebalance_inventory` | "
+            "Superuser, or Admin without row-level security policies |",
+            table,
+        )
+        self.assertIn(
             "| `POST` | `/api/v1/internal/shard/prune_traces` | "
             "Superuser, or Admin without row-level security policies |",
             table,

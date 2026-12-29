@@ -58,7 +58,7 @@ trajectdb reader --help | grep -F -- '--object-store-prefixes'
 
 ## Method 2: Prebuilt Release Binary {#download-a-prebuilt-release}
 
-Download the checksum-verified binary for your architecture from GitHub Releases. The [release workflow](https://github.com/future-agi/trajectdb/blob/main/.github/workflows/release.yml) builds four platforms: `linux-amd64` (glibc), `linux-arm64` (glibc), `darwin-arm64`, and `windows-amd64` (MSVC, packaged as `.zip`). There is no Linux `musl`, Intel macOS or Windows `arm64` prebuilt binary; an older `glibc` may require building from source. For Windows, see [Windows (PowerShell)](#windows-powershell).
+Download the checksum-verified binary for your architecture from GitHub Releases. The [release workflow](https://github.com/future-agi/trajectdb/blob/main/.github/workflows/release.yml) builds four platforms: `linux-amd64` (glibc), `linux-arm64` (glibc), `darwin-arm64`, and `windows-amd64` (MSVC, packaged as `.zip`). The Linux prebuilt binaries are compiled on Ubuntu (`glibc` `2.39` ABI). There is no Linux `musl`, Intel macOS or Windows `arm64` prebuilt binary, and hosts with an older `glibc` require building from source. `scripts/install.sh` stages the extracted binary under `INSTALL_DIR`, executes `--version` there, and renames it into place only on success so an incompatible binary does not replace a working one. For Windows, see [Windows (PowerShell)](#windows-powershell).
 
 From a trusted checkout, `./scripts/install.sh` downloads release assets by default (even inside a clone) unless you set `TRAJECTDB_BUILD_LOCAL=1`. It installs to `$HOME/.local/bin` (add it to `PATH`). See [Release artifacts and SDKs](access.md) for the asset list and offline installs, or run this manual Bash download from the release (keeping the original archive filename so `SHA256SUMS.txt` verification matches exactly):
 
@@ -280,7 +280,7 @@ helm upgrade --install trajectdb ./deploy/helm/trajectdb \
 
 ### Stateless S3 Deployment
 
-For horizontal pod autoscaling without a persistent volume. Spans go to object storage and no span `.wal` or `.tseg` files are written to `--data`. The WAL and evaluation store use a per-process scratch directory, so memories, sensor frames, plans and voice turns are lost on restart (see [record durability](../architecture/durability.md#records)):
+Spans go to object storage and no span `.wal` or `.tseg` files are written to `--data`. The shard count is fixed at Helm render time (`shards.replicas`; only coordinators and cold readers autoscale via HPA). By default, each shard keeps its `/data` PersistentVolumeClaim so existing releases upgrade cleanly and each shard's audit ledger (`/data/audit/siem_audit.jsonl`) and CDC sequence watermark (`/data/.cdc_seq_hwm`) survive pod replacement; fresh installs can opt into an ephemeral `emptyDir` with `--set statelessS3.ephemeralData=true` if you explicitly accept losing those local files on pod replacement. The WAL and evaluation store use a per-process scratch directory, so memories, sensor frames, plans and voice turns are lost on restart (see [record durability](../architecture/durability.md#records)):
 
 <!-- illustrative -->
 ```bash

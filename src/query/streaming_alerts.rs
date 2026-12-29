@@ -5218,6 +5218,19 @@ impl StreamingAlertEngine {
         Ok(())
     }
 
+    /// Return `true` when encryption is required for this alert engine and no unlocked master key
+    /// ring is available, or when the key ring lock cannot be read.
+    pub(crate) fn is_missing_required_key_ring(&self) -> bool {
+        match self.key_ring.read() {
+            Ok(g) => {
+                g.as_ref().is_some_and(KeyRing::is_master_locked)
+                    || (self.require_encryption.load(Ordering::Acquire)
+                        && !g.as_ref().is_some_and(KeyRing::has_master_key))
+            }
+            Err(_) => true,
+        }
+    }
+
     /// Register a new continuous alert rule (returns error if `(tenant_id, name)` already exists).
     pub fn add_rule(&self, rule: AlertRule) -> Result<()> {
         self.create_rule(rule, false)?;
@@ -5271,6 +5284,30 @@ impl StreamingAlertEngine {
             return Err(e);
         }
         Ok(true)
+    }
+
+    /// Test helper: bulk-insert rules and persist the alert catalog once.
+    #[cfg(test)]
+    pub(crate) fn seed_rules_for_test(&self, rules: Vec<AlertRule>) -> Result<()> {
+        let _persist_guard = self
+            .persist_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let snapshot_rules = {
+            let mut reg = self
+                .registry
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let existing = reg.snapshot_existing_slots();
+            for rule in rules {
+                let key = rule.catalog_key();
+                reg.catalog.insert(key, rule);
+            }
+            let active = reg.rebuild_indexes(&self.config.webhook_policy, existing)?;
+            self.active_rule_count.store(active, Ordering::Release);
+            reg.catalog.values().cloned().collect::<Vec<_>>()
+        };
+        self.persist_catalog_locked(&snapshot_rules)
     }
 
     /// Drop a continuous alert rule (`DROP CONTINUOUS ALERT`). Strictly tenant-scoped!
@@ -5372,6 +5409,15 @@ impl StreamingAlertEngine {
             .filter(|r| tenant_filter.is_none_or(|t| r.tenant_id == t))
             .cloned()
             .collect()
+    }
+
+    /// Fallible listing of all alert rules without tenant filtering.
+    pub(crate) fn try_list_all_rules(&self) -> Result<Vec<AlertRule>> {
+        let reg = self
+            .registry
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(reg.catalog.values().cloned().collect())
     }
 
     /// Register a custom [`AlertSink`] backed by its own bounded non-blocking background worker.

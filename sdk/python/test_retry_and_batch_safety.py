@@ -18,6 +18,9 @@ from trajectdb import (
     BatchSpanProcessor,
     TrajectClient,
     TrajectHttpError,
+    _current_span_id,
+    _current_step,
+    _current_trace_id,
     parse_retry_after,
 )
 
@@ -38,6 +41,34 @@ def _stop_mock_server(server, thread):
     server.shutdown()
     server.server_close()
     thread.join(timeout=2.0)
+
+
+def _start_recording_server():
+    recorded: List[Dict[str, Any]] = []
+    lock = threading.Lock()
+
+    class RecordingHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            payload = json.loads(raw.decode("utf-8"))
+            with lock:
+                if self.path.startswith("/api/v1/spans/batch"):
+                    recorded.extend(payload.get("spans", []))
+                elif self.path.startswith("/api/v1/spans"):
+                    recorded.append(payload)
+            body = b'{"accepted":1}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv, thr, url = _start_mock_server(RecordingHandler)
+    return srv, thr, url, recorded, lock
 
 
 class RetryAndBatchSafetyTests(unittest.TestCase):
@@ -444,6 +475,714 @@ class RetryAndBatchSafetyTests(unittest.TestCase):
             self.assertEqual(errors[0][0][0]["name"], "failing_user_op")
         finally:
             client.close()
+
+    def test_batch_span_input_messages_not_mutated_by_later_appends(self):
+        srv, thr, url, recorded, _ = _start_recording_server()
+        client = TrajectClient(
+            url,
+            timeout=2.0,
+            max_retries=0,
+            batch_export=True,
+            batch_flush_secs=60.0,
+        )
+        try:
+            msgs: List[Dict[str, Any]] = [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "hi"},
+            ]
+            with client.span("chat_1", kind="LLM", input_messages=msgs):
+                pass
+            msgs.append({"role": "assistant", "content": "calling tool"})
+            msgs.append({"role": "tool", "content": "tool result"})
+            with client.span("chat_2", kind="LLM", input_messages=msgs):
+                pass
+            assert client.batch_processor is not None
+            client.batch_processor.flush(5.0)
+        finally:
+            client.close(timeout=2.0)
+            _stop_mock_server(srv, thr)
+
+        by_name = {s["name"]: s for s in recorded}
+        self.assertEqual(len(by_name["chat_1"]["input_messages"]), 2)
+        self.assertEqual(
+            [m["role"] for m in by_name["chat_1"]["input_messages"]],
+            ["system", "user"],
+        )
+        self.assertEqual(len(by_name["chat_2"]["input_messages"]), 4)
+        self.assertEqual(
+            [m["role"] for m in by_name["chat_2"]["input_messages"]],
+            ["system", "user", "assistant", "tool"],
+        )
+
+    def test_batch_span_nested_input_message_edits_after_exit(self):
+        srv, thr, url, recorded, _ = _start_recording_server()
+        client = TrajectClient(
+            url,
+            timeout=2.0,
+            max_retries=0,
+            batch_export=True,
+            batch_flush_secs=60.0,
+        )
+        try:
+            msgs: List[Dict[str, Any]] = [
+                {
+                    "role": "user",
+                    "content": "original content",
+                    "parts": [{"type": "text", "content": "original part"}],
+                }
+            ]
+            with client.span("nested_edit", kind="LLM", input_messages=msgs):
+                pass
+            msgs[0]["content"] = "x"
+            msgs[0]["parts"][0]["content"] = "x"
+            assert client.batch_processor is not None
+            client.batch_processor.flush(5.0)
+        finally:
+            client.close(timeout=2.0)
+            _stop_mock_server(srv, thr)
+
+        self.assertEqual(len(recorded), 1)
+        sent_msg = recorded[0]["input_messages"][0]
+        self.assertEqual(sent_msg["content"], "original content")
+        self.assertEqual(sent_msg["parts"][0]["content"], "original part")
+
+    def test_span_input_messages_append_inside_block_sync_and_batch(self):
+        for batch_export in (False, True):
+            with self.subTest(batch_export=batch_export):
+                srv, thr, url, recorded, _ = _start_recording_server()
+                client = TrajectClient(
+                    url,
+                    timeout=2.0,
+                    max_retries=0,
+                    batch_export=batch_export,
+                    batch_flush_secs=60.0,
+                )
+                try:
+                    msgs: List[Dict[str, Any]] = [{"role": "user", "content": "first"}]
+                    with client.span("append_inside", kind="LLM", input_messages=msgs):
+                        msgs.append({"role": "assistant", "content": "second"})
+                    if client.batch_processor is not None:
+                        client.batch_processor.flush(5.0)
+                finally:
+                    client.close(timeout=2.0)
+                    _stop_mock_server(srv, thr)
+
+                self.assertEqual(len(recorded), 1)
+                self.assertEqual(recorded[0]["input_messages"], [{"role": "user", "content": "first"}])
+
+    def test_batch_span_values_assigned_through_sp_not_mutated_after_exit(self):
+        srv, thr, url, recorded, _ = _start_recording_server()
+        client = TrajectClient(
+            url,
+            timeout=2.0,
+            max_retries=0,
+            batch_export=True,
+            batch_flush_secs=60.0,
+        )
+        try:
+            msgs: List[Dict[str, Any]] = [{"role": "user", "content": "m1"}]
+            tags: List[str] = ["t1"]
+            with client.span("via_sp", kind="LLM") as sp:
+                sp["input_messages"] = msgs
+                sp["attributes"] = {"tags": tags}
+            msgs.append({"role": "assistant", "content": "m2"})
+            tags.append("t2")
+            assert client.batch_processor is not None
+            client.batch_processor.flush(5.0)
+        finally:
+            client.close(timeout=2.0)
+            _stop_mock_server(srv, thr)
+
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(recorded[0]["input_messages"], [{"role": "user", "content": "m1"}])
+        self.assertEqual(recorded[0]["attributes"], {"tags": ["t1"]})
+
+    def test_batch_enqueue_reused_dict_preserves_each_snapshot(self):
+        srv, thr, url, recorded, _ = _start_recording_server()
+        client = TrajectClient(
+            url,
+            timeout=2.0,
+            max_retries=0,
+            batch_export=True,
+            batch_flush_secs=60.0,
+        )
+        try:
+            bp = client.batch_processor
+            assert bp is not None
+            d: Dict[str, Any] = {
+                "trace_id": "a" * 32,
+                "span_id": "1" * 16,
+                "name": "reused",
+                "attributes": {"step": 0},
+            }
+            for step in (0, 1, 2):
+                d["attributes"]["step"] = step
+                self.assertTrue(bp.enqueue(d))
+            bp.flush(5.0)
+        finally:
+            client.close(timeout=2.0)
+            _stop_mock_server(srv, thr)
+
+        self.assertEqual([s["attributes"]["step"] for s in recorded], [0, 1, 2])
+
+    def test_batch_span_dict_subclass_failing_deepcopy_is_snapshotted(self):
+        class NoDeepCopyDict(dict):
+            def __deepcopy__(self, memo):
+                raise TypeError("deepcopy not supported")
+
+        srv, thr, url, recorded, _ = _start_recording_server()
+        client = TrajectClient(
+            url,
+            timeout=2.0,
+            max_retries=0,
+            batch_export=True,
+            batch_flush_secs=60.0,
+        )
+        try:
+            msg = NoDeepCopyDict(role="user", content="orig_subclass")
+            with client.span("subclass_msg", kind="LLM", input_messages=[msg]):
+                pass
+            msg["content"] = "mutated_after_exit"
+            assert client.batch_processor is not None
+            client.batch_processor.flush(5.0)
+        finally:
+            client.close(timeout=2.0)
+            _stop_mock_server(srv, thr)
+
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(recorded[0]["input_messages"][0]["content"], "orig_subclass")
+
+    def test_span_snapshot_preserves_json_equivalence_sync_and_batch(self):
+        sample = ({7: "seven"}, 1.25, True, None)
+        expected = json.loads(json.dumps(sample))
+        for batch_export in (False, True):
+            with self.subTest(batch_export=batch_export):
+                srv, thr, url, recorded, _ = _start_recording_server()
+                client = TrajectClient(
+                    url,
+                    timeout=2.0,
+                    max_retries=0,
+                    batch_export=batch_export,
+                    batch_flush_secs=60.0,
+                )
+                try:
+                    with client.span(
+                        "json_equiv",
+                        kind="LLM",
+                        input_messages=[{"role": "user", "content": "hi", "extra": sample}],
+                        attributes={"sample": sample},
+                    ):
+                        pass
+                    if client.batch_processor is not None:
+                        client.batch_processor.flush(5.0)
+                finally:
+                    client.close(timeout=2.0)
+                    _stop_mock_server(srv, thr)
+
+                self.assertEqual(len(recorded), 1)
+                self.assertEqual(recorded[0]["input_messages"][0]["extra"], expected)
+                self.assertEqual(recorded[0]["attributes"]["sample"], expected)
+
+    def test_span_snapshot_non_json_and_cyclic_never_raise_sync_and_batch(self):
+        cyclic: List[Any] = []
+        cyclic.append(cyclic)
+        cyclic.append(cyclic)
+        cases: List[Tuple[str, Any]] = [
+            ("lock", [{"role": "user", "lock": threading.Lock()}]),
+            ("cyclic", cyclic),
+        ]
+        for batch_export in (False, True):
+            for label, payload in cases:
+                with self.subTest(batch_export=batch_export, case=label):
+                    srv, thr, url, _, _ = _start_recording_server()
+                    client = TrajectClient(
+                        url,
+                        timeout=2.0,
+                        max_retries=0,
+                        batch_export=batch_export,
+                        batch_flush_secs=60.0,
+                    )
+                    try:
+                        with client.span(f"bad_{label}", kind="LLM", input_messages=payload):
+                            pass
+                        if client.batch_processor is not None:
+                            client.batch_processor.flush(5.0)
+                        self.assertEqual(client.failed_spans, 1)
+                        self.assertIsNone(_current_trace_id.get())
+                    finally:
+                        client.close(timeout=2.0)
+                        _stop_mock_server(srv, thr)
+
+    def test_span_interrupted_copy_propagates_and_resets_context(self):
+        class InterruptDict(dict):
+            def items(self):
+                raise KeyboardInterrupt("interrupted copy")
+
+        srv, thr, url, _, _ = _start_recording_server()
+        client = TrajectClient(url, timeout=2.0, max_retries=0, batch_export=False)
+        prev_step = _current_step.get()
+        try:
+            bad = InterruptDict({"role": "user", "content": "hi"})
+            entered = False
+            with self.assertRaises(KeyboardInterrupt):
+                with client.span("interrupted", kind="LLM", input_messages=[bad]):
+                    entered = True
+            self.assertFalse(entered)
+            self.assertIsNone(_current_trace_id.get())
+            self.assertIsNone(_current_span_id.get())
+            self.assertEqual(_current_step.get(), prev_step)
+        finally:
+            client.close(timeout=2.0)
+            _stop_mock_server(srv, thr)
+
+    def test_batch_enqueue_racing_with_close_during_snapshot_is_counted_as_dropped(self):
+        in_snapshot = threading.Event()
+        allow_finish = threading.Event()
+        drops: List[Dict[str, Any]] = []
+
+        class BlockingDict(dict):
+            def items(self):
+                in_snapshot.set()
+                allow_finish.wait(timeout=5.0)
+                return super().items()
+
+        srv, thr, url, recorded, _ = _start_recording_server()
+        client = TrajectClient(
+            url,
+            timeout=2.0,
+            max_retries=0,
+            batch_export=True,
+            batch_flush_secs=60.0,
+            on_drop=lambda span: drops.append(span),
+        )
+        bp = client.batch_processor
+        assert bp is not None
+        payload = BlockingDict({"k": "v"})
+        span_ref: List[Dict[str, Any]] = []
+        worker_errors: List[BaseException] = []
+
+        def run_span():
+            try:
+                with client.span("ending_during_close", kind="LLM") as sp:
+                    sp["payload"] = payload
+                    span_ref.append(sp)
+            except BaseException as exc:
+                worker_errors.append(exc)
+
+        worker = threading.Thread(target=run_span)
+        try:
+            worker.start()
+            self.assertTrue(in_snapshot.wait(timeout=5.0), "enqueue did not reach _snapshot")
+            client.close(timeout=2.0)
+            self.assertFalse(bp._thread.is_alive())
+            allow_finish.set()
+            worker.join(timeout=5.0)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(worker_errors, [])
+            self.assertEqual(bp._queue.qsize(), 0)
+            self.assertEqual(len(recorded), 0)
+            self.assertEqual(bp.exported_spans, 0)
+            self.assertEqual(bp.failed_spans, 0)
+            self.assertEqual(bp.dropped_spans, 1)
+            self.assertEqual(client.dropped_spans, 1)
+            self.assertEqual(len(drops), 1)
+            self.assertIs(drops[0], span_ref[0])
+            self.assertIs(drops[0]["payload"], payload)
+        finally:
+            allow_finish.set()
+            worker.join(timeout=2.0)
+            client.close(timeout=2.0)
+            _stop_mock_server(srv, thr)
+
+    def test_batch_concurrent_enqueues_and_close_never_lose_spans_uncounted(self):
+        srv, thr, url, recorded, _ = _start_recording_server()
+        drops: List[Dict[str, Any]] = []
+        drops_lock = threading.Lock()
+
+        def record_drop(span: Dict[str, Any]) -> None:
+            with drops_lock:
+                drops.append(span)
+
+        client = TrajectClient(
+            url,
+            timeout=2.0,
+            max_retries=0,
+            batch_export=True,
+            batch_size=8,
+            batch_flush_secs=0.05,
+            max_queue_size=1000,
+            on_drop=record_drop,
+        )
+        bp = client.batch_processor
+        assert bp is not None
+
+        num_workers = 8
+        spans_per_worker = 25
+        total_spans = num_workers * spans_per_worker
+        started = threading.Barrier(num_workers + 1)
+        worker_errors: List[BaseException] = []
+
+        def worker_fn(worker_id: int) -> None:
+            try:
+                started.wait(timeout=5.0)
+                for idx in range(spans_per_worker):
+                    with client.span(
+                        f"w{worker_id}_{idx}",
+                        kind="LLM",
+                        input_messages=[{"role": "user", "content": f"m-{worker_id}-{idx}"}],
+                        attributes={"nested": {"worker": worker_id, "idx": idx}},
+                    ) as sp:
+                        sp["output_text"] = f"out-{worker_id}-{idx}"
+            except BaseException as exc:
+                worker_errors.append(exc)
+
+        workers = [threading.Thread(target=worker_fn, args=(i,)) for i in range(num_workers)]
+        try:
+            for w in workers:
+                w.start()
+            started.wait(timeout=5.0)
+            time.sleep(0.005)
+            client.close(timeout=5.0)
+            for w in workers:
+                w.join(timeout=10.0)
+                self.assertFalse(w.is_alive())
+            self.assertEqual(worker_errors, [])
+            self.assertFalse(bp._thread.is_alive())
+            self.assertEqual(bp._queue.qsize(), 0)
+            self.assertEqual(len(drops), bp.dropped_spans)
+            self.assertGreaterEqual(len(recorded), bp.exported_spans)
+            self.assertEqual(client.dropped_spans, bp.dropped_spans)
+            self.assertEqual(
+                client.failed_spans, client._sync_failed_spans + bp.failed_spans
+            )
+            self.assertEqual(
+                len(recorded) + client.failed_spans + client.dropped_spans,
+                total_spans,
+            )
+        finally:
+            client.close(timeout=2.0)
+            _stop_mock_server(srv, thr)
+
+    def test_span_exiting_after_batch_client_close_is_sent_synchronously(self):
+        srv, thr, url, recorded, _ = _start_recording_server()
+        drops: List[Dict[str, Any]] = []
+        client = TrajectClient(
+            url,
+            timeout=2.0,
+            max_retries=0,
+            batch_export=True,
+            batch_flush_secs=60.0,
+            on_drop=lambda span: drops.append(span),
+        )
+        try:
+            with client.span("outlives_close", kind="LLM"):
+                client.close(timeout=2.0)
+            self.assertEqual(len(recorded), 1)
+            self.assertEqual(recorded[0]["name"], "outlives_close")
+            self.assertEqual(client.dropped_spans, 0)
+            self.assertEqual(client.failed_spans, 0)
+            self.assertEqual(len(drops), 0)
+        finally:
+            client.close(timeout=2.0)
+            _stop_mock_server(srv, thr)
+
+    def test_span_docstring_and_output_or_prompt_replacement_sync_and_batch(self):
+        doc = TrajectClient.span.__doc__ or ""
+        self.assertIn("input_messages", doc)
+        self.assertIn("output_text", doc)
+        self.assertIn('sp["input_messages"]', doc)
+
+        for batch_export in (False, True):
+            with self.subTest(batch_export=batch_export):
+                srv, thr, url, recorded, _ = _start_recording_server()
+                client = TrajectClient(
+                    url,
+                    timeout=2.0,
+                    max_retries=0,
+                    batch_export=batch_export,
+                    batch_flush_secs=60.0,
+                )
+                try:
+                    msgs: List[Dict[str, Any]] = [{"role": "user", "content": "initial"}]
+                    with client.span("replace_and_answer", kind="LLM", input_messages=msgs) as sp:
+                        msgs.append({"role": "assistant", "content": "ignored_append"})
+                        sp["output_text"] = "final answer"
+                        sp["input_messages"] = [
+                            {"role": "user", "content": "initial"},
+                            {"role": "user", "content": "updated"},
+                        ]
+                    if client.batch_processor is not None:
+                        client.batch_processor.flush(5.0)
+                finally:
+                    client.close(timeout=2.0)
+                    _stop_mock_server(srv, thr)
+
+                self.assertEqual(len(recorded), 1)
+                self.assertEqual(recorded[0]["output_text"], "final answer")
+                self.assertEqual(
+                    recorded[0]["input_messages"],
+                    [
+                        {"role": "user", "content": "initial"},
+                        {"role": "user", "content": "updated"},
+                    ],
+                )
+
+
+    def test_guarded_delete_no_retry_on_connection_close_after_send(self):
+        cases = [
+            ("rollup_no_tenant", lambda c: c.drop_rollup_view("r")),
+            ("rollup_blank_tenant", lambda c: c.drop_rollup_view("r", tenant_id="   ")),
+            ("external_no_tenant", lambda c: c.drop_external_table("e")),
+            ("external_with_tenant", lambda c: c.drop_external_table("e", tenant_id="acme")),
+        ]
+        for label, invoke in cases:
+            with self.subTest(case=label):
+                calls = 0
+
+                class Handler(http.server.BaseHTTPRequestHandler):
+                    protocol_version = "HTTP/1.1"
+
+                    def log_message(self, *args):
+                        pass
+
+                    def do_GET(self):
+                        body = b'{"status":"ok"}'
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                    def do_DELETE(self):
+                        nonlocal calls
+                        calls += 1
+                        self.close_connection = True
+
+                srv, thr, url = _start_mock_server(Handler)
+                client = TrajectClient(url, timeout=1.0, max_retries=3, backoff_base_secs=0.01)
+                try:
+                    # Also verify a pooled keep-alive connection fails closed without retry.
+                    if label == "rollup_no_tenant":
+                        self.assertEqual(client.health()["status"], "ok")
+                    with self.assertRaises(Exception):
+                        invoke(client)
+                finally:
+                    client.close()
+                    _stop_mock_server(srv, thr)
+
+                self.assertEqual(
+                    calls,
+                    1,
+                    f"{label}: connection closed after DELETE must send exactly 1 request",
+                )
+
+    def test_guarded_delete_no_retry_on_post_send_timeout(self):
+        cases = [
+            ("rollup_no_tenant", lambda c: c.drop_rollup_view("r")),
+            ("external_table", lambda c: c.drop_external_table("e")),
+        ]
+        for label, invoke in cases:
+            with self.subTest(case=label):
+                calls = 0
+
+                class Handler(http.server.BaseHTTPRequestHandler):
+                    def log_message(self, *args):
+                        pass
+
+                    def do_DELETE(self):
+                        nonlocal calls
+                        calls += 1
+                        time.sleep(0.25)
+
+                srv, thr, url = _start_mock_server(Handler)
+                client = TrajectClient(url, timeout=0.05, max_retries=3, backoff_base_secs=0.01)
+                try:
+                    with self.assertRaises((TimeoutError, socket.timeout, OSError)):
+                        invoke(client)
+                finally:
+                    client.close()
+                    _stop_mock_server(srv, thr)
+
+                self.assertEqual(calls, 1, f"{label}: post-send timeout must not retry")
+
+    def test_guarded_delete_retries_only_on_429_or_503_with_retry_after(self):
+        retry_cases = [
+            ("rollup_503_retry_after", 503, lambda c: c.drop_rollup_view("r")),
+            ("rollup_429_retry_after", 429, lambda c: c.drop_rollup_view("r")),
+            ("external_503_retry_after", 503, lambda c: c.drop_external_table("e")),
+            (
+                "external_with_tenant_503_retry_after",
+                503,
+                lambda c: c.drop_external_table("e", tenant_id="acme"),
+            ),
+            ("external_429_retry_after", 429, lambda c: c.drop_external_table("e")),
+        ]
+        for label, first_status, invoke in retry_cases:
+            with self.subTest(case=label):
+                calls = 0
+
+                class Handler(http.server.BaseHTTPRequestHandler):
+                    def log_message(self, *args):
+                        pass
+
+                    def do_DELETE(self):
+                        nonlocal calls
+                        calls += 1
+                        if calls == 1:
+                            body = b'{"error":"busy"}'
+                            self.send_response(first_status)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Retry-After", "0")
+                            self.send_header("Content-Length", str(len(body)))
+                            self.end_headers()
+                            self.wfile.write(body)
+                            return
+                        body = b'{"status":"ok","dropped":true}'
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                srv, thr, url = _start_mock_server(Handler)
+                client = TrajectClient(url, timeout=1.0, max_retries=3, backoff_base_secs=0.01)
+                try:
+                    res = invoke(client)
+                finally:
+                    client.close()
+                    _stop_mock_server(srv, thr)
+
+                self.assertTrue(res.get("dropped"), f"{label}: expected drop success, got {res}")
+                self.assertEqual(calls, 2, f"{label}: expected 2 requests")
+
+        # 503 with Retry-After followed by connection close stops at 2 requests.
+        calls_then_close = 0
+
+        class RetryThenCloseHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_DELETE(self):
+                nonlocal calls_then_close
+                calls_then_close += 1
+                if calls_then_close == 1:
+                    body = b'{"error":"busy"}'
+                    self.send_response(503)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Retry-After", "0")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.close_connection = True
+
+        srv, thr, url = _start_mock_server(RetryThenCloseHandler)
+        client = TrajectClient(url, timeout=1.0, max_retries=3, backoff_base_secs=0.01)
+        try:
+            with self.assertRaises(Exception):
+                client.drop_rollup_view("r")
+        finally:
+            client.close()
+            _stop_mock_server(srv, thr)
+        self.assertEqual(calls_then_close, 2)
+
+        no_retry_cases = [
+            ("rollup_503_no_header", 503, None, lambda c: c.drop_rollup_view("r")),
+            ("rollup_503_blank_header", 503, "   ", lambda c: c.drop_rollup_view("r")),
+            ("rollup_429_no_header", 429, None, lambda c: c.drop_rollup_view("r")),
+            ("rollup_500_with_header", 500, "0", lambda c: c.drop_rollup_view("r")),
+            ("rollup_502_with_header", 502, "0", lambda c: c.drop_rollup_view("r")),
+            ("rollup_504_with_header", 504, "0", lambda c: c.drop_rollup_view("r")),
+            ("external_503_no_header", 503, None, lambda c: c.drop_external_table("e")),
+            ("external_429_no_header", 429, None, lambda c: c.drop_external_table("e")),
+            ("external_502_with_header", 502, "0", lambda c: c.drop_external_table("e")),
+            ("external_504_with_header", 504, "0", lambda c: c.drop_external_table("e")),
+        ]
+        for label, status_code, retry_after, invoke in no_retry_cases:
+            with self.subTest(case=label):
+                calls = 0
+
+                class Handler(http.server.BaseHTTPRequestHandler):
+                    def log_message(self, *args):
+                        pass
+
+                    def do_DELETE(self):
+                        nonlocal calls
+                        calls += 1
+                        body = b'{"error":"temporary"}'
+                        self.send_response(status_code)
+                        self.send_header("Content-Type", "application/json")
+                        if retry_after is not None:
+                            self.send_header("Retry-After", retry_after)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                srv, thr, url = _start_mock_server(Handler)
+                client = TrajectClient(url, timeout=1.0, max_retries=3, backoff_base_secs=0.01)
+                try:
+                    with self.assertRaises(TrajectHttpError) as ctx:
+                        invoke(client)
+                finally:
+                    client.close()
+                    _stop_mock_server(srv, thr)
+
+                self.assertEqual(ctx.exception.status, status_code)
+                self.assertEqual(calls, 1, f"{label}: must not retry without explicit 429/503 Retry-After")
+
+    def test_explicit_tenant_rollup_drop_and_ordinary_requests_keep_retry_behavior(self):
+        cases = [
+            ("rollup_with_tenant_close", "close", lambda c: c.drop_rollup_view("r", tenant_id="acme")),
+            ("rollup_with_tenant_503", "503_no_hdr", lambda c: c.drop_rollup_view("r", tenant_id="acme")),
+            ("other_delete_503", "503_no_hdr", lambda c: c.drop_stream_source("src-1")),
+            ("other_delete_close", "close", lambda c: c.drop_stream_source("src-1")),
+            ("ordinary_get_503", "503_no_hdr", lambda c: c.health()),
+        ]
+        for label, mode, invoke in cases:
+            with self.subTest(case=label):
+                calls = 0
+
+                class Handler(http.server.BaseHTTPRequestHandler):
+                    def log_message(self, *args):
+                        pass
+
+                    def _handle(self):
+                        nonlocal calls
+                        calls += 1
+                        if calls == 1:
+                            if mode == "close":
+                                self.close_connection = True
+                                return
+                            body = b'{"error":"temporary"}'
+                            self.send_response(503)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(body)))
+                            self.end_headers()
+                            self.wfile.write(body)
+                            return
+                        body = b'{"status":"ok","dropped":true}'
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                    def do_DELETE(self):
+                        self._handle()
+
+                    def do_GET(self):
+                        self._handle()
+
+                srv, thr, url = _start_mock_server(Handler)
+                client = TrajectClient(url, timeout=1.0, max_retries=3, backoff_base_secs=0.01)
+                try:
+                    res = invoke(client)
+                finally:
+                    client.close()
+                    _stop_mock_server(srv, thr)
+
+                self.assertEqual(res.get("status"), "ok")
+                self.assertEqual(calls, 2, f"{label}: expected existing retry behavior (2 requests)")
 
 
 if __name__ == "__main__":

@@ -3909,4 +3909,19 @@ mod tests {
         tampered[12] ^= 0x55;
         assert!(VideoGopIndex::decode_bin(&tampered).is_err());
     }
+
+    #[test]
+    fn from_str_name_names_wrong_value_and_is_not_rights_refusal() {
+        let err = VideoCodec::from_str_name("permission denied").unwrap_err();
+        match err {
+            DbError::InvalidArgument(msg) => {
+                assert_eq!(
+                    msg,
+                    "unsupported video codec 'permission denied' (expected h264, h265, or av1)"
+                );
+                assert!(!crate::error::is_rights_refusal_text(&msg));
+            }
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+    }
 }

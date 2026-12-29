@@ -16,9 +16,8 @@ def source(name):
     return (ROOT / f"src/{name}.rs").read_text()
 
 
-def location(name, match):
-    line = source(name).count("\n", 0, match.start()) + 1
-    return f"[{name}.rs:{line}]({REPO}{name}.rs#L{line})"
+def location(name, symbol):
+    return f"[`{symbol}` in {name}.rs]({REPO}{name}.rs)"
 
 
 COMMANDS = {
@@ -318,6 +317,8 @@ For NVMe capacity, `--nvme-cache-gb` and then `TRAJECTDB_NVME_CACHE_GB` are chec
 | Block cache | `--block-cache-mb 64` | 64 MiB |
 | HTTP | `--bind 127.0.0.1:4318` | No listener |
 
+In a Multi-Raft cluster from apply level 3, SQL statements inside a replicated log entry may use four times the larger of `--max-query-memory-mb` and 1 GiB (`0` stays unlimited). Before appending to the Raft log, the shard leader tries the query of a replicated `DELETE`, `UPDATE`, or materialized view first and answers HTTP `429` before anything is written when the query needs more than `--max-query-memory-mb` (from apply level 3: more than the larger of the setting and 1 GiB; `0` is unlimited) or runs longer than `--max-query-ms`.
+
 ### Embedded fields
 
 The following [constructor expressions](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs) apply before caller overrides.
@@ -607,7 +608,7 @@ trajectdb doctor --data-dir /var/lib/trajectdb
 
 | Command | Usage | Description |
 | :--- | :--- | :--- |
-| `compact` | `trajectdb compact [--data DIR] [--table NAME] [--tenant-partition] [--target-rows N] [--workers W]` or `trajectdb compact --url URL [--table NAME] [--api-key KEY]` | Flushes memtables and compacts local `.tseg`/`.ctseg` segments and eval `.tsst` files (`OPTIMIZE TABLE`). Pass `--tenant-partition` (with optional `--target-rows` / `--workers`) for tenant-pure segment packing with 8,192-row `GranuleMark` pruning, or `--table scores` to upgrade L1 score SSTs to `0xB4 SCOL` columnar layout. |
+| `compact` | `trajectdb compact [--data DIR] [--table NAME] [--tenant-partition] [--target-rows N] [--workers W]` or `trajectdb compact --url URL [--table NAME] [--api-key KEY]` | Flushes memtables and compacts local `.tseg`/`.ctseg` segments and eval `.tsst` files (`OPTIMIZE TABLE`). Pass `--tenant-partition` (with optional `--target-rows` / `--workers`) for tenant-pure segment packing with 8,192-row `GranuleMark` pruning, or `--table scores` to upgrade L1 score SSTs to `0xB4 SCOL` columnar layout. On a Multi-Raft replica, `--table` does nothing for `SummingMergeTree`, `CollapsingMergeTree`, or `VersionedCollapsingMergeTree` tables; reclaiming the space of dropped columns and rewriting under a new encryption key also require a replicated `OPTIMIZE TABLE` through the cluster. |
 | `check-table` | `trajectdb check-table --url URL --table NAME [--api-key KEY]` or `trajectdb check-table --data-dir DIR --table NAME` | Runs `CHECK TABLE <name>` to validate CRC32C/BLAKE3 checksums on every part and exits non-zero if any part fails. |
 | `scrub` (alias `verify`) | `trajectdb scrub [--data DIR]` | Opens the local directory and executes a deep CRC32C + BLAKE3 bit-rot integrity scrub (`VERIFY INTEGRITY`). |
 | `stats` | `trajectdb stats [--data DIR]` | Prints storage footprint, row counts, Merkle-DAG deduplication ratio, and index stats. |
@@ -884,6 +885,7 @@ LIMITS = [
     ("engine", "MAX_AUTO_SKETCH_HNSW_NODES", "Automatic sketch index", "nodes", "Automatic indexing stops. Explicit vectors have separate behavior."),
     ("engine", "MAX_EXPLICIT_PARTITION_DIMS", "Explicit HNSW dimension partitions", "dimensions", "Distinct non-default explicit vector dimensions indexed in HNSW; REST searches for skipped dimensions return HTTP 400."),
     ("engine", "MAX_EXPLICIT_VECTOR_DIM", "Explicit HNSW vector width", "dimensions", "Maximum explicit vector width indexed in HNSW partitions; wider REST queries return HTTP 400."),
+    ("storage/vector", "MAX_HNSW_NODES", "HNSW vectors per width file", "vectors", "Per-width `.thnsw` files cap at 4 GiB unpacked graph data and 10,000,000 live vectors; larger widths persist an oversize marker instead of failing flush, backup, retention, or VACUUM."),
     ("storage/materialized_views", "SEEN_MEM_SPILL_THRESHOLD", "Materialized view seen spans", "entries", "Spill to sorted storage, not a fixed deduplication window."),
     ("storage/iceberg", "ICEBERG_SEEN_CACHE_CAP", "Iceberg refresh seen fingerprints", "entries", "Fails incremental ticks cleanly before export once 65,536 unpruned entries are reached (~64 B RAM / 16 B disk per row); narrow the query or use a plain FROM spans incremental query so flushed entries prune below the WAL watermark."),
     ("engine", "max_query_ms", "Query deadline", "ms", "Cooperative cancellation at a deadline check."),
@@ -892,6 +894,9 @@ LIMITS = [
     ("cluster/coordinator", "coordinator_memory_limit_bytes", "Coordinator query memory budget", "MiB", "Distributed aggregate merge, shuffle, and spill operators charge working memory against --coordinator-memory-limit-mb. Array and string aggregates (groupArray, groupArray(N), groupUniqArray, groupArraySorted, string_agg) honour any explicit N up to this budget and fail with HTTP 429 instead of truncating when exceeded."),
     ("storage/wal", "DEFAULT_WAL_ARCHIVE_MAX_SEGMENTS", "WAL archive count", "segments", "The oldest history is pruned."),
     ("storage/wal", "DEFAULT_WAL_ARCHIVE_MAX_BYTES", "WAL archive size", "MiB", "Byte pressure also prunes history."),
+    ("storage/relations", "MAX_TX_STAGED_BYTES", "Transaction staged data", "MiB", "Staged writes in a single open transaction exceeding the budget fail with ResourceExhausted (SQLSTATE 53200 over PGwire). Override with TRAJECTDB_MAX_TX_STAGED_BYTES."),
+    ("storage/relations", "MAX_PROCESS_TX_STAGED_BYTES", "Process-wide staged transaction data", "MiB", "Total staged writes across concurrent open transactions exceeding the budget fail with ResourceExhausted until active transactions commit, roll back, or expire. Override with TRAJECTDB_MAX_PROCESS_TX_STAGED_BYTES."),
+    ("storage/relations", "MAX_TX_SAVEPOINTS", "Transaction savepoints", "savepoints", "Active unreleased savepoints per open transaction; further SAVEPOINT commands fail until released or rolled back. Override with TRAJECTDB_MAX_TX_SAVEPOINTS."),
     ("streaming/pg_cdc", "max_tx_buffer_bytes", "pg-mirror without spill", "MiB", "Buffered transaction exceeding the budget fails."),
     ("streaming/pg_cdc", "max_tx_buffer_ops", "pg-mirror buffer", "operations", "Spill if enabled, otherwise fail."),
     ("bin/trajectdb", "cfg.tx_spill_threshold_bytes", "pg-mirror CLI spill threshold", "MiB", "Begin disk spill. Set --tx-spill-threshold-mb 0 to disable."),
@@ -919,7 +924,7 @@ These defaults apply to this checkout. Each layer checks its own budget. A trans
             if value % scale:
                 raise ValueError(f"{symbol}: no longer a multiple of {unit}")
             value //= scale
-        lines.append(f"| {label} | {value:,} {unit} | {consequence} | {location(file, match)} |")
+        lines.append(f"| {label} | {value:,} {unit} | {consequence} | {location(file, symbol)} |")
     lines.append("""
 ## Retention and retries {#retention}
 
@@ -935,7 +940,11 @@ On vectorized `spans` queries, `quantileExact`, `quantilesExact`, `p25` to `p99`
 
 ## Custom-table query memory budget {#custom-table-query-memory}
 
-Custom-table `FINAL` and `GROUP BY` queries account working memory against `--max-query-memory-mb` (`TRAJECTDB_MAX_QUERY_MEMORY_MB`, default 256 MiB). Queries over roughly 1.0–1.15M input rows with 3 `Int64` columns (or fewer for wider rows), including `GROUP BY` without `FINAL` on tables holding delete rows, return HTTP `429` at the default 256 MiB budget where 1.12.0 answered. Custom-table `FINAL` and `GROUP BY` do not spill to disk under `TRAJECTDB_SPILL_MEMORY_MB` or `query_spill_threshold_bytes`; raise `--max-query-memory-mb` (or `TRAJECTDB_MAX_QUERY_MEMORY_MB`) when those queries must complete. The budget accounts estimated working memory and does not cap process RSS: measured peak RSS at refusal under the 256 MiB budget was roughly 1.1–1.3 GB (about 4–5× the accounted budget).""")
+Custom-table `FINAL` and `GROUP BY` queries account working memory against `--max-query-memory-mb` (`TRAJECTDB_MAX_QUERY_MEMORY_MB`, default 256 MiB). Queries over roughly 1.0–1.15M input rows with 3 `Int64` columns (or fewer for wider rows), including `GROUP BY` without `FINAL` on tables holding delete rows, return HTTP `429` at the default 256 MiB budget where 1.12.0 answered. Custom-table `FINAL` and `GROUP BY` do not spill to disk under `TRAJECTDB_SPILL_MEMORY_MB` or `query_spill_threshold_bytes`; raise `--max-query-memory-mb` (or `TRAJECTDB_MAX_QUERY_MEMORY_MB`) when those queries must complete. The budget accounts estimated working memory and does not cap process RSS: measured peak RSS at refusal under the 256 MiB budget was roughly 1.1–1.3 GB (about 4–5× the accounted budget).
+
+## HNSW index file size {#hnsw-file-size}
+
+Each `.thnsw` HNSW vector index file (`indexes/vectors.thnsw` or `indexes/vectors_d<dim>.thnsw`) stores at most 4 GiB of unpacked graph bytes (including the 5-byte LZ4 frame header) and at most 10,000,000 live vectors (~2.6 million 1536-dimensional vectors per width). When a width exceeds either limit, `FLUSH`, `BACKUP TO`, `APPLY RETENTION`, `VACUUM`, clean shutdown, and `rotate_encryption_key` write a compact `THN3` oversize marker in place of that width's graph so maintenance continues cleanly. Ordinary writable local servers rebuild the width from stored segments on startup. The rebuild at start-up and VACUUM read from the newest file back and stop at 250,000 documents of the text index and 25,000 vectors of the primary width, so older vectors can be missing; use an IVF index for more. Read-only and `--object-store-primary` servers do not rebuild at startup: they log the width, load all other widths normally, and return empty search results (`[]`) for the oversized width after a restart. Running `VACUUM` does not make an oversized width fit back into `.thnsw` while those vectors remain live; build and attach an IVF vector index (`vectors.tivf`) for that width instead.""")
     return "\n".join(lines)
 
 

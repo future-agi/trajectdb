@@ -4,7 +4,12 @@ metadata:
   name: trajectdb-coordinator
   namespace: trajectdb
 spec:
-  replicas: 2
+  # Replica count is managed by the HorizontalPodAutoscaler below.
+  # When upgrading an existing Deployment whose last-applied annotation still
+  # contains `spec.replicas`, remove `spec.replicas` from that annotation first
+  # (`kubectl -n trajectdb apply edit-last-applied deployment/trajectdb-coordinator`)
+  # and then run a normal `kubectl apply` so client-side `kubectl apply` does not
+  # clear `spec.replicas` to 1 while the HPA scales back up.
   selector:
     matchLabels:
       app: trajectdb-coordinator
@@ -32,7 +37,7 @@ spec:
       containers:
         - name: coordinator
           # Pin to immutable @sha256:<digest> in release CI
-          image: ghcr.io/future-agi/trajectdb:v1.13.2
+          image: ghcr.io/future-agi/trajectdb:v1.14.0
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false

@@ -3142,14 +3142,53 @@ fn parse_health_probe_request(hdr_bytes: &[u8]) -> (String, String, Option<Strin
     (path, query, accept_encoding, is_head)
 }
 
-fn serialize_health_response(mut resp: HttpResponse, is_head: bool) -> Vec<u8> {
+fn is_valid_http_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn sanitize_http_header_value(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { ' ' })
+        .collect()
+}
+
+fn format_extra_headers(headers: &[(String, String)]) -> String {
     let mut extra = String::new();
-    for (k, v) in &resp.extra_headers {
+    for (k, v) in headers {
+        if !is_valid_http_header_name(k) {
+            continue;
+        }
         extra.push_str(k);
         extra.push_str(": ");
-        extra.push_str(v);
+        extra.push_str(&sanitize_http_header_value(v));
         extra.push_str("\r\n");
     }
+    extra
+}
+
+fn serialize_health_response(mut resp: HttpResponse, is_head: bool) -> Vec<u8> {
+    let extra = format_extra_headers(&resp.extra_headers);
     let body = std::mem::take(&mut resp.body);
     let head = format!(
         "HTTP/1.1 {} {}\r\n\
@@ -4456,6 +4495,7 @@ fn is_process_wide_engine_metric(name: &str) -> bool {
             | "trajectdb_multi_raft_apply_results_mismatch_total"
             | "trajectdb_multi_raft_span_parts_legacy_batches_total"
             | "trajectdb_raft_snapshot_install_refused_total"
+            | "trajectdb_raft_snapshot_span_export_conflicts_total"
     )
 }
 
@@ -4783,9 +4823,10 @@ pub fn reader_replica(id: usize, group: &ReaderGroup) -> Option<&TrajectDb> {
     select_reader_replica(id, &group.replicas, group.require_checkpoint).map(|(db, _)| db)
 }
 
-/// Age in milliseconds, measured at `now_ns`, of a reader checkpoint whose writer had applied
-/// every committed entry by `captured_ns`; `None` when the writer recorded no time. A time ahead
-/// of the local clock counts as age 0.
+/// Age in milliseconds, measured at `now_ns`, of a reader checkpoint with freshness time
+/// `captured_ns` (when a leader had applied every committed entry, or when a follower had applied
+/// everything the leader had applied); `None` when the writer recorded no time. A time ahead of
+/// the local clock counts as age 0.
 pub(crate) fn checkpoint_age_ms(captured_ns: u64, now_ns: u64) -> Option<u64> {
     if captured_ns == 0 {
         None
@@ -5224,7 +5265,17 @@ fn serve_single_http_request(
                     let rl_key_owned: String = db
                         .rate_limit_principal_key(supplied.as_deref())
                         .unwrap_or_else(|| format!("ip:{peer_ip}"));
-                    match rl.check(&rl_key_owned) {
+                    // Keep metadata-only table-routing probes in their own bucket at the same RPS
+                    // limit so coordinator probes do not consume the caller's data-query quota
+                    // while direct calls to `/api/v1/internal/resolve-tables` remain rate-limited.
+                    let effective_rl_key = if req.method == "POST"
+                        && req.path == "/api/v1/internal/resolve-tables"
+                    {
+                        format!("resolve-tables:{rl_key_owned}")
+                    } else {
+                        rl_key_owned
+                    };
+                    match rl.check(&effective_rl_key) {
                         Ok(()) => None,
                         Err(retry_secs) => Some(
                             HttpResponse::error_json(
@@ -5600,6 +5651,11 @@ fn has_non_simple_browser_write_proof(req: &HttpRequest) -> bool {
 /// non-simple write proof, and DNS-rebinding `Host` validation) across all non-probe HTTP routes
 /// and SQL endpoints.
 ///
+/// Returns `Ok(true)` when header checks pass only subject to the deferred same-origin read-only
+/// `POST /` browser SQL body check (which the caller must enforce via
+/// [`check_read_only_browser_sql`] after authentication and before body decompression), and
+/// `Ok(false)` otherwise.
+///
 /// In unauthenticated loopback mode (`requires_auth == false`), arbitrary loopback origins on
 /// other ports (e.g. `http://localhost:8000` or `http://127.0.0.1:8000`) are REJECTED alongside
 /// private-LAN and external origins: ONLY the exact serving origin and explicit
@@ -5611,7 +5667,7 @@ pub(crate) fn check_cross_site_request_with_policy(
     is_health_or_metrics_probe: bool,
     is_public_ui: bool,
     policy: &HttpSecurityPolicy,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<bool, String> {
     let host_opt = req.headers.get("host").map(String::as_str);
 
     // 1. Host header validation in unauthenticated mode: reject non-loopback `Host` headers
@@ -5635,7 +5691,7 @@ pub(crate) fn check_cross_site_request_with_policy(
 
     // Read-only health/metrics probes and top-level static UI navigation do not leak/mutate DB data.
     if is_health_or_metrics_probe || is_public_ui {
-        return Ok(());
+        return Ok(false);
     }
 
     let origin_opt = req.headers.get("origin").map(String::as_str);
@@ -5680,21 +5736,25 @@ pub(crate) fn check_cross_site_request_with_policy(
     check_browser_write_proof(req, explicitly_allowed)
 }
 
-/// Defense-in-depth on state-changing browser writes, shared by standalone nodes and the
-/// coordinator. Call it only after the `Origin` header, when present, has been accepted.
+const BROWSER_WRITE_PROOF_ERR: &str = "forbidden: browser-Origin write requires non-simple Content-Type (e.g. application/json) or custom header (e.g. X-Requested-With)";
+
+/// Defense-in-depth header check on state-changing browser writes, shared by standalone nodes and
+/// the coordinator. Call it only after the `Origin` header, when present, has been accepted.
 ///
 /// A request whose method is not `GET`, `HEAD` or `OPTIONS` is refused when it carries
 /// `Sec-Fetch-Mode: no-cors`, or when it carries `Origin` without a non-simple `Content-Type`
-/// (e.g. `application/json`) or custom header. A same-origin `POST /` with no query string whose
-/// body parses as a read-only SQL statement passes. `explicitly_allowed` is true when `Origin`
-/// matched the operator allow-list; the read-only exception then does not apply.
+/// (e.g. `application/json`) or custom header. Never reads or parses `req.body`: when only the
+/// same-origin `POST /` (empty query string) read-only SQL exception could admit the request,
+/// returns `Ok(true)` so the caller runs [`check_read_only_browser_sql`] after authentication.
+/// `explicitly_allowed` is true when `Origin` matched the operator allow-list; the read-only
+/// exception then does not apply.
 pub(crate) fn check_browser_write_proof(
     req: &HttpRequest,
     explicitly_allowed: bool,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<bool, String> {
     let is_state_changing = !matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS");
     if !is_state_changing {
-        return Ok(());
+        return Ok(false);
     }
     if let Some(sfm) = req.headers.get("sec-fetch-mode").map(String::as_str)
         && sfm.trim().eq_ignore_ascii_case("no-cors")
@@ -5702,22 +5762,32 @@ pub(crate) fn check_browser_write_proof(
         return Err("forbidden: no-cors state-changing browser request rejected".to_string());
     }
     if req.headers.contains_key("origin") && !has_non_simple_browser_write_proof(req) {
-        let is_same_origin_readonly_sql = !explicitly_allowed
+        if !explicitly_allowed
             && req.method == "POST"
             && req.path == "/"
             && req.query.trim().is_empty()
-            && std::str::from_utf8(&req.body)
-                .ok()
-                .and_then(|s| crate::query::parser::parse_query(s).ok())
-                .is_some_and(|stmt| crate::query::executor::is_read_only_sql_stmt(&stmt));
-        if !is_same_origin_readonly_sql {
-            return Err(
-                "forbidden: browser-Origin write requires non-simple Content-Type (e.g. application/json) or custom header (e.g. X-Requested-With)"
-                    .to_string(),
-            );
+        {
+            return Ok(true);
         }
+        return Err(BROWSER_WRITE_PROOF_ERR.to_string());
     }
-    Ok(())
+    Ok(false)
+}
+
+/// Deferred body check for a same-origin `POST /` browser request carrying a simple
+/// `Content-Type` and no custom header. Run only after authentication succeeds and before body
+/// decompression: admits the request only when the raw wire body parses as a read-only SQL
+/// statement, otherwise returns the same `403` refusal message as [`check_browser_write_proof`].
+pub(crate) fn check_read_only_browser_sql(req: &HttpRequest) -> std::result::Result<(), String> {
+    let is_same_origin_readonly_sql = std::str::from_utf8(&req.body)
+        .ok()
+        .and_then(|s| crate::query::parser::parse_query(s).ok())
+        .is_some_and(|stmt| crate::query::executor::is_read_only_sql_stmt(&stmt));
+    if is_same_origin_readonly_sql {
+        Ok(())
+    } else {
+        Err(BROWSER_WRITE_PROOF_ERR.to_string())
+    }
 }
 
 /// Resolve the `Access-Control-Allow-Origin` value to echo for a request.
@@ -5776,13 +5846,7 @@ pub(crate) fn write_http_response_with_cors(
     } else {
         "Connection: close\r\n"
     };
-    let mut extra = String::new();
-    for (k, v) in &resp.extra_headers {
-        extra.push_str(k);
-        extra.push_str(": ");
-        extra.push_str(v);
-        extra.push_str("\r\n");
-    }
+    let extra = format_extra_headers(&resp.extra_headers);
 
     if let Some(chunk_iter) = resp.stream.take() {
         let head = format!(
@@ -8560,5 +8624,43 @@ mod internal_dremel_auth_tests {
         let err_400 = decompress_http_lz4_frames_bounded(&corrupt, &mut budget5, 1024)
             .expect_err("corrupt match offset must return 400");
         assert_eq!(err_400.0, 400);
+    }
+
+    #[test]
+    fn test_format_extra_headers_strips_control_and_non_ascii_chars() {
+        let headers = vec![
+            (
+                "X-TrajectDB-Warning".to_string(),
+                "line1\r\nX-Second: 1\0\t\u{00e9}ok".to_string(),
+            ),
+            ("Bad\r\nHeader".to_string(), "dropped".to_string()),
+            ("".to_string(), "empty-name".to_string()),
+            ("X-Ok".to_string(), "plain value".to_string()),
+        ];
+        let formatted = format_extra_headers(&headers);
+        assert_eq!(
+            formatted,
+            "X-TrajectDB-Warning: line1  X-Second: 1   ok\r\nX-Ok: plain value\r\n"
+        );
+        let resp = HttpResponse::empty(200)
+            .with_header("X-TrajectDB-Warning", "a\r\nX-Extra: b")
+            .with_header("Invalid:Name", "ignored");
+        let wire = String::from_utf8(serialize_health_response(resp, false)).unwrap();
+        let (head, _) = wire.split_once("\r\n\r\n").unwrap();
+        assert!(
+            head.lines()
+                .any(|l| l == "X-TrajectDB-Warning: a  X-Extra: b"),
+            "warning header must stay on one line: {head}"
+        );
+        assert!(
+            !head
+                .lines()
+                .any(|l| l.to_ascii_lowercase().starts_with("x-extra:")),
+            "control characters in value must not start a new header line: {head}"
+        );
+        assert!(
+            !head.contains("Invalid:Name"),
+            "malformed header name must be omitted: {head}"
+        );
     }
 }

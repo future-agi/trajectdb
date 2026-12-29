@@ -21,7 +21,45 @@ use crate::storage::fulltext::for_each_token;
 const THNSW_MAGIC: &[u8; 4] = b"THNS";
 const THNSW_V3_MAGIC: &[u8; 4] = b"THN3";
 const THNSW_V3_FLAG_EXACT_VECTORS: u8 = 0x01;
+/// Maximum live vectors persisted in a single `.thnsw` file (matches the reader's cap).
+pub(crate) const MAX_HNSW_NODES: usize = 10_000_000;
+/// Compact `THN3` graph payload marking an index that exceeds the single-file persistence limit.
+const THNSW_OVERSIZE_PAYLOAD: &[u8] = &[1, 0xFF, 0xFF, 0xFF, 0xFF, 0];
 pub const DEFAULT_SKETCH_DIM: usize = 128;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MAX_HNSW_GRAPH_BYTES: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestHnswGraphLimitGuard {
+    prev: Option<usize>,
+}
+
+#[cfg(test)]
+impl TestHnswGraphLimitGuard {
+    pub(crate) fn enter(limit_bytes: usize) -> Self {
+        let prev = TEST_MAX_HNSW_GRAPH_BYTES.with(|c| c.replace(Some(limit_bytes)));
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestHnswGraphLimitGuard {
+    fn drop(&mut self) {
+        TEST_MAX_HNSW_GRAPH_BYTES.with(|c| c.set(self.prev));
+    }
+}
+
+fn max_hnsw_graph_bytes() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = TEST_MAX_HNSW_GRAPH_BYTES.with(|c| c.get()) {
+        return limit;
+    }
+    u32::MAX as usize
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -883,25 +921,24 @@ impl HnswIndex {
         }
     }
 
-    /// Serialize HNSW graph to `.thnsw` (v3 `THN3`) bytes in RAM with LZ4 graph + optional
-    /// bit-exact `TV01` lossless vector block & CRC32C.
-    pub fn to_bytes(&self) -> Result<Vec<u8>> {
-        if !self.deleted_nodes.is_empty() {
-            let mut compacted = HnswIndex::new(self.dim, self.metric);
-            compacted.set_compression_profile(self.compression_profile);
-            for (idx, node) in self.nodes.iter().enumerate() {
-                if self.deleted_nodes.contains(&(idx as u32)) {
-                    continue;
-                }
-                if let Some(exact) = self.get_exact_vector(idx as u32) {
-                    compacted.insert(node.trace_id, node.span_id, exact);
-                } else {
-                    let approx = node.vector.decode();
-                    compacted.insert(node.trace_id, node.span_id, &approx);
-                }
+    fn compact_live_nodes(&self) -> HnswIndex {
+        let mut compacted = HnswIndex::new(self.dim, self.metric);
+        compacted.set_compression_profile(self.compression_profile);
+        for (idx, node) in self.nodes.iter().enumerate() {
+            if self.deleted_nodes.contains(&(idx as u32)) {
+                continue;
             }
-            return compacted.to_bytes();
+            if let Some(exact) = self.get_exact_vector(idx as u32) {
+                compacted.insert(node.trace_id, node.span_id, exact);
+            } else {
+                let approx = node.vector.decode();
+                compacted.insert(node.trace_id, node.span_id, &approx);
+            }
         }
+        compacted
+    }
+
+    fn encode_graph_raw(&self) -> Vec<u8> {
         let mut raw = Vec::new();
         varint::encode_u64(self.dim as u64, &mut raw);
         raw.push(self.metric as u8);
@@ -928,11 +965,10 @@ impl HnswIndex {
                 }
             }
         }
-        let comp = lz4::compress(&raw);
-        crate::crypto::aead::zeroize_bytes(&mut raw);
-        let comp_len = u32::try_from(comp.len())
-            .map_err(|_| DbError::Codec("HNSW graph payload exceeds u32::MAX".into()))?;
+        raw
+    }
 
+    fn finish_v3_bytes(&self, comp: &[u8], comp_len: u32) -> Result<Vec<u8>> {
         let has_exact = !self.exact_vectors.is_empty()
             && self.exact_vectors.len() <= MAX_TENSOR_ELEMS
             && self.exact_start_node <= self.nodes.len();
@@ -949,7 +985,7 @@ impl HnswIndex {
         let mut out = Vec::with_capacity(4 + 4 + comp.len() + 1 + extra_cap + 4);
         out.extend_from_slice(THNSW_V3_MAGIC);
         out.extend_from_slice(&comp_len.to_le_bytes());
-        out.extend_from_slice(&comp);
+        out.extend_from_slice(comp);
         if let Some(ref tv01) = tv01_block {
             let tv01_len = u32::try_from(tv01.len())
                 .map_err(|_| DbError::Codec("TV01 exact-vector block exceeds u32::MAX".into()))?;
@@ -966,8 +1002,144 @@ impl HnswIndex {
         Ok(out)
     }
 
+    fn oversize_marker_bytes() -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + 4 + THNSW_OVERSIZE_PAYLOAD.len() + 1 + 4);
+        out.extend_from_slice(THNSW_V3_MAGIC);
+        out.extend_from_slice(&(THNSW_OVERSIZE_PAYLOAD.len() as u32).to_le_bytes());
+        out.extend_from_slice(THNSW_OVERSIZE_PAYLOAD);
+        out.push(0u8);
+        let crc = crc32c(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    /// Return `true` when `bytes` is a CRC32C-valid `THN3` oversize marker written by
+    /// [`Self::to_file_bytes`].
+    pub fn is_oversize_marker(bytes: &[u8]) -> bool {
+        let expected_len = 4 + 4 + THNSW_OVERSIZE_PAYLOAD.len() + 1 + 4;
+        if bytes.len() != expected_len || &bytes[0..4] != THNSW_V3_MAGIC {
+            return false;
+        }
+        let stored_crc = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
+        if crc32c(&bytes[..bytes.len() - 4]) != stored_crc {
+            return false;
+        }
+        let comp_len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        comp_len == THNSW_OVERSIZE_PAYLOAD.len()
+            && &bytes[8..8 + THNSW_OVERSIZE_PAYLOAD.len()] == THNSW_OVERSIZE_PAYLOAD
+            && bytes[8 + THNSW_OVERSIZE_PAYLOAD.len()] == 0u8
+    }
+
+    /// Serialize HNSW graph to `.thnsw` (v3 `THN3`) bytes in RAM with LZ4 graph + optional
+    /// bit-exact `TV01` lossless vector block & CRC32C.
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        if !self.deleted_nodes.is_empty() {
+            return self.compact_live_nodes().to_bytes();
+        }
+        let mut raw = self.encode_graph_raw();
+        let comp = lz4::compress(&raw);
+        crate::crypto::aead::zeroize_bytes(&mut raw);
+        drop(raw);
+        let limit = max_hnsw_graph_bytes();
+        let comp_len = u32::try_from(comp.len())
+            .ok()
+            .filter(|&len| (len as usize) <= limit)
+            .ok_or_else(|| DbError::Codec("HNSW graph payload exceeds u32::MAX".into()))?;
+        self.finish_v3_bytes(&comp, comp_len)
+    }
+
+    /// Serialize HNSW graph to `.thnsw` (`THN3`) file bytes, returning a compact `THN3` oversize
+    /// marker instead of failing when the graph plus 5-byte LZ4 frame header exceeds `u32::MAX`
+    /// bytes or live vectors exceed [`MAX_HNSW_NODES`].
+    pub fn to_file_bytes(&self) -> Result<Vec<u8>> {
+        let limit = max_hnsw_graph_bytes();
+        let live = self.len();
+        if live > MAX_HNSW_NODES {
+            return Ok(Self::oversize_marker_bytes());
+        }
+        // Each serialized live node writes at least 16 (trace_id) + 8 (span_id) + 4 (min) +
+        // 4 (scale) + dim (SQ8 codes) + 1 (layers_len) + 1 (layer-0 len) = dim + 34 bytes,
+        // plus 5 bytes for the LZ4 frame header. Check before copying/compacting.
+        let min_unpacked = (live as u128).saturating_mul((self.dim as u128).saturating_add(34));
+        if min_unpacked.saturating_add(5) > limit as u128 {
+            return Ok(Self::oversize_marker_bytes());
+        }
+        if !self.deleted_nodes.is_empty() {
+            return self.compact_live_nodes().to_file_bytes();
+        }
+        let mut raw = self.encode_graph_raw();
+        if raw.len().saturating_add(5) > limit {
+            crate::crypto::aead::zeroize_bytes(&mut raw);
+            drop(raw);
+            return Ok(Self::oversize_marker_bytes());
+        }
+        let comp = lz4::compress(&raw);
+        crate::crypto::aead::zeroize_bytes(&mut raw);
+        drop(raw);
+        let Ok(comp_len) = u32::try_from(comp.len()) else {
+            return Ok(Self::oversize_marker_bytes());
+        };
+        if (comp_len as usize) > limit {
+            return Ok(Self::oversize_marker_bytes());
+        }
+        self.finish_v3_bytes(&comp, comp_len)
+    }
+
+    /// Return `true` when `bytes` is a CRC32C-valid `THNS` or `THN3` vector graph whose
+    /// LZ4 frame declares an uncompressed length or carries a compressed payload above the
+    /// 256 MiB single-block `lz4::decompress` load limit.
+    pub fn graph_over_load_limit(bytes: &[u8]) -> bool {
+        const GRAPH_LOAD_LIMIT_BYTES: usize = 256 * 1024 * 1024;
+        if bytes.len() < 8 {
+            return false;
+        }
+        let magic = &bytes[0..4];
+        let is_v3 = if magic == THNSW_V3_MAGIC {
+            true
+        } else if magic == THNSW_MAGIC {
+            false
+        } else {
+            return false;
+        };
+        let stored_crc = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
+        if crc32c(&bytes[..bytes.len() - 4]) != stored_crc {
+            return false;
+        }
+        let body = &bytes[4..bytes.len() - 4];
+        let comp = if is_v3 {
+            if body.len() < 5 {
+                return false;
+            }
+            let comp_len = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
+            let Some(comp_end) = 4usize.checked_add(comp_len) else {
+                return false;
+            };
+            if comp_end >= body.len() {
+                return false;
+            }
+            &body[4..comp_end]
+        } else {
+            body
+        };
+        if comp.len() < 5 || !matches!(comp[0], 0 | 1) {
+            return false;
+        }
+        let declared_len = u32::from_le_bytes(comp[1..5].try_into().unwrap()) as usize;
+        declared_len > GRAPH_LOAD_LIMIT_BYTES || comp.len() > GRAPH_LOAD_LIMIT_BYTES
+    }
+
     /// Deserialize HNSW graph from `.thnsw` bytes in RAM (supports v3 `THN3` and legacy `THNS`).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::from_bytes_inner(bytes, false)
+    }
+
+    /// Deserialize HNSW graph from `.thnsw` bytes in RAM, allowing single-block LZ4 graphs
+    /// above 256 MiB (up to `u32::MAX`) on startup paths that do not run a rebuild.
+    pub fn from_bytes_large(bytes: &[u8]) -> Result<Self> {
+        Self::from_bytes_inner(bytes, true)
+    }
+
+    fn from_bytes_inner(bytes: &[u8], allow_large_legacy: bool) -> Result<Self> {
         if bytes.len() < 8 {
             return Err(DbError::Corruption("truncated .thnsw file".into()));
         }
@@ -996,10 +1168,26 @@ impl HnswIndex {
             if comp_end >= body.len() {
                 return Err(DbError::Corruption("truncated THN3 graph payload".into()));
             }
-            let raw = lz4::decompress(&body[4..comp_end])?;
-            (raw, Some(&body[comp_end..]))
+            let comp = &body[4..comp_end];
+            let trailer = &body[comp_end..];
+            if comp == THNSW_OVERSIZE_PAYLOAD && trailer == [0] {
+                return Err(DbError::PayloadTooLarge(
+                    "HNSW graph exceeds single-file persistence limit".into(),
+                ));
+            }
+            let raw = if allow_large_legacy {
+                lz4::decompress_vector_graph_legacy(comp)?
+            } else {
+                lz4::decompress(comp)?
+            };
+            (raw, Some(trailer))
         } else {
-            (lz4::decompress(body)?, None)
+            let raw = if allow_large_legacy {
+                lz4::decompress_vector_graph_legacy(body)?
+            } else {
+                lz4::decompress(body)?
+            };
+            (raw, None)
         };
 
         let res = (|| -> Result<Self> {
@@ -1028,7 +1216,7 @@ impl HnswIndex {
                 None
             };
             let n = varint::decode_u64(&raw, &mut pos)? as usize;
-            if n > 10_000_000 {
+            if n > MAX_HNSW_NODES {
                 return Err(DbError::Corruption(format!("excessive HNSW node count {n}")));
             }
             if let Some(ep) = entry_point {
@@ -1410,5 +1598,209 @@ mod tests {
         assert!(legacy_idx.get_exact_vector(0).is_none());
         assert_eq!(legacy_idx.lossless_vector_stats(), (0, 0));
         let _ = fs::remove_file(&lp);
+    }
+
+    #[test]
+    fn test_graph_over_load_limit() {
+        let make_thn3 = |payload: &[u8]| {
+            let mut out = Vec::with_capacity(4 + 4 + payload.len() + 1 + 4);
+            out.extend_from_slice(THNSW_V3_MAGIC);
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(payload);
+            out.push(0u8);
+            let crc = crc32c(&out);
+            out.extend_from_slice(&crc.to_le_bytes());
+            out
+        };
+        let make_thns = |payload: &[u8]| {
+            let mut out = Vec::with_capacity(4 + payload.len() + 4);
+            out.extend_from_slice(THNSW_MAGIC);
+            out.extend_from_slice(payload);
+            let crc = crc32c(&out);
+            out.extend_from_slice(&crc.to_le_bytes());
+            out
+        };
+
+        // 256 MiB + 1 declared uncompressed length -> true for both THN3 and THNS.
+        let over_payload = [1u8, 0x01, 0x00, 0x00, 0x10, 0x00];
+        let over_thn3 = make_thn3(&over_payload);
+        assert!(HnswIndex::graph_over_load_limit(&over_thn3));
+        assert!(HnswIndex::from_bytes(&over_thn3).is_err());
+
+        let over_thns = make_thns(&over_payload);
+        assert!(HnswIndex::graph_over_load_limit(&over_thns));
+        assert!(HnswIndex::from_bytes(&over_thns).is_err());
+
+        // Flipped bit breaks outer CRC -> false.
+        let mut bad_crc = over_thn3.clone();
+        bad_crc[9] ^= 0x01;
+        assert!(!HnswIndex::graph_over_load_limit(&bad_crc));
+
+        // Exact 256 MiB declared length is not over the load limit -> false.
+        let at_limit = make_thn3(&[1u8, 0x00, 0x00, 0x00, 0x10, 0x00]);
+        assert!(!HnswIndex::graph_over_load_limit(&at_limit));
+
+        // Unknown LZ4 mode byte -> false.
+        let bad_mode = make_thn3(&[0x7Fu8, 0x01, 0x00, 0x00, 0x10, 0x00]);
+        assert!(!HnswIndex::graph_over_load_limit(&bad_mode));
+
+        // Wrong magic -> false.
+        let mut wrong_magic = over_thn3;
+        wrong_magic[..4].copy_from_slice(b"NOPE");
+        let n = wrong_magic.len();
+        let crc = crc32c(&wrong_magic[..n - 4]);
+        wrong_magic[n - 4..].copy_from_slice(&crc.to_le_bytes());
+        assert!(!HnswIndex::graph_over_load_limit(&wrong_magic));
+    }
+
+    #[test]
+    fn test_from_bytes_large_loads_oversized_thn3_and_thns() {
+        let dim = 65_536usize;
+        let n = 4_100usize;
+        let t0 = TraceId::new_random();
+        let s0 = SpanId::new_random();
+
+        let mut raw = Vec::with_capacity(n * (dim + 36));
+        varint::encode_u64(dim as u64, &mut raw);
+        raw.push(0u8); // DistanceMetric::Cosine
+        varint::encode_u64(0, &mut raw); // max_level = 0
+        raw.push(1u8); // has_entry_point = true
+        varint::encode_u64(0, &mut raw); // entry_point = 0
+        varint::encode_u64(n as u64, &mut raw);
+
+        let mut codes0 = vec![0u8; dim];
+        codes0[..dim / 2].fill(255u8);
+        let codes_other = vec![128u8; dim];
+        for i in 0..n {
+            if i == 0 {
+                raw.extend_from_slice(&t0.0);
+                raw.extend_from_slice(&s0.0);
+                raw.extend_from_slice(&0.0f32.to_le_bytes());
+                raw.extend_from_slice(&(1.0f32 / 255.0).to_le_bytes());
+                raw.extend_from_slice(&codes0);
+            } else {
+                let mut tid = [0u8; 16];
+                tid[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                let mut sid = [0u8; 8];
+                sid.copy_from_slice(&(i as u64).to_le_bytes());
+                raw.extend_from_slice(&tid);
+                raw.extend_from_slice(&sid);
+                raw.extend_from_slice(&0.0f32.to_le_bytes());
+                raw.extend_from_slice(&(1.0f32 / 255.0).to_le_bytes());
+                raw.extend_from_slice(&codes_other);
+            }
+            varint::encode_u64(1, &mut raw);
+            varint::encode_u64(0, &mut raw);
+        }
+        assert!(raw.len() > 256 * 1024 * 1024);
+        let comp = lz4::compress(&raw);
+        drop(raw);
+
+        // THN3 wrapper
+        let mut thn3 = Vec::with_capacity(4 + 4 + comp.len() + 1 + 4);
+        thn3.extend_from_slice(THNSW_V3_MAGIC);
+        thn3.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        thn3.extend_from_slice(&comp);
+        thn3.push(0u8);
+        let crc3 = crc32c(&thn3);
+        thn3.extend_from_slice(&crc3.to_le_bytes());
+
+        // Legacy THNS wrapper
+        let mut thns = Vec::with_capacity(4 + comp.len() + 4);
+        thns.extend_from_slice(THNSW_MAGIC);
+        thns.extend_from_slice(&comp);
+        let crc1 = crc32c(&thns);
+        thns.extend_from_slice(&crc1.to_le_bytes());
+
+        let mut q0 = vec![0.0f32; dim];
+        q0[..dim / 2].fill(1.0f32);
+
+        for bytes in [&thn3, &thns] {
+            assert!(HnswIndex::from_bytes(bytes).is_err());
+            let idx = HnswIndex::from_bytes_large(bytes).unwrap();
+            assert_eq!(idx.dim(), dim);
+            assert_eq!(idx.len(), n);
+            let hits = idx.search(&q0, 3);
+            assert!(hits.iter().any(|h| h.trace_id == t0 && h.span_id == s0));
+        }
+    }
+
+    #[test]
+    fn test_to_file_bytes_matches_to_bytes_and_oversize_marker_roundtrip() {
+        // A graph that fits produces the exact same bytes as `to_bytes` (with and without
+        // logically deleted nodes).
+        let mut small = HnswIndex::new(4, DistanceMetric::Cosine);
+        let t0 = TraceId::new_random();
+        let s0 = SpanId::new_random();
+        let t1 = TraceId::new_random();
+        let s1 = SpanId::new_random();
+        small.insert(t0, s0, &[1.0, 0.2, 0.3, 0.4]);
+        assert_eq!(small.to_file_bytes().unwrap(), small.to_bytes().unwrap());
+        small.insert(t1, s1, &[0.2, 1.0, 0.1, 0.5]);
+        small.remove(t1, s1);
+        assert_eq!(small.to_file_bytes().unwrap(), small.to_bytes().unwrap());
+        assert!(!HnswIndex::is_oversize_marker(&small.to_file_bytes().unwrap()));
+
+        // An oversized graph produces the compact THN3 oversize marker; both `from_bytes` and
+        // `from_bytes_large` return `PayloadTooLarge` without unpacking.
+        let mut big = HnswIndex::new(3, DistanceMetric::Cosine);
+        let mut ids = Vec::new();
+        for i in 0..8usize {
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+            let angle = (i as f32) * 0.37 + 0.1;
+            big.insert(tid, sid, &[angle.cos(), angle.sin(), 0.25 + (i as f32) * 0.1]);
+            ids.push((tid, sid));
+        }
+        {
+            let _limit = TestHnswGraphLimitGuard::enter(200);
+            // Fitting 4-wide single-vector index still produces identical bytes to `to_bytes`.
+            assert_eq!(small.to_file_bytes().unwrap(), small.to_bytes().unwrap());
+
+            // 8 3-wide vectors exceed limit 200 -> `to_bytes` fails with Codec, `to_file_bytes`
+            // emits the exact THN3 oversize marker.
+            assert!(matches!(big.to_bytes(), Err(DbError::Codec(_))));
+            let marker = big.to_file_bytes().unwrap();
+            assert!(HnswIndex::is_oversize_marker(&marker));
+            assert!(HnswIndex::graph_over_load_limit(&marker));
+            assert_eq!(&marker[0..4], THNSW_V3_MAGIC);
+            assert_eq!(u32::from_le_bytes(marker[4..8].try_into().unwrap()), 6);
+            assert_eq!(&marker[8..14], THNSW_OVERSIZE_PAYLOAD);
+            assert_eq!(marker[14], 0);
+            assert!(matches!(
+                HnswIndex::from_bytes(&marker),
+                Err(DbError::PayloadTooLarge(_))
+            ));
+            assert!(matches!(
+                HnswIndex::from_bytes_large(&marker),
+                Err(DbError::PayloadTooLarge(_))
+            ));
+
+            // Tampering with the marker fails outer CRC as Corruption, not PayloadTooLarge.
+            let mut tampered = marker.clone();
+            tampered[13] ^= 0x01;
+            assert!(!HnswIndex::is_oversize_marker(&tampered));
+            assert!(!HnswIndex::graph_over_load_limit(&tampered));
+            assert!(matches!(
+                HnswIndex::from_bytes(&tampered),
+                Err(DbError::Corruption(_))
+            ));
+            assert!(matches!(
+                HnswIndex::from_bytes_large(&tampered),
+                Err(DbError::Corruption(_))
+            ));
+
+            // Deleting enough vectors so the live graph fits again writes the real compacted graph.
+            let mut trimmed = big.clone();
+            for &(tid, sid) in &ids[1..] {
+                assert!(trimmed.remove(tid, sid));
+            }
+            let compacted_file = trimmed.to_file_bytes().unwrap();
+            assert!(!HnswIndex::is_oversize_marker(&compacted_file));
+            assert_eq!(compacted_file, trimmed.to_bytes().unwrap());
+            let loaded = HnswIndex::from_bytes(&compacted_file).unwrap();
+            assert_eq!(loaded.len(), 1);
+            assert!(loaded.contains(ids[0].0, ids[0].1));
+        }
     }
 }

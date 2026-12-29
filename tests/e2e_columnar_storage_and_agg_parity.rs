@@ -1368,3 +1368,501 @@ fn v2_superblock_boundary_backup_restore_and_bloom_coercion_parity() {
     let _ = fs::remove_dir_all(&s3_writer_dir);
     let _ = fs::remove_dir_all(&s3_reader_dir);
 }
+
+
+#[test]
+fn span_bool_attr_sum_avg_and_median_parity() {
+    use trajectdb::model::ids::{SpanId, TraceId};
+    use trajectdb::model::span::{Span, SpanKind, SpanStatus};
+
+    let make_span = |seed: u8, model: &str, cost_usd: f64, cache_hit: Option<bool>| {
+        let mut sp = Span {
+            trace_id: TraceId([seed; 16]),
+            span_id: SpanId([seed, 1, 0, 0, 0, 0, 0, 1]),
+            name: format!("span_{seed}"),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            model: model.to_string(),
+            cost_usd,
+            start_ns: 1_700_000_000_000_000_000 + u64::from(seed) * 1_000,
+            end_ns: 1_700_000_000_000_000_500 + u64::from(seed) * 1_000,
+            ..Default::default()
+        };
+        if let Some(hit) = cache_hit {
+            sp.attributes
+                .insert("cache_hit".to_string(), JsonValue::Bool(hit));
+        }
+        sp
+    };
+
+    let assert_f64_near = |label: &str, v: &JsonValue, expected: f64| {
+        let got = v
+            .as_f64()
+            .unwrap_or_else(|| panic!("{label}: expected numeric value near {expected}, got {v:?}"));
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "{label}: expected {expected}, got {got} (raw={v:?})"
+        );
+    };
+
+    // Part A: 3 spans (true, true, false) -> sum=2, avg~0.667, sumIf=2, avgIf~0.667, median=NULL,
+    // before and after flush, both unmasked and masked WHERE.
+    let dir_a = temp_dir("span_bool_3rows");
+    let db_a = TrajectDb::open(DbConfig::new(&dir_a)).expect("open db_a");
+    db_a.ingest_spans(vec![
+        make_span(1, "m1", 0.10, Some(true)),
+        make_span(2, "m1", 0.20, Some(true)),
+        make_span(3, "m1", 0.30, Some(false)),
+    ])
+    .expect("ingest 3 spans");
+
+    for phase in ["unflushed", "flushed"] {
+        if phase == "flushed" {
+            db_a.flush().expect("flush db_a");
+        }
+        let qr = db_a
+            .query(
+                "SELECT sum(cache_hit), avg(cache_hit), \
+                        sumIf(cache_hit, cost_usd >= 0), avgIf(cache_hit, cost_usd >= 0), \
+                        median(cache_hit), stddev(cache_hit), sum(cache_hit * cache_hit) \
+                 FROM spans",
+            )
+            .expect("query 3-span bool aggs");
+        assert_eq!(qr.rows.len(), 1, "{phase}: expected 1 row");
+        assert_f64_near(&format!("{phase} sum(cache_hit)"), &qr.rows[0][0], 2.0);
+        assert_f64_near(&format!("{phase} avg(cache_hit)"), &qr.rows[0][1], 2.0 / 3.0);
+        assert_f64_near(&format!("{phase} sumIf(cache_hit)"), &qr.rows[0][2], 2.0);
+        assert_f64_near(&format!("{phase} avgIf(cache_hit)"), &qr.rows[0][3], 2.0 / 3.0);
+        assert_eq!(
+            qr.rows[0][4],
+            JsonValue::Null,
+            "{phase}: median(cache_hit) must remain NULL"
+        );
+        assert_eq!(
+            qr.rows[0][5],
+            JsonValue::Null,
+            "{phase}: stddev(cache_hit) must remain NULL"
+        );
+        assert_eq!(
+            qr.rows[0][6],
+            JsonValue::Null,
+            "{phase}: sum(cache_hit * cache_hit) must remain NULL"
+        );
+
+        let qr_masked = db_a
+            .query(
+                "SELECT sum(cache_hit), avg(cache_hit), median(cache_hit) \
+                 FROM spans WHERE cost_usd >= 0.15",
+            )
+            .expect("query masked bool aggs");
+        assert_eq!(qr_masked.rows.len(), 1);
+        assert_f64_near(&format!("{phase} masked sum"), &qr_masked.rows[0][0], 1.0);
+        assert_f64_near(&format!("{phase} masked avg"), &qr_masked.rows[0][1], 0.5);
+        assert_eq!(
+            qr_masked.rows[0][2],
+            JsonValue::Null,
+            "{phase}: masked median(cache_hit) must remain NULL"
+        );
+    }
+
+    // Part B: GROUP BY + NULLs + conditional filters before and after flush.
+    let dir_b = temp_dir("span_bool_groupby_nulls");
+    let db_b = TrajectDb::open(DbConfig::new(&dir_b)).expect("open db_b");
+    db_b.ingest_spans(vec![
+        make_span(10, "g1", 0.01, Some(true)),
+        make_span(11, "g1", 0.10, Some(true)),
+        make_span(12, "g1", 0.20, Some(false)),
+        make_span(13, "g1", 0.30, None),
+        make_span(14, "g2", 0.10, Some(false)),
+        make_span(15, "g2", 0.20, None),
+        make_span(16, "g3", 0.10, None),
+    ])
+    .expect("ingest grouped spans");
+
+    for phase in ["unflushed", "flushed"] {
+        if phase == "flushed" {
+            db_b.flush().expect("flush db_b");
+        }
+        let qr = db_b
+            .query(
+                "SELECT model, sum(cache_hit), avg(cache_hit), \
+                        sumIf(cache_hit, cost_usd >= 0.05), avgIf(cache_hit, cost_usd >= 0.05), \
+                        median(cache_hit) \
+                 FROM spans GROUP BY model ORDER BY model ASC",
+            )
+            .expect("query grouped bool aggs");
+        assert_eq!(qr.rows.len(), 3, "{phase}: expected 3 groups");
+
+        // g1: (true @ 0.01, true @ 0.10, false @ 0.20, NULL @ 0.30)
+        assert_eq!(qr.rows[0][0], JsonValue::String("g1".into()));
+        assert_f64_near(&format!("{phase} g1 sum"), &qr.rows[0][1], 2.0);
+        assert_f64_near(&format!("{phase} g1 avg"), &qr.rows[0][2], 2.0 / 3.0);
+        assert_f64_near(&format!("{phase} g1 sumIf"), &qr.rows[0][3], 1.0);
+        assert_f64_near(&format!("{phase} g1 avgIf"), &qr.rows[0][4], 0.5);
+        assert_eq!(qr.rows[0][5], JsonValue::Null);
+
+        // g2: (false @ 0.10, NULL @ 0.20)
+        assert_eq!(qr.rows[1][0], JsonValue::String("g2".into()));
+        assert_f64_near(&format!("{phase} g2 sum"), &qr.rows[1][1], 0.0);
+        assert_f64_near(&format!("{phase} g2 avg"), &qr.rows[1][2], 0.0);
+        assert_f64_near(&format!("{phase} g2 sumIf"), &qr.rows[1][3], 0.0);
+        assert_f64_near(&format!("{phase} g2 avgIf"), &qr.rows[1][4], 0.0);
+        assert_eq!(qr.rows[1][5], JsonValue::Null);
+
+        // g3: (NULL @ 0.10)
+        assert_eq!(qr.rows[2][0], JsonValue::String("g3".into()));
+        assert_eq!(qr.rows[2][1], JsonValue::Null);
+        assert_eq!(qr.rows[2][2], JsonValue::Null);
+        assert_f64_near(&format!("{phase} g3 sumIf"), &qr.rows[2][3], 0.0);
+        assert_eq!(qr.rows[2][4], JsonValue::Null);
+        assert_eq!(qr.rows[2][5], JsonValue::Null);
+    }
+
+    // Part C: Mixed-type attribute column (DecodedAttrColRepr::Map) with Bool + Int values.
+    let dir_c = temp_dir("span_bool_mixed_map");
+    let db_c = TrajectDb::open(DbConfig::new(&dir_c)).expect("open db_c");
+    let mut mixed_1 = make_span(20, "mix", 0.10, None);
+    mixed_1
+        .attributes
+        .insert("flag_mix".to_string(), JsonValue::Bool(true));
+    let mut mixed_2 = make_span(21, "mix", 0.20, None);
+    mixed_2
+        .attributes
+        .insert("flag_mix".to_string(), JsonValue::Bool(false));
+    let mut mixed_3 = make_span(22, "mix", 0.30, None);
+    mixed_3
+        .attributes
+        .insert("flag_mix".to_string(), JsonValue::Int(2));
+    db_c.ingest_spans(vec![mixed_1, mixed_2, mixed_3])
+        .expect("ingest mixed spans");
+    for phase in ["unflushed", "flushed"] {
+        if phase == "flushed" {
+            db_c.flush().expect("flush db_c");
+        }
+        let qr = db_c
+            .query(
+                "SELECT sum(attributes.flag_mix), avg(attributes.flag_mix), \
+                        median(attributes.flag_mix) FROM spans",
+            )
+            .expect("query mixed map bool aggs");
+        assert_eq!(qr.rows.len(), 1);
+        assert_f64_near(&format!("{phase} mixed sum"), &qr.rows[0][0], 3.0);
+        assert_f64_near(&format!("{phase} mixed avg"), &qr.rows[0][1], 1.0);
+        // median ignores Bool and sees only Int(2).
+        assert_f64_near(&format!("{phase} mixed median"), &qr.rows[0][2], 2.0);
+    }
+
+    drop(db_a);
+    drop(db_b);
+    drop(db_c);
+    let _ = fs::remove_dir_all(&dir_a);
+    let _ = fs::remove_dir_all(&dir_b);
+    let _ = fs::remove_dir_all(&dir_c);
+}
+
+#[test]
+fn custom_table_json_and_final_bool_sum_avg_parity() {
+    let assert_f64_near = |label: &str, v: &JsonValue, expected: f64| {
+        let got = v
+            .as_f64()
+            .unwrap_or_else(|| panic!("{label}: expected numeric value near {expected}, got {v:?}"));
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "{label}: expected {expected}, got {got} (raw={v:?})"
+        );
+    };
+
+    let dir = temp_dir("ct_json_final_bool_sum_avg");
+    let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
+
+    // 1. Plain MergeTree table `t (id Int64, ok Bool)` + grouped Nullable(Bool) table.
+    db.query("CREATE TABLE t (id Int64, ok Bool) ENGINE = MergeTree ORDER BY id")
+        .expect("create t");
+    db.query("INSERT INTO t VALUES (1, true), (2, true), (3, false)")
+        .expect("insert t");
+
+    db.query(
+        "CREATE TABLE t_grp (id Int64, g Int64, ok Nullable(Bool)) \
+         ENGINE = MergeTree ORDER BY id",
+    )
+    .expect("create t_grp");
+    db.query(
+        "INSERT INTO t_grp VALUES \
+         (1, 1, true), (2, 1, true), (3, 1, false), (4, 1, NULL), \
+         (5, 2, false), (6, 2, NULL), \
+         (7, 3, NULL)",
+    )
+    .expect("insert t_grp");
+
+    // 2. JSON column table `j (id Int64, data JSON)` + grouped JSON table with NULLs/missing paths.
+    db.query("CREATE TABLE j (id Int64, data JSON) ENGINE = MergeTree ORDER BY id")
+        .expect("create j");
+    db.query(
+        "INSERT INTO j VALUES \
+         (1, '{\"ok\": true}'), \
+         (2, '{\"ok\": true}'), \
+         (3, '{\"ok\": false}')",
+    )
+    .expect("insert j");
+
+    db.query("CREATE TABLE j_grp (id Int64, g String, data JSON) ENGINE = MergeTree ORDER BY id")
+        .expect("create j_grp");
+    db.query(
+        "INSERT INTO j_grp VALUES \
+         (1, 'g1', '{\"ok\": true}'), \
+         (2, 'g1', '{\"ok\": true}'), \
+         (3, 'g1', '{\"ok\": false}'), \
+         (4, 'g1', '{}'), \
+         (5, 'g2', '{\"ok\": false}'), \
+         (6, 'g2', '{\"ok\": null}'), \
+         (7, 'g3', '{}')",
+    )
+    .expect("insert j_grp");
+
+    // 3. ReplacingMergeTree table `m (id Int64, ok Bool)` + grouped ReplacingMergeTree.
+    db.query("CREATE TABLE m (id Int64, ok Bool) ENGINE = ReplacingMergeTree ORDER BY id")
+        .expect("create m");
+    db.query("INSERT INTO m VALUES (1, true), (2, true), (3, true)")
+        .expect("insert m initial");
+    db.query("INSERT INTO m VALUES (3, false)")
+        .expect("insert m replacement");
+
+    db.query(
+        "CREATE TABLE m_grp (id Int64, g String, ok Nullable(Bool)) \
+         ENGINE = ReplacingMergeTree ORDER BY id",
+    )
+    .expect("create m_grp");
+    db.query(
+        "INSERT INTO m_grp VALUES \
+         (1, 'g1', true), (2, 'g1', true), (3, 'g1', true), (4, 'g1', NULL), \
+         (5, 'g2', false), (6, 'g2', NULL), \
+         (7, 'g3', NULL)",
+    )
+    .expect("insert m_grp initial");
+    db.query("INSERT INTO m_grp VALUES (3, 'g1', false)")
+        .expect("insert m_grp replacement");
+
+    // 4. Text-indexed table to exercise `execute_segment_ctidx_agg`.
+    db.query(
+        "CREATE TABLE t_idx (\
+            id Int64, body String, ok Bool, \
+            INDEX idx_body body TYPE text(tokenizer = 'splitByNonAlpha') GRANULARITY 1\
+         ) ENGINE = MergeTree ORDER BY id",
+    )
+    .expect("create t_idx");
+    db.query(
+        "INSERT INTO t_idx VALUES \
+         (1, 'alpha cache hit', true), \
+         (2, 'beta cache hit', true), \
+         (3, 'gamma cache hit', false), \
+         (4, 'unrelated miss', true)",
+    )
+    .expect("insert t_idx");
+
+    let check_all = |phase: &str| {
+        let qr_t = db
+            .query("SELECT sum(ok), avg(ok), median(ok), stddev(ok) FROM t")
+            .expect("query t");
+        assert_eq!(qr_t.rows.len(), 1, "{phase}: t rows");
+        assert_eq!(qr_t.rows[0][0], JsonValue::Int(2), "{phase}: t sum(ok)");
+        assert_f64_near(&format!("{phase}: t avg(ok)"), &qr_t.rows[0][1], 2.0 / 3.0);
+        assert_eq!(qr_t.rows[0][2], JsonValue::Null, "{phase}: t median(ok)");
+        assert_eq!(qr_t.rows[0][3], JsonValue::Null, "{phase}: t stddev(ok)");
+
+        let qr_tg = db
+            .query(
+                "SELECT g, sum(ok), avg(ok), median(ok), stddev(ok) \
+                 FROM t_grp GROUP BY g ORDER BY g ASC",
+            )
+            .expect("query t_grp");
+        assert_eq!(qr_tg.rows.len(), 3, "{phase}: t_grp groups");
+        assert_eq!(qr_tg.rows[0][0], JsonValue::Int(1));
+        assert_eq!(qr_tg.rows[0][1], JsonValue::Int(2));
+        assert_f64_near(&format!("{phase}: t_grp g=1 avg"), &qr_tg.rows[0][2], 2.0 / 3.0);
+        assert_eq!(qr_tg.rows[0][3], JsonValue::Null);
+        assert_eq!(qr_tg.rows[0][4], JsonValue::Null);
+        assert_eq!(qr_tg.rows[1][0], JsonValue::Int(2));
+        assert_eq!(qr_tg.rows[1][1], JsonValue::Int(0));
+        assert_f64_near(&format!("{phase}: t_grp g=2 avg"), &qr_tg.rows[1][2], 0.0);
+        assert_eq!(qr_tg.rows[1][3], JsonValue::Null);
+        assert_eq!(qr_tg.rows[1][4], JsonValue::Null);
+        assert_eq!(qr_tg.rows[2][0], JsonValue::Int(3));
+        assert_eq!(qr_tg.rows[2][1], JsonValue::Null);
+        assert_eq!(qr_tg.rows[2][2], JsonValue::Null);
+        assert_eq!(qr_tg.rows[2][3], JsonValue::Null);
+        assert_eq!(qr_tg.rows[2][4], JsonValue::Null);
+
+        let qr_j = db
+            .query("SELECT sum(data.ok), avg(data.ok), median(data.ok), stddev(data.ok) FROM j")
+            .expect("query j");
+        assert_eq!(qr_j.rows.len(), 1, "{phase}: j rows");
+        assert_f64_near(&format!("{phase}: j sum(data.ok)"), &qr_j.rows[0][0], 2.0);
+        assert_f64_near(&format!("{phase}: j avg(data.ok)"), &qr_j.rows[0][1], 2.0 / 3.0);
+        assert_eq!(qr_j.rows[0][2], JsonValue::Null, "{phase}: j median(data.ok)");
+        assert_eq!(qr_j.rows[0][3], JsonValue::Null, "{phase}: j stddev(data.ok)");
+
+        let qr_jg = db
+            .query(
+                "SELECT g, sum(data.ok), avg(data.ok), median(data.ok), stddev(data.ok) \
+                 FROM j_grp GROUP BY g ORDER BY g ASC",
+            )
+            .expect("query j_grp");
+        assert_eq!(qr_jg.rows.len(), 3, "{phase}: j_grp groups");
+        assert_eq!(qr_jg.rows[0][0], JsonValue::String("g1".into()));
+        assert_f64_near(&format!("{phase}: j_grp g1 sum"), &qr_jg.rows[0][1], 2.0);
+        assert_f64_near(&format!("{phase}: j_grp g1 avg"), &qr_jg.rows[0][2], 2.0 / 3.0);
+        assert_eq!(qr_jg.rows[0][3], JsonValue::Null);
+        assert_eq!(qr_jg.rows[0][4], JsonValue::Null);
+        assert_eq!(qr_jg.rows[1][0], JsonValue::String("g2".into()));
+        assert_f64_near(&format!("{phase}: j_grp g2 sum"), &qr_jg.rows[1][1], 0.0);
+        assert_f64_near(&format!("{phase}: j_grp g2 avg"), &qr_jg.rows[1][2], 0.0);
+        assert_eq!(qr_jg.rows[1][3], JsonValue::Null);
+        assert_eq!(qr_jg.rows[1][4], JsonValue::Null);
+        assert_eq!(qr_jg.rows[2][0], JsonValue::String("g3".into()));
+        assert_eq!(qr_jg.rows[2][1], JsonValue::Null);
+        assert_eq!(qr_jg.rows[2][2], JsonValue::Null);
+        assert_eq!(qr_jg.rows[2][3], JsonValue::Null);
+        assert_eq!(qr_jg.rows[2][4], JsonValue::Null);
+
+        let qr_m = db
+            .query("SELECT sum(ok), avg(ok), median(ok), stddev(ok) FROM m FINAL")
+            .expect("query m FINAL");
+        assert_eq!(qr_m.rows.len(), 1, "{phase}: m FINAL rows");
+        assert_eq!(qr_m.rows[0][0], JsonValue::Int(2), "{phase}: m FINAL sum(ok)");
+        assert_f64_near(&format!("{phase}: m FINAL avg(ok)"), &qr_m.rows[0][1], 2.0 / 3.0);
+        assert_eq!(qr_m.rows[0][2], JsonValue::Null, "{phase}: m FINAL median(ok)");
+        assert_eq!(qr_m.rows[0][3], JsonValue::Null, "{phase}: m FINAL stddev(ok)");
+
+        let qr_mg = db
+            .query(
+                "SELECT g, sum(ok), avg(ok), median(ok), stddev(ok) \
+                 FROM m_grp FINAL GROUP BY g ORDER BY g ASC",
+            )
+            .expect("query m_grp FINAL");
+        assert_eq!(qr_mg.rows.len(), 3, "{phase}: m_grp FINAL groups");
+        assert_eq!(qr_mg.rows[0][0], JsonValue::String("g1".into()));
+        assert_eq!(qr_mg.rows[0][1], JsonValue::Int(2));
+        assert_f64_near(&format!("{phase}: m_grp g1 avg"), &qr_mg.rows[0][2], 2.0 / 3.0);
+        assert_eq!(qr_mg.rows[0][3], JsonValue::Null);
+        assert_eq!(qr_mg.rows[0][4], JsonValue::Null);
+        assert_eq!(qr_mg.rows[1][0], JsonValue::String("g2".into()));
+        assert_eq!(qr_mg.rows[1][1], JsonValue::Int(0));
+        assert_f64_near(&format!("{phase}: m_grp g2 avg"), &qr_mg.rows[1][2], 0.0);
+        assert_eq!(qr_mg.rows[1][3], JsonValue::Null);
+        assert_eq!(qr_mg.rows[1][4], JsonValue::Null);
+        assert_eq!(qr_mg.rows[2][0], JsonValue::String("g3".into()));
+        assert_eq!(qr_mg.rows[2][1], JsonValue::Null);
+        assert_eq!(qr_mg.rows[2][2], JsonValue::Null);
+        assert_eq!(qr_mg.rows[2][3], JsonValue::Null);
+        assert_eq!(qr_mg.rows[2][4], JsonValue::Null);
+
+        let qr_idx = db
+            .query(
+                "SELECT sum(ok), avg(ok), median(ok), stddev(ok) \
+                 FROM t_idx WHERE hasToken(body, 'cache')",
+            )
+            .expect("query t_idx");
+        assert_eq!(qr_idx.rows.len(), 1, "{phase}: t_idx rows");
+        assert_eq!(qr_idx.rows[0][0], JsonValue::Int(2), "{phase}: t_idx sum(ok)");
+        assert_f64_near(&format!("{phase}: t_idx avg(ok)"), &qr_idx.rows[0][1], 2.0 / 3.0);
+        assert_eq!(qr_idx.rows[0][2], JsonValue::Null, "{phase}: t_idx median(ok)");
+        assert_eq!(qr_idx.rows[0][3], JsonValue::Null, "{phase}: t_idx stddev(ok)");
+    };
+
+    check_all("before_flush");
+    db.custom_tables().flush_all().expect("flush all custom tables");
+    assert!(
+        db.custom_tables()
+            .resolve_json_subcol("j", "data", "ok")
+            .is_some(),
+        "j.data.ok must be promoted to a shredded JSON sub-column after flush"
+    );
+    assert!(
+        db.custom_tables()
+            .resolve_json_subcol("j_grp", "data", "ok")
+            .is_some(),
+        "j_grp.data.ok must be promoted to a shredded JSON sub-column after flush"
+    );
+    check_all("after_flush");
+
+    // Add a second segment to `t_grp` and `j_grp` (sparse segment for `j_grp` with no `ok` key),
+    // flush, and test multi-segment unordered `LIMIT` (exercises 2-phase probe decline) plus
+    // `OPTIMIZE TABLE ... FINAL`.
+    db.query("INSERT INTO t_grp VALUES (8, 4, true), (9, 4, false)")
+        .expect("insert t_grp seg 2");
+    db.query("INSERT INTO j_grp VALUES (8, 'g4', '{\"other\": 1}')")
+        .expect("insert j_grp sparse seg 2");
+    db.custom_tables().flush_all().expect("flush second segments");
+    assert!(
+        db.custom_tables()
+            .resolve_json_subcol("j_grp", "data", "ok")
+            .is_some(),
+        "j_grp.data.ok must stay promoted across sparse second segment"
+    );
+
+    let qr_lim = db
+        .query("SELECT g, sum(ok), avg(ok) FROM t_grp GROUP BY g LIMIT 2")
+        .expect("query t_grp multi-seg unordered LIMIT 2");
+    assert_eq!(qr_lim.rows.len(), 2);
+    for row in &qr_lim.rows {
+        let JsonValue::Int(gid) = row[0] else {
+            panic!("expected int g, got {:?}", row[0]);
+        };
+        match gid {
+            1 => {
+                assert_eq!(row[1], JsonValue::Int(2));
+                assert_f64_near("lim g=1 avg", &row[2], 2.0 / 3.0);
+            }
+            2 => {
+                assert_eq!(row[1], JsonValue::Int(0));
+                assert_f64_near("lim g=2 avg", &row[2], 0.0);
+            }
+            3 => {
+                assert_eq!(row[1], JsonValue::Null);
+                assert_eq!(row[2], JsonValue::Null);
+            }
+            4 => {
+                assert_eq!(row[1], JsonValue::Int(1));
+                assert_f64_near("lim g=4 avg", &row[2], 0.5);
+            }
+            other => panic!("unexpected group {other}"),
+        }
+    }
+
+    let qr_jg_sparse = db
+        .query("SELECT g, sum(data.ok), avg(data.ok) FROM j_grp WHERE g = 'g4' GROUP BY g")
+        .expect("query j_grp sparse seg");
+    assert_eq!(qr_jg_sparse.rows.len(), 1);
+    assert_eq!(qr_jg_sparse.rows[0][1], JsonValue::Null);
+    assert_eq!(qr_jg_sparse.rows[0][2], JsonValue::Null);
+
+    db.query("OPTIMIZE TABLE m FINAL").expect("optimize m FINAL");
+    db.query("OPTIMIZE TABLE m_grp FINAL")
+        .expect("optimize m_grp FINAL");
+    let qr_m_opt = db
+        .query("SELECT sum(ok), avg(ok), median(ok), stddev(ok) FROM m FINAL")
+        .expect("query m FINAL after optimize");
+    assert_eq!(qr_m_opt.rows[0][0], JsonValue::Int(2));
+    assert_f64_near("after_optimize m FINAL avg", &qr_m_opt.rows[0][1], 2.0 / 3.0);
+    assert_eq!(qr_m_opt.rows[0][2], JsonValue::Null);
+    assert_eq!(qr_m_opt.rows[0][3], JsonValue::Null);
+
+    let qr_mg_opt = db
+        .query(
+            "SELECT g, sum(ok), avg(ok), median(ok), stddev(ok) \
+             FROM m_grp FINAL GROUP BY g ORDER BY g ASC",
+        )
+        .expect("query m_grp FINAL after optimize");
+    assert_eq!(qr_mg_opt.rows.len(), 3);
+    assert_eq!(qr_mg_opt.rows[0][1], JsonValue::Int(2));
+    assert_f64_near("after_optimize m_grp g1 avg", &qr_mg_opt.rows[0][2], 2.0 / 3.0);
+    assert_eq!(qr_mg_opt.rows[0][3], JsonValue::Null);
+    assert_eq!(qr_mg_opt.rows[0][4], JsonValue::Null);
+    assert_eq!(qr_mg_opt.rows[1][1], JsonValue::Int(0));
+    assert_f64_near("after_optimize m_grp g2 avg", &qr_mg_opt.rows[1][2], 0.0);
+    assert_eq!(qr_mg_opt.rows[2][1], JsonValue::Null);
+    assert_eq!(qr_mg_opt.rows[2][2], JsonValue::Null);
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}

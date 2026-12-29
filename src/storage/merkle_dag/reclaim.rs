@@ -743,7 +743,7 @@ impl MerkleDagStore {
         Ok(())
     }
 
-    pub(super) fn flush_pins(&mut self) -> Result<()> {
+    pub(crate) fn flush_pins(&mut self) -> Result<()> {
         let standalone_path = self.dir.join(STANDALONE);
         Self::append_pin_records_path(&standalone_path, &mut self.reclaim.new_pins)?;
         let reclaim_path = self.dir.with_file_name(RECLAIM_PENDING);
@@ -1351,10 +1351,11 @@ impl MerkleDagStore {
     /// erasure never drops records written after it. Durable before returning.
     ///
     /// A chunk already recorded for `owner` appends nothing, so repeated pushes do
-    /// not grow the journal. The kept record was written after the owner's last
-    /// completed erasure (a crash during an erasure is finished by the WAL replay at
-    /// open, before any push), so it protects the chunk until the owner's next
-    /// erasure, as a new record would.
+    /// not grow the journal. Callers release `owner`'s edge records before a failed
+    /// stateless-S3 erasure returns (and a crash during an erasure is finished by
+    /// WAL replay at open, before any push), so a kept record was written after the
+    /// owner's last erasure and protects the chunk until the next one, as a new
+    /// record would.
     pub(crate) fn pin_edge_owned(
         &mut self,
         hashes: impl IntoIterator<Item = Hash256>,
@@ -1550,6 +1551,11 @@ impl MerkleDagStore {
         !self.reclaim.reclaim_pending.is_empty()
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_reclaim_pending_hashes(&self) -> HashSet<Hash256> {
+        self.reclaim.reclaim_pending.clone()
+    }
+
     pub(crate) fn needs_reclaim(&self) -> bool {
         self.purge_pending() || self.reclaim_pending()
     }
@@ -1691,7 +1697,7 @@ impl MerkleDagStore {
             let idx = self.compaction_edges.read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             roots.compaction(&idx, affected);
-            for trace in idx.trace_owner_tenant.keys().filter(|t| affected(t.as_str())) {
+            for trace in idx.trace_owner_tenant.keys().filter(|t| affected(t.as_ref())) {
                 let Some(gone) = exclusive.get(&TraceId::parse_lossless(trace).0) else {
                     continue;
                 };
@@ -1699,7 +1705,11 @@ impl MerkleDagStore {
                 if let Some(head) = idx.trace_heads.get(trace)
                     && !drop_ref(head)
                 {
-                    retained_heads.push((trace.clone(), idx.trace_owner_tenant[trace].clone(), *head));
+                    retained_heads.push((
+                        trace.to_string(),
+                        idx.trace_owner_tenant[trace].to_string(),
+                        *head,
+                    ));
                 }
                 for id in idx.by_trace.get(trace).into_iter().flatten() {
                     let e = &idx.edges_by_id[id];
@@ -1712,7 +1722,11 @@ impl MerkleDagStore {
                     }
                 }
             }
-            idx.trace_owner_tenant.keys().filter(|t| affected(t.as_str())).cloned().collect::<HashSet<_>>()
+            idx.trace_owner_tenant
+                .keys()
+                .filter(|t| affected(t.as_ref()))
+                .map(|t| t.to_string())
+                .collect::<HashSet<_>>()
         };
         let mut hashes = roots.expand(self)?;
         hashes.remove(&Hash256::ZERO);
@@ -1743,18 +1757,24 @@ impl MerkleDagStore {
                 let mut idx = self.compaction_edges.write()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                 idx.edges_by_id.retain(|_, e| !remove.contains(&e.trace_id));
-                idx.by_trace.retain(|t, _| !remove.contains(t));
-                idx.trace_owner_tenant.retain(|t, _| !remove.contains(t));
-                idx.trace_heads.retain(|t, _| !remove.contains(t));
-                idx.by_trace_summary.retain(|(t, _), _| !remove.contains(t));
-                idx.compacted_by_edge.retain(|(t, _), _| !remove.contains(t));
-                idx.by_trace_referenced.retain(|t, _| !remove.contains(t));
-                idx.summary_depth.retain(|(t, _), _| !remove.contains(t));
+                idx.by_trace.retain(|t, _| !remove.contains(t.as_ref()));
+                idx.trace_owner_tenant
+                    .retain(|t, _| !remove.contains(t.as_ref()));
+                idx.trace_heads.retain(|t, _| !remove.contains(t.as_ref()));
+                idx.by_trace_summary
+                    .retain(|t, _| !remove.contains(t.as_ref()));
+                idx.compacted_by_edge
+                    .retain(|t, _| !remove.contains(t.as_ref()));
+                idx.by_trace_referenced
+                    .retain(|t, _| !remove.contains(t.as_ref()));
+                idx.summary_depth
+                    .retain(|t, _| !remove.contains(t.as_ref()));
+                idx.recompute_approx_mem_bytes();
                 for edge in retained_edges {
-                    idx.validate_and_insert_edge(edge)?;
+                    idx.validate_and_insert_edge_with_limits(edge, false, false)?;
                 }
                 for (trace, tenant, head) in retained_heads {
-                    idx.set_trace_head(&trace, &tenant, head)?;
+                    idx.set_trace_head_with_limits(&trace, &tenant, head, false, false)?;
                 }
             }
             self.rewrite_compaction_edges_log_atomic()?;
@@ -2576,6 +2596,13 @@ impl MerkleDagStore {
         let work_dir = crate::storage::kernel_io::DirSync::open(&work)?;
         let cache_bytes = self.index.read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?.max_solid_cache_bytes;
+        let (compaction_max_bytes, compaction_per_tenant_bytes) = {
+            let idx = self
+                .compaction_edges
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            (idx.max_mem_bytes, idx.per_tenant_max_mem_bytes)
+        };
         let mark_lww_repacked = !plan.dropped_reclaim.is_empty();
         let dropped_purge = std::mem::take(&mut plan.dropped_purge);
         let mut next_reclaim = plan.retained_reclaim.clone();
@@ -2622,6 +2649,10 @@ impl MerkleDagStore {
         let publish = (|| -> Result<Self> {
             work_dir.sync_all()?;
             parent.sync_all()?;
+            // Remove any pre-repack remote published watermark BEFORE swapping the newly numbered
+            // `chunks/pack_*.pak` directory into place so a crash right after rename cannot leave
+            // stale `(pack_id, offset)` positions attached to the new pack files.
+            remove_remote_published_watermark(&dir);
             fs::rename(&next, &dir)?;
             write_lww_epoch_and_seal(&dir, next_epoch)?;
             if clear_erased_after_seal {
@@ -2640,9 +2671,16 @@ impl MerkleDagStore {
                 atomic_write_bytes(&reclaim_path, &bytes)?;
             }
             parent.sync_all()?;
-            Ok(Self::open_with_max_ram_index_entries(
+            let mut store = Self::open_with_max_ram_index_entries(
                 &dir, self.key_ring.clone(), self.max_ram_index_entries,
-            )?.with_profile(self.compression_profile).with_solid_block_cache_bytes(cache_bytes))
+            )?
+            .with_profile(self.compression_profile)
+            .with_solid_block_cache_bytes(cache_bytes);
+            store.set_compaction_index_budget(
+                compaction_max_bytes,
+                Some(compaction_per_tenant_bytes),
+            );
+            Ok(store)
         })();
         match publish {
             Ok(store) => *self = store,

@@ -1726,3 +1726,737 @@ fn stateless_open_retires_orphan_spills_and_preserves_active_scans() -> Result<(
     assert!(!live.exists());
     Ok(())
 }
+
+#[test]
+fn a_failed_rebuild_removes_runs_left_by_a_killed_one() -> Result<()> {
+    let dir = TestDir::new();
+    let db = dir.open()?;
+    seed(&db)?;
+    db.query("FLUSH")?;
+    db.mv_catalog().flush()?;
+
+    let runs_dir = dir.0.join("streaming/incremental_mvs.runs");
+    fs::create_dir_all(&runs_dir)?;
+    let stale_run = runs_dir.join("rv900.1.rrun");
+    let stale_tmp = runs_dir.join("rv900.2.rrun.tmp");
+    fs::write(&stale_run, b"abandoned")?;
+    fs::write(&stale_tmp, b"partial")?;
+
+    let path = dir.0.join("mv_states/per_user.bin");
+    let saved = dir.0.join("saved.bin");
+    fs::rename(&path, &saved)?;
+    fs::create_dir(&path)?;
+
+    assert!(db.query("DELETE FROM spans WHERE user_id = 'alice'").is_err());
+    assert!(
+        !stale_run.exists(),
+        "failed rebuild must remove leftover run file from an interrupted rebuild"
+    );
+    assert!(
+        !stale_tmp.exists(),
+        "failed rebuild must remove leftover temporary run file from an interrupted rebuild"
+    );
+
+    drop(db);
+    fs::remove_dir(&path)?;
+    fs::rename(saved, path)?;
+    let reopened = dir.open()?;
+    check_views(&reopened, false)
+}
+
+#[test]
+fn branch_only_erasure_does_not_rebuild_span_views_or_drop_retention_history() -> Result<()> {
+    let tid_alice = "00000000000000000000000000000001";
+    let sid_alice = "0000000000000001";
+    let tid_carol = "00000000000000000000000000000002";
+    let sid_carol_br = "0000000000000002";
+    let sid_carol_main = "0000000000000003";
+
+    for (label, erase_sql) in [
+        ("delete_user", "DELETE USER 'carol'".to_string()),
+        ("purge_trace", format!("PURGE TRACE '{tid_carol}'")),
+    ] {
+        // 1. Branch-only erasure must NOT populate a view created without POPULATE, also across reopen.
+        {
+            let dir = TestDir::new();
+            {
+                let db = dir.open()?;
+                db.query(&format!(
+                    "INSERT INTO spans (trace_id, span_id, name, user_id) VALUES ('{tid_alice}', '{sid_alice}', 'old', 'alice')"
+                ))?;
+                db.query("FLUSH")?;
+                db.query(
+                    "CREATE MATERIALIZED VIEW usage_mv ENGINE = AggregatingMergeTree ORDER BY user_id AS SELECT user_id, count() AS n FROM spans GROUP BY user_id",
+                )?;
+                db.query("CREATE BRANCH alt")?;
+                db.query(&format!(
+                    "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, user_id) VALUES ('{tid_carol}', '{sid_carol_br}', 'draft', 'carol')"
+                ))?;
+                let res = db.query(&erase_sql)?;
+                let purged_col = res
+                    .columns
+                    .iter()
+                    .position(|c| c == "spans_purged")
+                    .expect("spans_purged column");
+                assert_eq!(
+                    res.rows[0][purged_col].as_i64(),
+                    Some(1),
+                    "{label}: spans_purged must report the removed branch row"
+                );
+                assert!(
+                    db.query("SELECT user_id FROM spans BRANCH 'alt' WHERE user_id = 'carol'")?
+                        .rows
+                        .is_empty(),
+                    "{label}: branch row must be gone"
+                );
+                assert!(
+                    !dir.0.join("span_views.pending").exists(),
+                    "{label}: span_views.pending must not exist"
+                );
+                assert!(
+                    db.query("SELECT * FROM usage_mv")?.rows.is_empty(),
+                    "{label}: usage_mv must remain empty after branch-only erasure"
+                );
+            }
+            let reopened = dir.open()?;
+            assert!(
+                reopened.query("SELECT * FROM usage_mv")?.rows.is_empty(),
+                "{label}: usage_mv must remain empty after reopen"
+            );
+        }
+
+        // 2. Branch-only erasure must preserve aggregate history of expired spans, also across reopen.
+        {
+            let dir = TestDir::new();
+            {
+                let db = dir.open()?;
+                seed(&db)?;
+                db.flush()?;
+                db.set_retention_policy(RetentionPolicy {
+                    warm_after_secs: None,
+                    cold_after_secs: None,
+                    tape_after_secs: None,
+                    expire_after_secs: Some(60),
+                    ..RetentionPolicy::default()
+                })?;
+                let ret = db.apply_retention(None, None, Some(1_760_007_240_000_000_000))?;
+                assert_eq!(ret.get("expired").and_then(JsonValue::as_i64), Some(1));
+                assert!(db.query("SELECT user_id FROM spans")?.rows.is_empty());
+                assert_eq!(db.query("SELECT * FROM per_user")?.rows.len(), 2);
+                assert_eq!(
+                    db.query_rollup_view("usage_buckets", "", None, None)?.rows.len(),
+                    2
+                );
+
+                db.query("CREATE BRANCH alt")?;
+                db.query(&format!(
+                    "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, user_id) VALUES ('{tid_carol}', '{sid_carol_br}', 'draft', 'carol')"
+                ))?;
+                let res = db.query(&erase_sql)?;
+                let purged_col = res
+                    .columns
+                    .iter()
+                    .position(|c| c == "spans_purged")
+                    .expect("spans_purged column");
+                assert_eq!(res.rows[0][purged_col].as_i64(), Some(1));
+                assert_eq!(
+                    db.query("SELECT * FROM per_user")?.rows.len(),
+                    2,
+                    "{label}: per_user must keep expired aggregate history"
+                );
+                assert_eq!(
+                    db.query_rollup_view("usage_buckets", "", None, None)?.rows.len(),
+                    2,
+                    "{label}: usage_buckets must keep expired aggregate history"
+                );
+                db.mv_catalog().flush()?;
+            }
+            let reopened = dir.open()?;
+            assert_eq!(
+                reopened.query("SELECT * FROM per_user")?.rows.len(),
+                2,
+                "{label}: per_user must keep 2 rows after reopen"
+            );
+            assert_eq!(
+                reopened
+                    .query_rollup_view("usage_buckets", "", None, None)?
+                    .rows
+                    .len(),
+                2,
+                "{label}: usage_buckets must keep 2 rows after reopen"
+            );
+        }
+
+        // 3. Control: when carol ALSO has a row on main (inserted after view creation),
+        //    erasure reports 2 purged spans and DOES rebuild usage_mv to exactly `alice, 1`.
+        {
+            let dir = TestDir::new();
+            let db = dir.open()?;
+            db.query(&format!(
+                "INSERT INTO spans (trace_id, span_id, name, user_id) VALUES ('{tid_alice}', '{sid_alice}', 'old', 'alice')"
+            ))?;
+            db.query("FLUSH")?;
+            db.query(
+                "CREATE MATERIALIZED VIEW usage_mv ENGINE = AggregatingMergeTree ORDER BY user_id AS SELECT user_id, count() AS n FROM spans GROUP BY user_id",
+            )?;
+            db.query(&format!(
+                "INSERT INTO spans (trace_id, span_id, name, user_id) VALUES ('{tid_carol}', '{sid_carol_main}', 'live_main', 'carol')"
+            ))?;
+            let before_rows = db.query("SELECT user_id, n FROM usage_mv ORDER BY user_id")?.rows;
+            assert_eq!(
+                before_rows,
+                vec![vec![JsonValue::String("carol".into()), JsonValue::Int(1)]],
+                "{label} control: usage_mv must show carol=1 before erasure"
+            );
+            db.query("CREATE BRANCH alt")?;
+            db.query(&format!(
+                "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, user_id) VALUES ('{tid_carol}', '{sid_carol_br}', 'draft', 'carol')"
+            ))?;
+            let res = db.query(&erase_sql)?;
+            let purged_col = res
+                .columns
+                .iter()
+                .position(|c| c == "spans_purged")
+                .expect("spans_purged column");
+            assert_eq!(
+                res.rows[0][purged_col].as_i64(),
+                Some(2),
+                "{label} control: spans_purged must report both main and branch rows"
+            );
+            let after_rows = db.query("SELECT user_id, n FROM usage_mv ORDER BY user_id")?.rows;
+            assert_eq!(
+                after_rows,
+                vec![vec![JsonValue::String("alice".into()), JsonValue::Int(1)]],
+                "{label} control: removing main row must rebuild usage_mv to exactly alice=1"
+            );
+        }
+    }
+    Ok(())
+}
+
+
+fn versioned_model_span(
+    trace_id: TraceId,
+    span_id: SpanId,
+    model: &str,
+    user_id: &str,
+    version: i64,
+    deleted: bool,
+) -> Span {
+    let mut sp = Span {
+        trace_id,
+        span_id,
+        name: "request".into(),
+        model: model.into(),
+        user_id: user_id.into(),
+        cost_usd: 1.0,
+        start_ns: 1_760_000_040_000_000_000,
+        end_ns: 1_760_000_040_001_000_000,
+        ..Span::default()
+    };
+    sp.attributes.insert("_version".into(), JsonValue::Int(version));
+    sp.attributes.insert("is_deleted".into(), JsonValue::Bool(deleted));
+    sp
+}
+
+fn create_model_mv_and_rollup(db: &TrajectDb) -> Result<()> {
+    db.query(
+        "CREATE MATERIALIZED VIEW v ENGINE = AggregatingMergeTree ORDER BY model \
+         AS SELECT model, count() AS n FROM spans GROUP BY model",
+    )?;
+    db.query("CREATE ROLLUP VIEW r BUCKET 60s GROUP BY model METRICS COUNT")?;
+    Ok(())
+}
+
+fn model_mv_rows(db: &TrajectDb) -> Result<Vec<(String, i64)>> {
+    let mut out: Vec<(String, i64)> = db
+        .query("SELECT model, n FROM v ORDER BY model")?
+        .rows
+        .into_iter()
+        .map(|row| {
+            (
+                row[0].as_str().unwrap_or_default().to_string(),
+                row[1].as_i64().unwrap_or_default(),
+            )
+        })
+        .collect();
+    out.sort();
+    Ok(out)
+}
+
+fn model_rollup_rows(db: &TrajectDb) -> Result<Vec<(String, i64)>> {
+    let qr = db.query_rollup_view("r", "", None, None)?;
+    let model_col = qr
+        .columns
+        .iter()
+        .position(|c| c == "model")
+        .ok_or("missing model column in rollup r")?;
+    let count_col = qr
+        .columns
+        .iter()
+        .position(|c| c == "count" || c == "span_count")
+        .ok_or("missing count column in rollup r")?;
+    let mut out: Vec<(String, i64)> = qr
+        .rows
+        .into_iter()
+        .map(|row| {
+            (
+                row[model_col].as_str().unwrap_or_default().to_string(),
+                row[count_col].as_i64().unwrap_or_default(),
+            )
+        })
+        .collect();
+    out.sort();
+    Ok(out)
+}
+
+#[test]
+fn view_rebuild_respects_delete_marks_across_erasure_triggers() -> Result<()> {
+    for step5 in ["purge_trace", "delete_user", "delete_where"] {
+        let dir = TestDir::new();
+        let db = dir.open()?;
+        create_model_mv_and_rollup(&db)?;
+
+        let t1 = TraceId::new_random();
+        let t2 = TraceId::new_random();
+        let s_id = SpanId::new_random();
+        let b_id = SpanId::new_random();
+
+        let s_v1 = versioned_model_span(t1, s_id, "a", "", 1, false);
+        let b_v1 = versioned_model_span(t2, b_id, "b", "bob", 1, false);
+        db.ingest_spans(vec![s_v1.clone(), b_v1])?;
+        db.query("FLUSH")?;
+
+        // Mark S deleted at version 2 via LWW dedup path (?dedup_span_id=1).
+        let s_del_v2 = versioned_model_span(t1, s_id, "a", "", 2, true);
+        db.ingest_spans_lww(vec![s_del_v2])?;
+
+        // Late retry stores S at version 1 again without clearing the delete mark.
+        db.ingest_spans(vec![s_v1])?;
+        assert_eq!(db.stats()?.memtable_spans, 1, "{step5}: late retry row should be stored");
+
+        match step5 {
+            "purge_trace" => {
+                db.query(&format!("PURGE TRACE '{}'", t2.to_hex()))?;
+            }
+            "delete_user" => {
+                db.query("DELETE USER 'bob'")?;
+            }
+            "delete_where" => {
+                db.query("DELETE FROM spans WHERE user_id = 'bob'")?;
+            }
+            _ => unreachable!(),
+        }
+
+        assert_eq!(
+            db.query("SELECT count() FROM spans")?.rows[0][0].as_i64(),
+            Some(0),
+            "{step5}: spans count should be 0"
+        );
+        assert!(
+            model_mv_rows(&db)?.is_empty(),
+            "{step5}: materialized view v must not contain deleted model a"
+        );
+        assert!(
+            model_rollup_rows(&db)?.is_empty(),
+            "{step5}: rollup view r must not contain deleted model a"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn view_rebuild_respects_delete_mark_after_erasing_plain_delete_row() -> Result<()> {
+    let dir = TestDir::new();
+    let db = dir.open()?;
+    create_model_mv_and_rollup(&db)?;
+
+    let t1 = TraceId::new_random();
+    let t2 = TraceId::new_random();
+    let s_id = SpanId::new_random();
+    let b_id = SpanId::new_random();
+
+    // S has no user_id; B belongs to bob.
+    let s_v1 = versioned_model_span(t1, s_id, "a", "", 1, false);
+    let b_v1 = versioned_model_span(t2, b_id, "b", "bob", 1, false);
+    db.ingest_spans(vec![s_v1, b_v1])?;
+    db.query("FLUSH")?;
+
+    // Plain delete (without ?dedup_span_id=1) carrying user_id 'alice'.
+    let s_del_v2 = versioned_model_span(t1, s_id, "a", "alice", 2, true);
+    db.ingest_spans(vec![s_del_v2])?;
+
+    // DELETE USER 'alice' erases only the stored delete row; S remains stored in segment.
+    db.query("DELETE USER 'alice'")?;
+
+    assert_eq!(
+        db.query("SELECT count() FROM spans WHERE model = 'a'")?.rows[0][0].as_i64(),
+        Some(0)
+    );
+    assert_eq!(
+        model_mv_rows(&db)?,
+        vec![("b".to_string(), 1)],
+        "materialized view v must exclude deleted model a after DELETE USER removes only the delete row"
+    );
+    assert_eq!(
+        model_rollup_rows(&db)?,
+        vec![("b".to_string(), 1)],
+        "rollup view r must exclude deleted model a after DELETE USER removes only the delete row"
+    );
+    Ok(())
+}
+
+#[test]
+fn view_rebuild_counts_newer_live_version_and_preserves_zero_span_and_delete_rows() -> Result<()> {
+    let dir = TestDir::new();
+    let db = dir.open()?;
+    create_model_mv_and_rollup(&db)?;
+
+    let t1 = TraceId::new_random();
+    let t2 = TraceId::new_random();
+    let t3 = TraceId::new_random();
+    let t4 = TraceId::new_random();
+    let t_zero = TraceId::new_random();
+    let s_id = SpanId::new_random();
+    let b_id = SpanId::new_random();
+    let kept_del_id = SpanId::new_random();
+    let hidden_id = SpanId::new_random();
+
+    let s_v1 = versioned_model_span(t1, s_id, "a", "", 1, false);
+    let b_v1 = versioned_model_span(t2, b_id, "b", "bob", 1, false);
+    let zero_row = versioned_model_span(t_zero, SpanId::ZERO, "z", "", 1, false);
+    let stored_del_v2 = versioned_model_span(t3, kept_del_id, "d", "", 2, true);
+    let hidden_v1 = versioned_model_span(t4, hidden_id, "x", "", 1, false);
+    db.ingest_spans(vec![s_v1.clone(), b_v1, zero_row, stored_del_v2, hidden_v1.clone()])?;
+    db.query("FLUSH")?;
+
+    // Mark S and hidden_id deleted at version 2; send stale v1 retries for both and live v3 for S.
+    let s_del_v2 = versioned_model_span(t1, s_id, "a", "", 2, true);
+    let hidden_del_v2 = versioned_model_span(t4, hidden_id, "x", "", 2, true);
+    db.ingest_spans_lww(vec![s_del_v2, hidden_del_v2])?;
+    db.ingest_spans(vec![s_v1, hidden_v1])?;
+    // Send S at version 3 with fields left out (incomplete PartialSpanMask) so the v2 delete
+    // mark stays active in lww_tombstones and rebuild compares version 3 against mark version 2.
+    let s_v3_json = trajectdb::codec::json::parse(&format!(
+        r#"{{"trace_id":"{}","span_id":"{}","name":"request","model":"a","start_ns":1760000040000000000,"_version":3,"is_deleted":false}}"#,
+        t1.to_hex(),
+        s_id.to_hex()
+    ))?;
+    let s_v3_partial = Span::from_json(&s_v3_json)?;
+    assert!(
+        s_v3_partial.has_incomplete_partial_mask(),
+        "partial v3 request with omitted fields must keep an incomplete PartialSpanMask"
+    );
+    // Also send a late live copy of hidden_id at version 2 (exact version of the delete mark):
+    // rebuild must exclude it because mark version 2 >= live version 2.
+    let hidden_eq_v2 = versioned_model_span(t4, hidden_id, "x", "", 2, false);
+    db.ingest_spans(vec![s_v3_partial, hidden_eq_v2])?;
+
+    db.query(&format!("PURGE TRACE '{}'", t2.to_hex()))?;
+
+    assert_eq!(
+        model_mv_rows(&db)?,
+        vec![("a".to_string(), 1), ("z".to_string(), 1)],
+        "materialized view v must count partial S v3 once, exclude equal-version v2 live row, and keep zero-span-ID row"
+    );
+    assert_eq!(
+        model_rollup_rows(&db)?,
+        vec![("a".to_string(), 1), ("z".to_string(), 1)],
+        "rollup view r must count partial S v3 once, exclude equal-version v2 live row, and keep zero-span-ID row"
+    );
+
+    // Because stored delete rows were kept during rebuild, both MV v and standalone rollup r
+    // retain the v2 tombstone watermark for kept_del_id and ignore a later stale v1 row.
+    let stale_d_v1 = versioned_model_span(t3, kept_del_id, "d", "", 1, false);
+    db.ingest_spans(vec![stale_d_v1])?;
+    assert_eq!(
+        model_mv_rows(&db)?,
+        vec![("a".to_string(), 1), ("z".to_string(), 1)],
+        "materialized view v must keep stored delete watermarks across rebuild"
+    );
+    assert_eq!(
+        model_rollup_rows(&db)?,
+        vec![("a".to_string(), 1), ("z".to_string(), 1)],
+        "standalone rollup view r must keep stored delete watermarks across rebuild"
+    );
+    Ok(())
+}
+
+#[test]
+fn view_rebuild_after_flushed_late_retry_and_failed_checkpoint_reopens_without_deleted_model()
+-> Result<()> {
+    let dir = TestDir::new();
+    let db = dir.open()?;
+    create_model_mv_and_rollup(&db)?;
+
+    let t1 = TraceId::new_random();
+    let t2 = TraceId::new_random();
+    let s_id = SpanId::new_random();
+    let b_id = SpanId::new_random();
+
+    let s_v1 = versioned_model_span(t1, s_id, "a", "", 1, false);
+    let b_v1 = versioned_model_span(t2, b_id, "b", "bob", 1, false);
+    db.ingest_spans(vec![s_v1.clone(), b_v1])?;
+    db.query("FLUSH")?;
+
+    let s_del_v2 = versioned_model_span(t1, s_id, "a", "", 2, true);
+    db.ingest_spans_lww(vec![s_del_v2])?;
+
+    // Late retry followed by FLUSH so the late row is in a flushed segment on reopen.
+    db.ingest_spans(vec![s_v1])?;
+    db.query("FLUSH")?;
+    db.mv_catalog().flush()?;
+
+    // Force checkpoint rename to fail during rebuild, matching interrupted_predicate_delete.
+    let path = dir.0.join("mv_states/v.bin");
+    let saved = dir.0.join("saved_v.bin");
+    fs::rename(&path, &saved)?;
+    fs::create_dir(&path)?;
+    assert!(db.query(&format!("PURGE TRACE '{}'", t2.to_hex())).is_err());
+    assert!(db.query("SELECT * FROM v").is_err());
+    assert!(db.query_rollup_view("r", "", None, None).is_err());
+    drop(db);
+
+    fs::remove_dir(&path)?;
+    fs::rename(saved, path)?;
+    let reopened = dir.open()?;
+
+    assert_eq!(
+        reopened.query("SELECT count() FROM spans")?.rows[0][0].as_i64(),
+        Some(0)
+    );
+    assert!(
+        model_mv_rows(&reopened)?.is_empty(),
+        "reopened materialized view v must not contain deleted model a"
+    );
+    assert!(
+        model_rollup_rows(&reopened)?.is_empty(),
+        "reopened rollup view r must not contain deleted model a"
+    );
+    Ok(())
+}
+
+
+#[test]
+fn view_rebuild_propagates_delete_mark_lookup_error_and_stays_pending() -> Result<()> {
+    let dir = TestDir::new();
+    let db = dir.open()?;
+    create_model_mv_and_rollup(&db)?;
+
+    let t1 = TraceId::new_random();
+    let t2 = TraceId::new_random();
+    let s_id = SpanId::new_random();
+    let b_id = SpanId::new_random();
+
+    let s_v1 = versioned_model_span(t1, s_id, "a", "", 1, false);
+    let b_v1 = versioned_model_span(t2, b_id, "b", "bob", 1, false);
+    db.ingest_spans(vec![s_v1.clone(), b_v1])?;
+    db.query("FLUSH")?;
+
+    let s_del_v2 = versioned_model_span(t1, s_id, "a", "", 2, true);
+    db.ingest_spans_lww(vec![s_del_v2])?;
+    db.ingest_spans(vec![s_v1])?;
+    // Flush checkpoints the delete mark into lww_tombstones/*.rrun so lookup_many reads disk.
+    db.query("FLUSH")?;
+
+    let tomb_dir = dir.0.join("lww_tombstones");
+    let run_path = fs::read_dir(&tomb_dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|p| p.extension().is_some_and(|ext| ext == "rrun"))
+        .ok_or("expected spilled lww_tombstones .rrun file after FLUSH")?;
+    let saved_run = fs::read(&run_path)?;
+    fs::write(&run_path, b"corrupted-tombstone-run-bytes")?;
+
+    // Lookup error during rebuild must propagate and leave span_views.pending intact.
+    assert!(db.query(&format!("PURGE TRACE '{}'", t2.to_hex())).is_err());
+    assert!(dir.0.join("span_views.pending").is_file());
+    assert!(db.query("SELECT * FROM v").is_err());
+    assert!(db.query_rollup_view("r", "", None, None).is_err());
+    drop(db);
+
+    // Restoring the run file allows reopen to complete the pending rebuild cleanly.
+    fs::write(&run_path, saved_run)?;
+    let reopened = dir.open()?;
+    assert!(!dir.0.join("span_views.pending").exists());
+    assert!(model_mv_rows(&reopened)?.is_empty());
+    assert!(model_rollup_rows(&reopened)?.is_empty());
+    Ok(())
+}
+
+
+fn collect_files_recursive(root: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    if !root.exists() {
+        return Ok(());
+    }
+    if root.is_file() {
+        out.push(root.to_path_buf());
+        return Ok(());
+    }
+    for entry in fs::read_dir(root)? {
+        let p = entry?.path();
+        if p.is_dir() {
+            collect_files_recursive(&p, out)?;
+        } else if p.is_file() {
+            out.push(p);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn view_rebuild_keeps_delete_marks_for_late_retry_and_reopen() -> Result<()> {
+    let dir = TestDir::new();
+    let db = dir.open()?;
+    create_model_mv_and_rollup(&db)?;
+    db.query(
+        "CREATE ROLLUP VIEW r_max BUCKET 60s GROUP BY model \
+         METRICS COUNT, MAX(cost_usd) AS peak",
+    )?;
+    db.query("CREATE ROLLUP VIEW r_acme BUCKET 60s GROUP BY model METRICS COUNT TENANT 'acme'")?;
+    db.query(
+        "CREATE MATERIALIZED VIEW v_aj ENGINE = AggregatingMergeTree ORDER BY (model, k) \
+         AS SELECT model, k, count() AS n FROM spans ARRAY JOIN ['x', 'y'] AS k GROUP BY model, k",
+    )?;
+
+    let t1 = TraceId::new_random();
+    let t2 = TraceId::new_random();
+    let t3 = TraceId::new_random();
+    let s1_id = SpanId::new_random();
+    let s2_id = SpanId::new_random();
+    let b_id = SpanId::new_random();
+
+    let make_acme_span =
+        |tid: TraceId, sid: SpanId, model: &str, user_id: &str, ver: i64, del: bool| {
+            let mut sp = versioned_model_span(tid, sid, model, user_id, ver, del);
+            sp.cost_usd = 5.0;
+            sp.attributes
+                .insert("project_id".into(), JsonValue::String("acme".into()));
+            sp
+        };
+
+    let s1_v1 = make_acme_span(t1, s1_id, "a", "", 1, false);
+    let s2_v1 = make_acme_span(t3, s2_id, "a", "", 1, false);
+    let b_v1 = make_acme_span(t2, b_id, "b", "bob", 1, false);
+    db.ingest_spans(vec![s1_v1.clone(), s2_v1.clone(), b_v1])?;
+    db.query("FLUSH")?;
+
+    // Delete S1 and S2 at version 2 via LWW dedup path, then rebuild via PURGE TRACE T2.
+    let s1_del_v2 = make_acme_span(t1, s1_id, "a", "", 2, true);
+    let s2_del_v2 = make_acme_span(t3, s2_id, "a", "", 2, true);
+    db.ingest_spans_lww(vec![s1_del_v2, s2_del_v2])?;
+    db.query(&format!("PURGE TRACE '{}'", t2.to_hex()))?;
+
+    // Late retry of S1 at version 1 BEFORE reopen.
+    db.ingest_spans(vec![s1_v1])?;
+
+    let assert_all_empty_and_max_readable = |db: &TrajectDb, stage: &str| -> Result<()> {
+        assert!(
+            model_mv_rows(db)?.is_empty(),
+            "{stage}: v must have no model a"
+        );
+        assert!(
+            model_rollup_rows(db)?.is_empty(),
+            "{stage}: r must have no model a"
+        );
+        let max_qr = db.query_rollup_view("r_max", "", None, None)?;
+        assert!(
+            max_qr.rows.is_empty(),
+            "{stage}: r_max must be readable and have no model a: {:?}",
+            max_qr.rows
+        );
+        let acme_qr = db.query_rollup_view("r_acme", "acme", None, None)?;
+        assert!(
+            acme_qr.rows.is_empty(),
+            "{stage}: r_acme (TENANT 'acme') must have no model a: {:?}",
+            acme_qr.rows
+        );
+        let aj_rows = db
+            .query("SELECT model, k, n FROM v_aj ORDER BY model, k")?
+            .rows;
+        assert!(
+            aj_rows.is_empty(),
+            "{stage}: ARRAY JOIN view v_aj must have no model a: {:?}",
+            aj_rows
+        );
+        Ok(())
+    };
+
+    assert_all_empty_and_max_readable(&db, "before_reopen")?;
+    drop(db);
+
+    let reopened = dir.open()?;
+    assert_all_empty_and_max_readable(&reopened, "after_reopen")?;
+
+    // Late retry of S2 at version 1 AFTER reopen must also be rejected by persisted delete records.
+    reopened.ingest_spans(vec![s2_v1])?;
+    assert_all_empty_and_max_readable(&reopened, "after_reopen_late_s2")?;
+    drop(reopened);
+    Ok(())
+}
+
+#[test]
+fn view_rebuild_omits_user_scoped_rls_delete_marks_from_view_files() -> Result<()> {
+    let dir = TestDir::new();
+    let db = dir.open()?;
+    create_model_mv_and_rollup(&db)?;
+    db.query(
+        "CREATE MATERIALIZED VIEW v_aj ENGINE = AggregatingMergeTree ORDER BY (model, k) \
+         AS SELECT model, k, count() AS n FROM spans ARRAY JOIN ['x', 'y'] AS k GROUP BY model, k",
+    )?;
+    db.query("CREATE ROLE alice_role WRITE API_KEY 'test_alice_rls_key'")?;
+    db.query("GRANT WRITE ON spans TO alice_role")?;
+    db.query("CREATE POLICY p_alice ON spans FOR alice_role USING (user_id = 'alice')")?;
+
+    let t1 = TraceId::new_random();
+    let t2 = TraceId::new_random();
+    let s_id = SpanId::new_random();
+    let s2_id = SpanId::new_random();
+    let s_v1 = versioned_model_span(t1, s_id, "a", "alice", 1, false);
+    let s2_v1 = versioned_model_span(t2, s2_id, "a", "alice", 1, false);
+    db.ingest_spans_as_role(vec![s_v1, s2_v1], Some("alice_role"))?;
+    db.query("FLUSH")?;
+
+    // Delete S1 via LWW dedup path (leaving an active user_id=alice delete mark in lww_tombstones)
+    // and S2 via plain delete (leaving stored delete row erased by DELETE USER 'alice' below).
+    let s_del_v2 = versioned_model_span(t1, s_id, "a", "alice", 2, true);
+    let s2_del_v2 = versioned_model_span(t2, s2_id, "a", "alice", 2, true);
+    db.ingest_spans_lww_as_role(vec![s_del_v2], Some("alice_role"))?;
+    db.ingest_spans_as_role(vec![s2_del_v2], Some("alice_role"))?;
+
+    db.query("DELETE USER 'alice'")?;
+    db.mv_catalog().flush()?;
+    drop(db);
+
+    let mut mv_files = Vec::new();
+    collect_files_recursive(&dir.0.join("mv_states"), &mut mv_files)?;
+    assert!(
+        !mv_files.is_empty(),
+        "expected persisted MV state files under {}",
+        dir.0.join("mv_states").display()
+    );
+
+    let mut rollup_files = Vec::new();
+    let rollup_snap = dir.0.join("streaming").join("incremental_mvs.timv");
+    if rollup_snap.is_file() {
+        rollup_files.push(rollup_snap);
+    }
+    collect_files_recursive(
+        &dir.0.join("streaming").join("incremental_mvs.runs"),
+        &mut rollup_files,
+    )?;
+    assert!(
+        !rollup_files.is_empty(),
+        "expected persisted rollup view files under {}",
+        dir.0.join("streaming").display()
+    );
+
+    for path in mv_files.into_iter().chain(rollup_files) {
+        let bytes = fs::read(&path)?;
+        assert!(
+            !bytes.windows(b"alice".len()).any(|w| w == b"alice"),
+            "view file {} must not retain erased user_id 'alice'",
+            path.display()
+        );
+    }
+    Ok(())
+}

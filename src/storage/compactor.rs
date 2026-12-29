@@ -10,12 +10,13 @@
 //!   into deleting its own newly committed live segment!
 //! - Compaction NEVER deletes replaced input segments immediately; instead it appends them to the
 //!   manifest's `retired_segments` tombstone queue with `retired_at_ns`. `gc_retired_segments(grace_period_ns)`
-//!   ONLY deletes objects after the grace period elapses AND after committing the tombstone removal via CAS!
+//!   waits for the grace period to elapse, deletes retired objects first, and commits tombstone removal via CAS
+//!   only for confirmed deletions so failed deletes remain queued for retry!
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -267,19 +268,25 @@ pub struct ObjectStoreManifest {
 pub struct RaftCheckpoint {
     pub shard_id: u32,
     pub applied_index: u64,
-    /// Wall-clock time (Unix nanoseconds) up to which the writer had applied every entry its Raft
-    /// group had committed, taken when it captured this checkpoint; 0 when unknown. On a
-    /// follower it is the time the follower received, from its current-term leader, a commit
-    /// index it has since applied; on a leader it is the time of an apply pass that ended
-    /// caught up while the leader held a quorum. It never advances without leader or quorum
-    /// contact. The published data therefore holds every write the leader had committed when it
-    /// sent that index (up to the transit time of that message), so a reader reports
-    /// `now - captured_ns` as a bound on its staleness. Stored in the manifest as
-    /// `raft_checkpoint_ns`, which earlier releases ignore. It is advisory: two checkpoints that
-    /// name the same shard and index are equal whatever their times, so compaction and
-    /// garbage collection carry it forward unchanged and a flush without new entries does not
-    /// publish a new manifest just to refresh it.
+    /// Wall-clock freshness time (Unix nanoseconds) taken when the writer captured this
+    /// checkpoint; 0 when unknown. On a leader it is the time of an apply pass that ended caught
+    /// up on every entry its Raft group had committed while the leader held a quorum; on a
+    /// follower it is the later time the follower received, from its current-term leader, a
+    /// commit index or `apply_results.through` index it has since applied, so a follower's time
+    /// means it had applied everything the leader had applied by then (not necessarily everything
+    /// committed). It never advances without leader or quorum contact. The published data
+    /// therefore holds everything the leader had applied (or, on a leader, committed) by that
+    /// time (up to the transit time of that message), so a reader reports `now - captured_ns` as
+    /// a bound on its staleness. Stored in the manifest as `raft_checkpoint_ns`, which earlier
+    /// releases ignore. It is advisory: two checkpoints that name the same shard and index are
+    /// equal whatever their times, so compaction and garbage collection carry it forward
+    /// unchanged and a flush without new entries does not publish a new manifest just to refresh
+    /// it.
     pub captured_ns: u64,
+    /// Multi-Raft apply level active on the writer when this checkpoint was captured, stored as
+    /// `raft_apply_level` in the manifest JSON and omitted when unknown (`None`). Ignored in
+    /// equality so compaction and GC carry it forward unchanged and earlier releases ignore it.
+    pub apply_level: Option<u32>,
 }
 
 impl PartialEq for RaftCheckpoint {
@@ -410,6 +417,9 @@ impl ObjectStoreManifest {
                     JsonValue::String(cp.captured_ns.to_string()),
                 );
             }
+            if let Some(level) = cp.apply_level {
+                m.insert("raft_apply_level".into(), JsonValue::Int(i64::from(level)));
+            }
         }
         m.insert("flushed_lsn".into(), JsonValue::Int(self.flushed_lsn as i64));
         m.insert(
@@ -492,6 +502,11 @@ impl ObjectStoreManifest {
                     .get("raft_checkpoint_ns")
                     .and_then(|t| t.as_str().and_then(|n| n.parse().ok()).or_else(|| t.as_u64()))
                     .unwrap_or(0),
+                // Advisory apply level; a missing or unreadable value means unknown.
+                apply_level: v
+                    .get("raft_apply_level")
+                    .and_then(|l| l.as_u64().or_else(|| l.as_str().and_then(|s| s.parse().ok())))
+                    .and_then(|n| u32::try_from(n).ok()),
             }),
             _ => return Err(DbError::Corruption("incomplete manifest Raft checkpoint".into())),
         };
@@ -577,6 +592,24 @@ impl ObjectStoreManifest {
     }
 }
 
+/// Result of [`ManifestCatalog::replace_segments_cas_with_catalog_v3`].
+#[derive(Debug, Clone)]
+pub enum ReplaceSegmentsCasOutcome {
+    /// The manifest update committed (or was already committed by an earlier ambiguous attempt).
+    Committed(Box<ObjectStoreManifest>),
+    /// With `require_listed = true`, at least one key in `remove_keys` was no longer present on
+    /// the freshly loaded manifest and the prior write had not landed completely (either at least
+    /// one removed key is still listed, `add_segments` is empty, or not all `add_segments` are
+    /// present); nothing was written in this round. `listed_add_keys` carries any keys from
+    /// `add_segments` already present on that manifest so callers keep those live objects and
+    /// their `.tidx` sidecars during orphan cleanup. `write_sent` is `true` when an earlier round
+    /// in this call already called `try_commit`, and `false` when no manifest write was sent.
+    ListChanged {
+        listed_add_keys: HashSet<String>,
+        write_sent: bool,
+    },
+}
+
 /// Manages versioned manifests under `{prefix}/manifests/v{epoch:016}.json` using S3 conditional CAS
 /// plus an O(1) `{prefix}/manifests/_latest` hint pointer with forward `HEAD` probing!
 pub struct ManifestCatalog {
@@ -590,18 +623,44 @@ pub struct ManifestCatalog {
     reader_grace_ns: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManifestCommitOutcome {
+    /// This manifest was committed at `manifest.epoch` (directly or confirmed by `commit_nonce`).
+    Written,
+    /// Another writer definitely holds `manifest.epoch` (confirmed by reading a different
+    /// `commit_nonce`, or because `manifest.epoch` is at or below `_floor` / `_latest`).
+    Taken,
+    /// Conditional `put_if_none_match` reported that `manifest.epoch` already exists, and the
+    /// readback check failed (or could not verify `commit_nonce`). Callers must not delete
+    /// attempt artifacts that the manifest at `manifest.epoch` may reference.
+    Unknown,
+}
+
+/// Kept state for an earlier CAS round whose commit outcome was `ManifestCommitOutcome::Unknown`.
+struct UnknownCommitRound {
+    epoch: u64,
+    commit_nonce: String,
+    manifest: ObjectStoreManifest,
+    published_catv3: Option<(CatalogV3, u64)>,
+}
+
 impl ManifestCatalog {
+    pub fn normalize_prefix(prefix: &str) -> String {
+        let clean = prefix.trim_matches('/');
+        if clean.is_empty() {
+            "trajectdb".into()
+        } else {
+            clean.to_string()
+        }
+    }
+
     pub fn new(store: Arc<dyn ObjectStore>, prefix: impl Into<String>) -> Self {
-        let clean = prefix.into().trim_matches('/').to_string();
+        let raw = prefix.into();
         Self {
             raft_publish: None,
             span_dedup_needed: None,
             store,
-            prefix: if clean.is_empty() {
-                "trajectdb".into()
-            } else {
-                clean
-            },
+            prefix: Self::normalize_prefix(&raw),
             key_ring: None,
             reader_grace_ns: 0,
         }
@@ -964,12 +1023,7 @@ impl ManifestCatalog {
         Ok(pruned)
     }
 
-    /// Atomically commit `manifest` at `manifest.epoch` using conditional `put_if_none_match`.
-    /// On HTTP 412 OR ambiguous transport/5xx error (lost response!), reads back `manifest_key(epoch)`
-    /// and verifies `commit_nonce` so a lost response is NEVER misclassified as a lost race!
-    /// Refuses stale epochs at or below `_floor` or `_latest` so a stalled writer can NEVER commit
-    /// into an already-pruned or already-committed epoch slot.
-    pub fn try_commit(&self, manifest: &ObjectStoreManifest) -> Result<bool> {
+    fn try_commit_outcome(&self, manifest: &ObjectStoreManifest) -> Result<ManifestCommitOutcome> {
         if manifest.epoch == 0 {
             return Err(DbError::InvalidArgument(
                 "manifest epoch must be >= 1".into(),
@@ -981,28 +1035,37 @@ impl ManifestCatalog {
             && let Ok(floor_ep) = s.trim().parse::<u64>()
             && manifest.epoch <= floor_ep
         {
-            return Ok(false);
+            return Ok(ManifestCommitOutcome::Taken);
         }
         if let Ok(b) = self.store.get(&self.latest_hint_key())
             && let Ok(s) = std::str::from_utf8(&b)
             && let Ok(latest_ep) = s.trim().parse::<u64>()
             && manifest.epoch <= latest_ep
         {
-            return Ok(false);
+            return Ok(ManifestCommitOutcome::Taken);
         }
         let key = self.manifest_key(manifest.epoch);
         let bytes = manifest.to_json_bytes();
-        let committed = match self.store.put_if_none_match(&key, &bytes) {
-            Ok(true) => true,
+        let outcome = match self.store.put_if_none_match(&key, &bytes) {
+            Ok(true) => ManifestCommitOutcome::Written,
             Ok(false) => {
-                // Verify whether OUR commit_nonce actually landed (e.g., proxy/retry ambiguity)
-                !manifest.commit_nonce.is_empty()
-                    && self
-                        .store
-                        .get(&key)
-                        .ok()
-                        .and_then(|b| ObjectStoreManifest::from_json_bytes(&b).ok())
-                        .is_some_and(|existing| existing.commit_nonce == manifest.commit_nonce)
+                // Verify whether OUR commit_nonce actually landed (e.g., proxy/retry ambiguity).
+                // Distinguish a confirmed different commit_nonce (`Taken`) from a failed or
+                // inconclusive check (`Unknown`) so callers only delete attempt artifacts when
+                // another writer is confirmed to hold `manifest.epoch`.
+                if manifest.commit_nonce.is_empty() {
+                    ManifestCommitOutcome::Unknown
+                } else if let Ok(existing_bytes) = self.store.get(&key)
+                    && let Ok(existing) = ObjectStoreManifest::from_json_bytes(&existing_bytes)
+                {
+                    if existing.commit_nonce == manifest.commit_nonce {
+                        ManifestCommitOutcome::Written
+                    } else {
+                        ManifestCommitOutcome::Taken
+                    }
+                } else {
+                    ManifestCommitOutcome::Unknown
+                }
             }
             Err(e) => {
                 // Ambiguous transport/5xx error: read back key to determine exact outcome!
@@ -1010,17 +1073,124 @@ impl ManifestCatalog {
                     && let Ok(existing_bytes) = self.store.get(&key)
                     && let Ok(existing) = ObjectStoreManifest::from_json_bytes(&existing_bytes)
                 {
-                    existing.commit_nonce == manifest.commit_nonce
+                    if existing.commit_nonce == manifest.commit_nonce {
+                        ManifestCommitOutcome::Written
+                    } else {
+                        ManifestCommitOutcome::Taken
+                    }
                 } else {
                     return Err(e);
                 }
             }
         };
-        if committed {
+        if outcome == ManifestCommitOutcome::Written {
             // Never regress `_latest` if a concurrent higher epoch already updated it!
             self.advance_latest_hint_monotonic(manifest.epoch);
         }
-        Ok(committed)
+        Ok(outcome)
+    }
+
+    /// Atomically commit `manifest` at `manifest.epoch` using conditional `put_if_none_match`.
+    /// On HTTP 412 OR ambiguous transport/5xx error (lost response!), reads back `manifest_key(epoch)`
+    /// and verifies `commit_nonce` so a lost response is NEVER misclassified as a lost race!
+    /// Refuses stale epochs at or below `_floor` or `_latest` so a stalled writer can NEVER commit
+    /// into an already-pruned or already-committed epoch slot.
+    pub fn try_commit(&self, manifest: &ObjectStoreManifest) -> Result<bool> {
+        Ok(self.try_commit_outcome(manifest)? == ManifestCommitOutcome::Written)
+    }
+
+    fn finalize_written_manifest(
+        &self,
+        manifest: ObjectStoreManifest,
+        published_catv3: Option<&(CatalogV3, u64)>,
+    ) -> ObjectStoreManifest {
+        // Both hints are strictly monotonic and never regress if a higher epoch already won.
+        self.advance_latest_hint_monotonic(manifest.epoch);
+        if let Some((cat, _)) = published_catv3 {
+            CatalogV3::publish_latest_hint(
+                self.store.as_ref(),
+                &self.prefix,
+                manifest.epoch,
+                cat.root_key(),
+            );
+        }
+        manifest
+    }
+
+    /// Re-check every kept `Unknown` round of the current CAS call by reading `manifest_key(epoch)`:
+    /// - Our `commit_nonce`: treat as `Written` (advance both hints monotonically) and return its manifest.
+    /// - Another `commit_nonce`: treat as `Taken`, delete that attempt's own `CatalogV3` parts, and forget it.
+    /// - Missing or unreadable: keep it in `unknown_rounds`.
+    fn resolve_unknown_rounds(
+        &self,
+        unknown_rounds: &mut Vec<UnknownCommitRound>,
+    ) -> Option<ObjectStoreManifest> {
+        if unknown_rounds.is_empty() {
+            return None;
+        }
+        let mut kept = Vec::with_capacity(unknown_rounds.len());
+        let mut committed: Option<ObjectStoreManifest> = None;
+        for round in unknown_rounds.drain(..) {
+            if round.commit_nonce.is_empty() {
+                kept.push(round);
+                continue;
+            }
+            let key = self.manifest_key(round.epoch);
+            match self
+                .store
+                .get(&key)
+                .and_then(|bytes| ObjectStoreManifest::from_json_bytes(&bytes))
+            {
+                Ok(existing) if existing.epoch == round.epoch => {
+                    if existing.commit_nonce == round.commit_nonce {
+                        let published = round.published_catv3;
+                        let manifest =
+                            self.finalize_written_manifest(round.manifest, published.as_ref());
+                        if committed.is_none() {
+                            committed = Some(manifest);
+                        }
+                    } else if let Some((ref cat, cat_nonce)) = round.published_catv3 {
+                        cat.delete_attempt_artifacts(round.epoch, cat_nonce);
+                    }
+                }
+                _ => {
+                    kept.push(round);
+                }
+            }
+        }
+        *unknown_rounds = kept;
+        committed
+    }
+
+    /// In-memory check of kept `Unknown` rounds against a freshly loaded `base` manifest (zero extra reads).
+    fn resolve_unknown_rounds_against_base(
+        &self,
+        base: &ObjectStoreManifest,
+        unknown_rounds: &mut Vec<UnknownCommitRound>,
+    ) -> Option<ObjectStoreManifest> {
+        if unknown_rounds.is_empty() {
+            return None;
+        }
+        let mut kept = Vec::with_capacity(unknown_rounds.len());
+        let mut committed: Option<ObjectStoreManifest> = None;
+        for round in unknown_rounds.drain(..) {
+            if round.epoch == base.epoch && !round.commit_nonce.is_empty() {
+                if base.commit_nonce == round.commit_nonce {
+                    let published = round.published_catv3;
+                    let manifest =
+                        self.finalize_written_manifest(round.manifest, published.as_ref());
+                    if committed.is_none() {
+                        committed = Some(manifest);
+                    }
+                } else if let Some((ref cat, cat_nonce)) = round.published_catv3 {
+                    cat.delete_attempt_artifacts(round.epoch, cat_nonce);
+                }
+            } else {
+                kept.push(round);
+            }
+        }
+        *unknown_rounds = kept;
+        committed
     }
 
     /// Atomically append newly uploaded remote segments using a CAS retry loop.
@@ -1077,6 +1247,103 @@ impl ManifestCatalog {
         )
     }
 
+    /// Verify that every segment entry being committed is neither already queued in
+    /// `base.retired_segments` nor missing from the object store.
+    ///
+    /// Called on every CAS attempt after `load_latest()` so a writer that raced with
+    /// retirement or deletion refuses the commit rather than publishing a dangling entry.
+    /// Existence probes are bounded to at most 8 concurrent requests.
+    fn validate_new_segments_for_commit(
+        &self,
+        base: &ObjectStoreManifest,
+        new_segments: &[ManifestSegmentEntry],
+    ) -> Result<()> {
+        if new_segments.is_empty() {
+            return Ok(());
+        }
+
+        let retired_keys: HashSet<&str> = base
+            .retired_segments
+            .iter()
+            .map(|r| r.object_key.as_str())
+            .collect();
+
+        let mut seen_keys: HashSet<&str> = HashSet::with_capacity(new_segments.len());
+        let mut unique_keys: Vec<&str> = Vec::with_capacity(new_segments.len());
+        for seg in new_segments {
+            let key = seg.object_key.as_str();
+            if retired_keys.contains(key) {
+                return Err(DbError::Storage(format!(
+                    "manifest CAS commit refused: segment '{key}' is already listed in retired_segments"
+                )));
+            }
+            if seen_keys.insert(key) {
+                unique_keys.push(key);
+            }
+        }
+
+        if unique_keys.len() == 1 {
+            let key = unique_keys[0];
+            if !self.store.exists(key)? {
+                return Err(DbError::Storage(format!(
+                    "manifest CAS commit refused: segment object '{key}' does not exist in object store"
+                )));
+            }
+            return Ok(());
+        }
+
+        let workers = unique_keys.len().min(8);
+        let next_idx = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let store_ref = self.store.as_ref();
+        let keys_ref = unique_keys.as_slice();
+        let next_idx_ref = &next_idx;
+        let failed_ref = &failed;
+
+        let worker_results: Vec<Result<()>> = thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(s.spawn(move || -> Result<()> {
+                    while !failed_ref.load(Ordering::Acquire) {
+                        let idx = next_idx_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= keys_ref.len() {
+                            break;
+                        }
+                        let key = keys_ref[idx];
+                        match store_ref.exists(key) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                failed_ref.store(true, Ordering::Release);
+                                return Err(DbError::Storage(format!(
+                                    "manifest CAS commit refused: segment object '{key}' does not exist in object store"
+                                )));
+                            }
+                            Err(e) => {
+                                failed_ref.store(true, Ordering::Release);
+                                return Err(e);
+                            }
+                        }
+                    }
+                    Ok(())
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().map_err(|_| {
+                        DbError::Io(std::io::Error::other(
+                            "segment existence check worker panicked",
+                        ))
+                    })?
+                })
+                .collect()
+        });
+        for res in worker_results {
+            res?;
+        }
+        Ok(())
+    }
+
     /// Atomically append newly uploaded remote `.tseg` segments, Eval LSM `.tsst` entries, AND an
     /// incrementally published `CatalogV3` root (`catalog_v3_root_key`) via CAS!
     #[allow(clippy::too_many_arguments)]
@@ -1091,10 +1358,19 @@ impl ManifestCatalog {
         max_retries: usize,
     ) -> Result<ObjectStoreManifest> {
         let empty_removed: HashSet<String> = HashSet::new();
+        let mut unknown_rounds: Vec<UnknownCommitRound> = Vec::new();
         for _attempt in 0..max_retries.max(1) {
+            if let Some(committed) = self.resolve_unknown_rounds(&mut unknown_rounds) {
+                return Ok(committed);
+            }
             let base = self
                 .load_latest()?
                 .unwrap_or_else(|| ObjectStoreManifest::empty(writer_id));
+            if let Some(committed) =
+                self.resolve_unknown_rounds_against_base(&base, &mut unknown_rounds)
+            {
+                return Ok(committed);
+            }
             if let Some(prev) = base.raft_checkpoint {
                 prev.validate_successor(self.raft_publish.map(|(cp, _)| cp))?;
             }
@@ -1108,21 +1384,53 @@ impl ManifestCatalog {
                 && new_segments.is_empty()
                 && new_eval_ssts.is_empty()
                 && raft_checkpoint == base.raft_checkpoint
+                && raft_checkpoint.and_then(|cp| cp.apply_level)
+                    == base.raft_checkpoint.and_then(|cp| cp.apply_level)
             {
                 return Ok(base);
             }
+            // On a fresh attempt (no ambiguous prior write), validate every candidate against
+            // `base.retired_segments` and object existence up front. After an `Unknown` round,
+            // a segment from round 1 may already have landed and been retired by compaction, so
+            // skip already-listed and already-retired keys first and validate only segments that
+            // will actually be appended.
+            if unknown_rounds.is_empty() {
+                self.validate_new_segments_for_commit(&base, new_segments)?;
+            }
             let next_epoch = base.epoch + 1;
             let mut merged = base.segments.clone();
-            let existing_keys: HashSet<&str> =
-                base.segments.iter().map(|s| s.object_key.as_str()).collect();
+            let mut existing_keys: HashSet<String> = base
+                .segments
+                .iter()
+                .map(|s| s.object_key.clone())
+                .collect();
+            if !unknown_rounds.is_empty() && !base.segment_list_refs.is_empty() {
+                for seg in base.all_segments(self.store.as_ref())? {
+                    existing_keys.insert(seg.object_key);
+                }
+            }
+            let retired_keys: HashSet<&str> = base
+                .retired_segments
+                .iter()
+                .map(|r| r.object_key.as_str())
+                .collect();
             let mut next_seg_id = base.next_segment_id;
             let mut max_lsn = base.flushed_lsn.max(flushed_lsn);
+            let mut added_segments: Vec<&ManifestSegmentEntry> = Vec::new();
             for ns in new_segments {
-                if !existing_keys.contains(ns.object_key.as_str()) {
+                if !existing_keys.contains(ns.object_key.as_str())
+                    && !retired_keys.contains(ns.object_key.as_str())
+                {
                     merged.push(ns.clone());
+                    added_segments.push(ns);
                 }
                 next_seg_id = next_seg_id.max(ns.segment_id + 1);
                 max_lsn = max_lsn.max(ns.max_lsn);
+            }
+            if !unknown_rounds.is_empty() && !added_segments.is_empty() {
+                let to_validate: Vec<ManifestSegmentEntry> =
+                    added_segments.iter().map(|s| (*s).clone()).collect();
+                self.validate_new_segments_for_commit(&base, &to_validate)?;
             }
             let (inline_segs, seg_refs) = self.maybe_partition_segments(
                 next_epoch,
@@ -1141,8 +1449,20 @@ impl ManifestCatalog {
             // Incrementally publish `CatalogV3` epoch reusing unchanged prior super-block leaves,
             // tagged with a fresh random 64-bit commit nonce so concurrent CAS losers NEVER
             // overwrite the winning writer's `CATV3` root or `CATL3` leaves!
+            let filtered_catalog_inputs: Vec<SegmentCatalogInput> = new_catalog_inputs
+                .iter()
+                .filter(|c| {
+                    !existing_keys.contains(c.object_key.as_str())
+                        && !retired_keys.contains(c.object_key.as_str())
+                })
+                .cloned()
+                .collect();
             let mut published_catv3: Option<(CatalogV3, u64)> = None;
-            let catalog_v3_root_key = if !new_catalog_inputs.is_empty() || !new_segments.is_empty() {
+            let catalog_v3_root_key = if !filtered_catalog_inputs.is_empty()
+                || !added_segments.is_empty()
+                || (base.catalog_v3_root_key.is_none()
+                    && (!new_catalog_inputs.is_empty() || !new_segments.is_empty()))
+            {
                 let prior_cat = match base.catalog_v3_root_key.as_deref() {
                     Some(rk) => Some(CatalogV3::open(
                         self.store.clone(),
@@ -1156,10 +1476,10 @@ impl ManifestCatalog {
                 if prior_cat.is_none() {
                     // Seed pre-existing segments from `base` so the new `CatalogV3` covers 100%
                     // of live segments on first upgrade from a pre-CatalogV3 manifest!
-                    let new_key_set: HashSet<&str> = new_catalog_inputs
+                    let new_key_set: HashSet<&str> = filtered_catalog_inputs
                         .iter()
                         .map(|c| c.object_key.as_str())
-                        .chain(new_segments.iter().map(|s| s.object_key.as_str()))
+                        .chain(added_segments.iter().map(|s| s.object_key.as_str()))
                         .collect();
                     let base_all = base.all_segments(self.store.as_ref())?;
                     for seg in base_all {
@@ -1169,9 +1489,9 @@ impl ManifestCatalog {
                     }
                 }
                 if !new_catalog_inputs.is_empty() {
-                    inputs_to_add.extend(new_catalog_inputs.iter().cloned());
+                    inputs_to_add.extend(filtered_catalog_inputs);
                 } else {
-                    for ns in new_segments {
+                    for ns in &added_segments {
                         inputs_to_add.push(manifest_entry_to_catalog_input(ns));
                     }
                 }
@@ -1214,24 +1534,85 @@ impl ManifestCatalog {
                 custom_tables_manifest_key: base.custom_tables_manifest_key,
                 span_dedup_needed,
             };
-            if self.try_commit(&next)? {
-                if let Some((ref cat, _)) = published_catv3 {
-                    CatalogV3::publish_latest_hint(
-                        self.store.as_ref(),
-                        &self.prefix,
-                        next_epoch,
-                        cat.root_key(),
-                    );
+            match self.try_commit_outcome(&next)? {
+                ManifestCommitOutcome::Written => {
+                    if let Some((ref cat, _)) = published_catv3 {
+                        CatalogV3::publish_latest_hint(
+                            self.store.as_ref(),
+                            &self.prefix,
+                            next_epoch,
+                            cat.root_key(),
+                        );
+                    }
+                    return Ok(next);
                 }
-                return Ok(next);
+                ManifestCommitOutcome::Taken => {
+                    if let Some((ref cat, cat_nonce)) = published_catv3 {
+                        cat.delete_attempt_artifacts(next_epoch, cat_nonce);
+                    }
+                }
+                ManifestCommitOutcome::Unknown => {
+                    unknown_rounds.push(UnknownCommitRound {
+                        epoch: next_epoch,
+                        commit_nonce: next.commit_nonce.clone(),
+                        manifest: next,
+                        published_catv3,
+                    });
+                }
             }
-            if let Some((ref cat, cat_nonce)) = published_catv3 {
-                cat.delete_attempt_artifacts(next_epoch, cat_nonce);
-            }
+        }
+        if let Some(committed) = self.resolve_unknown_rounds(&mut unknown_rounds) {
+            return Ok(committed);
+        }
+        if !unknown_rounds.is_empty() {
+            return Err(DbError::Storage(format!(
+                "manifest CAS append commit outcome is not known after {max_retries} retries ({} unresolved attempt(s))",
+                unknown_rounds.len()
+            )));
         }
         Err(DbError::Storage(format!(
             "manifest CAS append exceeded {max_retries} retries due to contention"
         )))
+    }
+
+    /// Remove listed segments whose backing objects no longer exist in the object store.
+    ///
+    /// Probes `exists` and `head_size` for each matching listed key and treats a key as missing
+    /// only when both report absence; any error ends the call immediately without committing. If
+    /// none of the matching listed
+    /// keys are missing, no manifest commit is made. Otherwise commits a single
+    /// [`Self::replace_segments_cas`] preserving `storage_owner()` and log position, and
+    /// returns the dropped entries.
+    ///
+    /// Callers operating on an encrypted prefix must attach [`Self::with_key_ring`] so the
+    /// `CatalogV3` update can open and re-seal the encrypted catalog root.
+    pub fn drop_missing_segments(&self, keys: &[String]) -> Result<Vec<ManifestSegmentEntry>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wanted: HashSet<&str> = keys.iter().map(|s| s.as_str()).collect();
+        let Some(manifest) = self.load_latest()? else {
+            return Ok(Vec::new());
+        };
+        let all_segments = manifest.all_segments(self.store.as_ref())?;
+        let mut dropped: Vec<ManifestSegmentEntry> = Vec::new();
+        let mut gone: Vec<String> = Vec::new();
+        for entry in all_segments {
+            if !wanted.contains(entry.object_key.as_str()) {
+                continue;
+            }
+            if !self.store.exists(&entry.object_key)?
+                && self.store.head_size(&entry.object_key)?.is_none()
+            {
+                gone.push(entry.object_key.clone());
+                dropped.push(entry);
+            }
+        }
+        if gone.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.replace_segments_cas(None, &gone, &[], 0, 16)?;
+        Ok(dropped)
     }
 
     /// Atomically replace/retire `remove_keys` in the latest `ObjectStoreManifest` (handling both
@@ -1248,19 +1629,35 @@ impl ManifestCatalog {
         flushed_lsn: u64,
         max_retries: usize,
     ) -> Result<ObjectStoreManifest> {
-        self.replace_segments_cas_with_catalog_v3(
+        match self.replace_segments_cas_with_catalog_v3(
             writer_id_override,
             remove_keys,
             add_segments,
             &[],
             flushed_lsn,
             max_retries,
-        )
+            false,
+        )? {
+            ReplaceSegmentsCasOutcome::Committed(manifest) => Ok(*manifest),
+            ReplaceSegmentsCasOutcome::ListChanged { .. } => Err(DbError::Storage(
+                "manifest changed unexpectedly during replace_segments_cas".into(),
+            )),
+        }
     }
 
     /// Same as [`Self::replace_segments_cas`], accepting optional hydrated [`SegmentCatalogInput`]
     /// descriptors for rewritten segments and atomically updating `CatalogV3` (retiring removed
     /// `.tseg` keys and adding rewritten `.tseg` keys with a fresh random commit nonce!).
+    ///
+    /// When `require_listed` is `true`, each CAS round verifies that every key in `remove_keys` is
+    /// still listed on the freshly loaded manifest. If any key is absent:
+    /// - when no key in `remove_keys` is still listed, `add_segments` is non-empty, and every key
+    ///   of `add_segments` is already present on that manifest, the prior attempt's write already
+    ///   landed and this returns [`ReplaceSegmentsCasOutcome::Committed`] with that manifest;
+    /// - otherwise nothing is written and this returns
+    ///   [`ReplaceSegmentsCasOutcome::ListChanged`] carrying any keys from `add_segments` already
+    ///   present on that manifest so the caller preserves them and their `.tidx` sidecars.
+    #[allow(clippy::too_many_arguments)]
     pub fn replace_segments_cas_with_catalog_v3(
         &self,
         writer_id_override: Option<&str>,
@@ -1269,26 +1666,52 @@ impl ManifestCatalog {
         add_catalog_inputs: &[SegmentCatalogInput],
         flushed_lsn: u64,
         max_retries: usize,
-    ) -> Result<ObjectStoreManifest> {
+        require_listed: bool,
+    ) -> Result<ReplaceSegmentsCasOutcome> {
         let remove_set: HashSet<&str> = remove_keys.iter().map(|s| s.as_str()).collect();
         let remove_set_owned: HashSet<String> = remove_keys.iter().cloned().collect();
+        let add_key_set: HashSet<&str> = add_segments
+            .iter()
+            .map(|s| s.object_key.as_str())
+            .collect();
+        let mut write_sent = false;
+        let mut unknown_rounds: Vec<UnknownCommitRound> = Vec::new();
         for _attempt in 0..max_retries.max(1) {
+            if let Some(committed) = self.resolve_unknown_rounds(&mut unknown_rounds) {
+                return Ok(ReplaceSegmentsCasOutcome::Committed(Box::new(committed)));
+            }
             let Some(base) = self.load_latest()? else {
                 return Err(DbError::NotFound(format!(
                     "ObjectStoreManifest not found under prefix '{}'",
                     self.prefix
                 )));
             };
+            if let Some(committed) =
+                self.resolve_unknown_rounds_against_base(&base, &mut unknown_rounds)
+            {
+                return Ok(ReplaceSegmentsCasOutcome::Committed(Box::new(committed)));
+            }
             let next_epoch = base.epoch + 1;
             let now_ns = now_unix_nanos();
             let mut kept_part_refs: Vec<String> = Vec::with_capacity(base.segment_list_refs.len());
             let mut inline_candidates: Vec<ManifestSegmentEntry> = Vec::new();
+            let mut found_remove_keys: HashSet<String> = HashSet::new();
+            let mut found_add_keys: HashSet<String> = HashSet::new();
             for part_key in &base.segment_list_refs {
                 let raw = self.store.get(part_key)?;
                 let part_segs = parse_segment_list_bytes(&raw)?;
-                let touched = part_segs
-                    .iter()
-                    .any(|s| remove_set.contains(s.object_key.as_str()));
+                let mut touched = false;
+                for s in &part_segs {
+                    if remove_set.contains(s.object_key.as_str()) {
+                        touched = true;
+                        if require_listed {
+                            found_remove_keys.insert(s.object_key.clone());
+                        }
+                    }
+                    if require_listed && add_key_set.contains(s.object_key.as_str()) {
+                        found_add_keys.insert(s.object_key.clone());
+                    }
+                }
                 if !touched {
                     kept_part_refs.push(part_key.clone());
                 } else {
@@ -1299,6 +1722,49 @@ impl ManifestCatalog {
                     }
                 }
             }
+            if require_listed {
+                for s in &base.segments {
+                    if remove_set.contains(s.object_key.as_str()) {
+                        found_remove_keys.insert(s.object_key.clone());
+                    }
+                    if add_key_set.contains(s.object_key.as_str()) {
+                        found_add_keys.insert(s.object_key.clone());
+                    }
+                }
+                if found_remove_keys.len() < remove_set.len() {
+                    if found_remove_keys.is_empty()
+                        && !add_key_set.is_empty()
+                        && found_add_keys.len() == add_key_set.len()
+                    {
+                        self.advance_latest_hint_monotonic(base.epoch);
+                        if let Some(ref rk) = base.catalog_v3_root_key {
+                            CatalogV3::publish_latest_hint(
+                                self.store.as_ref(),
+                                &self.prefix,
+                                base.epoch,
+                                rk,
+                            );
+                        }
+                        return Ok(ReplaceSegmentsCasOutcome::Committed(Box::new(base)));
+                    }
+                    if !unknown_rounds.is_empty() {
+                        if let Some(committed) = self.resolve_unknown_rounds(&mut unknown_rounds) {
+                            return Ok(ReplaceSegmentsCasOutcome::Committed(Box::new(committed)));
+                        }
+                        if !unknown_rounds.is_empty() {
+                            return Err(DbError::Storage(format!(
+                                "manifest CAS replace_segments commit outcome is not known ({} unresolved attempt(s))",
+                                unknown_rounds.len()
+                            )));
+                        }
+                    }
+                    return Ok(ReplaceSegmentsCasOutcome::ListChanged {
+                        listed_add_keys: found_add_keys,
+                        write_sent,
+                    });
+                }
+            }
+            self.validate_new_segments_for_commit(&base, add_segments)?;
             for s in base.segments {
                 if !remove_set.contains(s.object_key.as_str()) {
                     inline_candidates.push(s);
@@ -1395,20 +1861,42 @@ impl ManifestCatalog {
                 custom_tables_manifest_key: base.custom_tables_manifest_key,
                 span_dedup_needed: base.span_dedup_needed,
             };
-            if self.try_commit(&next)? {
-                if let Some((ref cat, _)) = published_catv3 {
-                    CatalogV3::publish_latest_hint(
-                        self.store.as_ref(),
-                        &self.prefix,
-                        next_epoch,
-                        cat.root_key(),
-                    );
+            write_sent = true;
+            match self.try_commit_outcome(&next)? {
+                ManifestCommitOutcome::Written => {
+                    if let Some((ref cat, _)) = published_catv3 {
+                        CatalogV3::publish_latest_hint(
+                            self.store.as_ref(),
+                            &self.prefix,
+                            next_epoch,
+                            cat.root_key(),
+                        );
+                    }
+                    return Ok(ReplaceSegmentsCasOutcome::Committed(Box::new(next)));
                 }
-                return Ok(next);
+                ManifestCommitOutcome::Taken => {
+                    if let Some((ref cat, cat_nonce)) = published_catv3 {
+                        cat.delete_attempt_artifacts(next_epoch, cat_nonce);
+                    }
+                }
+                ManifestCommitOutcome::Unknown => {
+                    unknown_rounds.push(UnknownCommitRound {
+                        epoch: next_epoch,
+                        commit_nonce: next.commit_nonce.clone(),
+                        manifest: next,
+                        published_catv3,
+                    });
+                }
             }
-            if let Some((ref cat, cat_nonce)) = published_catv3 {
-                cat.delete_attempt_artifacts(next_epoch, cat_nonce);
-            }
+        }
+        if let Some(committed) = self.resolve_unknown_rounds(&mut unknown_rounds) {
+            return Ok(ReplaceSegmentsCasOutcome::Committed(Box::new(committed)));
+        }
+        if !unknown_rounds.is_empty() {
+            return Err(DbError::Storage(format!(
+                "manifest CAS replace_segments commit outcome is not known after {max_retries} retries ({} unresolved attempt(s))",
+                unknown_rounds.len()
+            )));
         }
         Err(DbError::Storage(format!(
             "manifest CAS replace_segments exceeded {max_retries} retries due to contention"
@@ -1507,10 +1995,6 @@ impl Drop for CompactorDaemonHandle {
     }
 }
 
-/// Maximum entries held in the compaction sliding dedup window (`~16 MiB` hard ceiling
-/// regardless of total compaction row count at petabyte scale).
-const DEFAULT_DEDUP_WINDOW_CAP: usize = 262_144;
-
 /// Callback returning `true` when immutable segment `segment_id` is pinned by an active
 /// Copy-on-Write branch and MUST NOT be compacted away or deleted by garbage collection.
 pub type SegmentPinChecker = Arc<dyn Fn(u64) -> bool + Send + Sync>;
@@ -1540,8 +2024,6 @@ pub struct StatelessCompactor {
     pub target_segment_rows: u64,
     /// Time bucket width (nanoseconds) for zonemap-preserving tiered compaction (default 1 hour).
     pub time_bucket_ns: u64,
-    /// Hard upper bound on sliding dedup window entries (consecutive duplicates are always caught in O(1)).
-    dedup_window_cap: usize,
     /// Optional CoW branch GC pin guard preventing deletion of immutable segments pinned by live branches.
     segment_pin_checker: Option<SegmentPinChecker>,
 }
@@ -1738,7 +2220,6 @@ impl StatelessCompactor {
             key_ring,
             target_segment_rows: 131_072,
             time_bucket_ns: 3_600_000_000_000, // 1 hour
-            dedup_window_cap: DEFAULT_DEDUP_WINDOW_CAP,
             segment_pin_checker: None,
         })
     }
@@ -1911,8 +2392,10 @@ impl StatelessCompactor {
     ///    so compaction preserves tight time-range zonemaps (falling back to adjacent small segments)
     /// 3. Merge into one compacted row-group `.tseg` and upload under a globally unique object key
     /// 4. Atomically commit `base_epoch + 1` (moving replaced keys into `retired_segments` tombstone queue!)
-    /// 5. ONLY if `try_commit` conclusively reports `Ok(false)` (a DIFFERENT `commit_nonce` won),
-    ///    delete our unreferenced orphan output `.tseg`! On ambiguous error, leave orphan for GC (zero data loss!).
+    /// 5. ONLY if `try_commit_outcome` conclusively reports `Taken` (a different `commit_nonce`
+    ///    won or `next_epoch` is at/below `_latest`/`_floor`), delete our unreferenced orphan
+    ///    output `.tseg`, `.tidx`, and `CatalogV3` attempt artifacts; on `Unknown` or ambiguous
+    ///    error, leave artifacts intact so a committed manifest never loses listed files.
     pub fn compact_once(&self, max_segments: usize, max_rows: usize) -> Result<CompactionReport> {
         let Some(base) = self.catalog.load_latest()? else {
             return Ok(CompactionReport {
@@ -1928,42 +2411,175 @@ impl StatelessCompactor {
         };
 
         // Resolve full segment set across Iceberg-style partition refs + inline delta
-        let all_base_segments = base.all_segments(self.store.as_ref())?;
-        // Group candidate small segments by time bucket to preserve tight zonemaps; pick the
-        // bucket with the most small segments (>= 2), else fall back to time-ordered small segments.
-        let mut small: Vec<ManifestSegmentEntry> = all_base_segments
-            .iter()
-            .filter(|s| {
-                s.row_count < self.target_segment_rows && !self.is_segment_pinned(s.segment_id)
-            })
-            .cloned()
+        let raw_base_segments = base.all_segments(self.store.as_ref())?;
+        // Plan over contiguous write-order runs from manifest metadata first; once candidate
+        // segments are opened below, true write order is taken from each opened file's zonemap
+        // (`segment_write_order_key`, including `replaces_segment_id`).
+        let (sorted_indices, raw_runs, run_issues) =
+            crate::storage::columnar_seg::write_order_runs(
+                &raw_base_segments,
+                |s| (s.min_lsn, (s.max_lsn, s.segment_id, s.segment_id)),
+                |s| {
+                    (s.row_count < self.target_segment_rows
+                        && !self.is_segment_pinned(s.segment_id))
+                        .then_some(())
+                },
+            );
+        run_issues.log_if_overlap_stopped_merge("s3_compactor");
+        let all_base_segments: Vec<ManifestSegmentEntry> = sorted_indices
+            .into_iter()
+            .map(|idx| raw_base_segments[idx].clone())
             .collect();
-        small.sort_by_key(|s| (s.min_start_ns, s.row_count, s.segment_id));
+        let eligible_runs: Vec<(usize, usize)> = raw_runs
+            .into_iter()
+            .filter(|&(rs, re)| re.saturating_sub(rs) >= 2)
+            .collect();
 
-        let bucket_ns = self.time_bucket_ns.max(1);
-        let mut buckets: BTreeMap<u64, Vec<ManifestSegmentEntry>> = BTreeMap::new();
-        for seg in &small {
-            buckets.entry(seg.min_start_ns / bucket_ns).or_default().push(seg.clone());
-        }
-        let candidates: Vec<ManifestSegmentEntry> = buckets
-            .into_values()
-            .filter(|b| b.len() >= 2)
-            .max_by_key(|b| b.len())
-            .unwrap_or(small);
+        // Pick the longest valid window within `(max_segments, max_rows)`; on a tie pick the
+        // lowest start. Every candidate end is validated by `may_end_write_order_batch`, and any
+        // `max_lsn` in `blocked_interior_max_lsns` forbids starting strictly inside that
+        // equal-`max_lsn` group.
+        let choose_candidate = |blocked_interior_max_lsns: &HashSet<u64>| -> Option<(usize, usize)> {
+            let best_bounded_slice = |all: &[ManifestSegmentEntry],
+                                      run_start: usize,
+                                      run_end: usize|
+             -> Option<(usize, usize)> {
+                if max_segments < 2 || run_end.saturating_sub(run_start) < 2 {
+                    return None;
+                }
+                let mut best: Option<(usize, usize)> = None;
+                for start in run_start..run_end {
+                    if start > 0
+                        && all[start - 1].max_lsn == all[start].max_lsn
+                        && blocked_interior_max_lsns.contains(&all[start].max_lsn)
+                    {
+                        continue;
+                    }
+                    let first = (all[start].min_lsn, all[start].max_lsn);
+                    let mut rows = 0usize;
+                    let mut last_valid_end: Option<usize> = None;
+                    let max_end = run_end.min(start.saturating_add(max_segments));
+                    for end in (start + 1)..=max_end {
+                        rows = rows.saturating_add(all[end - 1].row_count as usize);
+                        if rows > max_rows {
+                            break;
+                        }
+                        let last = (all[end - 1].min_lsn, all[end - 1].max_lsn);
+                        let next = all.get(end).map(|s| (s.min_lsn, s.max_lsn));
+                        if crate::storage::columnar_seg::may_end_write_order_batch(first, last, next)
+                        {
+                            last_valid_end = Some(end);
+                        }
+                    }
+                    if let Some(end) = last_valid_end {
+                        let len = end - start;
+                        if len >= 2 && best.is_none_or(|(bs, be)| len > (be - bs)) {
+                            best = Some((start, end));
+                        }
+                    }
+                }
+                best
+            };
 
-        let mut selected: Vec<ManifestSegmentEntry> = Vec::new();
-        let mut selected_rows = 0usize;
-        for seg in candidates {
-            if !selected.is_empty()
-                && (selected.len() >= max_segments
-                    || selected_rows.saturating_add(seg.row_count as usize) > max_rows)
-            {
-                break;
+            let bucket_ns = self.time_bucket_ns.max(1);
+            let mut best_same_bucket: Option<(usize, usize)> = None;
+            for &(run_start, run_end) in &eligible_runs {
+                let mut sub_start = run_start;
+                while sub_start < run_end {
+                    let bkey = all_base_segments[sub_start].min_start_ns / bucket_ns;
+                    let mut sub_end = sub_start + 1;
+                    while sub_end < run_end
+                        && all_base_segments[sub_end].min_start_ns / bucket_ns == bkey
+                    {
+                        sub_end += 1;
+                    }
+                    if let Some((cs, ce)) = best_bounded_slice(&all_base_segments, sub_start, sub_end)
+                        && best_same_bucket.is_none_or(|(bs, be)| (ce - cs) > (be - bs))
+                    {
+                        best_same_bucket = Some((cs, ce));
+                    }
+                    sub_start = sub_end;
+                }
             }
-            selected_rows = selected_rows.saturating_add(seg.row_count as usize);
-            selected.push(seg);
-        }
-        if selected.len() < 2 {
+
+            let mut best_any: Option<(usize, usize)> = None;
+            for &(run_start, run_end) in &eligible_runs {
+                if let Some((cs, ce)) = best_bounded_slice(&all_base_segments, run_start, run_end)
+                    && best_any.is_none_or(|(bs, be)| (ce - cs) > (be - bs))
+                {
+                    best_any = Some((cs, ce));
+                }
+            }
+
+            match (best_same_bucket, best_any) {
+                (Some((ss, se)), Some((as_, ae))) if (se - ss).saturating_mul(2) >= (ae - as_) => {
+                    Some((ss, se))
+                }
+                (Some(same), None) => Some(same),
+                (_, any) => any,
+            }
+        };
+
+        // Open chosen candidate files to read `zonemap.replaces_segment_id` (manifest entries know
+        // only the new segment number). If the choice starts inside an equal-`max_lsn` group and
+        // contains a single-file rewrite in that same equal-`max_lsn` group, re-choose without
+        // starting inside that group so an older rewritten segment can never be merged ahead of an
+        // unselected earlier sibling (e.g. a pinned or larger segment in the same equal-`max_lsn`
+        // group), while a rewritten segment in a later group (which is merged in full) does not
+        // block merging the earlier group.
+        let mut blocked_interior_max_lsns: HashSet<u64> = HashSet::new();
+        let mut opened_cache: std::collections::HashMap<usize, ColumnarSegment> =
+            std::collections::HashMap::new();
+        let chosen_range = loop {
+            let Some((cs, ce)) = choose_candidate(&blocked_interior_max_lsns) else {
+                break None;
+            };
+            for (idx, entry) in all_base_segments.iter().enumerate().take(ce).skip(cs) {
+                if let std::collections::hash_map::Entry::Vacant(slot) = opened_cache.entry(idx) {
+                    let remote_seg = ColumnarSegment::open_remote_with_keyring(
+                        self.scratch_dir.join(&entry.filename),
+                        entry.object_key.clone(),
+                        entry.file_size_bytes,
+                        self.store.clone(),
+                        self.key_ring.clone(),
+                    )?;
+                    slot.insert(remote_seg);
+                }
+            }
+            let first_max_lsn = all_base_segments[cs].max_lsn;
+            let starts_inside_equal_max_lsn =
+                cs > 0 && all_base_segments[cs - 1].max_lsn == first_max_lsn;
+            let has_single_file_rewrite_in_first_group = (cs..ce)
+                .take_while(|&idx| all_base_segments[idx].max_lsn == first_max_lsn)
+                .any(|idx| opened_cache[&idx].zonemap.replaces_segment_id.is_some());
+            if starts_inside_equal_max_lsn && has_single_file_rewrite_in_first_group {
+                blocked_interior_max_lsns.insert(first_max_lsn);
+                continue;
+            }
+            break Some((cs, ce));
+        };
+
+        let mut opened_selected: Vec<(
+            ManifestSegmentEntry,
+            ColumnarSegment,
+            crate::storage::columnar_seg::SegmentWriteOrderKey,
+        )> = match chosen_range {
+            Some((cs, ce)) => (cs..ce)
+                .map(|idx| {
+                    let entry = all_base_segments[idx].clone();
+                    let remote_seg = opened_cache
+                        .remove(&idx)
+                        .expect("chosen segment must have been opened");
+                    let mut seg_order_key =
+                        crate::storage::columnar_seg::segment_write_order_key(&remote_seg);
+                    seg_order_key.0 = seg_order_key.0.max(entry.max_lsn);
+                    (entry, remote_seg, seg_order_key)
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        drop(opened_cache);
+        if opened_selected.len() < 2 {
             return Ok(CompactionReport {
                 committed: false,
                 cas_conflict: false,
@@ -1975,6 +2591,12 @@ impl StatelessCompactor {
                 retired_keys: Vec::new(),
             });
         }
+        // Order selected inputs strictly by opened-file write order
+        // `(max_lsn, replaces_segment_id.unwrap_or(segment_id), segment_id)`.
+        opened_selected.sort_by_key(|(_, _, key)| *key);
+        let selected_rows: usize = opened_selected
+            .iter()
+            .fold(0usize, |acc, (s, _, _)| acc.saturating_add(s.row_count as usize));
 
         // Bounded streaming K-way row-group min-heap merge across sorted input segments:
         // pulls at most ONE compressed row group per input segment at a time (never loads all
@@ -2100,7 +2722,7 @@ impl StatelessCompactor {
             raw_span_id: Option<String>,
             version: u64,
             is_deleted: bool,
-            segment_id: u64,
+            seg_order_key: crate::storage::columnar_seg::SegmentWriteOrderKey,
             row_ord: usize,
             cursor_idx: usize,
         }
@@ -2110,7 +2732,7 @@ impl StatelessCompactor {
                 // `(trace_proj ASC, trace_id ASC, start_ns ASC, span_id ASC)`,
                 // partitioning distinct `SpanLwwKey`s (`tenant_scope`, `raw_span_id`) cleanly,
                 // and breaking duplicate `SpanLwwKey` ties by `lww_winner_replaces` order
-                // (`version DESC, is_deleted DESC, segment_id DESC, row_ord DESC`)!
+                // (`version DESC, is_deleted DESC, write_order_key DESC, row_ord DESC`)!
                 other
                     .primary_project
                     .cmp(&self.primary_project)
@@ -2121,7 +2743,7 @@ impl StatelessCompactor {
                     .then_with(|| other.raw_span_id.cmp(&self.raw_span_id))
                     .then_with(|| self.version.cmp(&other.version))
                     .then_with(|| self.is_deleted.cmp(&other.is_deleted))
-                    .then_with(|| self.segment_id.cmp(&other.segment_id))
+                    .then_with(|| self.seg_order_key.cmp(&other.seg_order_key))
                     .then_with(|| self.row_ord.cmp(&other.row_ord))
                     .then_with(|| other.cursor_idx.cmp(&self.cursor_idx))
             }
@@ -2132,20 +2754,16 @@ impl StatelessCompactor {
             }
         }
 
-        let mut cursors: Vec<SegRgCursor> = Vec::with_capacity(selected.len());
-        let mut cursor_seg_ids: Vec<u64> = Vec::with_capacity(selected.len());
+        let mut selected: Vec<ManifestSegmentEntry> = Vec::with_capacity(opened_selected.len());
+        let mut cursors: Vec<SegRgCursor> = Vec::with_capacity(opened_selected.len());
+        let mut cursor_seg_order: Vec<crate::storage::columnar_seg::SegmentWriteOrderKey> =
+            Vec::with_capacity(opened_selected.len());
         let mut min_lsn = u64::MAX;
         let mut max_lsn = 0u64;
-        for entry in &selected {
-            let remote_seg = ColumnarSegment::open_remote_with_keyring(
-                self.scratch_dir.join(&entry.filename),
-                entry.object_key.clone(),
-                entry.file_size_bytes,
-                self.store.clone(),
-                self.key_ring.clone(),
-            )?;
+        for (entry, remote_seg, seg_order_key) in opened_selected {
+            let seg_max_lsn = seg_order_key.0;
             min_lsn = min_lsn.min(remote_seg.zonemap.min_lsn);
-            max_lsn = max_lsn.max(entry.max_lsn).max(remote_seg.zonemap.max_lsn);
+            max_lsn = max_lsn.max(seg_max_lsn);
             let rg_indices: VecDeque<u32> = if remote_seg.has_row_groups() {
                 let mut rgs: Vec<u32> = remote_seg
                     .read_row_group_dir()?
@@ -2157,6 +2775,7 @@ impl StatelessCompactor {
             } else {
                 VecDeque::new()
             };
+            selected.push(entry);
             cursors.push(SegRgCursor {
                 seg: remote_seg,
                 rg_indices,
@@ -2165,157 +2784,210 @@ impl StatelessCompactor {
                 last_trace: None,
                 buf: VecDeque::new(),
             });
-            cursor_seg_ids.push(entry.segment_id);
+            cursor_seg_order.push(seg_order_key);
         }
         if min_lsn == u64::MAX {
             min_lsn = 0;
         }
 
-        // Global O(1)-per-span LWW winner index across the compaction batch (ONLY allocated when
-        // input segments actually contain LWW attributes `_version` / `_peerdb_version` /
-        // `is_deleted` / `_peerdb_is_deleted`, so non-LWW compactions pay ZERO extra RAM!).
-        // Guarantees exact LWW deduplication & tombstone suppression EVEN WHEN `start_ns` changes
-        // across versions and rows are non-adjacent in merge sort order or span chunk boundaries!
-        let lww_probe_keys = [
+        // Global per-span winner index across the compaction batch ranked by
+        // `(segment_write_order_key, live_row_ord)`. Guarantees exact LWW deduplication, tombstone
+        // retention, intra-segment later-row precedence, and partial-span field merge regardless of
+        // `start_ns` shifts across updates.
+        let mut seg_base_rank = vec![0usize; cursors.len()];
+        let mut order: Vec<(crate::storage::columnar_seg::SegmentWriteOrderKey, usize)> =
+            cursor_seg_order
+                .iter()
+                .enumerate()
+                .map(|(i, &ord)| (ord, i))
+                .collect();
+        order.sort_unstable();
+        let mut next_rank = 0usize;
+        for &(_, idx) in &order {
+            seg_base_rank[idx] = next_rank;
+            next_rank = next_rank.saturating_add(cursors[idx].seg.zonemap.row_count as usize + 1);
+        }
+
+        let all_winner_attr_keys = [
             "_version".to_string(),
             "_peerdb_version".to_string(),
             "is_deleted".to_string(),
             "_peerdb_is_deleted".to_string(),
+            crate::model::ids::ATTR_PARTIAL_MASK.to_string(),
+            ATTR_RLS_TENANT_SCOPE.to_string(),
+            "project_id".to_string(),
+            "tenant_id".to_string(),
+            "org_id".to_string(),
+            "workspace_id".to_string(),
+            ATTR_RAW_SPAN_ID.to_string(),
         ];
-        let mut seg_lww_probe = Vec::with_capacity(cursors.len());
-        let mut has_any_lww = false;
-        for c in &cursors {
-            let probed = c.seg.read_shredded_attributes(&lww_probe_keys)?;
-            if probed.values().any(|col| !col.is_empty()) {
-                has_any_lww = true;
+
+        #[inline]
+        fn is_ambiguous_shredded_val(v: &JsonValue) -> bool {
+            match v {
+                JsonValue::String(text) => {
+                    text.starts_with('[')
+                        || text.parse::<u64>().is_ok_and(|u| u > i64::MAX as u64)
+                }
+                JsonValue::Array(_) | JsonValue::UInt(_) => true,
+                _ => false,
             }
-            seg_lww_probe.push(probed);
         }
 
-        let mut seg_base_rank = vec![0usize; cursors.len()];
-        let global_lww_winners: Option<HashMap<SpanLwwKey, (u64, bool, usize, bool)>> =
-            if has_any_lww {
-            let mut order: Vec<(u64, usize)> = cursor_seg_ids
-                .iter()
-                .enumerate()
-                .map(|(i, &sid)| (sid, i))
-                .collect();
-            order.sort_unstable();
-            let mut next_rank = 0usize;
-            for &(_, idx) in &order {
-                seg_base_rank[idx] = next_rank;
-                next_rank =
-                    next_rank.saturating_add(cursors[idx].seg.zonemap.row_count as usize + 1);
+        // Value tuple: `(version, is_deleted, rank, has_partial_mask, seen_multiple_rows)`.
+        let mut global_lww_winners: HashMap<SpanLwwKey, (u64, bool, usize, bool, bool)> =
+            HashMap::with_capacity(selected_rows);
+
+        for (idx, c) in cursors.iter().enumerate() {
+            if c.seg.incomplete_attr_index() {
+                // When dynamic attribute shredding overflowed, decode live spans directly so
+                // `_version`, `is_deleted`, `ATTR_PARTIAL_MASK`, and scope keys remain exact.
+                for (live_ord, sp) in c.seg.read_all_spans()?.into_iter().enumerate() {
+                    let key = sp.lww_key();
+                    let ver = sp.lww_version();
+                    let is_del = sp.is_lww_deleted();
+                    let has_partial = !is_del && sp.has_incomplete_partial_mask();
+                    let rank = seg_base_rank[idx] + live_ord;
+                    global_lww_winners
+                        .entry(key)
+                        .and_modify(|cur| {
+                            cur.4 = true;
+                            if lww_winner_replaces(cur.0, cur.1, cur.2, ver, is_del, rank) {
+                                cur.0 = ver;
+                                cur.1 = is_del;
+                                cur.2 = rank;
+                                cur.3 = has_partial;
+                            }
+                        })
+                        .or_insert((ver, is_del, rank, has_partial, false));
+                }
+                continue;
             }
+            let cols = c
+                .seg
+                .read_projected_columns(ColMask(ColMask::TRACE_ID | ColMask::SPAN_ID))?;
+            let trace_ids = cols.trace_ids.as_deref().ok_or_else(|| {
+                DbError::Corruption("compactor missing col_trace_ids projection".into())
+            })?;
+            let span_ids = cols.span_ids.as_deref().ok_or_else(|| {
+                DbError::Corruption("compactor missing col_span_ids projection".into())
+            })?;
+            let attr_cols = c.seg.read_shredded_attributes(&all_winner_attr_keys)?;
+            let col_ver = attr_cols.get("_version");
+            let col_pver = attr_cols.get("_peerdb_version");
+            let col_del = attr_cols.get("is_deleted");
+            let col_pdel = attr_cols.get("_peerdb_is_deleted");
+            let col_partial_mask = attr_cols.get(crate::model::ids::ATTR_PARTIAL_MASK);
+            let col_rls_scope = attr_cols.get(ATTR_RLS_TENANT_SCOPE);
+            let col_proj = attr_cols.get("project_id");
+            let col_tenant = attr_cols.get("tenant_id");
+            let col_org = attr_cols.get("org_id");
+            let col_ws = attr_cols.get("workspace_id");
+            let col_raw_sid = attr_cols.get(ATTR_RAW_SPAN_ID);
 
-            let extra_attr_keys = [
-                ATTR_RLS_TENANT_SCOPE.to_string(),
-                "project_id".to_string(),
-                "tenant_id".to_string(),
-                "org_id".to_string(),
-                "workspace_id".to_string(),
-                ATTR_RAW_SPAN_ID.to_string(),
-                crate::model::ids::ATTR_PARTIAL_MASK.to_string(),
-            ];
-            let mut winners: HashMap<SpanLwwKey, (u64, bool, usize, bool)> =
-                HashMap::with_capacity(selected_rows);
-
-            for (idx, c) in cursors.iter().enumerate() {
-                let cols = c
-                    .seg
-                    .read_projected_columns(ColMask(ColMask::TRACE_ID | ColMask::SPAN_ID))?;
-                let trace_ids = cols.trace_ids.as_deref().ok_or_else(|| {
-                    DbError::Corruption("compactor missing col_trace_ids projection".into())
-                })?;
-                let span_ids = cols.span_ids.as_deref().ok_or_else(|| {
-                    DbError::Corruption("compactor missing col_span_ids projection".into())
-                })?;
-                let lww_cols = &seg_lww_probe[idx];
-                let extra_cols = c.seg.read_shredded_attributes(&extra_attr_keys)?;
-                let col_ver = lww_cols.get("_version");
-                let col_pver = lww_cols.get("_peerdb_version");
-                let col_del = lww_cols.get("is_deleted");
-                let col_pdel = lww_cols.get("_peerdb_is_deleted");
-                let col_rls_scope = extra_cols.get(ATTR_RLS_TENANT_SCOPE);
-                let col_proj = extra_cols.get("project_id");
-                let col_tenant = extra_cols.get("tenant_id");
-                let col_org = extra_cols.get("org_id");
-                let col_ws = extra_cols.get("workspace_id");
-                let col_raw_sid = extra_cols.get(ATTR_RAW_SPAN_ID);
-                let col_partial_mask = extra_cols.get(crate::model::ids::ATTR_PARTIAL_MASK);
-                // If `ATTR_PARTIAL_MASK` could live in unindexed overflow attributes (segments
-                // exceeding `DEFAULT_MAX_DYNAMIC_PATHS` or truncated attribute indexes), treat
-                // live rows as potential partial-mask carriers so streaming resolution never drops
-                // older fields on overflowed segments.
-                let partial_mask_may_overflow = col_partial_mask.is_none()
-                    && !matches!(
-                        c.seg.has_any_shredded_attr_key(&[crate::model::ids::ATTR_PARTIAL_MASK]),
-                        Ok(Some(false))
-                    );
-
-                let mut live_ord = 0usize;
-                let row_count = trace_ids.len().min(span_ids.len());
+            let row_count = trace_ids.len().min(span_ids.len());
+            // Shredded attribute columns serialize arrays and integers above `i64::MAX` as text,
+            // whereas `Span::lww_key()` and `Span::lww_version()` ignore those non-scalar types.
+            // Decode only the affected live rows once so column-derived and row-derived keys agree.
+            let check_cols = [col_proj, col_tenant, col_org, col_ws, col_ver, col_pver];
+            let mut ambiguous_rows: Vec<usize> = Vec::new();
+            if check_cols.iter().any(|col| col.is_some()) {
                 for row_idx in 0..row_count {
                     if c.seg.is_row_deleted(row_idx) {
                         continue;
                     }
                     let r = row_idx as u32;
-                    let tenant_scope = extract_attr_scope_from_cols(
-                        r, col_rls_scope, col_proj, col_tenant, col_org, col_ws,
-                    );
-                    let raw_span_id = col_raw_sid
-                        .and_then(|col| col.get_row(r))
-                        .and_then(|v| match v {
-                            JsonValue::String(s) if !s.is_empty() => Some(s),
-                            _ => None,
-                        });
-                    let has_partial = partial_mask_may_overflow
-                        || col_partial_mask
-                            .and_then(|col| col.get_row(r))
-                            .is_some_and(|v| matches!(v, JsonValue::String(s) if !s.is_empty()));
-                    // Projected columns follow the same precedence and parsing as reads.
-                    let ver = crate::model::span::lww_version_from_fields(
-                        col_ver.and_then(|col| col.get_row(r)).as_ref(),
-                        col_pver.and_then(|col| col.get_row(r)).as_ref(),
-                    );
-                    let is_del = crate::model::span::lww_deleted_from_fields(
-                        col_del.and_then(|col| col.get_row(r)).as_ref(),
-                        col_pdel.and_then(|col| col.get_row(r)).as_ref(),
-                    );
-
-                    let key = SpanLwwKey {
-                        tenant_scope,
-                        trace_id: trace_ids[row_idx],
-                        span_id: span_ids[row_idx],
-                        raw_span_id,
-                    };
-                    let rank = seg_base_rank[idx] + live_ord;
-                    live_ord += 1;
-
-                    winners
-                        .entry(key)
-                        .and_modify(|cur| {
-                            if lww_winner_replaces(cur.0, cur.1, cur.2, ver, is_del, rank) {
-                                *cur = (ver, is_del, rank, has_partial);
-                            }
-                        })
-                        .or_insert((ver, is_del, rank, has_partial));
+                    if check_cols
+                        .iter()
+                        .flatten()
+                        .any(|col| col.get_row(r).as_ref().is_some_and(is_ambiguous_shredded_val))
+                    {
+                        ambiguous_rows.push(row_idx);
+                    }
                 }
             }
-            Some(winners)
-        } else {
-            None
-        };
-        drop(seg_lww_probe);
+            let mut decoded_overrides: HashMap<usize, (SpanLwwKey, u64, bool, bool)> =
+                HashMap::with_capacity(ambiguous_rows.len());
+            if !ambiguous_rows.is_empty() {
+                c.seg.visit_live_span_rows(&ambiguous_rows, |row_idx, sp| {
+                    let is_del = sp.is_lww_deleted();
+                    let has_partial = !is_del && sp.has_incomplete_partial_mask();
+                    decoded_overrides.insert(
+                        row_idx,
+                        (sp.lww_key(), sp.lww_version(), is_del, has_partial),
+                    );
+                })?;
+            }
 
-        // Pre-resolve partial-span winners across all selected segments in strictly version-DESC
-        // order using projected `(trace_id, span_id)` + chunked `read_spans_at_rows` so memory
-        // stays strictly bounded by the partial-update keys rather than full segment size.
+            let mut live_ord = 0usize;
+            for row_idx in 0..row_count {
+                if c.seg.is_row_deleted(row_idx) {
+                    continue;
+                }
+                let rank = seg_base_rank[idx] + live_ord;
+                live_ord += 1;
+
+                let (key, ver, is_del, has_partial) =
+                    if let Some(ov) = decoded_overrides.remove(&row_idx) {
+                        ov
+                    } else {
+                        let r = row_idx as u32;
+                        let tenant_scope = extract_attr_scope_from_cols(
+                            r, col_rls_scope, col_proj, col_tenant, col_org, col_ws,
+                        );
+                        let raw_span_id = col_raw_sid
+                            .and_then(|col| col.get_row(r))
+                            .and_then(|v| match v {
+                                JsonValue::String(s) if !s.is_empty() => Some(s),
+                                _ => None,
+                            });
+                        let has_partial = col_partial_mask
+                            .and_then(|col| col.get_row(r))
+                            .is_some_and(|v| matches!(v, JsonValue::String(s) if !s.is_empty()));
+                        let ver = crate::model::span::lww_version_from_fields(
+                            col_ver.and_then(|col| col.get_row(r)).as_ref(),
+                            col_pver.and_then(|col| col.get_row(r)).as_ref(),
+                        );
+                        let is_del = crate::model::span::lww_deleted_from_fields(
+                            col_del.and_then(|col| col.get_row(r)).as_ref(),
+                            col_pdel.and_then(|col| col.get_row(r)).as_ref(),
+                        );
+                        (
+                            SpanLwwKey {
+                                tenant_scope,
+                                trace_id: trace_ids[row_idx],
+                                span_id: span_ids[row_idx],
+                                raw_span_id,
+                            },
+                            ver,
+                            is_del,
+                            has_partial,
+                        )
+                    };
+
+                global_lww_winners
+                    .entry(key)
+                    .and_modify(|cur| {
+                        cur.4 = true;
+                        if lww_winner_replaces(cur.0, cur.1, cur.2, ver, is_del, rank) {
+                            cur.0 = ver;
+                            cur.1 = is_del;
+                            cur.2 = rank;
+                            cur.3 = has_partial;
+                        }
+                    })
+                    .or_insert((ver, is_del, rank, has_partial, false));
+            }
+        }
+
+        // Pre-resolve partial-span winners ONLY for keys that actually have multiple rows in this
+        // batch (`several_rows == true`), keeping memory strictly bounded so unique JSON spans are
+        // never decoded into RAM twice.
         let mut resolved_streaming_partials: HashMap<SpanLwwKey, Span> = HashMap::new();
-        if let Some(ref winners) = global_lww_winners {
-            let partial_keys: HashSet<SpanLwwKey> = winners
+        {
+            let partial_keys: HashSet<SpanLwwKey> = global_lww_winners
                 .iter()
-                .filter(|&(_, &(_, del, _, has_p))| !del && has_p)
+                .filter(|&(_, &(_, del, _, has_p, several_rows))| !del && has_p && several_rows)
                 .map(|(k, _)| k.clone())
                 .collect();
             if !partial_keys.is_empty() {
@@ -2396,6 +3068,7 @@ impl StatelessCompactor {
         let mut head_spans: Vec<Option<crate::model::span::Span>> = vec![None; cursors.len()];
         for (idx, slot) in head_spans.iter_mut().enumerate() {
             if let Some((proj, sp, row_ord)) = cursors[idx].next_span()? {
+                let seg_order_key = cursor_seg_order[idx];
                 heap.push(MergeHeapEntry {
                     primary_project: proj,
                     trace_id: sp.trace_id,
@@ -2405,7 +3078,7 @@ impl StatelessCompactor {
                     raw_span_id: sp.raw_span_id().map(|s| s.to_string()),
                     version: sp.lww_version(),
                     is_deleted: sp.is_lww_deleted(),
-                    segment_id: cursor_seg_ids[idx],
+                    seg_order_key,
                     row_ord,
                     cursor_idx: idx,
                 });
@@ -2425,49 +3098,24 @@ impl StatelessCompactor {
         let run_dir = self.scratch_dir.join(format!("run_{run_nonce}"));
         fs::create_dir_all(&run_dir)?;
 
-        let mut out_batch: Vec<Option<crate::model::span::Span>> =
+        let mut out_batch: Vec<crate::model::span::Span> =
             Vec::with_capacity(selected_rows.min(chunk_limit));
-        let mut live_in_batch = 0usize;
         let mut built_entries: Vec<ManifestSegmentEntry> = Vec::new();
         let mut built_catalog_inputs: Vec<SegmentCatalogInput> = Vec::new();
         let mut uploaded_keys: Vec<String> = Vec::new();
         let mut total_compacted_rows = 0usize;
-        // Strictly bounded tenant-isolated dedup for non-LWW runs (zero extra RAM vs LWW global winner map):
-        // - O(1) consecutive `last_key` catches sorted duplicates across arbitrary petabyte runs
-        // - Bounded FIFO sliding window (`<= dedup_window_cap`) catches out-of-order duplicates!
-        struct LwwEntryMeta {
-            version: u64,
-            segment_id: u64,
-            batch_slot: Option<usize>,
-        }
-        let dedup_cap = self.dedup_window_cap.max(1);
-        let init_dedup_cap = if global_lww_winners.is_some() {
-            0
-        } else {
-            selected_rows.min(dedup_cap)
-        };
-        let mut last_key: Option<(SpanLwwKey, u64, u64)> = None;
-        let mut seen_meta: HashMap<SpanLwwKey, LwwEntryMeta> =
-            HashMap::with_capacity(init_dedup_cap);
-        let mut seen_order: VecDeque<SpanLwwKey> = VecDeque::with_capacity(init_dedup_cap);
 
-        let flush_chunk = |batch: &mut Vec<Option<crate::model::span::Span>>,
-                           live_cnt: &mut usize,
-                           seen_meta: &mut HashMap<SpanLwwKey, LwwEntryMeta>,
+        let flush_chunk = |batch: &mut Vec<crate::model::span::Span>,
                            seg_id: &mut u64,
                            built_entries: &mut Vec<ManifestSegmentEntry>,
                            built_catalog_inputs: &mut Vec<SegmentCatalogInput>,
                            uploaded_keys: &mut Vec<String>,
                            total_rows: &mut usize|
          -> Result<()> {
-            let live_spans: Vec<crate::model::span::Span> = batch.drain(..).flatten().collect();
-            *live_cnt = 0;
-            for meta in seen_meta.values_mut() {
-                meta.batch_slot = None;
-            }
-            if live_spans.is_empty() {
+            if batch.is_empty() {
                 return Ok(());
             }
+            let live_spans: Vec<crate::model::span::Span> = std::mem::take(batch);
             let sid = *seg_id;
             *seg_id += 1;
             let built = ColumnarSegment::write_with_keyring(
@@ -2546,11 +3194,10 @@ impl StatelessCompactor {
         let merge_res: Result<()> = (|| {
             while let Some(top) = heap.pop() {
                 let idx = top.cursor_idx;
-                let ver = top.version;
-                let seg_id = top.segment_id;
                 let row_ord = top.row_ord;
                 let sp = head_spans[idx].take().unwrap();
                 if let Some((next_proj, next_sp, next_ord)) = cursors[idx].next_span()? {
+                    let next_order_key = cursor_seg_order[idx];
                     heap.push(MergeHeapEntry {
                         primary_project: next_proj,
                         trace_id: next_sp.trace_id,
@@ -2560,7 +3207,7 @@ impl StatelessCompactor {
                         raw_span_id: next_sp.raw_span_id().map(|s| s.to_string()),
                         version: next_sp.lww_version(),
                         is_deleted: next_sp.is_lww_deleted(),
-                        segment_id: cursor_seg_ids[idx],
+                        seg_order_key: next_order_key,
                         row_ord: next_ord,
                         cursor_idx: idx,
                     });
@@ -2573,20 +3220,19 @@ impl StatelessCompactor {
                     raw_span_id: top.raw_span_id,
                 };
 
-                // Exact global LWW winner filter when LWW attributes exist on the compaction batch:
+                // Exact global LWW winner filter across the compaction batch:
                 // handles arbitrary `start_ns` shifts across versions AND unconditionally retains
                 // compact winning tombstones whenever ANY uncompacted segment remains outside
                 // `selected`, preventing resurrection from older buckets, large segments,
                 // or pinned segments regardless of event-time age!
-                if let Some(ref winners) = global_lww_winners {
-                    let rank = seg_base_rank[idx] + row_ord;
-                    let Some(&(win_ver, win_del, win_rank, _)) = winners.get(&k) else {
-                        continue;
-                    };
-                    if ver != win_ver || rank != win_rank {
+                let rank = seg_base_rank[idx] + row_ord;
+                let row_to_emit = if let Some(&(_win_ver, win_del, win_rank, _, _)) =
+                    global_lww_winners.get(&k)
+                {
+                    if rank != win_rank {
                         continue;
                     }
-                    let row_to_emit = if win_del {
+                    if win_del {
                         if has_uncompacted_segments {
                             sp.compact_tombstone_copy()
                         } else {
@@ -2596,152 +3242,25 @@ impl StatelessCompactor {
                         merged_sp
                     } else {
                         sp
-                    };
-                    out_batch.push(Some(row_to_emit));
-                    live_in_batch += 1;
-                    if live_in_batch >= chunk_limit {
-                        flush_chunk(
-                            &mut out_batch,
-                            &mut live_in_batch,
-                            &mut seen_meta,
-                            &mut next_seg_id,
-                            &mut built_entries,
-                            &mut built_catalog_inputs,
-                            &mut uploaded_keys,
-                            &mut total_compacted_rows,
-                        )?;
                     }
-                    continue;
-                }
-
-                let is_del = sp.is_lww_deleted();
-
-                // O(1) sorted consecutive fast-path: highest `(version, segment_id)` already popped first!
-                if let Some((ref lk, lver, lseg)) = last_key
-                    && lk == &k
-                    && (ver, seg_id) <= (lver, lseg)
-                {
-                    continue;
-                }
-
-                if let Some(prev) = seen_meta.get(&k) {
-                    if (ver, seg_id) <= (prev.version, prev.segment_id) {
-                        continue;
-                    }
-                    let prev_slot = prev.batch_slot;
-                    // Strictly newer `_version` (or newer segment tie-break) arrived out-of-order:
-                    // supersede or physically drop the earlier buffered copy!
-                    if let Some(slot) = prev_slot {
-                        if is_del {
-                            if out_batch[slot].take().is_some() {
-                                live_in_batch = live_in_batch.saturating_sub(1);
-                            }
-                            seen_meta.insert(
-                                k.clone(),
-                                LwwEntryMeta {
-                                    version: ver,
-                                    segment_id: seg_id,
-                                    batch_slot: None,
-                                },
-                            );
-                        } else {
-                            out_batch[slot] = Some(sp);
-                            seen_meta.insert(
-                                k.clone(),
-                                LwwEntryMeta {
-                                    version: ver,
-                                    segment_id: seg_id,
-                                    batch_slot: Some(slot),
-                                },
-                            );
-                        }
-                    } else if is_del {
-                        seen_meta.insert(
-                            k.clone(),
-                            LwwEntryMeta {
-                                version: ver,
-                                segment_id: seg_id,
-                                batch_slot: None,
-                            },
-                        );
-                    } else {
-                        let slot = out_batch.len();
-                        out_batch.push(Some(sp));
-                        live_in_batch += 1;
-                        seen_meta.insert(
-                            k.clone(),
-                            LwwEntryMeta {
-                                version: ver,
-                                segment_id: seg_id,
-                                batch_slot: Some(slot),
-                            },
-                        );
-                    }
-                    last_key = Some((k, ver, seg_id));
-                    if live_in_batch >= chunk_limit {
-                        flush_chunk(
-                            &mut out_batch,
-                            &mut live_in_batch,
-                            &mut seen_meta,
-                            &mut next_seg_id,
-                            &mut built_entries,
-                            &mut built_catalog_inputs,
-                            &mut uploaded_keys,
-                            &mut total_compacted_rows,
-                        )?;
-                    }
-                    continue;
-                }
-
-                if seen_meta.len() >= dedup_cap
-                    && let Some(evicted) = seen_order.pop_front()
-                {
-                    seen_meta.remove(&evicted);
-                }
-                seen_order.push_back(k.clone());
-                last_key = Some((k.clone(), ver, seg_id));
-
-                if is_del {
-                    // Winning version is marked `is_deleted` -> physically drop span (and remember
-                    // its version so older copies in lower-version segments are dropped too!).
-                    seen_meta.insert(
-                        k,
-                        LwwEntryMeta {
-                            version: ver,
-                            segment_id: seg_id,
-                            batch_slot: None,
-                        },
-                    );
                 } else {
-                    let slot = out_batch.len();
-                    out_batch.push(Some(sp));
-                    live_in_batch += 1;
-                    seen_meta.insert(
-                        k,
-                        LwwEntryMeta {
-                            version: ver,
-                            segment_id: seg_id,
-                            batch_slot: Some(slot),
-                        },
-                    );
-                    if live_in_batch >= chunk_limit {
-                        flush_chunk(
-                            &mut out_batch,
-                            &mut live_in_batch,
-                            &mut seen_meta,
-                            &mut next_seg_id,
-                            &mut built_entries,
-                            &mut built_catalog_inputs,
-                            &mut uploaded_keys,
-                            &mut total_compacted_rows,
-                        )?;
-                    }
+                    // Never drop a row silently if its key is absent from the winner map.
+                    sp
+                };
+                out_batch.push(row_to_emit);
+                if out_batch.len() >= chunk_limit {
+                    flush_chunk(
+                        &mut out_batch,
+                        &mut next_seg_id,
+                        &mut built_entries,
+                        &mut built_catalog_inputs,
+                        &mut uploaded_keys,
+                        &mut total_compacted_rows,
+                    )?;
                 }
             }
             flush_chunk(
                 &mut out_batch,
-                &mut live_in_batch,
-                &mut seen_meta,
                 &mut next_seg_id,
                 &mut built_entries,
                 &mut built_catalog_inputs,
@@ -2869,28 +3388,32 @@ impl StatelessCompactor {
         };
 
         // Atomic S3 Conditional CAS commit with commit_nonce ambiguity resolution!
-        let won_cas = self.catalog.try_commit(&next_manifest)?;
-        if !won_cas {
-            // Conclusively confirmed a DIFFERENT commit_nonce won `next_epoch` -> safe to remove our orphans!
-            for k in &uploaded_keys {
-                let _ = self.store.delete(k);
-                let _ = self
-                    .store
-                    .delete(&crate::storage::fst_index::tidx_key_for_segment_key(k));
+        match self.catalog.try_commit_outcome(&next_manifest)? {
+            ManifestCommitOutcome::Written => {}
+            outcome @ (ManifestCommitOutcome::Taken | ManifestCommitOutcome::Unknown) => {
+                if outcome == ManifestCommitOutcome::Taken {
+                    // Conclusively confirmed another writer holds `next_epoch` -> safe to remove our orphans!
+                    for k in &uploaded_keys {
+                        let _ = self.store.delete(k);
+                        let _ = self
+                            .store
+                            .delete(&crate::storage::fst_index::tidx_key_for_segment_key(k));
+                    }
+                    // Remove ONLY this loser attempt's nonce-tagged `CATV3` root and newly written
+                    // `CATL3` leaves (never deletes prior-epoch reused leaves OR the winner's artifacts!).
+                    catv3.delete_attempt_artifacts(next_epoch, cat_nonce);
+                }
+                return Ok(CompactionReport {
+                    committed: false,
+                    cas_conflict: true,
+                    base_epoch: base.epoch,
+                    new_epoch: None,
+                    input_segments: selected.len(),
+                    compacted_rows: total_compacted_rows,
+                    output_key: None,
+                    retired_keys: Vec::new(),
+                });
             }
-            // Remove ONLY this loser attempt's nonce-tagged `CATV3` root and newly written
-            // `CATL3` leaves (never deletes prior-epoch reused leaves OR the winner's artifacts!).
-            catv3.delete_attempt_artifacts(next_epoch, cat_nonce);
-            return Ok(CompactionReport {
-                committed: false,
-                cas_conflict: true,
-                base_epoch: base.epoch,
-                new_epoch: None,
-                input_segments: selected.len(),
-                compacted_rows: total_compacted_rows,
-                output_key: None,
-                retired_keys: Vec::new(),
-            });
         }
         CatalogV3::publish_latest_hint(
             self.store.as_ref(),
@@ -2913,8 +3436,9 @@ impl StatelessCompactor {
     }
 
     /// Deferred grace-period garbage collector: deletes ONLY retired segments whose
-    /// `retired_at_ns + grace_period_ns <= now` AND are not active in the latest manifest,
-    /// committing the updated manifest via CAS BEFORE physically removing objects!
+    /// `retired_at_ns + grace_period_ns <= now` AND are not active in the latest manifest.
+    /// Deletes objects BEFORE dropping their queue entries from the manifest so a failed
+    /// `DeleteObject` (403/503/IO) keeps the entry queued for retry and surfaces an error.
     pub fn gc_retired_segments(&self, grace_period_ns: u64) -> Result<Vec<String>> {
         let Some(base) = self.catalog.load_latest()? else {
             return Ok(Vec::new());
@@ -2922,49 +3446,97 @@ impl StatelessCompactor {
         let now_ns = now_unix_nanos();
         let all_active = base.all_segments(self.store.as_ref())?;
         let active: HashSet<&str> = all_active.iter().map(|s| s.object_key.as_str()).collect();
-        let mut to_delete = Vec::new();
-        let mut keep_retired = Vec::new();
+        let mut eligible = Vec::new();
         for r in &base.retired_segments {
             if !active.contains(r.object_key.as_str())
                 && !self.is_object_key_pinned(&r.object_key)
                 && r.retired_at_ns.saturating_add(grace_period_ns) <= now_ns
             {
-                to_delete.push(r.object_key.clone());
-            } else {
-                keep_retired.push(r.clone());
+                eligible.push(r.clone());
             }
         }
-        if to_delete.is_empty() {
+        if eligible.is_empty() {
             return Ok(Vec::new());
         }
-        let next = ObjectStoreManifest {
-            epoch: base.epoch + 1,
-            parent_epoch: base.epoch,
-            raft_checkpoint: base.raft_checkpoint,
-            flushed_lsn: base.flushed_lsn,
-            next_segment_id: base.next_segment_id,
-            created_ns: now_ns,
-            writer_id: self.worker_id.clone(),
-            owner_id: Some(base.owner_id.unwrap_or(base.writer_id)),
-            commit_nonce: SpanId::new_random().to_hex(),
-            segments: base.segments,
-            segment_list_refs: base.segment_list_refs,
-            eval_ssts: base.eval_ssts,
-            retired_segments: keep_retired,
-            catalog_v3_root_key: base.catalog_v3_root_key,
-            custom_tables_manifest_key: base.custom_tables_manifest_key,
-            span_dedup_needed: base.span_dedup_needed,
-        };
-        if !self.catalog.try_commit(&next)? {
-            return Ok(Vec::new());
+
+        let mut deleted_keys: HashSet<String> = HashSet::new();
+        let mut deleted_list: Vec<String> = Vec::new();
+        let mut failed_count = 0usize;
+        let mut first_err: Option<String> = None;
+
+        for r in &eligible {
+            let tidx_key = crate::storage::fst_index::tidx_key_for_segment_key(&r.object_key);
+            let seg_res = match self.store.delete(&r.object_key) {
+                Ok(()) | Err(DbError::NotFound(_)) => Ok(()),
+                Err(e) => Err(e),
+            };
+            let tidx_res = match self.store.delete(&tidx_key) {
+                Ok(()) | Err(DbError::NotFound(_)) => Ok(()),
+                Err(e) => Err(e),
+            };
+            match (seg_res, tidx_res) {
+                (Ok(()), Ok(())) => {
+                    self.store.invalidate_cached(&r.object_key);
+                    self.store.invalidate_cached(&tidx_key);
+                    deleted_keys.insert(r.object_key.clone());
+                    deleted_list.push(r.object_key.clone());
+                }
+                (Err(e), _) | (Ok(()), Err(e)) => {
+                    failed_count += 1;
+                    if first_err.is_none() {
+                        first_err = Some(format!("{}: {e}", r.object_key));
+                    }
+                }
+            }
         }
-        for k in &to_delete {
-            let _ = self.store.delete(k);
-            let _ = self
-                .store
-                .delete(&crate::storage::fst_index::tidx_key_for_segment_key(k));
+
+        if !deleted_keys.is_empty() {
+            for _ in 0..4 {
+                let Some(cur) = self.catalog.load_latest()? else {
+                    break;
+                };
+                let cur_now_ns = now_unix_nanos();
+                let before_len = cur.retired_segments.len();
+                let keep_retired: Vec<_> = cur
+                    .retired_segments
+                    .into_iter()
+                    .filter(|r| !deleted_keys.contains(&r.object_key))
+                    .collect();
+                if keep_retired.len() == before_len {
+                    break;
+                }
+                let next = ObjectStoreManifest {
+                    epoch: cur.epoch + 1,
+                    parent_epoch: cur.epoch,
+                    raft_checkpoint: cur.raft_checkpoint,
+                    flushed_lsn: cur.flushed_lsn,
+                    next_segment_id: cur.next_segment_id,
+                    created_ns: cur_now_ns,
+                    writer_id: self.worker_id.clone(),
+                    owner_id: Some(cur.owner_id.unwrap_or(cur.writer_id)),
+                    commit_nonce: SpanId::new_random().to_hex(),
+                    segments: cur.segments,
+                    segment_list_refs: cur.segment_list_refs,
+                    eval_ssts: cur.eval_ssts,
+                    retired_segments: keep_retired,
+                    catalog_v3_root_key: cur.catalog_v3_root_key,
+                    custom_tables_manifest_key: cur.custom_tables_manifest_key,
+                    span_dedup_needed: cur.span_dedup_needed,
+                };
+                if self.catalog.try_commit(&next)? {
+                    break;
+                }
+            }
         }
-        Ok(to_delete)
+
+        if failed_count > 0 {
+            return Err(DbError::Storage(format!(
+                "gc_retired_segments: failed to delete {failed_count} retired segment(s) (deleted {}); kept failed entries in manifest queue for retry (first error: {})",
+                deleted_list.len(),
+                first_err.unwrap_or_default()
+            )));
+        }
+        Ok(deleted_list)
     }
 
     /// Retry compaction on transient CAS conflicts up to `max_attempts`.
@@ -3173,6 +3745,11 @@ impl PlannedTenantRepack {
                     valid = false;
                     break;
                 }
+                // Do not change this lookup to match local files by path without also changing
+                // the removal in `store.swap_segments(...)` below to match by `(segment_id, path)`.
+                // Today, when a bucket segment sharing `meta.segment_id` sits first, this lookup
+                // finds it and aborts the cycle cleanly; matching only the local segment here
+                // while still removing by numeric ID below would remove both files.
                 let Some(cur) = store
                     .segments
                     .iter()
@@ -3316,8 +3893,10 @@ pub fn is_mixed_tenant_segment(seg: &ColumnarSegment) -> bool {
     }
 }
 
-/// Select up to `config.max_segments_per_cycle` local mixed-tenant segments ordered by
-/// `segment_id ASC` for monotonic LWW compaction; returns empty if fewer than `min_mixed_segments`.
+/// Select up to `config.max_segments_per_cycle` local mixed-tenant segments in write order
+/// (`(max_lsn, replaces_segment_id.unwrap_or(segment_id), segment_id) ASC`) for monotonic LWW
+/// compaction; returns empty if fewer than
+/// `min_mixed_segments`.
 pub fn select_mixed_segments_for_cycle(
     segments: &[Arc<ColumnarSegment>],
     config: &AutoTenantCompactorConfig,
@@ -3335,7 +3914,13 @@ pub fn select_mixed_segments_for_cycle_with_pin_check<F>(
 where
     F: Fn(u64) -> bool,
 {
-    select_mixed_segments_for_cycle_with_pin_check_and_barriers(segments, config, is_pinned, &[])
+    select_mixed_segments_for_cycle_with_pin_check_and_barriers(
+        segments,
+        config,
+        is_pinned,
+        &[],
+        true,
+    )
 }
 
 pub(crate) fn select_mixed_segments_for_cycle_with_pin_check_and_barriers<F>(
@@ -3343,30 +3928,95 @@ pub(crate) fn select_mixed_segments_for_cycle_with_pin_check_and_barriers<F>(
     config: &AutoTenantCompactorConfig,
     is_pinned: F,
     watermark_barriers: &[u64],
+    write_order: bool,
 ) -> Vec<Arc<ColumnarSegment>>
 where
     F: Fn(u64) -> bool,
 {
     let min_req = config.min_mixed_segments.max(1);
-    let mut by_bucket: std::collections::BTreeMap<usize, Vec<Arc<ColumnarSegment>>> =
-        std::collections::BTreeMap::new();
-    for s in segments {
-        if !is_pinned(s.zonemap.segment_id)
-            && is_mixed_tenant_segment(s)
-            && let Some(bucket) = crate::storage::columnar_seg::segment_watermark_bucket(
-                s.zonemap.min_lsn,
-                s.zonemap.max_lsn,
-                watermark_barriers,
-            )
-        {
-            by_bucket.entry(bucket).or_default().push(s.clone());
+    let max_per_cycle = config.max_segments_per_cycle.max(1);
+    if !write_order {
+        let mut by_bucket: std::collections::BTreeMap<usize, Vec<Arc<ColumnarSegment>>> =
+            std::collections::BTreeMap::new();
+        for s in segments {
+            if !is_pinned(s.zonemap.segment_id)
+                && is_mixed_tenant_segment(s)
+                && let Some(bucket) = crate::storage::columnar_seg::segment_watermark_bucket(
+                    s.zonemap.min_lsn,
+                    s.zonemap.max_lsn,
+                    watermark_barriers,
+                )
+            {
+                by_bucket.entry(bucket).or_default().push(s.clone());
+            }
         }
+        for (_, mut mixed) in by_bucket {
+            if mixed.len() >= min_req {
+                mixed.sort_by_key(|s| s.zonemap.segment_id);
+                mixed.truncate(max_per_cycle);
+                return mixed;
+            }
+        }
+        return Vec::new();
     }
-    for (_, mut mixed) in by_bucket {
-        if mixed.len() >= min_req {
-            mixed.sort_by_key(|s| s.zonemap.segment_id);
-            mixed.truncate(config.max_segments_per_cycle.max(1));
-            return mixed;
+
+    let (all_sorted, runs, run_issues) = crate::storage::columnar_seg::write_order_runs(
+        segments,
+        |s| (s.zonemap.min_lsn, crate::storage::columnar_seg::segment_write_order_key(s)),
+        |s| {
+            if !s.is_cold_remote() && !is_pinned(s.zonemap.segment_id) && is_mixed_tenant_segment(s)
+            {
+                crate::storage::columnar_seg::segment_watermark_bucket(
+                    s.zonemap.min_lsn,
+                    s.zonemap.max_lsn,
+                    watermark_barriers,
+                )
+            } else {
+                None
+            }
+        },
+    );
+    run_issues.log_if_overlap_stopped_merge("auto_tenant_compactor");
+    let lsn_of = |pos: usize| {
+        let z = &segments[all_sorted[pos]].zonemap;
+        (z.min_lsn, z.max_lsn)
+    };
+    for (run_start, run_end) in runs {
+        let mut win_start = run_start;
+        while win_start < run_end {
+            let first = lsn_of(win_start);
+            let max_end = run_end.min(win_start.saturating_add(max_per_cycle));
+            let mut last_valid_end: Option<usize> = None;
+            for end in (win_start + 1)..=max_end {
+                let last = lsn_of(end - 1);
+                let next = (end < all_sorted.len()).then(|| lsn_of(end));
+                if crate::storage::columnar_seg::may_end_write_order_batch(first, last, next) {
+                    last_valid_end = Some(end);
+                }
+            }
+            if let Some(valid_end) = last_valid_end {
+                if valid_end.saturating_sub(win_start) >= min_req {
+                    let window: Vec<Arc<ColumnarSegment>> = all_sorted[win_start..valid_end]
+                        .iter()
+                        .map(|&idx| segments[idx].clone())
+                        .collect();
+                    if discover_tenant_repack_work(&window, config)
+                        .map(|w| w.is_some())
+                        .unwrap_or(true)
+                    {
+                        return window;
+                    }
+                }
+                win_start = valid_end;
+            } else {
+                // Skip an equal-`max_lsn` group larger than `max_per_cycle` (or blocked at
+                // `run_end`) as a whole so later windows inside the run are still visited.
+                let grp_lsn = segments[all_sorted[win_start]].zonemap.max_lsn;
+                while win_start < run_end && segments[all_sorted[win_start]].zonemap.max_lsn == grp_lsn
+                {
+                    win_start += 1;
+                }
+            }
         }
     }
     Vec::new()
@@ -3405,58 +4055,98 @@ where
             .unwrap_or(0)
     };
 
+    let write_order = columnar.stores_in_write_order();
     let snapshot = columnar.snapshot_segments();
     let total_segments_before = snapshot.len();
     let has_pending_cold = columnar.has_pending_cold();
-    let mut by_bucket: std::collections::BTreeMap<usize, Vec<usize>> =
-        std::collections::BTreeMap::new();
-    for (idx, s) in snapshot.iter().enumerate() {
-        if !s.is_cold_remote()
-            && !is_pinned(s.zonemap.segment_id)
-            && (s.zonemap.row_count as usize) < MAX_SPANS_PER_COMPACTED_SEG
-            && s.file_size_bytes < MAX_DISK_BYTES_PER_COMPACTED_SEG
-            && seg_tidx_bytes(s) < tidx_batch_budget
-            && let Some(bucket) = crate::storage::columnar_seg::segment_watermark_bucket(
-                s.zonemap.min_lsn,
-                s.zonemap.max_lsn,
-                watermark_barriers,
-            )
-        {
-            by_bucket.entry(bucket).or_default().push(idx);
-        }
-    }
-    if by_bucket.values().all(|v| v.len() <= 1) {
+    if write_order && has_pending_cold {
+        eprintln!(
+            "[trajectdb] compaction (compact_local_unpinned): merging waits until the cold store is attached"
+        );
         return Ok(0);
     }
-
     let mut batches: Vec<Vec<usize>> = Vec::new();
-    for (_, small_hot_indices) in by_bucket {
-        let mut curr_batch: Vec<usize> = Vec::new();
-        let mut curr_rows = 0usize;
-        let mut curr_bytes = 0u64;
-        let mut curr_tidx_bytes = 0u64;
-        for idx in small_hot_indices {
-            let rc = snapshot[idx].zonemap.row_count as usize;
-            let sz = snapshot[idx].file_size_bytes;
-            let tidx_sz = seg_tidx_bytes(&snapshot[idx]);
-            if !curr_batch.is_empty()
-                && (curr_rows + rc > MAX_SPANS_PER_COMPACTION_BATCH
-                    || curr_bytes.saturating_add(sz) > MAX_DISK_BYTES_PER_COMPACTED_SEG
-                    || curr_tidx_bytes.saturating_add(tidx_sz) > tidx_batch_budget)
+    if !write_order {
+        let mut by_bucket: std::collections::BTreeMap<usize, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (idx, s) in snapshot.iter().enumerate() {
+            if !s.is_cold_remote()
+                && !is_pinned(s.zonemap.segment_id)
+                && (s.zonemap.row_count as usize) < MAX_SPANS_PER_COMPACTED_SEG
+                && s.file_size_bytes < MAX_DISK_BYTES_PER_COMPACTED_SEG
+                && seg_tidx_bytes(s) < tidx_batch_budget
+                && let Some(bucket) = crate::storage::columnar_seg::segment_watermark_bucket(
+                    s.zonemap.min_lsn,
+                    s.zonemap.max_lsn,
+                    watermark_barriers,
+                )
             {
-                batches.push(std::mem::take(&mut curr_batch));
-                curr_rows = 0;
-                curr_bytes = 0;
-                curr_tidx_bytes = 0;
+                by_bucket.entry(bucket).or_default().push(idx);
             }
-            curr_batch.push(idx);
-            curr_rows += rc;
-            curr_bytes = curr_bytes.saturating_add(sz);
-            curr_tidx_bytes = curr_tidx_bytes.saturating_add(tidx_sz);
         }
-        if !curr_batch.is_empty() {
-            batches.push(curr_batch);
+        if by_bucket.values().all(|v| v.len() <= 1) {
+            return Ok(0);
         }
+        for (_, small_hot_indices) in by_bucket {
+            let mut curr_batch: Vec<usize> = Vec::new();
+            let mut curr_rows = 0usize;
+            let mut curr_bytes = 0u64;
+            let mut curr_tidx_bytes = 0u64;
+            for idx in small_hot_indices {
+                let rc = snapshot[idx].zonemap.row_count as usize;
+                let sz = snapshot[idx].file_size_bytes;
+                let tidx_sz = seg_tidx_bytes(&snapshot[idx]);
+                if !curr_batch.is_empty()
+                    && (curr_rows + rc > MAX_SPANS_PER_COMPACTION_BATCH
+                        || curr_bytes.saturating_add(sz) > MAX_DISK_BYTES_PER_COMPACTED_SEG
+                        || curr_tidx_bytes.saturating_add(tidx_sz) > tidx_batch_budget)
+                {
+                    batches.push(std::mem::take(&mut curr_batch));
+                    curr_rows = 0;
+                    curr_bytes = 0;
+                    curr_tidx_bytes = 0;
+                }
+                curr_batch.push(idx);
+                curr_rows += rc;
+                curr_bytes = curr_bytes.saturating_add(sz);
+                curr_tidx_bytes = curr_tidx_bytes.saturating_add(tidx_sz);
+            }
+            if !curr_batch.is_empty() {
+                batches.push(curr_batch);
+            }
+        }
+    } else {
+        let (all_sorted, runs, run_issues) = crate::storage::columnar_seg::write_order_runs(
+            &snapshot,
+            |s| (s.zonemap.min_lsn, crate::storage::columnar_seg::segment_write_order_key(s)),
+            |s| {
+                if !s.is_cold_remote()
+                    && !is_pinned(s.zonemap.segment_id)
+                    && (s.zonemap.row_count as usize) < MAX_SPANS_PER_COMPACTED_SEG
+                    && s.file_size_bytes < MAX_DISK_BYTES_PER_COMPACTED_SEG
+                    && seg_tidx_bytes(s) < tidx_batch_budget
+                {
+                    crate::storage::columnar_seg::segment_watermark_bucket(
+                        s.zonemap.min_lsn,
+                        s.zonemap.max_lsn,
+                        watermark_barriers,
+                    )
+                } else {
+                    None
+                }
+            },
+        );
+        run_issues.log_if_overlap_stopped_merge("compact_local_unpinned");
+        batches = crate::storage::columnar_seg::plan_bounded_write_order_batches(
+            &snapshot,
+            &all_sorted,
+            &runs,
+            2,
+            MAX_SPANS_PER_COMPACTION_BATCH,
+            MAX_DISK_BYTES_PER_COMPACTED_SEG,
+            tidx_batch_budget,
+            seg_tidx_bytes,
+        );
     }
     let active_batches: Vec<Vec<usize>> = batches.into_iter().filter(|b| b.len() >= 2).collect();
     if active_batches.is_empty() {
@@ -3475,7 +4165,13 @@ where
     let build_res: Result<()> = (|| {
         for batch in &active_batches {
             let mut ordered_batch = batch.clone();
-            ordered_batch.sort_by_key(|&idx| snapshot[idx].zonemap.segment_id);
+            if write_order {
+                ordered_batch.sort_by_key(|&idx| {
+                    crate::storage::columnar_seg::segment_write_order_key(&snapshot[idx])
+                });
+            } else {
+                ordered_batch.sort_by_key(|&idx| snapshot[idx].zonemap.segment_id);
+            }
             let retain_tombstones =
                 ordered_batch.len() < total_segments_before || has_pending_cold;
 
@@ -3555,6 +4251,7 @@ where
                         key_ring: key_ring.clone(),
                         merkle_handle,
                         profile: compression_profile,
+                        replaces_segment_id: None,
                     },
                     || Ok(Some(columnar.reserve_offlock_flush_slot())),
                 )?;
@@ -3614,6 +4311,8 @@ where
         target_rows,
         is_pinned,
         &[],
+        true,
+        None,
     )?
     .0)
 }
@@ -3624,6 +4323,12 @@ pub(crate) fn compact_local_tenant_partitioned_unpinned_with_reclaim_and_barrier
     target_rows: usize,
     is_pinned: F,
     watermark_barriers: &[u64],
+    lww_read_dedup_needed: bool,
+    lww_tombstones: Option<(
+        &crate::engine::LwwTombstoneSnapshot,
+        Option<&KeyRing>,
+        crate::storage::columnar_seg::LwwTombstoneMergePolicy,
+    )>,
 ) -> Result<(usize, Vec<crate::model::ids::Hash256>)>
 where
     F: Fn(u64) -> bool,
@@ -3631,35 +4336,82 @@ where
     let snapshot = columnar.snapshot_segments();
     // Detached pending cold segments may hold older versions of keys tombstoned locally;
     // inflate `total_segs` so `build_tenant_repack_offlock` keeps `retain_tombstones == true`.
-    let total_segs = snapshot.len() + usize::from(columnar.has_pending_cold());
-    let mut by_bucket: std::collections::BTreeMap<usize, Vec<Arc<ColumnarSegment>>> =
-        std::collections::BTreeMap::new();
-    for s in &snapshot {
-        if !s.is_cold_remote()
-            && !is_pinned(s.zonemap.segment_id)
-            && let Some(bucket) = crate::storage::columnar_seg::segment_watermark_bucket(
-                s.zonemap.min_lsn,
-                s.zonemap.max_lsn,
-                watermark_barriers,
-            )
-        {
-            by_bucket.entry(bucket).or_default().push(s.clone());
+    let write_order = columnar.stores_in_write_order();
+    let has_pending_cold = columnar.has_pending_cold();
+    if write_order && lww_read_dedup_needed && has_pending_cold {
+        eprintln!(
+            "[trajectdb] compaction (compact_local_unpinned_tenant): merging waits until the cold store is attached"
+        );
+        return columnar.retire_fully_deleted_local_segments(is_pinned, None);
+    }
+    let total_segs = snapshot.len() + usize::from(has_pending_cold);
+    let mut runs: Vec<Vec<Arc<ColumnarSegment>>> = Vec::new();
+    if !write_order {
+        let mut by_bucket: std::collections::BTreeMap<usize, Vec<Arc<ColumnarSegment>>> =
+            std::collections::BTreeMap::new();
+        for s in &snapshot {
+            if !s.is_cold_remote()
+                && !is_pinned(s.zonemap.segment_id)
+                && let Some(bucket) = crate::storage::columnar_seg::segment_watermark_bucket(
+                    s.zonemap.min_lsn,
+                    s.zonemap.max_lsn,
+                    watermark_barriers,
+                )
+            {
+                by_bucket.entry(bucket).or_default().push(s.clone());
+            }
+        }
+        for (_, mut unpinned) in by_bucket {
+            unpinned.sort_by_key(|s| s.zonemap.segment_id);
+            if !unpinned.is_empty() {
+                runs.push(unpinned);
+            }
+        }
+    } else {
+        let (all_sorted, raw_runs, run_issues) = crate::storage::columnar_seg::write_order_runs(
+            &snapshot,
+            |s| (s.zonemap.min_lsn, crate::storage::columnar_seg::segment_write_order_key(s)),
+            |s| {
+                if !s.is_cold_remote() && !is_pinned(s.zonemap.segment_id) {
+                    crate::storage::columnar_seg::segment_watermark_bucket(
+                        s.zonemap.min_lsn,
+                        s.zonemap.max_lsn,
+                        watermark_barriers,
+                    )
+                } else {
+                    None
+                }
+            },
+        );
+        run_issues.log_if_overlap_stopped_merge("compact_local_unpinned_tenant");
+        for batch in crate::storage::columnar_seg::plan_bounded_write_order_batches(
+            &snapshot,
+            &all_sorted,
+            &raw_runs,
+            1,
+            usize::MAX,
+            u64::MAX,
+            u64::MAX,
+            |_| 0,
+        ) {
+            runs.push(batch.into_iter().map(|idx| snapshot[idx].clone()).collect());
         }
     }
     drop(snapshot);
     let mut total_repacked = 0usize;
     let mut all_superseded = Vec::new();
-    let force_keep_tombstones = by_bucket.len() > 1 || watermark_barriers.iter().any(|&w| w > 0);
+    let force_keep_tombstones = runs.len() > 1 || watermark_barriers.iter().any(|&w| w > 0);
     let total_arg = if force_keep_tombstones {
         usize::MAX
     } else {
         total_segs
     };
-    for (_, mut unpinned) in by_bucket {
+    let mut built_plans: Vec<PlannedTenantRepack> = Vec::with_capacity(runs.len());
+    let mut lookup_failed = false;
+    for unpinned in runs {
         if unpinned.is_empty() {
             continue;
         }
-        unpinned.sort_by_key(|s| s.zonemap.segment_id);
         let cfg = AutoTenantCompactorConfig::default()
             .with_min_mixed_segments(1)
             .with_tenant_split_threshold_rows(target_rows.clamp(16_384, 524_288))
@@ -3667,7 +4419,7 @@ where
         let out_dir = columnar.dir().to_path_buf();
         let key_ring = columnar.key_ring_clone();
         let compression_profile = columnar.compression_profile();
-        let Some(mut plan) = build_tenant_repack_offlock_with_profile(
+        let built = build_tenant_repack_offlock_with_order(
             &unpinned,
             total_arg,
             &out_dir,
@@ -3675,17 +4427,47 @@ where
             key_ring,
             merkle_handle,
             compression_profile,
+            write_order,
+            lww_tombstones,
+            Some(&mut lookup_failed),
             || Ok(columnar.reserve_offlock_flush_slot()),
-        )?
-        else {
-            continue;
-        };
+        );
+        drop(unpinned);
+        match built {
+            Ok(Some(plan)) => built_plans.push(plan),
+            Ok(None) if lookup_failed => {
+                for plan in built_plans {
+                    plan.cleanup_files();
+                }
+                return Ok((0, Vec::new()));
+            }
+            Ok(None) => continue,
+            Err(e) => {
+                for plan in built_plans {
+                    plan.cleanup_files();
+                }
+                return Err(e);
+            }
+        }
+    }
+    let mut plans = built_plans.into_iter();
+    while let Some(mut plan) = plans.next() {
         let in_cnt = plan.replaced_segments.len();
         let superseded_refs = std::mem::take(&mut plan.superseded_refs);
-        drop(unpinned);
-        if plan.commit_to_columnar_store_with_pin_check(columnar, &is_pinned)? {
-            total_repacked = total_repacked.saturating_add(in_cnt);
-            all_superseded.extend(superseded_refs);
+        match plan.commit_to_columnar_store_with_pin_check(columnar, &is_pinned) {
+            Ok(true) => {
+                total_repacked = total_repacked.saturating_add(in_cnt);
+                all_superseded.extend(superseded_refs);
+            }
+            Ok(false) => {}
+            Err(e) => {
+                // Remove newly built files of later uncommitted groups; leave the failing
+                // group's files intact in case its commit already landed.
+                for later_plan in plans {
+                    later_plan.cleanup_files();
+                }
+                return Err(e);
+            }
         }
     }
     Ok((total_repacked, all_superseded))
@@ -3843,8 +4625,64 @@ fn compact_span_tenant_tuple(s: &Span) -> (&str, &str, &str, &str) {
     (primary, org, ws, cust)
 }
 
+struct TenantRepackWork {
+    tenant_rows_by_seg: BTreeMap<String, Vec<(usize, Vec<u32>)>>,
+    tenant_total_rows: BTreeMap<String, usize>,
+}
+
+/// Discover per-tenant live rows across `selected` and return `Some(work)` only when the window
+/// has real repack work (a splittable tenant, a fragmented tenant across >= 2 segments, or >= 2
+/// segments that can shrink within `target_rows`).
+fn discover_tenant_repack_work(
+    selected: &[Arc<ColumnarSegment>],
+    config: &AutoTenantCompactorConfig,
+) -> Result<Option<TenantRepackWork>> {
+    if selected.is_empty() {
+        return Ok(None);
+    }
+    let dedicated_thresh = config.tenant_split_threshold_rows.max(1);
+    let target_rows = config
+        .tenant_split_threshold_rows
+        .clamp(16_384, 524_288);
+
+    let mut tenant_rows_by_seg: BTreeMap<String, Vec<(usize, Vec<u32>)>> = BTreeMap::new();
+    let mut tenant_total_rows: BTreeMap<String, usize> = BTreeMap::new();
+    let mut total_live_rows = 0usize;
+
+    for (seg_idx, seg) in selected.iter().enumerate() {
+        let local_map = extract_primary_tenant_rows(seg)?;
+        for (tid, rids) in local_map {
+            if rids.is_empty() {
+                continue;
+            }
+            total_live_rows = total_live_rows.saturating_add(rids.len());
+            *tenant_total_rows.entry(tid.clone()).or_insert(0) += rids.len();
+            tenant_rows_by_seg
+                .entry(tid)
+                .or_default()
+                .push((seg_idx, rids));
+        }
+    }
+    if tenant_total_rows.is_empty() {
+        return Ok(None);
+    }
+
+    let has_splittable_tenant = tenant_total_rows
+        .iter()
+        .any(|(tid, &cnt)| !tid.is_empty() && cnt >= dedicated_thresh);
+    let has_fragmented_tenant = tenant_rows_by_seg.values().any(|segs| segs.len() >= 2);
+    let can_shrink_segments = selected.len() >= 2 && total_live_rows <= target_rows;
+    if !has_splittable_tenant && !has_fragmented_tenant && !can_shrink_segments {
+        return Ok(None);
+    }
+    Ok(Some(TenantRepackWork {
+        tenant_rows_by_seg,
+        tenant_total_rows,
+    }))
+}
+
 /// Build tenant-pure / tenant-partitioned replacement `.tseg` segments 100% OFF-LOCK from a
-/// snapshot of mixed segments (`selected`, sorted by `segment_id ASC`).
+/// snapshot of mixed segments (`selected`).
 ///
 /// `reserve_slot` is invoked briefly only when allocating a new `(segment_id, allow_mmap)` slot
 /// for each output segment, allowing callers (such as `engine.rs`) to perform all reading, LWW
@@ -3882,6 +4720,42 @@ pub fn build_tenant_repack_offlock_with_profile<F>(
     key_ring: Option<KeyRing>,
     merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
     compression_profile: crate::codec::compress::CompressionProfile,
+    reserve_slot: F,
+) -> Result<Option<PlannedTenantRepack>>
+where
+    F: FnMut() -> Result<(u64, bool)>,
+{
+    build_tenant_repack_offlock_with_order(
+        selected,
+        total_store_segments,
+        output_dir,
+        config,
+        key_ring,
+        merkle_handle,
+        compression_profile,
+        true,
+        None,
+        None,
+        reserve_slot,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_tenant_repack_offlock_with_order<F>(
+    selected: &[Arc<ColumnarSegment>],
+    total_store_segments: usize,
+    output_dir: &Path,
+    config: &AutoTenantCompactorConfig,
+    key_ring: Option<KeyRing>,
+    merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+    compression_profile: crate::codec::compress::CompressionProfile,
+    write_order: bool,
+    lww_tombstones: Option<(
+        &crate::engine::LwwTombstoneSnapshot,
+        Option<&KeyRing>,
+        crate::storage::columnar_seg::LwwTombstoneMergePolicy,
+    )>,
+    lookup_failed_out: Option<&mut bool>,
     mut reserve_slot: F,
 ) -> Result<Option<PlannedTenantRepack>>
 where
@@ -3900,39 +4774,13 @@ where
         .tenant_split_threshold_rows
         .clamp(16_384, 524_288);
 
-    // Pass 1: Discover `(tenant -> [(seg_idx, live_row_ids)])` without hydrating full spans.
-    let mut tenant_rows_by_seg: BTreeMap<String, Vec<(usize, Vec<u32>)>> = BTreeMap::new();
-    let mut tenant_total_rows: BTreeMap<String, usize> = BTreeMap::new();
-    let mut total_live_rows = 0usize;
-
-    for (seg_idx, seg) in selected.iter().enumerate() {
-        let local_map = extract_primary_tenant_rows(seg)?;
-        for (tid, rids) in local_map {
-            if rids.is_empty() {
-                continue;
-            }
-            total_live_rows = total_live_rows.saturating_add(rids.len());
-            *tenant_total_rows.entry(tid.clone()).or_insert(0) += rids.len();
-            tenant_rows_by_seg
-                .entry(tid)
-                .or_default()
-                .push((seg_idx, rids));
-        }
-    }
-    if tenant_total_rows.is_empty() {
+    let Some(TenantRepackWork {
+        tenant_rows_by_seg,
+        tenant_total_rows,
+    }) = discover_tenant_repack_work(selected, config)?
+    else {
         return Ok(None);
-    }
-
-    // Convergence guard: only repack when splitting a tenant into its own pure segment,
-    // consolidating a tenant fragmented across >= 2 segments, or shrinking total segment count!
-    let has_splittable_tenant = tenant_total_rows
-        .iter()
-        .any(|(tid, &cnt)| !tid.is_empty() && cnt >= dedicated_thresh);
-    let has_fragmented_tenant = tenant_rows_by_seg.values().any(|segs| segs.len() >= 2);
-    let can_shrink_segments = selected.len() >= 2 && total_live_rows <= target_rows;
-    if !has_splittable_tenant && !has_fragmented_tenant && !can_shrink_segments {
-        return Ok(None);
-    }
+    };
 
     // Partition tenants into dedicated tenant-pure groups vs packed small-tenant groups.
     let mut groups: Vec<(bool, Vec<String>)> = Vec::new();
@@ -3966,6 +4814,12 @@ where
         .map(|s| s.zonemap.max_lsn)
         .max()
         .unwrap_or(0);
+    let single_file_replaces_id = if write_order && selected.len() == 1 {
+        let old_zm = &selected[0].zonemap;
+        Some(old_zm.replaces_segment_id.unwrap_or(old_zm.segment_id))
+    } else {
+        None
+    };
     let replaced_segments: Vec<(u64, u64)> = selected
         .iter()
         .map(|s| (s.zonemap.segment_id, s.deleted_row_count()))
@@ -3988,16 +4842,24 @@ where
     let mut tenant_pure_segments_created = 0usize;
 
     let mut superseded_refs: Vec<crate::model::ids::Hash256> = Vec::new();
+    let mut lww_tombstone_lookup_failed = false;
     let build_res: Result<()> = (|| {
         // P1-4: Global cross-group LWW reconciliation across ALL selected segments BEFORE
         // partitioning into tenant groups, so a tombstone in group `""` (or a migrated tenant)
         // ALWAYS suppresses an older live span with the same `SpanLwwKey` in another tenant group!
-        let mut ordered_selected: Vec<(u64, usize)> = selected
+        let order_key_of = |s: &ColumnarSegment| {
+            if write_order {
+                crate::storage::columnar_seg::segment_write_order_key(s)
+            } else {
+                (0, 0, s.zonemap.segment_id)
+            }
+        };
+        let mut ordered_selected: Vec<(crate::storage::columnar_seg::SegmentWriteOrderKey, usize)> = selected
             .iter()
             .enumerate()
-            .map(|(i, s)| (s.zonemap.segment_id, i))
+            .map(|(i, s)| (order_key_of(s), i))
             .collect();
-        ordered_selected.sort_by_key(|&(sid, _)| sid);
+        ordered_selected.sort_by_key(|&(order_key, _)| order_key);
 
         let mut global_lww: HashMap<SpanLwwKey, (u64, bool, usize, bool)> = HashMap::new();
         let mut global_rank = 0usize;
@@ -4072,11 +4934,43 @@ where
                     }
                 }
             }
-            for (k, m) in partial_mergers {
-                let (_, del, _, merged_sp) =
-                    m.finalize_with_superseded_refs(&mut superseded_refs);
-                if !del {
-                    resolved_repack_partials.insert(k, merged_sp);
+            if let Some((tombs, tomb_kr, _policy)) = lww_tombstones
+                && !tombs.is_empty()
+            {
+                let mut rows: Vec<(SpanLwwKey, SpanLwwMerger)> =
+                    partial_mergers.into_iter().collect();
+                let mut lww_tomb_state =
+                    crate::storage::columnar_seg::LwwTombstonePassState::default();
+                crate::storage::columnar_seg::reconcile_lww_tombstone_marks(
+                    &mut rows,
+                    "tenant_repack",
+                    |m| m,
+                    |m| m,
+                    tombs,
+                    tomb_kr,
+                    crate::storage::columnar_seg::LwwTombstoneMergePolicy::PartialBackfillBarrierOnly,
+                    &mut superseded_refs,
+                    &mut lww_tomb_state,
+                    || Ok(()),
+                )?;
+                if lww_tomb_state.lookup_failed {
+                    lww_tombstone_lookup_failed = true;
+                    return Ok(());
+                }
+                for (k, m) in rows {
+                    let (_, del, _, merged_sp) =
+                        m.finalize_with_superseded_refs(&mut superseded_refs);
+                    if !del {
+                        resolved_repack_partials.insert(k, merged_sp);
+                    }
+                }
+            } else {
+                for (k, m) in partial_mergers {
+                    let (_, del, _, merged_sp) =
+                        m.finalize_with_superseded_refs(&mut superseded_refs);
+                    if !del {
+                        resolved_repack_partials.insert(k, merged_sp);
+                    }
                 }
             }
         }
@@ -4097,15 +4991,15 @@ where
                 continue;
             }
 
-            let mut ordered_seg_rids: Vec<(u64, usize, Vec<u32>)> = per_seg_rids
+            let mut ordered_seg_rids: Vec<(crate::storage::columnar_seg::SegmentWriteOrderKey, usize, Vec<u32>)> = per_seg_rids
                 .into_iter()
                 .map(|(idx, mut rids)| {
                     rids.sort_unstable();
                     rids.dedup();
-                    (selected[idx].zonemap.segment_id, idx, rids)
+                    (order_key_of(&selected[idx]), idx, rids)
                 })
                 .collect();
-            ordered_seg_rids.sort_by_key(|&(sid, _, _)| sid);
+            ordered_seg_rids.sort_by_key(|&(order_key, _, _)| order_key);
 
             struct RepackMergedRow {
                 merger: SpanLwwMerger,
@@ -4113,7 +5007,7 @@ where
             }
             let mut merged: HashMap<SpanLwwKey, RepackMergedRow> = HashMap::new();
             let mut rank = 0usize;
-            for &(src_seg_id, seg_idx, ref rids) in &ordered_seg_rids {
+            for &((_, _, src_seg_id), seg_idx, ref rids) in &ordered_seg_rids {
                 let seg = &selected[seg_idx];
                 for chunk_rids in rids.chunks(8_192) {
                     let live_chunk: Vec<usize> = chunk_rids.iter().map(|&r| r as usize).collect();
@@ -4278,6 +5172,7 @@ where
                         allow_mmap,
                         build_fst: true,
                         profile: compression_profile,
+                        replaces_segment_id: single_file_replaces_id,
                     },
                 )?;
                 let aligned_sources: Vec<(u64, u32)> =
@@ -4303,6 +5198,19 @@ where
             let _ = fs::remove_file(crate::storage::fst_index::tidx_path_for_segment(&p));
         }
         return Err(e);
+    }
+    if lww_tombstone_lookup_failed {
+        for seg in new_segments {
+            drop(seg);
+        }
+        for p in created_paths {
+            let _ = fs::remove_file(&p);
+            let _ = fs::remove_file(crate::storage::fst_index::tidx_path_for_segment(&p));
+        }
+        if let Some(flag) = lookup_failed_out {
+            *flag = true;
+        }
+        return Ok(None);
     }
 
     Ok(Some(PlannedTenantRepack {
@@ -4330,10 +5238,25 @@ pub fn run_auto_compaction_pass_on_stores(
     }
 
     let snapshot = columnar.snapshot_segments();
+    let write_order = columnar.stores_in_write_order();
+    let has_pending_cold = columnar.has_pending_cold();
     // Detached pending cold segments may hold older versions of keys tombstoned locally;
     // inflate `total_segs` so `build_tenant_repack_offlock` keeps `retain_tombstones == true`.
-    let total_segs = snapshot.len() + usize::from(columnar.has_pending_cold());
-    let selected = select_mixed_segments_for_cycle(&snapshot, config);
+    let total_segs = snapshot.len() + usize::from(has_pending_cold);
+    let selected = if write_order && has_pending_cold {
+        eprintln!(
+            "[trajectdb] compaction (auto_tenant_compactor): merging waits until the cold store is attached"
+        );
+        Vec::new()
+    } else {
+        select_mixed_segments_for_cycle_with_pin_check_and_barriers(
+            &snapshot,
+            config,
+            |_| false,
+            &[],
+            write_order,
+        )
+    };
     let mixed_detected = selected.len();
 
     let mut segments_repacked = 0usize;
@@ -4345,7 +5268,7 @@ pub fn run_auto_compaction_pass_on_stores(
         let dir = columnar.dir().to_path_buf();
         let kr = columnar.key_ring_clone();
         let compression_profile = columnar.compression_profile();
-        if let Some(plan) = build_tenant_repack_offlock_with_profile(
+        if let Some(plan) = build_tenant_repack_offlock_with_order(
             &selected,
             total_segs,
             &dir,
@@ -4353,6 +5276,9 @@ pub fn run_auto_compaction_pass_on_stores(
             kr,
             None,
             compression_profile,
+            write_order,
+            None,
+            None,
             || Ok(columnar.reserve_offlock_flush_slot()),
         )? {
             let in_cnt = plan.replaced_segments.len();
@@ -4431,6 +5357,18 @@ pub fn run_auto_compaction_pass(
 
     if let Some(ref sd) = segs_dir {
         let mut columnar = ColumnarStore::open_with_keyring(sd, key_ring)?;
+        let folder_level = crate::engine::load_replay_apply_level(data_dir).or_else(|| {
+            if sd == data_dir {
+                data_dir
+                    .parent()
+                    .and_then(crate::engine::load_replay_apply_level)
+            } else {
+                None
+            }
+        });
+        if let Some(level) = folder_level {
+            columnar.set_raft_apply_level(Arc::new(std::sync::atomic::AtomicU32::new(level)));
+        }
         return run_auto_compaction_pass_on_stores(&mut columnar, eval_lsm.as_mut(), config);
     }
 
@@ -4716,12 +5654,9 @@ mod tests {
         publish_segment(&store, &catalog, &seg_dir, 1, &all_spans);
         publish_segment(&store, &catalog, &seg_dir, 2, &all_spans);
 
-        let mut compactor =
+        let compactor =
             StatelessCompactor::new("worker-bounded", store.clone(), prefix, &scratch_dir, None)
                 .unwrap();
-        // Tiny dedup window cap (far smaller than 120 rows!) proves sorted consecutive dedup +
-        // aligned per-trace `trace_proj` sort keys eliminate ALL 120 duplicates with O(1) RAM!
-        compactor.dedup_window_cap = 8;
 
         let report = compactor.compact_once(4, 100_000).unwrap();
         assert!(report.committed);
@@ -5160,7 +6095,9 @@ mod tests {
         let selected = select_mixed_segments_for_cycle(&snap, &cfg);
         assert_eq!(selected.len(), 2);
         let seg0_id = selected[0].zonemap.segment_id;
+        let seg0_path = selected[0].path.clone();
         let seg1_id = selected[1].zonemap.segment_id;
+        let seg1_path = selected[1].path.clone();
         let deleted_sids: HashSet<SpanId> = [
             selected[0].read_span_at(0).unwrap().unwrap().span_id,
             selected[0].read_span_at(5).unwrap().unwrap().span_id,
@@ -5183,10 +6120,10 @@ mod tests {
 
         // Concurrent LWW supersession `.tdv` updates mutate both input segments before commit.
         store
-            .soft_delete_lww_superseded_rows_in_segment(seg0_id, &[0, 5])
+            .soft_delete_lww_superseded_rows_in_segment_by_path(seg0_id, &seg0_path, &[0, 5])
             .unwrap();
         store
-            .soft_delete_lww_superseded_rows_in_segment(seg1_id, &[3])
+            .soft_delete_lww_superseded_rows_in_segment_by_path(seg1_id, &seg1_path, &[3])
             .unwrap();
         drop(selected);
         drop(snap);
@@ -5219,5 +6156,2351 @@ mod tests {
         verify_store(&reopened);
         drop(reopened);
         let _ = fs::remove_dir_all(&segs_dir);
+    }
+
+    fn publish_segment_with_lsn(
+        store: &Arc<dyn ObjectStore>,
+        catalog: &ManifestCatalog,
+        tmp_dir: &Path,
+        seg_id: u64,
+        min_lsn: u64,
+        max_lsn: u64,
+        spans: &[Span],
+    ) {
+        let built =
+            ColumnarSegment::write_with_keyring(tmp_dir, seg_id, min_lsn, max_lsn, spans, None)
+                .unwrap();
+        let raw = fs::read(&built.path).unwrap();
+        let _ = fs::remove_file(&built.path);
+        let key = catalog.segment_key(seg_id);
+        store.put(&key, &raw).unwrap();
+        let entry = ManifestSegmentEntry {
+            segment_id: seg_id,
+            filename: format!("seg_{seg_id:08}.tseg"),
+            object_key: key,
+            file_size_bytes: raw.len() as u64,
+            row_count: built.zonemap.row_count as u64,
+            min_start_ns: built.zonemap.min_start_ns,
+            max_start_ns: built.zonemap.max_start_ns,
+            min_lsn,
+            max_lsn,
+        };
+        catalog
+            .append_segments_cas("test-writer", &[entry], max_lsn, 4)
+            .unwrap();
+    }
+
+    fn read_all_manifest_spans(
+        store: &Arc<dyn ObjectStore>,
+        catalog: &ManifestCatalog,
+        scratch: &Path,
+    ) -> Vec<Span> {
+        let m = catalog.load_latest().unwrap().expect("manifest exists");
+        let segs = m.all_segments(store.as_ref()).unwrap();
+        let mut out = Vec::new();
+        for entry in segs {
+            let seg = ColumnarSegment::open_remote_with_keyring(
+                scratch.join(&entry.filename),
+                entry.object_key.clone(),
+                entry.file_size_bytes,
+                store.clone(),
+                None,
+            )
+            .unwrap();
+            out.extend(seg.read_all_spans().unwrap());
+        }
+        out
+    }
+
+    #[test]
+    fn unknown_order_is_not_merged() {
+        let nonce = SpanId::new_random().to_hex();
+        let base_dir = std::env::temp_dir().join(format!("trajectdb_unknown_order_{nonce}"));
+        let base_ns = 1_750_000_000_000_000_000u64;
+
+        // Case A: overlapping non-equal LSN ranges from a prior jumped merge:
+        // seg 11 [11, 11] ('new') and seg 12 [1, 12] ('old'). Neither may be merged or dropped.
+        {
+            let case_dir = base_dir.join("overlap");
+            let obj_dir = case_dir.join("obj");
+            let seg_dir = case_dir.join("segs");
+            let scratch_dir = case_dir.join("scratch");
+            fs::create_dir_all(&seg_dir).unwrap();
+            fs::create_dir_all(&scratch_dir).unwrap();
+            let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+            let prefix = "overlap_test";
+            let catalog = ManifestCatalog::new(store.clone(), prefix);
+
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+            let mut sp_new = make_test_span(tid, sid, base_ns + 1_000, Some("p1"));
+            sp_new.output_tokens = 999;
+            let mut sp_old = make_test_span(tid, sid, base_ns + 500, Some("p1"));
+            sp_old.output_tokens = 111;
+
+            publish_segment_with_lsn(&store, &catalog, &seg_dir, 11, 11, 11, &[sp_new]);
+            publish_segment_with_lsn(&store, &catalog, &seg_dir, 12, 1, 12, &[sp_old]);
+
+            let compactor =
+                StatelessCompactor::new("w-overlap", store.clone(), prefix, &scratch_dir, None)
+                    .unwrap();
+            let report = compactor.compact_once(16, 250_000).unwrap();
+            assert!(
+                !report.committed,
+                "overlapping non-equal LSN ranges must end the run and not merge"
+            );
+            let m = catalog.load_latest().unwrap().unwrap();
+            let active = m.all_segments(store.as_ref()).unwrap();
+            assert_eq!(active.len(), 2, "both copies must stay stored");
+            let spans = read_all_manifest_spans(&store, &catalog, &scratch_dir);
+            assert!(
+                spans.iter().any(|sp| sp.output_tokens == 999),
+                "newer copy in segment 11 must remain stored"
+            );
+            assert!(
+                spans.iter().any(|sp| sp.output_tokens == 111),
+                "older copy in segment 12 must remain stored"
+            );
+        }
+
+        // Case B: segment with max_lsn == 0 ends a run and is never merged.
+        {
+            let case_dir = base_dir.join("zero_lsn");
+            let obj_dir = case_dir.join("obj");
+            let seg_dir = case_dir.join("segs");
+            let scratch_dir = case_dir.join("scratch");
+            fs::create_dir_all(&seg_dir).unwrap();
+            fs::create_dir_all(&scratch_dir).unwrap();
+            let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+            let prefix = "zero_lsn_test";
+            let catalog = ManifestCatalog::new(store.clone(), prefix);
+
+            let s1 = make_test_span(TraceId::new_random(), SpanId::new_random(), base_ns, Some("p1"));
+            let s2 = make_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                base_ns + 10,
+                Some("p1"),
+            );
+            publish_segment_with_lsn(&store, &catalog, &seg_dir, 1, 0, 0, &[s1]);
+            publish_segment_with_lsn(&store, &catalog, &seg_dir, 2, 2, 2, &[s2]);
+
+            let compactor =
+                StatelessCompactor::new("w-zero", store.clone(), prefix, &scratch_dir, None)
+                    .unwrap();
+            let report = compactor.compact_once(16, 250_000).unwrap();
+            assert!(
+                !report.committed,
+                "segment with max_lsn == 0 must not be merged"
+            );
+            let m = catalog.load_latest().unwrap().unwrap();
+            assert_eq!(m.all_segments(store.as_ref()).unwrap().len(), 2);
+        }
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn equal_lsn_groups_commit() {
+        let base_ns = 1_750_000_000_000_000_000u64;
+        for max_segments in [16usize, 4usize] {
+            let nonce = SpanId::new_random().to_hex();
+            let base_dir =
+                std::env::temp_dir().join(format!("trajectdb_eq_lsn_{max_segments}_{nonce}"));
+            let obj_dir = base_dir.join("obj");
+            let seg_dir = base_dir.join("segs");
+            let scratch_dir = base_dir.join("scratch");
+            fs::create_dir_all(&seg_dir).unwrap();
+            fs::create_dir_all(&scratch_dir).unwrap();
+
+            let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+            let prefix = "eq_lsn_test";
+            let catalog = ManifestCatalog::new(store.clone(), prefix);
+
+            let tid_a = TraceId::new_random();
+            let sid_a = SpanId::new_random();
+            let tid_b = TraceId::new_random();
+            let sid_b = SpanId::new_random();
+
+            // Flush 1: 16 segments sharing (min_lsn=1, max_lsn=10).
+            for i in 1..=16u64 {
+                let mut batch = vec![make_test_span(
+                    TraceId::new_random(),
+                    SpanId::new_random(),
+                    base_ns + i * 10,
+                    Some("p1"),
+                )];
+                if i == 1 {
+                    let mut a_old = make_test_span(tid_a, sid_a, base_ns + 1, Some("p1"));
+                    a_old.output_tokens = 100;
+                    let mut b_old = make_test_span(tid_b, sid_b, base_ns + 2, Some("p1"));
+                    b_old.output_tokens = 200;
+                    batch.push(a_old);
+                    batch.push(b_old);
+                } else if i == 16 {
+                    let mut a_mid = make_test_span(tid_a, sid_a, base_ns + 3, Some("p1"));
+                    a_mid.output_tokens = 150;
+                    let mut b_new = make_test_span(tid_b, sid_b, base_ns + 4, Some("p1"));
+                    b_new.output_tokens = 250;
+                    batch.push(a_mid);
+                    batch.push(b_new);
+                }
+                publish_segment_with_lsn(&store, &catalog, &seg_dir, i, 1, 10, &batch);
+            }
+            // Flush 2: 16 segments sharing (min_lsn=11, max_lsn=20).
+            for i in 17..=32u64 {
+                let mut batch = vec![make_test_span(
+                    TraceId::new_random(),
+                    SpanId::new_random(),
+                    base_ns + i * 10,
+                    Some("p1"),
+                )];
+                if i == 32 {
+                    let mut a_new = make_test_span(tid_a, sid_a, base_ns + 5, Some("p1"));
+                    a_new.output_tokens = 999;
+                    batch.push(a_new);
+                }
+                publish_segment_with_lsn(&store, &catalog, &seg_dir, i, 11, 20, &batch);
+            }
+
+            let compactor =
+                StatelessCompactor::new("w-eq-lsn", store.clone(), prefix, &scratch_dir, None)
+                    .unwrap();
+            let mut passes = 0usize;
+            while passes < 40 {
+                let r = compactor.compact_once(max_segments, 250_000).unwrap();
+                if !r.committed {
+                    break;
+                }
+                passes += 1;
+            }
+
+            let m = catalog.load_latest().unwrap().unwrap();
+            let active = m.all_segments(store.as_ref()).unwrap();
+            assert_eq!(
+                active.len(),
+                1,
+                "two 16-segment equal-LSN flushes must converge to 1 segment for limit {max_segments} (passes={passes})"
+            );
+            let spans = read_all_manifest_spans(&store, &catalog, &scratch_dir);
+            let a = spans.iter().find(|s| s.trace_id == tid_a && s.span_id == sid_a).unwrap();
+            let b = spans.iter().find(|s| s.trace_id == tid_b && s.span_id == sid_b).unwrap();
+            assert_eq!(a.output_tokens, 999, "newest copy across flushes must win");
+            assert_eq!(b.output_tokens, 250, "later segment inside same-LSN flush must win");
+
+            let _ = fs::remove_dir_all(&base_dir);
+        }
+    }
+
+    #[test]
+    fn same_hour_preferred_only_at_least_half_length() {
+        let hour_ns = 3_600_000_000_000u64;
+        let base_ns = 1_750_000_000_000_000_000u64;
+        let nonce = SpanId::new_random().to_hex();
+        let base_dir = std::env::temp_dir().join(format!("trajectdb_half_hour_{nonce}"));
+
+        // Case 1: 2 files in hour 0 + 14 files in distinct hours 1..=14 (total run = 16).
+        // 2 * 2 < 16, so the compactor must compact all 16 files rather than only the 2 same-hour files.
+        {
+            let dir = base_dir.join("case1");
+            let obj_dir = dir.join("obj");
+            let seg_dir = dir.join("segs");
+            let scratch_dir = dir.join("scratch");
+            fs::create_dir_all(&seg_dir).unwrap();
+            fs::create_dir_all(&scratch_dir).unwrap();
+            let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+            let prefix = "half_hour_1";
+            let catalog = ManifestCatalog::new(store.clone(), prefix);
+
+            for i in 1..=16u64 {
+                let ts = if i <= 2 {
+                    base_ns + i * 10
+                } else {
+                    base_ns + (i - 1) * hour_ns + 10
+                };
+                let sp = make_test_span(TraceId::new_random(), SpanId::new_random(), ts, Some("p1"));
+                publish_segment(&store, &catalog, &seg_dir, i, &[sp]);
+            }
+            let compactor =
+                StatelessCompactor::new("w-hh1", store.clone(), prefix, &scratch_dir, None).unwrap();
+            let r = compactor.compact_once(16, 250_000).unwrap();
+            assert!(r.committed);
+            assert_eq!(
+                r.input_segments, 16,
+                "must pick 16-file eligible run over 2-file same-hour run"
+            );
+        }
+
+        // Case 2: 8 files in hour 0 + 8 files in distinct hours 1..=8 (total run = 16).
+        // 8 * 2 >= 16, so the compactor prefers the 8-file same-hour run.
+        {
+            let dir = base_dir.join("case2");
+            let obj_dir = dir.join("obj");
+            let seg_dir = dir.join("segs");
+            let scratch_dir = dir.join("scratch");
+            fs::create_dir_all(&seg_dir).unwrap();
+            fs::create_dir_all(&scratch_dir).unwrap();
+            let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+            let prefix = "half_hour_2";
+            let catalog = ManifestCatalog::new(store.clone(), prefix);
+
+            for i in 1..=16u64 {
+                let ts = if i <= 8 {
+                    base_ns + i * 10
+                } else {
+                    base_ns + (i - 7) * hour_ns + 10
+                };
+                let sp = make_test_span(TraceId::new_random(), SpanId::new_random(), ts, Some("p1"));
+                publish_segment(&store, &catalog, &seg_dir, i, &[sp]);
+            }
+            let compactor =
+                StatelessCompactor::new("w-hh2", store.clone(), prefix, &scratch_dir, None).unwrap();
+            let r = compactor.compact_once(16, 250_000).unwrap();
+            assert!(r.committed);
+            assert_eq!(
+                r.input_segments, 8,
+                "must prefer 8-file same-hour run when it is at least half of the 16-file run"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn odd_project_id_list_and_u64_max_not_dropped() {
+        let base_ns = 1_750_000_000_000_000_000u64;
+        for with_version in [true, false] {
+            let nonce = SpanId::new_random().to_hex();
+            let base_dir =
+                std::env::temp_dir().join(format!("trajectdb_odd_proj_{with_version}_{nonce}"));
+            let obj_dir = base_dir.join("obj");
+            let seg_dir = base_dir.join("segs");
+            let scratch_dir = base_dir.join("scratch");
+            fs::create_dir_all(&seg_dir).unwrap();
+            fs::create_dir_all(&scratch_dir).unwrap();
+
+            let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+            let prefix = "odd_proj";
+            let catalog = ManifestCatalog::new(store.clone(), prefix);
+
+            let ver_frag = if with_version {
+                r#","attributes":{"_version":1}"#
+            } else {
+                ""
+            };
+            let tid1 = TraceId::new_random().to_hex();
+            let sid1 = SpanId::new_random().to_hex();
+            let tid2 = TraceId::new_random().to_hex();
+            let sid2 = SpanId::new_random().to_hex();
+
+            let j1 = format!(
+                r#"{{"trace_id":"{tid1}","span_id":"{sid1}","name":"list_proj","project_id":["a"],"start_ns":{base_ns}{ver_frag}}}"#
+            );
+            let j2 = format!(
+                r#"{{"trace_id":"{tid2}","span_id":"{sid2}","name":"u64_proj","project_id":18446744073709551615,"start_ns":{}{ver_frag}}}"#,
+                base_ns + 1_000
+            );
+            let sp1 = Span::from_json(&crate::codec::json::parse(&j1).unwrap()).unwrap();
+            let sp2 = Span::from_json(&crate::codec::json::parse(&j2).unwrap()).unwrap();
+
+            publish_segment(&store, &catalog, &seg_dir, 1, &[sp1]);
+            publish_segment(&store, &catalog, &seg_dir, 2, &[sp2]);
+
+            let compactor =
+                StatelessCompactor::new("w-odd-proj", store.clone(), prefix, &scratch_dir, None)
+                    .unwrap();
+            let report = compactor.compact_once(16, 250_000).unwrap();
+            assert!(report.committed);
+            assert_eq!(
+                report.compacted_rows, 2,
+                "spans with array or >i64::MAX project_id must not be dropped (with_version={with_version})"
+            );
+            let spans = read_all_manifest_spans(&store, &catalog, &scratch_dir);
+            assert_eq!(spans.len(), 2);
+
+            let _ = fs::remove_dir_all(&base_dir);
+        }
+    }
+
+    #[test]
+    fn odd_version_above_i64_max_not_dropped() {
+        let base_ns = 1_750_000_000_000_000_000u64;
+        let nonce = SpanId::new_random().to_hex();
+        let base_dir = std::env::temp_dir().join(format!("trajectdb_odd_ver_{nonce}"));
+        let obj_dir = base_dir.join("obj");
+        let seg_dir = base_dir.join("segs");
+        let scratch_dir = base_dir.join("scratch");
+        fs::create_dir_all(&seg_dir).unwrap();
+        fs::create_dir_all(&scratch_dir).unwrap();
+
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+        let prefix = "odd_ver";
+        let catalog = ManifestCatalog::new(store.clone(), prefix);
+
+        let tid1 = TraceId::new_random().to_hex();
+        let sid1 = SpanId::new_random().to_hex();
+        let j1 = format!(
+            r#"{{"trace_id":"{tid1}","span_id":"{sid1}","name":"big_ver","start_ns":{base_ns},"attributes":{{"_version":10000000000000000000}}}}"#
+        );
+        let sp1 = Span::from_json(&crate::codec::json::parse(&j1).unwrap()).unwrap();
+        let sp2 = make_test_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            base_ns + 1_000,
+            Some("p1"),
+        );
+
+        publish_segment(&store, &catalog, &seg_dir, 1, &[sp1]);
+        publish_segment(&store, &catalog, &seg_dir, 2, &[sp2]);
+
+        let compactor =
+            StatelessCompactor::new("w-odd-ver", store.clone(), prefix, &scratch_dir, None)
+                .unwrap();
+        let report = compactor.compact_once(16, 250_000).unwrap();
+        assert!(report.committed);
+        assert_eq!(
+            report.compacted_rows, 2,
+            "span with _version above i64::MAX must not be dropped"
+        );
+        let spans = read_all_manifest_spans(&store, &catalog, &scratch_dir);
+        assert_eq!(spans.len(), 2);
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn unique_json_spans_bounded_decode_memory() {
+        let base_ns = 1_750_000_000_000_000_000u64;
+        let nonce = SpanId::new_random().to_hex();
+        let base_dir = std::env::temp_dir().join(format!("trajectdb_unique_json_mem_{nonce}"));
+        let obj_dir = base_dir.join("obj");
+        let seg_dir = base_dir.join("segs");
+        let scratch_dir = base_dir.join("scratch");
+        fs::create_dir_all(&seg_dir).unwrap();
+        fs::create_dir_all(&scratch_dir).unwrap();
+
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+        let prefix = "unique_mem";
+        let catalog = ManifestCatalog::new(store.clone(), prefix);
+
+        let make_batch = |offset: u64| -> Vec<Span> {
+            (0..500u64)
+                .map(|i| {
+                    let tid = TraceId::new_random().to_hex();
+                    let sid = SpanId::new_random().to_hex();
+                    let ts = base_ns + (offset + i) * 10;
+                    let j = format!(
+                        r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","model":"gpt-5","user_id":"alice","start_ns":{ts}}}"#
+                    );
+                    Span::from_json(&crate::codec::json::parse(&j).unwrap()).unwrap()
+                })
+                .collect()
+        };
+        let b1 = make_batch(0);
+        let b2 = make_batch(500);
+        assert!(
+            b1[0].has_incomplete_partial_mask(),
+            "JSON span without all fields must carry partial mask"
+        );
+
+        publish_segment(&store, &catalog, &seg_dir, 1, &b1);
+        publish_segment(&store, &catalog, &seg_dir, 2, &b2);
+
+        let compactor =
+            StatelessCompactor::new("w-mem", store.clone(), prefix, &scratch_dir, None).unwrap();
+        let before = crate::storage::columnar_seg::thread_decoded_span_rows();
+        let report = compactor.compact_once(16, 250_000).unwrap();
+        let decoded = crate::storage::columnar_seg::thread_decoded_span_rows() - before;
+
+        assert!(report.committed);
+        assert_eq!(report.compacted_rows, 1_000);
+        assert_eq!(
+            decoded, 1_000,
+            "unique partial JSON spans must not enter partial_keys second decode pass (decoded={decoded})"
+        );
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn whole_newer_row_replaces_partial_row_completely() {
+        let base_ns = 1_750_000_000_000_000_000u64;
+        let nonce = SpanId::new_random().to_hex();
+        let base_dir = std::env::temp_dir().join(format!("trajectdb_whole_replaces_{nonce}"));
+        let obj_dir = base_dir.join("obj");
+        let seg_dir = base_dir.join("segs");
+        let scratch_dir = base_dir.join("scratch");
+        fs::create_dir_all(&seg_dir).unwrap();
+        fs::create_dir_all(&scratch_dir).unwrap();
+
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+        let prefix = "whole_replaces";
+        let catalog = ManifestCatalog::new(store.clone(), prefix);
+
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let j1 = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"chat","model":"gpt-5","user_id":"alice","input":"question","start_ns":{base_ns}}}"#,
+            tid.to_hex(),
+            sid.to_hex()
+        );
+        let p1 = Span::from_json(&crate::codec::json::parse(&j1).unwrap()).unwrap();
+        assert!(p1.has_incomplete_partial_mask());
+
+        // Whole newer row without partial mask replaces P1 completely.
+        let whole_new = Span {
+            trace_id: tid,
+            span_id: sid,
+            name: "whole_new".into(),
+            start_ns: base_ns + 5_000,
+            end_ns: base_ns + 9_000,
+            output_tokens: 42,
+            ..Span::default()
+        };
+        assert!(!whole_new.has_incomplete_partial_mask());
+
+        publish_segment(&store, &catalog, &seg_dir, 1, &[p1]);
+        publish_segment(&store, &catalog, &seg_dir, 2, &[whole_new]);
+
+        let compactor =
+            StatelessCompactor::new("w-whole", store.clone(), prefix, &scratch_dir, None).unwrap();
+        let report = compactor.compact_once(16, 250_000).unwrap();
+        assert!(report.committed);
+        assert_eq!(report.compacted_rows, 1);
+
+        let spans = read_all_manifest_spans(&store, &catalog, &scratch_dir);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].name, "whole_new");
+        assert_eq!(spans[0].model, "");
+        assert_eq!(spans[0].user_id, "");
+        assert_eq!(spans[0].output_tokens, 42);
+        assert!(!spans[0].attributes.contains_key("input"));
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn same_min_lsn_chain_across_hours_converges_to_one_file() {
+        let hour_ns = 3_600_000_000_000u64;
+        let h9_ns = 1_750_000_000_000_000_000u64 - (1_750_000_000_000_000_000u64 % hour_ns)
+            + 9 * hour_ns
+            + 1_000;
+        let h10_ns = h9_ns + hour_ns;
+        let nonce = SpanId::new_random().to_hex();
+        let base_dir = std::env::temp_dir().join(format!("trajectdb_s3_min_lsn_chain_{nonce}"));
+        let obj_dir = base_dir.join("obj");
+        let seg_dir = base_dir.join("segs");
+        let scratch_dir = base_dir.join("scratch");
+        fs::create_dir_all(&obj_dir).unwrap();
+        fs::create_dir_all(&seg_dir).unwrap();
+        fs::create_dir_all(&scratch_dir).unwrap();
+
+        let store: Arc<dyn ObjectStore> = Arc::new(crate::storage::object_store::LocalFsObjectStore::new(&obj_dir).unwrap());
+        let prefix = "min-lsn-chain-test";
+        let catalog = ManifestCatalog::new(store.clone(), prefix);
+
+        let shared_tid = TraceId::new_random();
+        let shared_sid = SpanId::new_random();
+
+        // [1,4] h9, [5,12] h9, [5,12] h10, [13,16] h10, [17,20] h10
+        let specs: &[(u64, u64, u64, u64, Option<u64>)] = &[
+            (1, 1, 4, h9_ns, Some(10)),
+            (2, 5, 12, h9_ns + 10, Some(20)),
+            (3, 5, 12, h10_ns, Some(30)),
+            (4, 13, 16, h10_ns + 10, Some(40)),
+            (5, 17, 20, h10_ns + 20, None),
+        ];
+        for &(seg_id, min_lsn, max_lsn, ts, tok) in specs {
+            let mut rows = vec![make_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                ts,
+                Some("p1"),
+            )];
+            if let Some(out_tok) = tok {
+                let mut sp = make_test_span(shared_tid, shared_sid, ts + 1, Some("p1"));
+                sp.output_tokens = out_tok;
+                rows.push(sp);
+            }
+            publish_segment_with_lsn(&store, &catalog, &seg_dir, seg_id, min_lsn, max_lsn, &rows);
+        }
+
+        let compactor =
+            StatelessCompactor::new("w-min-lsn-chain", store.clone(), prefix, &scratch_dir, None)
+                .unwrap();
+
+        // Pass 1 merges hour-10 [5,12], [13,16], [17,20] into [5,20] (3*2 >= 5).
+        let r1 = compactor.compact_once(16, 250_000).unwrap();
+        assert!(r1.committed, "first pass must commit");
+        let after_p1 = catalog
+            .load_latest()
+            .unwrap()
+            .unwrap()
+            .all_segments(store.as_ref())
+            .unwrap();
+        assert_eq!(
+            after_p1.len(),
+            3,
+            "pass 1 should compact the 3 hour-10 files into [5,20], leaving 3 files"
+        );
+
+        // Pass 2 must NOT merge [1,4]+[5,12] alone (blocked by may_end against [5,20]); it merges
+        // all 3 into one single file [1,20].
+        let mut passes = 1usize;
+        while passes < 10 {
+            let r = compactor.compact_once(16, 250_000).unwrap();
+            if !r.committed {
+                break;
+            }
+            passes += 1;
+        }
+
+        let final_segs = catalog
+            .load_latest()
+            .unwrap()
+            .unwrap()
+            .all_segments(store.as_ref())
+            .unwrap();
+        assert_eq!(
+            final_segs.len(),
+            1,
+            "S3 [1,4] h9, [5,12] h9, [5,12] h10, [13,16] h10, [17,20] h10 must converge to 1 file (passes={passes})"
+        );
+        assert_eq!((final_segs[0].min_lsn, final_segs[0].max_lsn), (1, 20));
+        let spans = read_all_manifest_spans(&store, &catalog, &scratch_dir);
+        let winner = spans
+            .iter()
+            .find(|s| s.trace_id == shared_tid && s.span_id == shared_sid)
+            .expect("shared span must survive");
+        assert_eq!(winner.output_tokens, 40, "newest copy must win");
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn auto_tenant_compactor_advances_through_run_visiting_all_40_files_119_customers() {
+        let nonce = SpanId::new_random().to_hex();
+        let dir = std::env::temp_dir().join(format!("trajectdb_auto_40x32k_119_{nonce}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        let num_files = 40usize;
+        let rows_per_file = 32_768usize;
+        let num_customers = 119usize;
+        let base_ns = 1_750_000_000_000_000_000u64;
+
+        let mut store = ColumnarStore::open(&dir).unwrap();
+        let mut initial_ids: HashSet<u64> = HashSet::with_capacity(num_files);
+
+        for file_idx in 0..num_files {
+            let mut spans = Vec::with_capacity(rows_per_file);
+            for row_idx in 0..rows_per_file {
+                let global_idx = (file_idx * rows_per_file + row_idx) as u64;
+                let cust_idx = (file_idx * 7 + row_idx) % num_customers;
+                let mut tb = [0u8; 16];
+                tb[0..8].copy_from_slice(&(cust_idx as u64).to_be_bytes());
+                tb[8..16].copy_from_slice(&(global_idx / 64).to_be_bytes());
+                let mut sb = [0u8; 8];
+                sb.copy_from_slice(&(global_idx + 1).to_be_bytes());
+                let mut sp = Span {
+                    trace_id: TraceId(tb),
+                    span_id: SpanId(sb),
+                    name: "s".into(),
+                    start_ns: base_ns + global_idx,
+                    end_ns: base_ns + global_idx + 1,
+                    status: crate::model::span::SpanStatus::Ok,
+                    ..Span::default()
+                };
+                sp.attributes.insert("project_id".into(), JsonValue::String(format!("cust_{cust_idx:03}")));
+                spans.push(sp);
+            }
+            let min_lsn = (file_idx as u64) * 100 + 1;
+            let max_lsn = min_lsn + 50;
+            let seg = store.flush_spans(&spans, min_lsn, max_lsn).unwrap();
+            initial_ids.insert(seg.zonemap.segment_id);
+        }
+        assert_eq!(initial_ids.len(), num_files);
+
+        let cfg = AutoTenantCompactorConfig::default();
+        let mut passes = 0usize;
+        while passes < 64 {
+            let res = run_auto_compaction_pass_on_stores(&mut store, None, &cfg).unwrap();
+            if !res.did_work {
+                break;
+            }
+            passes += 1;
+        }
+
+        let untouched: Vec<u64> = store
+            .segments
+            .iter()
+            .map(|s| s.zonemap.segment_id)
+            .filter(|id| initial_ids.contains(id))
+            .collect();
+        assert!(
+            untouched.is_empty(),
+            "auto tenant compactor must advance through the run and visit all {num_files} files (untouched={:?}, passes={passes})",
+            untouched
+        );
+        let total_rows: u64 = store.segments.iter().map(|s| s.live_row_count()).sum();
+        assert_eq!(
+            total_rows,
+            (num_files * rows_per_file) as u64,
+            "all rows must be preserved across auto tenant compaction passes"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_tenant_compactor_legacy_order_returns_first_16_without_advancing() {
+        let nonce = SpanId::new_random().to_hex();
+        let dir = std::env::temp_dir().join(format!("trajectdb_legacy_first16_{nonce}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        let base_ns = 1_750_000_000_000_000_000u64;
+        let mut store = ColumnarStore::open(&dir).unwrap();
+        let mut first_16_ids = Vec::with_capacity(16);
+        let mut tail_4_ids = Vec::with_capacity(4);
+
+        // 16 mixed segments with unique disjoint tenants per segment and total live rows
+        // (16 * 1,030 = 16,480) > target_rows (16,384), so the first 16 have NO repack work.
+        let mut global_seq = 1u64;
+        for file_idx in 0..16usize {
+            let mut spans = Vec::with_capacity(1_030);
+            for r in 0..1_030usize {
+                let tenant = if r < 515 {
+                    format!("nowork_f{file_idx}_a")
+                } else {
+                    format!("nowork_f{file_idx}_b")
+                };
+                let mut tb = [0u8; 16];
+                tb[0..8].copy_from_slice(&(file_idx as u64).to_be_bytes());
+                tb[8..16].copy_from_slice(&(r as u64).to_be_bytes());
+                let mut sb = [0u8; 8];
+                sb.copy_from_slice(&global_seq.to_be_bytes());
+                global_seq += 1;
+                let mut attrs = std::collections::BTreeMap::new();
+                attrs.insert("project_id".to_string(), crate::codec::json::JsonValue::String(tenant));
+                spans.push(Span {
+                    trace_id: TraceId(tb),
+                    span_id: SpanId(sb),
+                    name: "s".into(),
+                    start_ns: base_ns + global_seq * 10,
+                    end_ns: base_ns + global_seq * 10 + 5,
+                    attributes: attrs,
+                    ..Span::default()
+                });
+            }
+            let min_lsn = (file_idx as u64) * 10 + 1;
+            let max_lsn = min_lsn + 9;
+            let id = store.flush_spans(&spans, min_lsn, max_lsn).unwrap().zonemap.segment_id;
+            first_16_ids.push(id);
+        }
+
+        // 4 mixed segments behind them that DO have fragmented-tenant work.
+        for file_idx in 16..20usize {
+            let mut spans = Vec::with_capacity(2);
+            for tenant in ["work_shared_a", "work_shared_b"] {
+                let mut tb = [0u8; 16];
+                tb[0..8].copy_from_slice(&(file_idx as u64).to_be_bytes());
+                tb[8..16].copy_from_slice(&global_seq.to_be_bytes());
+                let mut sb = [0u8; 8];
+                sb.copy_from_slice(&global_seq.to_be_bytes());
+                global_seq += 1;
+                let mut attrs = std::collections::BTreeMap::new();
+                attrs.insert(
+                    "project_id".to_string(),
+                    crate::codec::json::JsonValue::String(tenant.to_string()),
+                );
+                spans.push(Span {
+                    trace_id: TraceId(tb),
+                    span_id: SpanId(sb),
+                    name: "s".into(),
+                    start_ns: base_ns + global_seq * 10,
+                    end_ns: base_ns + global_seq * 10 + 5,
+                    attributes: attrs,
+                    ..Span::default()
+                });
+            }
+            let min_lsn = (file_idx as u64) * 10 + 1;
+            let max_lsn = min_lsn + 9;
+            let id = store.flush_spans(&spans, min_lsn, max_lsn).unwrap().zonemap.segment_id;
+            tail_4_ids.push(id);
+        }
+
+        let cfg = AutoTenantCompactorConfig {
+            enabled: true,
+            min_mixed_segments: 2,
+            max_segments_per_cycle: 16,
+            tenant_split_threshold_rows: 16_384,
+            ..AutoTenantCompactorConfig::default()
+        };
+        let snapshot = store.snapshot_segments();
+        assert_eq!(snapshot.len(), 20);
+        assert!(
+            discover_tenant_repack_work(&snapshot[..16], &cfg)
+                .unwrap()
+                .is_none(),
+            "precondition: first 16 mixed files must have no repack work"
+        );
+        assert!(
+            discover_tenant_repack_work(&snapshot[16..], &cfg)
+                .unwrap()
+                .is_some(),
+            "precondition: trailing mixed files must have repack work"
+        );
+
+        let legacy_selected = select_mixed_segments_for_cycle_with_pin_check_and_barriers(
+            &snapshot,
+            &cfg,
+            |_| false,
+            &[],
+            false,
+        );
+        let legacy_ids: Vec<u64> = legacy_selected
+            .iter()
+            .map(|s| s.zonemap.segment_id)
+            .collect();
+        assert_eq!(
+            legacy_ids, first_16_ids,
+            "write_order=false must return exactly the first 16 mixed files without advancing"
+        );
+
+        let wo_selected = select_mixed_segments_for_cycle_with_pin_check_and_barriers(
+            &snapshot,
+            &cfg,
+            |_| false,
+            &[],
+            true,
+        );
+        let wo_ids: Vec<u64> = wo_selected.iter().map(|s| s.zonemap.segment_id).collect();
+        assert_eq!(
+            wo_ids, tail_4_ids,
+            "write_order=true must skip the no-work first 16 and pick the trailing work window"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_segment_with_lsn_and_replaces(
+        store: &Arc<dyn ObjectStore>,
+        catalog: &ManifestCatalog,
+        tmp_dir: &Path,
+        seg_id: u64,
+        min_lsn: u64,
+        max_lsn: u64,
+        replaces_segment_id: Option<u64>,
+        spans: &[Span],
+    ) {
+        let built = ColumnarSegment::write_with_segment_options(
+            tmp_dir,
+            seg_id,
+            spans,
+            crate::storage::columnar_seg::SegmentWriteOptions {
+                min_lsn,
+                max_lsn,
+                key_ring: None,
+                merkle_handle: None,
+                allow_mmap: false,
+                build_fst: true,
+                profile: crate::codec::compress::CompressionProfile::Balanced,
+                replaces_segment_id,
+            },
+        )
+        .unwrap();
+        let raw = fs::read(&built.path).unwrap();
+        let _ = fs::remove_file(&built.path);
+        let key = catalog.segment_key(seg_id);
+        store.put(&key, &raw).unwrap();
+        let entry = ManifestSegmentEntry {
+            segment_id: seg_id,
+            filename: format!("seg_{seg_id:08}.tseg"),
+            object_key: key,
+            file_size_bytes: raw.len() as u64,
+            row_count: built.zonemap.row_count as u64,
+            min_start_ns: built.zonemap.min_start_ns,
+            max_start_ns: built.zonemap.max_start_ns,
+            min_lsn,
+            max_lsn,
+        };
+        catalog
+            .append_segments_cas("test-writer", &[entry], max_lsn, 4)
+            .unwrap();
+    }
+
+    #[test]
+    fn compact_once_rechoose_crosses_time_bucket_into_full_equal_max_lsn_group() {
+        let hour_ns = 3_600_000_000_000u64;
+        let base_ns = 1_750_000_000_000_000_000u64 - (1_750_000_000_000_000_000u64 % hour_ns);
+        let nonce = SpanId::new_random().to_hex();
+        let base_dir = std::env::temp_dir().join(format!("trajectdb_s3_sfr_bucket_{nonce}"));
+        let obj_dir = base_dir.join("obj");
+        let seg_dir = base_dir.join("segs");
+        let scratch_dir = base_dir.join("scratch");
+        fs::create_dir_all(&seg_dir).unwrap();
+        fs::create_dir_all(&scratch_dir).unwrap();
+
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+        let prefix = "sfr_bucket_rechoose";
+        let catalog = ManifestCatalog::new(store.clone(), prefix);
+
+        let tid_x = TraceId::new_random();
+        let sid_x = SpanId::new_random();
+        let mut old_x = make_test_span(tid_x, sid_x, base_ns + hour_ns + 10, Some("p1"));
+        old_x.output_tokens = 111;
+        let mut new_x = make_test_span(tid_x, sid_x, base_ns + 20, Some("p1"));
+        new_x.output_tokens = 999;
+
+        // Hour 0: seg 1 [1,7], seg 3 [1,14] (new X).
+        // Hour 1: seg 4 [1,14], seg 5 [1,14], seg 6 [1,14] (replaces=2, old X), seg 7 [15,16].
+        // Initial same-bucket pick is hour 1 [seg 4, seg 5, seg 6, seg 7] (4*2 >= 6), starting
+        // inside equal-max_lsn=14 and holding seg 6 (replaces=2). Re-choosing without starting
+        // inside group 14 picks all 6 segments and orders seg 6 (origin 2) before seg 3 (origin 3).
+        publish_segment_with_lsn_and_replaces(
+            &store,
+            &catalog,
+            &seg_dir,
+            1,
+            1,
+            7,
+            None,
+            &[make_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                base_ns + 1,
+                Some("p1"),
+            )],
+        );
+        publish_segment_with_lsn_and_replaces(
+            &store, &catalog, &seg_dir, 3, 1, 14, None, &[new_x],
+        );
+        publish_segment_with_lsn_and_replaces(
+            &store,
+            &catalog,
+            &seg_dir,
+            4,
+            1,
+            14,
+            None,
+            &[make_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                base_ns + hour_ns + 1,
+                Some("p1"),
+            )],
+        );
+        publish_segment_with_lsn_and_replaces(
+            &store,
+            &catalog,
+            &seg_dir,
+            5,
+            1,
+            14,
+            None,
+            &[make_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                base_ns + hour_ns + 2,
+                Some("p1"),
+            )],
+        );
+        publish_segment_with_lsn_and_replaces(
+            &store,
+            &catalog,
+            &seg_dir,
+            6,
+            1,
+            14,
+            Some(2),
+            &[old_x],
+        );
+        publish_segment_with_lsn_and_replaces(
+            &store,
+            &catalog,
+            &seg_dir,
+            7,
+            15,
+            16,
+            None,
+            &[make_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                base_ns + hour_ns + 3,
+                Some("p1"),
+            )],
+        );
+
+        let compactor =
+            StatelessCompactor::new("w-sfr-bucket", store.clone(), prefix, &scratch_dir, None)
+                .unwrap();
+        let rep = compactor.compact_once(16, 250_000).unwrap();
+        assert!(rep.committed);
+        assert_eq!(
+            rep.input_segments, 6,
+            "re-choosing must avoid starting inside max_lsn=14 and merge all 6 segments together"
+        );
+        let spans = read_all_manifest_spans(&store, &catalog, &scratch_dir);
+        let winner = spans
+            .iter()
+            .find(|s| s.trace_id == tid_x && s.span_id == sid_x)
+            .expect("X survives");
+        assert_eq!(
+            winner.output_tokens, 999,
+            "new X in seg 3 must beat rewritten old X in seg 6 (replaces=2)"
+        );
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn compact_once_rechoose_skips_multiple_pinned_equal_max_lsn_groups() {
+        let base_ns = 1_750_000_000_000_000_000u64;
+        let nonce = SpanId::new_random().to_hex();
+        let base_dir = std::env::temp_dir().join(format!("trajectdb_s3_sfr_multi_grp_{nonce}"));
+        let obj_dir = base_dir.join("obj");
+        let seg_dir = base_dir.join("segs");
+        let scratch_dir = base_dir.join("scratch");
+        fs::create_dir_all(&seg_dir).unwrap();
+        fs::create_dir_all(&scratch_dir).unwrap();
+
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+        let prefix = "sfr_multi_grp_rechoose";
+        let catalog = ManifestCatalog::new(store.clone(), prefix);
+
+        let mk = |off: u64| {
+            vec![make_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                base_ns + off,
+                Some("p1"),
+            )]
+        };
+
+        // Group 1 (max_lsn=14): seg 3 pinned, seg 4, seg 8 (replaces=2).
+        publish_segment_with_lsn_and_replaces(&store, &catalog, &seg_dir, 3, 1, 14, None, &mk(1));
+        publish_segment_with_lsn_and_replaces(&store, &catalog, &seg_dir, 4, 1, 14, None, &mk(2));
+        publish_segment_with_lsn_and_replaces(
+            &store, &catalog, &seg_dir, 8, 1, 14, Some(2), &mk(3),
+        );
+        // Group 2 (max_lsn=28): seg 6 pinned, seg 7, seg 9 (replaces=5).
+        publish_segment_with_lsn_and_replaces(&store, &catalog, &seg_dir, 6, 15, 28, None, &mk(4));
+        publish_segment_with_lsn_and_replaces(&store, &catalog, &seg_dir, 7, 15, 28, None, &mk(5));
+        publish_segment_with_lsn_and_replaces(
+            &store, &catalog, &seg_dir, 9, 15, 28, Some(5), &mk(6),
+        );
+        // Clean trailing pair: seg 10 [29,30], seg 11 [31,32].
+        publish_segment_with_lsn_and_replaces(
+            &store, &catalog, &seg_dir, 10, 29, 30, None, &mk(7),
+        );
+        publish_segment_with_lsn_and_replaces(
+            &store, &catalog, &seg_dir, 11, 31, 32, None, &mk(8),
+        );
+
+        let compactor =
+            StatelessCompactor::new("w-sfr-multi", store.clone(), prefix, &scratch_dir, None)
+                .unwrap()
+                .with_segment_pin_checker(Arc::new(|sid| sid == 3 || sid == 6));
+
+        let rep = compactor.compact_once(16, 250_000).unwrap();
+        assert!(rep.committed);
+        assert_eq!(
+            rep.input_segments, 2,
+            "must skip interior starts in both equal-max_lsn groups (14 and 28) and merge [10, 11]"
+        );
+        let active = catalog
+            .load_latest()
+            .unwrap()
+            .unwrap()
+            .all_segments(store.as_ref())
+            .unwrap();
+        assert_eq!(active.iter().filter(|s| s.max_lsn == 14).count(), 3);
+        assert_eq!(active.iter().filter(|s| s.max_lsn == 28).count(), 3);
+        assert_eq!(active.len(), 7);
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn compact_once_equal_max_lsn_rewrite_preserves_partial_span_merge_order() {
+        let base_ns = 1_750_000_000_000_000_000u64;
+        let nonce = SpanId::new_random().to_hex();
+        let base_dir = std::env::temp_dir().join(format!("trajectdb_s3_sfr_partial_{nonce}"));
+        let obj_dir = base_dir.join("obj");
+        let seg_dir = base_dir.join("segs");
+        let scratch_dir = base_dir.join("scratch");
+        fs::create_dir_all(&seg_dir).unwrap();
+        fs::create_dir_all(&scratch_dir).unwrap();
+
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+        let prefix = "sfr_partial_order";
+        let catalog = ManifestCatalog::new(store.clone(), prefix);
+
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let p1 = Span::from_json(
+            &crate::codec::json::parse(&format!(
+                r#"{{"trace_id":"{}","span_id":"{}","name":"chat","model":"gpt-old","user_id":"alice","start_ns":{base_ns}}}"#,
+                tid.to_hex(),
+                sid.to_hex()
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let p2 = Span::from_json(
+            &crate::codec::json::parse(&format!(
+                r#"{{"trace_id":"{}","span_id":"{}","model":"gpt-new","status":"OK","output_tokens":42}}"#,
+                tid.to_hex(),
+                sid.to_hex()
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Seg 5 replaces original seg 2 (part 1) inside max_lsn=14, while seg 3 holds part 2.
+        publish_segment_with_lsn_and_replaces(&store, &catalog, &seg_dir, 3, 1, 14, None, &[p2]);
+        publish_segment_with_lsn_and_replaces(
+            &store, &catalog, &seg_dir, 5, 1, 14, Some(2), &[p1],
+        );
+
+        let compactor =
+            StatelessCompactor::new("w-sfr-partial", store.clone(), prefix, &scratch_dir, None)
+                .unwrap();
+        let rep = compactor.compact_once(16, 250_000).unwrap();
+        assert!(rep.committed);
+        assert_eq!(rep.compacted_rows, 1);
+
+        let spans = read_all_manifest_spans(&store, &catalog, &scratch_dir);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].name, "chat");
+        assert_eq!(spans[0].user_id, "alice");
+        assert_eq!(spans[0].model, "gpt-new");
+        assert_eq!(spans[0].status, crate::model::span::SpanStatus::Ok);
+        assert_eq!(spans[0].output_tokens, 42);
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn compact_once_rewrite_in_later_group_does_not_block_merging_earlier_group() {
+        let base_ns = 1_750_000_000_000_000_000u64;
+        let nonce = SpanId::new_random().to_hex();
+        let base_dir = std::env::temp_dir().join(format!("trajectdb_s3_sfr_later_grp_{nonce}"));
+        let obj_dir = base_dir.join("obj");
+        let seg_dir = base_dir.join("segs");
+        let scratch_dir = base_dir.join("scratch");
+        fs::create_dir_all(&seg_dir).unwrap();
+        fs::create_dir_all(&scratch_dir).unwrap();
+
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+        let prefix = "sfr_later_group";
+        let catalog = ManifestCatalog::new(store.clone(), prefix);
+
+        let tid_x = TraceId::new_random();
+        let sid_x = SpanId::new_random();
+        let mut s3 = make_test_span(tid_x, sid_x, base_ns + 10, Some("p1"));
+        s3.output_tokens = 30;
+        let mut s4 = make_test_span(tid_x, sid_x, base_ns + 20, Some("p1"));
+        s4.output_tokens = 40;
+        let mut s5 = make_test_span(tid_x, sid_x, base_ns + 30, Some("p1"));
+        s5.output_tokens = 50;
+        let mut s9 = make_test_span(tid_x, sid_x, base_ns + 40, Some("p1"));
+        s9.output_tokens = 90;
+
+        // Files 3 (pinned), 4, and 5 with [1, 14] (none rewritten), plus file 9 with [15, 28]
+        // that replaces 6. A single-file rewrite in the LATER max_lsn=28 group must NOT block
+        // merging files 4 and 5 (the first max_lsn=14 group has no rewritten file).
+        publish_segment_with_lsn_and_replaces(&store, &catalog, &seg_dir, 3, 1, 14, None, &[s3]);
+        publish_segment_with_lsn_and_replaces(&store, &catalog, &seg_dir, 4, 1, 14, None, &[s4]);
+        publish_segment_with_lsn_and_replaces(&store, &catalog, &seg_dir, 5, 1, 14, None, &[s5]);
+        publish_segment_with_lsn_and_replaces(
+            &store, &catalog, &seg_dir, 9, 15, 28, Some(6), &[s9],
+        );
+
+        let compactor =
+            StatelessCompactor::new("w-sfr-later", store.clone(), prefix, &scratch_dir, None)
+                .unwrap()
+                .with_segment_pin_checker(Arc::new(|sid| sid == 3));
+
+        let rep = compactor.compact_once(16, 250_000).unwrap();
+        assert!(
+            rep.committed,
+            "rewritten file 9 in later group [15,28] must not block merging files 4 and 5"
+        );
+        let active = catalog
+            .load_latest()
+            .unwrap()
+            .unwrap()
+            .all_segments(store.as_ref())
+            .unwrap();
+        assert!(
+            active.iter().any(|s| s.segment_id == 3),
+            "pinned file 3 must remain active"
+        );
+        assert!(
+            active.iter().all(|s| s.segment_id != 4 && s.segment_id != 5),
+            "files 4 and 5 must have been merged"
+        );
+        let spans = read_all_manifest_spans(&store, &catalog, &scratch_dir);
+        let max_out = spans
+            .iter()
+            .filter(|s| s.trace_id == tid_x && s.span_id == sid_x)
+            .map(|s| s.output_tokens)
+            .max();
+        assert_eq!(max_out, Some(90));
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn build_tenant_repack_single_file_preserves_replaces_segment_id_when_write_order() {
+        let base_ns = 1_750_000_000_000_000_000u64;
+        let nonce = SpanId::new_random().to_hex();
+        let dir = std::env::temp_dir().join(format!("trajectdb_tenant_repack_1file_{nonce}"));
+        let segs_dir = dir.join("segments");
+        fs::create_dir_all(&segs_dir).unwrap();
+
+        let mut mixed_spans = Vec::new();
+        for t in ["tenant_alpha", "tenant_beta"] {
+            for i in 0..30u64 {
+                mixed_spans.push(make_test_span(
+                    TraceId::new_random(),
+                    SpanId::new_random(),
+                    base_ns + i,
+                    Some(t),
+                ));
+            }
+        }
+        let seg4 = Arc::new(
+            ColumnarSegment::write_with_segment_options(
+                &segs_dir,
+                4,
+                &mixed_spans,
+                crate::storage::columnar_seg::SegmentWriteOptions {
+                    min_lsn: 1,
+                    max_lsn: 14,
+                    key_ring: None,
+                    merkle_handle: None,
+                    allow_mmap: false,
+                    build_fst: true,
+                    profile: crate::codec::compress::CompressionProfile::Balanced,
+                    replaces_segment_id: None,
+                },
+            )
+            .unwrap(),
+        );
+        let seg7_rewritten = Arc::new(
+            ColumnarSegment::write_with_segment_options(
+                &segs_dir,
+                7,
+                &mixed_spans,
+                crate::storage::columnar_seg::SegmentWriteOptions {
+                    min_lsn: 1,
+                    max_lsn: 14,
+                    key_ring: None,
+                    merkle_handle: None,
+                    allow_mmap: false,
+                    build_fst: true,
+                    profile: crate::codec::compress::CompressionProfile::Balanced,
+                    replaces_segment_id: Some(2),
+                },
+            )
+            .unwrap(),
+        );
+        let seg5 = Arc::new(
+            ColumnarSegment::write_with_segment_options(
+                &segs_dir,
+                5,
+                &mixed_spans,
+                crate::storage::columnar_seg::SegmentWriteOptions {
+                    min_lsn: 1,
+                    max_lsn: 14,
+                    key_ring: None,
+                    merkle_handle: None,
+                    allow_mmap: false,
+                    build_fst: true,
+                    profile: crate::codec::compress::CompressionProfile::Balanced,
+                    replaces_segment_id: None,
+                },
+            )
+            .unwrap(),
+        );
+
+        let cfg = AutoTenantCompactorConfig::default()
+            .with_min_mixed_segments(1)
+            .with_tenant_split_threshold_rows(20);
+        let mut next_id = 100u64;
+
+        // 1. Single file with write_order=true splitting into 2 tenant-pure outputs:
+        //    every output carries `replaces_segment_id == Some(4)`.
+        let plan_single = build_tenant_repack_offlock_with_order(
+            std::slice::from_ref(&seg4),
+            3,
+            &segs_dir,
+            &cfg,
+            None,
+            None,
+            crate::codec::compress::CompressionProfile::Balanced,
+            true,
+            None,
+            None,
+            || {
+                let id = next_id;
+                next_id += 1;
+                Ok((id, false))
+            },
+        )
+        .unwrap()
+        .expect("single mixed file must produce repack plan");
+        assert!(plan_single.new_segments.len() >= 2);
+        for out in &plan_single.new_segments {
+            assert_eq!(
+                out.zonemap.replaces_segment_id,
+                Some(4),
+                "single-file tenant repack with write_order=true must set replaces_segment_id=Some(4)"
+            );
+        }
+
+        // 2. Rewrite of a rewrite (seg7 replaces 2) with write_order=true keeps Some(2).
+        let plan_chain = build_tenant_repack_offlock_with_order(
+            std::slice::from_ref(&seg7_rewritten),
+            3,
+            &segs_dir,
+            &cfg,
+            None,
+            None,
+            crate::codec::compress::CompressionProfile::Balanced,
+            true,
+            None,
+            None,
+            || {
+                let id = next_id;
+                next_id += 1;
+                Ok((id, false))
+            },
+        )
+        .unwrap()
+        .expect("rewritten single mixed file must produce repack plan");
+        assert!(!plan_chain.new_segments.is_empty());
+        for out in &plan_chain.new_segments {
+            assert_eq!(
+                out.zonemap.replaces_segment_id,
+                Some(2),
+                "single-file tenant repack must preserve existing replaces_segment_id"
+            );
+        }
+
+        // 3. Single file with write_order=false (shard mode) must write None.
+        let plan_shard = build_tenant_repack_offlock_with_order(
+            std::slice::from_ref(&seg4),
+            3,
+            &segs_dir,
+            &cfg,
+            None,
+            None,
+            crate::codec::compress::CompressionProfile::Balanced,
+            false,
+            None,
+            None,
+            || {
+                let id = next_id;
+                next_id += 1;
+                Ok((id, false))
+            },
+        )
+        .unwrap()
+        .expect("single mixed file with write_order=false must produce repack plan");
+        assert!(plan_shard
+            .new_segments
+            .iter()
+            .all(|out| out.zonemap.replaces_segment_id.is_none()));
+
+        // 4. Multi-file merge (2 segments) with write_order=true must write None.
+        let two = vec![Arc::clone(&seg4), Arc::clone(&seg5)];
+        let plan_multi = build_tenant_repack_offlock_with_order(
+            &two,
+            3,
+            &segs_dir,
+            &cfg,
+            None,
+            None,
+            crate::codec::compress::CompressionProfile::Balanced,
+            true,
+            None,
+            None,
+            || {
+                let id = next_id;
+                next_id += 1;
+                Ok((id, false))
+            },
+        )
+        .unwrap()
+        .expect("two mixed files must produce repack plan");
+        assert!(plan_multi
+            .new_segments
+            .iter()
+            .all(|out| out.zonemap.replaces_segment_id.is_none()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_segments_publishes_empty_commit_when_raft_apply_level_changes() {
+        use crate::storage::object_store::InMemoryObjectStore;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let prefix = "raft-level-commit-test";
+        let base_catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+
+        let mut m1 = ObjectStoreManifest::empty("writer-a");
+        m1.epoch = 1;
+        m1.raft_checkpoint = Some(RaftCheckpoint {
+            shard_id: 7,
+            applied_index: 42,
+            captured_ns: 100,
+            apply_level: None,
+        });
+        assert!(base_catalog.try_commit(&m1).unwrap());
+
+        // Same shard_id and applied_index, but apply_level changes from None -> Some(3):
+        // must commit epoch 2 instead of short-circuiting.
+        let mut cat_l3 = ManifestCatalog::new(Arc::clone(&store), prefix);
+        cat_l3.raft_publish = Some((
+            RaftCheckpoint {
+                shard_id: 7,
+                applied_index: 42,
+                captured_ns: 100,
+                apply_level: Some(3),
+            },
+            false,
+        ));
+        let committed = cat_l3
+            .append_entries_cas_with_catalog_v3("writer-a", &[], &[], &[], 20, None, 4)
+            .unwrap();
+        assert_eq!(committed.epoch, 2);
+        assert_eq!(committed.raft_checkpoint.and_then(|c| c.apply_level), Some(3));
+
+        // Repeating with identical shard_id, applied_index, and apply_level=Some(3) returns base (epoch 2).
+        let mut cat_same = ManifestCatalog::new(Arc::clone(&store), prefix);
+        cat_same.raft_publish = Some((
+            RaftCheckpoint {
+                shard_id: 7,
+                applied_index: 42,
+                captured_ns: 200,
+                apply_level: Some(3),
+            },
+            false,
+        ));
+        let unchanged = cat_same
+            .append_entries_cas_with_catalog_v3("writer-a", &[], &[], &[], 20, None, 4)
+            .unwrap();
+        assert_eq!(unchanged.epoch, 2);
+        assert_eq!(unchanged.raft_checkpoint.and_then(|c| c.apply_level), Some(3));
+    }
+
+    type CommitHookFn = Box<dyn Fn(&str) + Send + Sync>;
+
+    struct CommitOutcomeHookStore {
+        inner: Arc<crate::storage::object_store::InMemoryObjectStore>,
+        /// 0 = pass-through, 1 = write + Err(Io), 2 = write + Ok(false), 3 = Err(Io) without write
+        put_mode: AtomicU64,
+        fail_next_manifest_get: AtomicBool,
+        arm_fail_get_after_cas: AtomicBool,
+        fail_get_for_key_forever: Mutex<Option<String>>,
+        delay_next_put_mode2: AtomicBool,
+        pending_delayed_put: Mutex<Option<(String, Vec<u8>)>>,
+        delayed_put_seen_gets: AtomicU64,
+        delayed_put_land_on_get_count: AtomicU64,
+        before_cas: Mutex<Option<CommitHookFn>>,
+        on_failing_get: Mutex<Option<CommitHookFn>>,
+    }
+
+    impl CommitOutcomeHookStore {
+        fn new(inner: Arc<crate::storage::object_store::InMemoryObjectStore>) -> Self {
+            Self {
+                inner,
+                put_mode: AtomicU64::new(0),
+                fail_next_manifest_get: AtomicBool::new(false),
+                arm_fail_get_after_cas: AtomicBool::new(false),
+                fail_get_for_key_forever: Mutex::new(None),
+                delay_next_put_mode2: AtomicBool::new(false),
+                pending_delayed_put: Mutex::new(None),
+                delayed_put_seen_gets: AtomicU64::new(0),
+                delayed_put_land_on_get_count: AtomicU64::new(0),
+                before_cas: Mutex::new(None),
+                on_failing_get: Mutex::new(None),
+            }
+        }
+
+        fn is_manifest_version_key(key: &str) -> bool {
+            key.contains("/manifests/v") && key.ends_with(".json")
+        }
+    }
+
+    impl ObjectStore for CommitOutcomeHookStore {
+        fn uri_root(&self) -> Result<Option<String>> {
+            self.inner.uri_root()
+        }
+
+        fn put(&self, key: &str, bytes: &[u8]) -> Result<()> {
+            self.inner.put(key, bytes)
+        }
+
+        fn put_if_none_match(&self, key: &str, bytes: &[u8]) -> Result<bool> {
+            if Self::is_manifest_version_key(key) {
+                if let Some(ref f) = *self.before_cas.lock().unwrap() {
+                    f(key);
+                }
+                if self.delayed_put_seen_gets.load(Ordering::Acquire) >= 2 {
+                    let pending = self.pending_delayed_put.lock().unwrap().take();
+                    if let Some((stashed_key, stashed_bytes)) = pending {
+                        let _ = self.inner.put_if_none_match(&stashed_key, &stashed_bytes)?;
+                    }
+                }
+                if self.delay_next_put_mode2.swap(false, Ordering::AcqRel) {
+                    *self.pending_delayed_put.lock().unwrap() =
+                        Some((key.to_string(), bytes.to_vec()));
+                    self.delayed_put_seen_gets.store(0, Ordering::Release);
+                    return Ok(false);
+                }
+                let mode = self.put_mode.swap(0, Ordering::AcqRel);
+                if self.arm_fail_get_after_cas.swap(false, Ordering::AcqRel) {
+                    self.fail_next_manifest_get.store(true, Ordering::Release);
+                }
+                match mode {
+                    1 => {
+                        let _ = self.inner.put_if_none_match(key, bytes)?;
+                        return Err(DbError::Io(std::io::Error::other("simulated put io err")));
+                    }
+                    2 => {
+                        let _ = self.inner.put_if_none_match(key, bytes)?;
+                        return Ok(false);
+                    }
+                    3 => {
+                        return Err(DbError::Io(std::io::Error::other("simulated transient err")));
+                    }
+                    _ => {}
+                }
+            }
+            self.inner.put_if_none_match(key, bytes)
+        }
+
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            if Self::is_manifest_version_key(key) {
+                let matches_pending = self
+                    .pending_delayed_put
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|(k, _)| k == key);
+                if matches_pending {
+                    let seen = self.delayed_put_seen_gets.fetch_add(1, Ordering::AcqRel) + 1;
+                    let land_at = self.delayed_put_land_on_get_count.load(Ordering::Acquire);
+                    if land_at > 0 && seen == land_at {
+                        let res = self.inner.get(key);
+                        if let Some((stashed_key, stashed_bytes)) =
+                            self.pending_delayed_put.lock().unwrap().take()
+                        {
+                            let _ = self.inner.put_if_none_match(&stashed_key, &stashed_bytes);
+                        }
+                        return res;
+                    }
+                }
+                let fail_once = self.fail_next_manifest_get.swap(false, Ordering::AcqRel);
+                let fail_forever = self
+                    .fail_get_for_key_forever
+                    .lock()
+                    .unwrap()
+                    .as_deref()
+                    == Some(key);
+                if fail_once || fail_forever {
+                    if let Some(ref f) = *self.on_failing_get.lock().unwrap() {
+                        f(key);
+                    }
+                    return Err(DbError::Io(std::io::Error::other("simulated readback err")));
+                }
+            }
+            self.inner.get(key)
+        }
+
+        fn head_size(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.head_size(key)
+        }
+
+        fn last_modified_secs(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.last_modified_secs(key)
+        }
+
+        fn get_range(&self, key: &str, start: u64, end: u64) -> Result<Vec<u8>> {
+            self.inner.get_range(key, start, end)
+        }
+
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    #[test]
+    fn test_try_commit_outcome_distinguishes_written_taken_and_unknown() {
+        let mem = Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+        let hook = Arc::new(CommitOutcomeHookStore::new(Arc::clone(&mem)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&hook) as Arc<dyn ObjectStore>;
+        let cat = ManifestCatalog::new(Arc::clone(&store), "try-commit-outcome");
+
+        let make_manifest = |epoch: u64, nonce: &str| {
+            let mut m = ObjectStoreManifest::empty("writer-a");
+            m.epoch = epoch;
+            m.parent_epoch = epoch.saturating_sub(1);
+            m.commit_nonce = nonce.to_string();
+            m
+        };
+
+        // 1. Fresh write -> Written.
+        assert_eq!(
+            cat.try_commit_outcome(&make_manifest(1, "nonce-1")).unwrap(),
+            ManifestCommitOutcome::Written
+        );
+
+        // 2. Stale epoch <= _latest -> Taken, try_commit returns false.
+        assert_eq!(
+            cat.try_commit_outcome(&make_manifest(1, "nonce-stale-latest"))
+                .unwrap(),
+            ManifestCommitOutcome::Taken
+        );
+        assert!(
+            !cat.try_commit(&make_manifest(1, "nonce-stale-latest-2"))
+                .unwrap()
+        );
+
+        // 3. Stale epoch <= _floor -> Taken.
+        mem.put(&cat.floor_hint_key(), b"2").unwrap();
+        assert_eq!(
+            cat.try_commit_outcome(&make_manifest(2, "nonce-stale-floor"))
+                .unwrap(),
+            ManifestCommitOutcome::Taken
+        );
+
+        // 4. Ok(false) with own commit_nonce on readback -> Written.
+        hook.put_mode.store(2, Ordering::Release);
+        assert_eq!(
+            cat.try_commit_outcome(&make_manifest(3, "nonce-3")).unwrap(),
+            ManifestCommitOutcome::Written
+        );
+
+        // 5. Ok(false) with different commit_nonce on readback -> Taken.
+        let competing4 = make_manifest(4, "other-nonce-4");
+        mem.put(&cat.manifest_key(4), &competing4.to_json_bytes())
+            .unwrap();
+        assert_eq!(
+            cat.try_commit_outcome(&make_manifest(4, "our-nonce-4"))
+                .unwrap(),
+            ManifestCommitOutcome::Taken
+        );
+
+        // 6. Ok(false) with failed readback -> Unknown (and try_commit returns false, not Err).
+        hook.put_mode.store(2, Ordering::Release);
+        hook.fail_next_manifest_get.store(true, Ordering::Release);
+        assert_eq!(
+            cat.try_commit_outcome(&make_manifest(5, "nonce-5")).unwrap(),
+            ManifestCommitOutcome::Unknown
+        );
+        hook.put_mode.store(2, Ordering::Release);
+        hook.fail_next_manifest_get.store(true, Ordering::Release);
+        assert!(!cat.try_commit(&make_manifest(6, "nonce-6")).unwrap());
+
+        // 7. Ok(false) with empty commit_nonce -> Unknown (cannot confirm another writer).
+        let competing7 = make_manifest(7, "other-nonce-7");
+        mem.put(&cat.manifest_key(7), &competing7.to_json_bytes())
+            .unwrap();
+        assert_eq!(
+            cat.try_commit_outcome(&make_manifest(7, "")).unwrap(),
+            ManifestCommitOutcome::Unknown
+        );
+
+        // 8. Err(Io) with own commit_nonce on readback -> Written; different nonce -> Taken;
+        //    failed readback -> Err.
+        hook.put_mode.store(1, Ordering::Release);
+        assert_eq!(
+            cat.try_commit_outcome(&make_manifest(8, "nonce-8")).unwrap(),
+            ManifestCommitOutcome::Written
+        );
+        let competing9 = make_manifest(9, "other-nonce-9");
+        mem.put(&cat.manifest_key(9), &competing9.to_json_bytes())
+            .unwrap();
+        hook.put_mode.store(3, Ordering::Release);
+        assert_eq!(
+            cat.try_commit_outcome(&make_manifest(9, "our-nonce-9"))
+                .unwrap(),
+            ManifestCommitOutcome::Taken
+        );
+        hook.put_mode.store(1, Ordering::Release);
+        hook.fail_next_manifest_get.store(true, Ordering::Release);
+        assert!(cat.try_commit_outcome(&make_manifest(10, "nonce-10")).is_err());
+    }
+
+    #[test]
+    fn test_replace_segments_cas_deletes_catv3_only_on_taken_and_preserves_on_unknown() {
+        let mem = Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+        let hook = Arc::new(CommitOutcomeHookStore::new(Arc::clone(&mem)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&hook) as Arc<dyn ObjectStore>;
+        let prefix = "replace-cas-catv3-outcome";
+        let cat = ManifestCatalog::new(Arc::clone(&store), prefix);
+
+        let seg1 = ManifestSegmentEntry {
+            segment_id: 1,
+            filename: "seg_1.tseg".to_string(),
+            object_key: format!("{prefix}/segments/seg_1.tseg"),
+            file_size_bytes: 128,
+            row_count: 5,
+            min_start_ns: 100,
+            max_start_ns: 200,
+            min_lsn: 1,
+            max_lsn: 5,
+        };
+        let seg2 = ManifestSegmentEntry {
+            segment_id: 2,
+            filename: "seg_2.tseg".to_string(),
+            object_key: format!("{prefix}/segments/seg_2.tseg"),
+            ..seg1.clone()
+        };
+        let seg3 = ManifestSegmentEntry {
+            segment_id: 3,
+            filename: "seg_3.tseg".to_string(),
+            object_key: format!("{prefix}/segments/seg_3.tseg"),
+            ..seg1.clone()
+        };
+        for seg in [&seg1, &seg2, &seg3] {
+            mem.put(&seg.object_key, b"seg").unwrap();
+        }
+        cat.append_entries_cas_with_catalog_v3("w1", std::slice::from_ref(&seg1), &[], &[], 5, None, 4)
+            .expect("seed manifest with catalog_v3");
+
+        // Case A: genuine Taken conflict on epoch 2 -> loser attempt's epoch-2 CATV3 root is deleted.
+        let raced = Arc::new(AtomicBool::new(false));
+        {
+            let raced_ref = Arc::clone(&raced);
+            let mem_ref = Arc::clone(&mem);
+            let pfx = prefix.to_string();
+            *hook.before_cas.lock().unwrap() = Some(Box::new(move |_key| {
+                if raced_ref.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let raw_cat = ManifestCatalog::new(
+                    Arc::clone(&mem_ref) as Arc<dyn ObjectStore>,
+                    &pfx,
+                );
+                let mut other = raw_cat.load_latest().unwrap().unwrap();
+                other.parent_epoch = other.epoch;
+                other.epoch += 1;
+                other.commit_nonce = "other-replace-nonce".to_string();
+                assert!(
+                    mem_ref
+                        .put_if_none_match(&raw_cat.manifest_key(other.epoch), &other.to_json_bytes())
+                        .unwrap()
+                );
+            }));
+        }
+        let res = cat
+            .replace_segments_cas_with_catalog_v3(
+                None,
+                std::slice::from_ref(&seg1.object_key),
+                std::slice::from_ref(&seg2),
+                &[],
+                6,
+                4,
+                false,
+            )
+            .expect("replace after Taken race must succeed");
+        *hook.before_cas.lock().unwrap() = None;
+        assert!(raced.load(Ordering::Acquire));
+        let ReplaceSegmentsCasOutcome::Committed(after_taken) = res else {
+            panic!("expected Committed");
+        };
+        assert_eq!(after_taken.epoch, 3);
+        let catv3_keys = mem.list(&format!("{prefix}/catalog_v3/")).unwrap();
+        assert!(
+            !catv3_keys.iter().any(|k| k.contains("e0000000000000002_")),
+            "loser epoch-2 CatalogV3 attempt artifacts should be deleted on Taken: {catv3_keys:?}"
+        );
+
+        // Case B: Unknown (mode 2: written + Ok(false) + failed readback) on epoch 4 ->
+        // epoch-4 CatalogV3 root is preserved and retry commits cleanly.
+        hook.put_mode.store(2, Ordering::Release);
+        hook.arm_fail_get_after_cas.store(true, Ordering::Release);
+        let res2 = cat
+            .replace_segments_cas_with_catalog_v3(
+                None,
+                std::slice::from_ref(&seg2.object_key),
+                std::slice::from_ref(&seg3),
+                &[],
+                7,
+                4,
+                true,
+            )
+            .expect("replace under Unknown must resolve cleanly");
+        let ReplaceSegmentsCasOutcome::Committed(after_unknown) = res2 else {
+            panic!("expected Committed after Unknown");
+        };
+        assert_eq!(after_unknown.epoch, 4);
+        let root4 = after_unknown
+            .catalog_v3_root_key
+            .as_deref()
+            .expect("epoch 4 catalog_v3 root");
+        CatalogV3::open(Arc::clone(&store), root4, None, DEFAULT_MAX_CACHED_LEAVES)
+            .expect("epoch-4 CatalogV3 root must remain intact after Unknown");
+    }
+
+    #[test]
+    fn test_append_skips_retired_and_partitioned_segments_under_unknown() {
+        let mem = Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+        let hook = Arc::new(CommitOutcomeHookStore::new(Arc::clone(&mem)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&hook) as Arc<dyn ObjectStore>;
+        let prefix = "append-unknown-retired-and-partitioned";
+        let cat = ManifestCatalog::new(Arc::clone(&store), prefix);
+
+        let make_seg = |id: u64, name: &str| {
+            let object_key = format!("{prefix}/segments/{name}.tseg");
+            mem.put(&object_key, b"seg").unwrap();
+            ManifestSegmentEntry {
+                segment_id: id,
+                filename: format!("{name}.tseg"),
+                object_key,
+                file_size_bytes: 128,
+                row_count: 5,
+                min_start_ns: 100 * id,
+                max_start_ns: 100 * id + 50,
+                min_lsn: id,
+                max_lsn: id,
+            }
+        };
+
+        // Part A: Second guard in append — even when round 1's manifest cannot be read,
+        // a key already present in `base.retired_segments` is never re-added to manifest or CatalogV3.
+        let seg1 = make_seg(1, "seg_1");
+        let seg2 = make_seg(2, "seg_2");
+        let seg_merged = make_seg(3, "seg_merged");
+        cat.append_entries_cas_with_catalog_v3(
+            "w1",
+            std::slice::from_ref(&seg1),
+            &[],
+            &[],
+            1,
+            None,
+            4,
+        )
+        .expect("seed epoch 1");
+
+        let compacted = Arc::new(AtomicBool::new(false));
+        {
+            let compacted_ref = Arc::clone(&compacted);
+            let mem_ref = Arc::clone(&mem);
+            let pfx = prefix.to_string();
+            let remove_keys = vec![seg1.object_key.clone(), seg2.object_key.clone()];
+            let add_seg = seg_merged.clone();
+            *hook.on_failing_get.lock().unwrap() = Some(Box::new(move |_key| {
+                if compacted_ref.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let raw_cat =
+                    ManifestCatalog::new(Arc::clone(&mem_ref) as Arc<dyn ObjectStore>, &pfx);
+                let out = raw_cat
+                    .replace_segments_cas_with_catalog_v3(
+                        None,
+                        &remove_keys,
+                        std::slice::from_ref(&add_seg),
+                        &[],
+                        20,
+                        4,
+                        true,
+                    )
+                    .expect("compaction commits v3");
+                assert!(matches!(out, ReplaceSegmentsCasOutcome::Committed(m) if m.epoch == 3));
+            }));
+        }
+        hook.put_mode.store(2, Ordering::Release);
+        *hook.fail_get_for_key_forever.lock().unwrap() = Some(cat.manifest_key(2));
+
+        let committed = cat
+            .append_entries_cas_with_catalog_v3(
+                "w1",
+                std::slice::from_ref(&seg2),
+                &[],
+                &[],
+                2,
+                None,
+                4,
+            )
+            .expect("append must skip retired seg_2 rather than re-adding it");
+        *hook.on_failing_get.lock().unwrap() = None;
+        *hook.fail_get_for_key_forever.lock().unwrap() = None;
+        assert!(compacted.load(Ordering::Acquire));
+
+        let live_keys: Vec<String> = committed
+            .all_segments(store.as_ref())
+            .unwrap()
+            .into_iter()
+            .map(|s| s.object_key)
+            .collect();
+        assert_eq!(
+            live_keys,
+            vec![seg_merged.object_key.clone()],
+            "retired seg_2 must never be re-added"
+        );
+        let root = committed.catalog_v3_root_key.as_deref().expect("catalog_v3 root");
+        let cat_v3 = CatalogV3::open(Arc::clone(&store), root, None, DEFAULT_MAX_CACHED_LEAVES)
+            .expect("open catalog_v3");
+        assert_eq!(cat_v3.root().total_segments, 1);
+
+        // Part B: Partitioned manifest (> INLINE_MANIFEST_SEGMENTS_LIMIT) under Unknown recognizes
+        // landed round 1 with zero duplicate segments and no extra manifest epoch.
+        let part_prefix = "append-unknown-partitioned";
+        let part_cat = ManifestCatalog::new(Arc::clone(&store), part_prefix);
+        let make_pseg = |id: u64| {
+            let object_key = format!("{part_prefix}/segments/seg_{id:04}.tseg");
+            mem.put(&object_key, b"seg").unwrap();
+            ManifestSegmentEntry {
+                segment_id: id,
+                filename: format!("seg_{id:04}.tseg"),
+                object_key,
+                file_size_bytes: 128,
+                row_count: 5,
+                min_start_ns: 100 * id,
+                max_start_ns: 100 * id + 50,
+                min_lsn: id,
+                max_lsn: id,
+            }
+        };
+        let seed_segs: Vec<ManifestSegmentEntry> = (1..=(INLINE_MANIFEST_SEGMENTS_LIMIT as u64))
+            .map(make_pseg)
+            .collect();
+        part_cat
+            .append_entries_cas_with_catalog_v3(
+                "w1",
+                &seed_segs,
+                &[],
+                &[],
+                INLINE_MANIFEST_SEGMENTS_LIMIT as u64,
+                None,
+                4,
+            )
+            .expect("seed 256 inline segments");
+        let extra = make_pseg((INLINE_MANIFEST_SEGMENTS_LIMIT + 1) as u64);
+        hook.put_mode.store(2, Ordering::Release);
+        hook.arm_fail_get_after_cas.store(true, Ordering::Release);
+        let part_committed = part_cat
+            .append_entries_cas_with_catalog_v3(
+                "w1",
+                std::slice::from_ref(&extra),
+                &[],
+                &[],
+                (INLINE_MANIFEST_SEGMENTS_LIMIT + 1) as u64,
+                None,
+                4,
+            )
+            .expect("partitioned append under Unknown must recognize landed v2");
+        assert_eq!(part_committed.epoch, 2);
+        assert!(!mem.exists(&part_cat.manifest_key(3)).unwrap());
+        let all = part_committed.all_segments(store.as_ref()).unwrap();
+        assert_eq!(all.len(), INLINE_MANIFEST_SEGMENTS_LIMIT + 1);
+        let unique: HashSet<&str> = all.iter().map(|s| s.object_key.as_str()).collect();
+        assert_eq!(unique.len(), INLINE_MANIFEST_SEGMENTS_LIMIT + 1);
+    }
+
+    #[test]
+    fn test_unknown_round_post_loop_resolution_slow_put_and_taken_cleanup() {
+        let mem = Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+        let hook = Arc::new(CommitOutcomeHookStore::new(Arc::clone(&mem)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&hook) as Arc<dyn ObjectStore>;
+        let prefix = "unknown-round-post-loop-and-slow-put";
+        let cat = ManifestCatalog::new(Arc::clone(&store), prefix);
+
+        let make_seg = |id: u64, name: &str| {
+            let object_key = format!("{prefix}/segments/{name}.tseg");
+            mem.put(&object_key, b"seg").unwrap();
+            ManifestSegmentEntry {
+                segment_id: id,
+                filename: format!("{name}.tseg"),
+                object_key,
+                file_size_bytes: 128,
+                row_count: 5,
+                min_start_ns: 100 * id,
+                max_start_ns: 100 * id + 50,
+                min_lsn: id,
+                max_lsn: id,
+            }
+        };
+        let seg1 = make_seg(1, "seg_1");
+        let seg2 = make_seg(2, "seg_2");
+        let seg3 = make_seg(3, "seg_3");
+        let seg4 = make_seg(4, "seg_4");
+
+        cat.append_entries_cas_with_catalog_v3(
+            "w1",
+            std::slice::from_ref(&seg1),
+            &[],
+            &[],
+            1,
+            None,
+            4,
+        )
+        .expect("seed epoch 1");
+
+        // Subcase 1: max_retries == 1 and round 1 returns Unknown (written + single failed readback);
+        // the post-loop check reads v2.json, confirms our nonce, updates both hints, and returns Committed!
+        hook.put_mode.store(2, Ordering::Release);
+        hook.arm_fail_get_after_cas.store(true, Ordering::Release);
+        let res1 = cat
+            .replace_segments_cas_with_catalog_v3(
+                None,
+                std::slice::from_ref(&seg1.object_key),
+                std::slice::from_ref(&seg2),
+                &[],
+                2,
+                1,
+                true,
+            )
+            .expect("post-loop check must resolve landed round 1 with max_retries = 1");
+        let ReplaceSegmentsCasOutcome::Committed(m2) = res1 else {
+            panic!("expected Committed from post-loop resolution");
+        };
+        assert_eq!(m2.epoch, 2);
+        assert_eq!(
+            std::str::from_utf8(&mem.get(&cat.latest_hint_key()).unwrap())
+                .unwrap()
+                .trim(),
+            "2"
+        );
+        let root2 = m2.catalog_v3_root_key.as_deref().expect("v2 catalog_v3 root");
+        assert_eq!(
+            std::str::from_utf8(&mem.get(&CatalogV3::latest_hint_key(prefix)).unwrap())
+                .unwrap()
+                .trim(),
+            root2
+        );
+
+        // Subcase 2: slow PUT of round 1 lands right after round 2 has looked (before round 2's
+        // load_latest) -> single list v3.json, no v4.json, catalog intact.
+        hook.delay_next_put_mode2.store(true, Ordering::Release);
+        hook.delayed_put_land_on_get_count
+            .store(2, Ordering::Release);
+        let res2 = cat
+            .replace_segments_cas_with_catalog_v3(
+                None,
+                std::slice::from_ref(&seg2.object_key),
+                std::slice::from_ref(&seg3),
+                &[],
+                3,
+                4,
+                true,
+            )
+            .expect("slow PUT landing right after round 2 check must return v3 cleanly");
+        hook.delayed_put_land_on_get_count
+            .store(0, Ordering::Release);
+        let ReplaceSegmentsCasOutcome::Committed(m3) = res2 else {
+            panic!("expected Committed for slow PUT v3");
+        };
+        assert_eq!(m3.epoch, 3);
+        assert!(!mem.exists(&cat.manifest_key(4)).unwrap());
+
+        // Subcase 3: another writer wins v4.json while round 1's readback fails (Unknown); round 2's
+        // start check sees another nonce at v4.json, cleans up round 1's epoch-4 CatalogV3 parts,
+        // forgets round 1, and commits cleanly at v5.json.
+        let raced = Arc::new(AtomicBool::new(false));
+        {
+            let raced_ref = Arc::clone(&raced);
+            let mem_ref = Arc::clone(&mem);
+            let pfx = prefix.to_string();
+            *hook.before_cas.lock().unwrap() = Some(Box::new(move |_key| {
+                if raced_ref.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let raw_cat =
+                    ManifestCatalog::new(Arc::clone(&mem_ref) as Arc<dyn ObjectStore>, &pfx);
+                let mut m4 = raw_cat.load_latest().unwrap().unwrap();
+                m4.parent_epoch = m4.epoch;
+                m4.epoch = 4;
+                m4.commit_nonce = "other-writer-v4-nonce".to_string();
+                assert!(
+                    mem_ref
+                        .put_if_none_match(&raw_cat.manifest_key(4), &m4.to_json_bytes())
+                        .unwrap()
+                );
+            }));
+        }
+        hook.arm_fail_get_after_cas.store(true, Ordering::Release);
+        let m5 = cat
+            .append_entries_cas_with_catalog_v3(
+                "w1",
+                std::slice::from_ref(&seg4),
+                &[],
+                &[],
+                5,
+                None,
+                4,
+            )
+            .expect("append must prune Taken unknown round and commit v5");
+        *hook.before_cas.lock().unwrap() = None;
+        assert!(raced.load(Ordering::Acquire));
+        assert_eq!(m5.epoch, 5);
+        let cat_keys = mem.list(&format!("{prefix}/catalog_v3/")).unwrap();
+        assert!(
+            !cat_keys.iter().any(|k| k.contains("e0000000000000004_")),
+            "unknown round proven Taken must have its epoch-4 CatalogV3 parts deleted: {cat_keys:?}"
+        );
+    }
+
+    #[test]
+    fn test_replace_empty_add_require_listed_and_unresolved_never_returns_list_changed() {
+        let mem = Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+        let hook = Arc::new(CommitOutcomeHookStore::new(Arc::clone(&mem)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&hook) as Arc<dyn ObjectStore>;
+        let prefix = "replace-empty-add-and-unresolved-storage-err";
+        let cat = ManifestCatalog::new(Arc::clone(&store), prefix);
+
+        let make_seg = |id: u64, name: &str| {
+            let object_key = format!("{prefix}/segments/{name}.tseg");
+            mem.put(&object_key, b"seg").unwrap();
+            ManifestSegmentEntry {
+                segment_id: id,
+                filename: format!("{name}.tseg"),
+                object_key,
+                file_size_bytes: 128,
+                row_count: 5,
+                min_start_ns: 100 * id,
+                max_start_ns: 100 * id + 50,
+                min_lsn: id,
+                max_lsn: id,
+            }
+        };
+        let seg1 = make_seg(1, "seg_1");
+        let seg2 = make_seg(2, "seg_2");
+        let seg3 = make_seg(3, "seg_3");
+        cat.append_entries_cas_with_catalog_v3(
+            "w1",
+            &[seg1.clone(), seg2.clone()],
+            &[],
+            &[],
+            2,
+            None,
+            4,
+        )
+        .expect("seed epoch 1");
+
+        // Subcase 1: empty add_segments + require_listed=true + mode 2 -> Committed (not ListChanged).
+        hook.put_mode.store(2, Ordering::Release);
+        hook.arm_fail_get_after_cas.store(true, Ordering::Release);
+        let out = cat
+            .replace_segments_cas_with_catalog_v3(
+                None,
+                std::slice::from_ref(&seg1.object_key),
+                &[],
+                &[],
+                3,
+                4,
+                true,
+            )
+            .expect("empty-add replace under Unknown must succeed");
+        let ReplaceSegmentsCasOutcome::Committed(m2) = out else {
+            panic!("expected Committed, never ListChanged");
+        };
+        assert_eq!(m2.epoch, 2);
+        assert!(!mem.exists(&cat.manifest_key(3)).unwrap());
+
+        // Subcase 2: v3.json written under mode 2, v3.json check read fails FOREVER, concurrent
+        // writer advances to v4.json (removing seg_2 from list) -> MUST return DbError::Storage
+        // stating outcome is not known, NEVER ListChanged, and preserve epoch-3 CatalogV3 parts.
+        let advanced = Arc::new(AtomicBool::new(false));
+        {
+            let advanced_ref = Arc::clone(&advanced);
+            let mem_ref = Arc::clone(&mem);
+            let pfx = prefix.to_string();
+            let add_seg = seg3.clone();
+            *hook.on_failing_get.lock().unwrap() = Some(Box::new(move |_key| {
+                if advanced_ref.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let raw_cat =
+                    ManifestCatalog::new(Arc::clone(&mem_ref) as Arc<dyn ObjectStore>, &pfx);
+                let m4 = raw_cat
+                    .append_entries_cas_with_catalog_v3(
+                        "w2",
+                        std::slice::from_ref(&add_seg),
+                        &[],
+                        &[],
+                        10,
+                        None,
+                        4,
+                    )
+                    .expect("concurrent writer commits v4");
+                assert_eq!(m4.epoch, 4);
+            }));
+        }
+        hook.put_mode.store(2, Ordering::Release);
+        *hook.fail_get_for_key_forever.lock().unwrap() = Some(cat.manifest_key(3));
+        let err = cat
+            .replace_segments_cas_with_catalog_v3(
+                None,
+                std::slice::from_ref(&seg2.object_key),
+                &[],
+                &[],
+                4,
+                4,
+                true,
+            )
+            .expect_err("unresolved unknown round must return Storage error, never ListChanged");
+        *hook.on_failing_get.lock().unwrap() = None;
+        *hook.fail_get_for_key_forever.lock().unwrap() = None;
+        assert!(advanced.load(Ordering::Acquire));
+        assert!(
+            matches!(err, DbError::Storage(ref msg) if msg.contains("not known")),
+            "expected Storage error stating outcome is not known, got {err:?}"
+        );
+        let cat_keys = mem.list(&format!("{prefix}/catalog_v3/")).unwrap();
+        assert!(
+            cat_keys.iter().any(|k| k.contains("e0000000000000003_")),
+            "epoch-3 CatalogV3 artifacts must remain intact when outcome is unknown: {cat_keys:?}"
+        );
+    }
+
+    #[test]
+    fn test_replace_unknown_with_compact_once_retiring_added_segment_never_refuses() {
+        let base_ns = 1_750_000_000_000_000_000u64;
+        let nonce = SpanId::new_random().to_hex();
+        let base_dir = std::env::temp_dir().join(format!("trajectdb_replace_compact_unk_{nonce}"));
+        let seg_dir = base_dir.join("segs");
+        let scratch_dir = base_dir.join("scratch");
+        fs::create_dir_all(&seg_dir).unwrap();
+        fs::create_dir_all(&scratch_dir).unwrap();
+
+        let mem = Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+        let hook = Arc::new(CommitOutcomeHookStore::new(Arc::clone(&mem)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&hook) as Arc<dyn ObjectStore>;
+        let raw_store: Arc<dyn ObjectStore> = Arc::clone(&mem) as Arc<dyn ObjectStore>;
+        let prefix = "replace-unknown-compact-once";
+        let cat = ManifestCatalog::new(Arc::clone(&store), prefix);
+        let raw_cat = ManifestCatalog::new(Arc::clone(&raw_store), prefix);
+
+        let mk_span = |idx: u64| Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: format!("sp_{idx}"),
+            start_ns: base_ns + idx * 1_000,
+            end_ns: base_ns + idx * 1_000 + 100,
+            ..Span::default()
+        };
+
+        // Publish seg 1 (lsn 1) and seg 2 (lsn 2) on raw store (epochs 1 and 2).
+        publish_segment_with_lsn_and_replaces(
+            &raw_store,
+            &raw_cat,
+            &seg_dir,
+            1,
+            1,
+            1,
+            None,
+            &[mk_span(1)],
+        );
+        publish_segment_with_lsn_and_replaces(
+            &raw_store,
+            &raw_cat,
+            &seg_dir,
+            2,
+            2,
+            2,
+            None,
+            &[mk_span(2)],
+        );
+        let m2 = raw_cat.load_latest().unwrap().unwrap();
+        let seg1_key = m2.segments[0].object_key.clone();
+
+        // Build and upload replacement segment 3 (same lsn 1, replacing seg 1).
+        let sp_rep = mk_span(3);
+        let built3 = ColumnarSegment::write_with_segment_options(
+            &seg_dir,
+            3,
+            &[sp_rep],
+            crate::storage::columnar_seg::SegmentWriteOptions {
+                min_lsn: 1,
+                max_lsn: 1,
+                key_ring: None,
+                merkle_handle: None,
+                allow_mmap: false,
+                build_fst: true,
+                profile: crate::codec::compress::CompressionProfile::Balanced,
+                replaces_segment_id: Some(1),
+            },
+        )
+        .unwrap();
+        let raw_bytes = fs::read(&built3.path).unwrap();
+        let _ = fs::remove_file(&built3.path);
+        let seg3_key = raw_cat.segment_key(3);
+        mem.put(&seg3_key, &raw_bytes).unwrap();
+        let seg3_entry = ManifestSegmentEntry {
+            segment_id: 3,
+            filename: "seg_00000003.tseg".into(),
+            object_key: seg3_key,
+            file_size_bytes: raw_bytes.len() as u64,
+            row_count: built3.zonemap.row_count as u64,
+            min_start_ns: built3.zonemap.min_start_ns,
+            max_start_ns: built3.zonemap.max_start_ns,
+            min_lsn: 1,
+            max_lsn: 1,
+        };
+
+        // Round 1 writes v3.json under mode 2 while readback of v3.json fails forever (including
+        // round 2's resolve check). On the first failing read of v3.json, compact_once merges
+        // seg 3 + seg 2 into a new file at v4.json, placing seg 3 into retired_segments.
+        let compacted = Arc::new(AtomicBool::new(false));
+        {
+            let compacted_ref = Arc::clone(&compacted);
+            let raw_store_ref = Arc::clone(&raw_store);
+            let pfx = prefix.to_string();
+            let sc_dir = scratch_dir.clone();
+            *hook.on_failing_get.lock().unwrap() = Some(Box::new(move |_key| {
+                if compacted_ref.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let compactor =
+                    StatelessCompactor::new("w-comp-between", raw_store_ref.clone(), &pfx, &sc_dir, None)
+                        .expect("init compactor");
+                let rep = compactor.compact_once(16, 250_000).expect("compact_once");
+                assert!(rep.committed, "compact_once between rounds must commit");
+            }));
+        }
+        hook.put_mode.store(2, Ordering::Release);
+        *hook.fail_get_for_key_forever.lock().unwrap() = Some(cat.manifest_key(3));
+
+        let res = cat.replace_segments_cas_with_catalog_v3(
+            None,
+            std::slice::from_ref(&seg1_key),
+            std::slice::from_ref(&seg3_entry),
+            &[],
+            3,
+            4,
+            true,
+        );
+        *hook.on_failing_get.lock().unwrap() = None;
+        *hook.fail_get_for_key_forever.lock().unwrap() = None;
+        assert!(compacted.load(Ordering::Acquire));
+
+        match res {
+            Ok(ReplaceSegmentsCasOutcome::Committed(_)) => {}
+            Err(DbError::Storage(msg)) => {
+                assert!(
+                    msg.contains("outcome is not known") && !msg.contains("refused"),
+                    "expected outcome-not-known error and never refused, got: {msg}"
+                );
+            }
+            other => panic!("expected Committed or outcome-not-known error, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&base_dir);
     }
 }

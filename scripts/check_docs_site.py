@@ -244,8 +244,7 @@ def check_repo_links(path, line, where):
         if not span or int(span[1]) > int(span[2] or span[1]):
             yield f"{where}: invalid source line range {target}"
         elif revision == "main":
-            if path != Path("docs/reference/limits.md"):
-                yield f"{where}: link to the file or pin a revision instead of using a main-branch line number"
+            yield f"{where}: link to the file or pin a revision instead of using a main-branch line number"
             if dest.is_file() and int(span[2] or span[1]) > line_count(dest):
                 yield f"{where}: invalid source line range {target}"
 

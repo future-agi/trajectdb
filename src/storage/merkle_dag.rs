@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 
 use crate::codec::base64::{hex_decode, hex_encode};
@@ -91,9 +91,16 @@ const MAX_COMPACTION_EDGE_RECORD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_COMPACTED_TURN_HASHES: usize = 131_072;
 const MAX_COMPACTION_METADATA_ENTRIES: usize = 256;
 const MAX_COMPACTION_STRING_LEN: usize = 65_536;
+const MAX_COMPACTION_ID_LEN: usize = 512;
 
 /// Maximum target size for one batched remote `.tpak` Merkle packfile (`64 MiB`).
 pub const MAX_REMOTE_TPAK_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum RAM allowed for in-memory pending remote Merkle upload copies (`64 MiB`).
+/// Above this ceiling, RAM copies are dropped because the exact bytes are already durable on
+/// local disk and will be streamed in bounded windows from the persisted watermark.
+pub const MAX_PENDING_REMOTE_RAM_BYTES: usize = 64 * 1024 * 1024;
+const REMOTE_PUBLISHED_WATERMARK_FILE: &str = "remote_published_watermark.meta";
+const REMOTE_DAG_WINDOW_BYTES: u64 = ((MAX_REMOTE_TPAK_BYTES as u64) / 109) * 109;
 const REMOTE_TPAK_MAGIC: &[u8; 4] = b"TPAK";
 const REMOTE_TPAK_VERSION: u32 = 1;
 const REMOTE_TIDX_MAGIC: &[u8; 4] = b"MTIX";
@@ -617,6 +624,7 @@ struct PackScanTarget<'a> {
     is_active: bool,
     repair_tail: bool,
     start_offset: u64,
+    key_ring: Option<&'a KeyRing>,
 }
 
 struct PackScanIndexes<'a> {
@@ -2076,16 +2084,33 @@ impl CompactionEdge {
 
     /// Deserialize a `CompactionEdge` from `JsonValue` (computing `edge_id` when omitted).
     pub fn from_json(v: &JsonValue) -> Result<Self> {
+        let id_cap = if crate::cluster::apply_level::legacy_compaction_id_cap_active() {
+            MAX_COMPACTION_STRING_LEN
+        } else {
+            MAX_COMPACTION_ID_LEN
+        };
         let trace_id = v
             .get("trace_id")
             .and_then(|x| x.as_str())
             .ok_or_else(|| DbError::InvalidArgument("missing compaction edge trace_id".into()))?
             .to_string();
+        if trace_id.len() > id_cap {
+            return Err(DbError::PayloadTooLarge(format!(
+                "CompactionEdge trace_id length {} exceeds cap {id_cap}",
+                trace_id.len()
+            )));
+        }
         let tenant_id = v
             .get("tenant_id")
             .and_then(|x| x.as_str())
             .ok_or_else(|| DbError::InvalidArgument("missing compaction edge tenant_id".into()))?
             .to_string();
+        if tenant_id.len() > id_cap {
+            return Err(DbError::PayloadTooLarge(format!(
+                "CompactionEdge tenant_id length {} exceeds cap {id_cap}",
+                tenant_id.len()
+            )));
+        }
         let compaction_seq = v
             .get("compaction_seq")
             .and_then(|x| x.as_u64())
@@ -2110,6 +2135,12 @@ impl CompactionEdge {
             .ok_or_else(|| {
                 DbError::InvalidArgument("missing compacted_turn_hashes array".into())
             })?;
+        if arr.len() > MAX_COMPACTED_TURN_HASHES {
+            return Err(DbError::PayloadTooLarge(format!(
+                "CompactionEdge compacted_turn_hashes {} exceeds cap {MAX_COMPACTED_TURN_HASHES}",
+                arr.len()
+            )));
+        }
         let mut compacted_turn_hashes = Vec::with_capacity(arr.len());
         for item in arr {
             let s = item.as_str().ok_or_else(|| {
@@ -2134,13 +2165,30 @@ impl CompactionEdge {
             .and_then(|x| x.as_str())
             .unwrap_or("sliding_summary")
             .to_string();
+        if strategy.len() > id_cap {
+            return Err(DbError::PayloadTooLarge(format!(
+                "CompactionEdge strategy length {} exceeds cap {id_cap}",
+                strategy.len()
+            )));
+        }
         let mut metadata = BTreeMap::new();
         if let Some(obj) = v.get("metadata").and_then(|x| x.as_object()) {
+            if obj.len() > MAX_COMPACTION_METADATA_ENTRIES {
+                return Err(DbError::PayloadTooLarge(format!(
+                    "CompactionEdge metadata count {} exceeds cap {MAX_COMPACTION_METADATA_ENTRIES}",
+                    obj.len()
+                )));
+            }
             for (k, val) in obj {
                 let s = match val {
                     JsonValue::String(s) => s.clone(),
                     other => other.to_canonical_string(),
                 };
+                if k.len() > MAX_COMPACTION_STRING_LEN || s.len() > MAX_COMPACTION_STRING_LEN {
+                    return Err(DbError::PayloadTooLarge(
+                        "CompactionEdge metadata entry exceeds string cap".into(),
+                    ));
+                }
                 metadata.insert(k.clone(), s);
             }
         }
@@ -2364,25 +2412,174 @@ fn encode_compaction_log_frame(
     Ok(frame)
 }
 
-#[derive(Default)]
 struct CompactionEdgeIndex {
     edges_by_id: HashMap<[u8; 32], CompactionEdge>,
-    by_trace: HashMap<String, Vec<[u8; 32]>>,
-    trace_owner_tenant: HashMap<String, String>,
-    trace_heads: HashMap<String, [u8; 32]>,
-    by_trace_summary: HashMap<(String, [u8; 32]), [u8; 32]>,
-    /// Tree/forest structural guard (RT4-P0-4): maps `(trace_id, compacted_hash) -> edge_id`
-    /// so no turn or summary node can be compacted by more than one edge in the same trace,
-    /// mathematically preventing exponential diamond-DAG blowups.
-    compacted_by_edge: HashMap<(String, [u8; 32]), [u8; 32]>,
-    by_trace_referenced: HashMap<String, HashSet<[u8; 32]>>,
-    summary_depth: HashMap<(String, [u8; 32]), usize>,
+    by_trace: HashMap<Arc<str>, Vec<[u8; 32]>>,
+    trace_owner_tenant: HashMap<Arc<str>, Arc<str>>,
+    trace_heads: HashMap<Arc<str>, [u8; 32]>,
+    by_trace_summary: HashMap<Arc<str>, HashMap<[u8; 32], [u8; 32]>>,
+    /// Maps `trace_id -> (compacted_hash -> edge_id)` using an interned `Arc<str>` trace key so
+    /// each compacted turn hash costs O(1) memory regardless of `trace_id` length.
+    compacted_by_edge: HashMap<Arc<str>, HashMap<[u8; 32], [u8; 32]>>,
+    by_trace_referenced: HashMap<Arc<str>, HashSet<[u8; 32]>>,
+    summary_depth: HashMap<Arc<str>, HashMap<[u8; 32], usize>>,
+    approx_mem_bytes: usize,
+    max_mem_bytes: usize,
+    per_tenant_max_mem_bytes: usize,
+    tenant_mem_bytes: HashMap<Arc<str>, usize>,
+}
+
+impl Default for CompactionEdgeIndex {
+    fn default() -> Self {
+        Self {
+            edges_by_id: HashMap::new(),
+            by_trace: HashMap::new(),
+            trace_owner_tenant: HashMap::new(),
+            trace_heads: HashMap::new(),
+            by_trace_summary: HashMap::new(),
+            compacted_by_edge: HashMap::new(),
+            by_trace_referenced: HashMap::new(),
+            summary_depth: HashMap::new(),
+            approx_mem_bytes: 0,
+            max_mem_bytes: usize::MAX,
+            per_tenant_max_mem_bytes: usize::MAX,
+            tenant_mem_bytes: HashMap::new(),
+        }
+    }
 }
 
 impl CompactionEdgeIndex {
+    #[inline]
+    fn effective_per_tenant_cap(&self) -> usize {
+        self.per_tenant_max_mem_bytes.min(self.max_mem_bytes).max(1)
+    }
+
+    fn intern_trace_id(&self, trace_id: &str) -> Arc<str> {
+        if let Some((existing, _)) = self.trace_owner_tenant.get_key_value(trace_id) {
+            Arc::clone(existing)
+        } else {
+            Arc::<str>::from(trace_id)
+        }
+    }
+
+    fn intern_tenant_id(&self, tenant_id: &str) -> Arc<str> {
+        if let Some((existing, _)) = self.tenant_mem_bytes.get_key_value(tenant_id) {
+            Arc::clone(existing)
+        } else {
+            Arc::<str>::from(tenant_id)
+        }
+    }
+
+    fn estimate_edge_mem_bytes(edge: &CompactionEdge, is_new_trace: bool) -> usize {
+        let meta_bytes: usize = edge
+            .metadata
+            .iter()
+            .map(|(k, v)| k.len() + v.len() + 64)
+            .sum();
+        let edge_bytes = 256usize
+            .saturating_add(edge.trace_id.len())
+            .saturating_add(edge.tenant_id.len())
+            .saturating_add(edge.strategy.len())
+            .saturating_add(meta_bytes)
+            // Vec<[u8; 32]> (32 B) + compacted_by_edge entry (~96 B) + by_trace_referenced (~48 B)
+            .saturating_add(edge.compacted_turn_hashes.len().saturating_mul(176));
+        if is_new_trace {
+            edge_bytes
+                .saturating_add(edge.trace_id.len())
+                .saturating_add(edge.tenant_id.len())
+                .saturating_add(512)
+        } else {
+            edge_bytes
+        }
+    }
+
+    pub(crate) fn recompute_approx_mem_bytes(&mut self) {
+        let mut total = 0usize;
+        let mut by_tenant: HashMap<Arc<str>, usize> = HashMap::new();
+        for (trace, owner) in &self.trace_owner_tenant {
+            let sz = trace
+                .len()
+                .saturating_add(owner.len())
+                .saturating_add(512);
+            total = total.saturating_add(sz);
+            let entry = by_tenant.entry(Arc::clone(owner)).or_insert(0);
+            *entry = entry.saturating_add(sz);
+        }
+        for edge in self.edges_by_id.values() {
+            let sz = Self::estimate_edge_mem_bytes(edge, false);
+            total = total.saturating_add(sz);
+            if let Some(owner) = self.trace_owner_tenant.get(edge.trace_id.as_str()) {
+                let entry = by_tenant.entry(Arc::clone(owner)).or_insert(0);
+                *entry = entry.saturating_add(sz);
+            } else {
+                let entry = by_tenant
+                    .entry(Arc::<str>::from(edge.tenant_id.as_str()))
+                    .or_insert(0);
+                *entry = entry.saturating_add(sz);
+            }
+        }
+        self.approx_mem_bytes = total;
+        self.tenant_mem_bytes = by_tenant;
+    }
+
+    fn check_mem_budget(&self, tenant_id: &str, delta_mem: usize) -> Result<()> {
+        if delta_mem == 0 {
+            return Ok(());
+        }
+        let tenant_used = self.tenant_mem_bytes.get(tenant_id).copied().unwrap_or(0);
+        let tenant_cap = self.effective_per_tenant_cap();
+        if tenant_used.saturating_add(delta_mem) > tenant_cap {
+            return Err(DbError::PayloadTooLarge(format!(
+                "compaction edge index per-tenant memory budget exceeded for tenant '{tenant_id}' ({tenant_used} + {delta_mem} > {tenant_cap} bytes); raise --compaction-index-max-mb or --compaction-index-per-tenant-max-mb"
+            )));
+        }
+        if self.approx_mem_bytes.saturating_add(delta_mem) > self.max_mem_bytes {
+            return Err(DbError::PayloadTooLarge(format!(
+                "compaction edge index memory budget exceeded ({} + {} > {} bytes); raise --compaction-index-max-mb",
+                self.approx_mem_bytes, delta_mem, self.max_mem_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    fn pre_check_edge_and_head(
+        &self,
+        edge: &CompactionEdge,
+        trace_head: Option<[u8; 32]>,
+    ) -> Result<()> {
+        if edge.trace_id.len() > MAX_COMPACTION_ID_LEN
+            || edge.tenant_id.len() > MAX_COMPACTION_ID_LEN
+            || edge.strategy.len() > MAX_COMPACTION_ID_LEN
+        {
+            return Err(DbError::PayloadTooLarge(format!(
+                "CompactionEdge identifier field exceeds cap ({MAX_COMPACTION_ID_LEN} bytes)"
+            )));
+        }
+        let mut canon = edge.clone();
+        canon.edge_id = canon.compute_canonical_id();
+        if self.edges_by_id.contains_key(&canon.edge_id) {
+            return Ok(());
+        }
+        let is_new_trace = !self.trace_owner_tenant.contains_key(edge.trace_id.as_str());
+        let delta_mem = Self::estimate_edge_mem_bytes(edge, is_new_trace);
+        let _ = trace_head;
+        self.check_mem_budget(&edge.tenant_id, delta_mem)
+    }
+
     fn validate_and_insert_edge(
         &mut self,
+        edge: CompactionEdge,
+    ) -> Result<(CompactionEdge, bool)> {
+        let enforce_id_cap_512 = !crate::cluster::apply_level::legacy_compaction_id_cap_active();
+        let enforce_mem_budget = !crate::cluster::apply_level::is_in_replicated_apply_scope();
+        self.validate_and_insert_edge_with_limits(edge, enforce_id_cap_512, enforce_mem_budget)
+    }
+
+    fn validate_and_insert_edge_with_limits(
+        &mut self,
         mut edge: CompactionEdge,
+        enforce_id_cap_512: bool,
+        enforce_mem_budget: bool,
     ) -> Result<(CompactionEdge, bool)> {
         if edge.tenant_id.trim().is_empty() {
             return Err(DbError::PermissionDenied(
@@ -2394,13 +2591,18 @@ impl CompactionEdgeIndex {
                 "trace_id must not be empty when recording a CompactionEdge".into(),
             ));
         }
-        if edge.trace_id.len() > MAX_COMPACTION_STRING_LEN
-            || edge.tenant_id.len() > MAX_COMPACTION_STRING_LEN
-            || edge.strategy.len() > MAX_COMPACTION_STRING_LEN
+        let id_cap = if enforce_id_cap_512 {
+            MAX_COMPACTION_ID_LEN
+        } else {
+            MAX_COMPACTION_STRING_LEN
+        };
+        if edge.trace_id.len() > id_cap
+            || edge.tenant_id.len() > id_cap
+            || edge.strategy.len() > id_cap
         {
-            return Err(DbError::PayloadTooLarge(
-                "CompactionEdge string field exceeds safety cap".into(),
-            ));
+            return Err(DbError::PayloadTooLarge(format!(
+                "CompactionEdge identifier field exceeds cap ({id_cap} bytes)"
+            )));
         }
         if edge.compacted_turn_hashes.is_empty() {
             return Err(DbError::InvalidArgument(
@@ -2457,13 +2659,19 @@ impl CompactionEdgeIndex {
         }
 
         // Strict fail-closed tenant ownership check per trace.
-        if let Some(owner) = self.trace_owner_tenant.get(&edge.trace_id)
-            && owner != &edge.tenant_id
+        let is_new_trace = !self.trace_owner_tenant.contains_key(edge.trace_id.as_str());
+        if let Some(owner) = self.trace_owner_tenant.get(edge.trace_id.as_str())
+            && owner.as_ref() != edge.tenant_id.as_str()
         {
             return Err(DbError::PermissionDenied(format!(
                 "trace '{}' belongs to another tenant; cross-tenant compaction write denied",
                 edge.trace_id
             )));
+        }
+
+        let delta_mem = Self::estimate_edge_mem_bytes(&edge, is_new_trace);
+        if enforce_mem_budget {
+            self.check_mem_budget(&edge.tenant_id, delta_mem)?;
         }
 
         // Self-referential cycle & duplicate-turn checks.
@@ -2473,6 +2681,7 @@ impl CompactionEdgeIndex {
                     .into(),
             ));
         }
+        let trace_compacted = self.compacted_by_edge.get(edge.trace_id.as_str());
         let mut seen_turns: HashSet<[u8; 32]> =
             HashSet::with_capacity(edge.compacted_turn_hashes.len());
         for &th in &edge.compacted_turn_hashes {
@@ -2492,7 +2701,7 @@ impl CompactionEdgeIndex {
                     "CompactionEdge compacted_turn_hashes contains duplicate turn hash".into(),
                 ));
             }
-            if let Some(prev_eid) = self.compacted_by_edge.get(&(edge.trace_id.clone(), th)) {
+            if let Some(prev_eid) = trace_compacted.and_then(|m| m.get(&th)) {
                 return Err(DbError::InvalidArgument(format!(
                     "diamond compaction edge rejected: turn/summary hash {} in trace '{}' was already compacted by edge {}",
                     hex_encode(&th),
@@ -2512,10 +2721,8 @@ impl CompactionEdgeIndex {
             ));
         }
 
-        if self
-            .by_trace_summary
-            .contains_key(&(edge.trace_id.clone(), edge.summary_node_hash))
-        {
+        let trace_summaries = self.by_trace_summary.get(edge.trace_id.as_str());
+        if trace_summaries.is_some_and(|m| m.contains_key(&edge.summary_node_hash)) {
             return Err(DbError::InvalidArgument(format!(
                 "duplicate summary_node_hash {} in trace '{}'",
                 hex_encode(&edge.summary_node_hash),
@@ -2523,7 +2730,7 @@ impl CompactionEdgeIndex {
             )));
         }
 
-        let existing_ids = self.by_trace.get(&edge.trace_id);
+        let existing_ids = self.by_trace.get(edge.trace_id.as_str());
         let existing_count = existing_ids.map_or(0, Vec::len);
         if existing_count >= MAX_COMPACTION_CHAIN_DEPTH {
             return Err(DbError::InvalidArgument(format!(
@@ -2545,30 +2752,27 @@ impl CompactionEdgeIndex {
         }
 
         // Fast-path chronological DAG validation vs full iterative Kahn cycle & depth verification.
-        let referenced = self.by_trace_referenced.get(&edge.trace_id);
+        let referenced = self.by_trace_referenced.get(edge.trace_id.as_str());
         let summary_unreferenced =
             referenced.is_none_or(|set| !set.contains(&edge.summary_node_hash));
         let post_unreferenced = match edge.post_compaction_first_hash {
             None => true,
             Some(p) => {
                 referenced.is_none_or(|set| !set.contains(&p))
-                    && !self
-                        .by_trace_summary
-                        .contains_key(&(edge.trace_id.clone(), p))
+                    && !trace_summaries.is_some_and(|m| m.contains_key(&p))
             }
         };
 
         let computed_depth = if summary_unreferenced && post_unreferenced {
             let mut max_child_depth = 0usize;
-            if let Some(&d) = self
-                .summary_depth
-                .get(&(edge.trace_id.clone(), edge.pre_compaction_head))
-            {
-                max_child_depth = max_child_depth.max(d);
-            }
-            for &th in &edge.compacted_turn_hashes {
-                if let Some(&d) = self.summary_depth.get(&(edge.trace_id.clone(), th)) {
+            if let Some(depths) = self.summary_depth.get(edge.trace_id.as_str()) {
+                if let Some(&d) = depths.get(&edge.pre_compaction_head) {
                     max_child_depth = max_child_depth.max(d);
+                }
+                for &th in &edge.compacted_turn_hashes {
+                    if let Some(&d) = depths.get(&th) {
+                        max_child_depth = max_child_depth.max(d);
+                    }
                 }
             }
             let d = max_child_depth.saturating_add(1);
@@ -2682,15 +2886,18 @@ impl CompactionEdgeIndex {
             None
         };
 
-        // Commit into in-memory indexes.
-        let trace_id = edge.trace_id.clone();
+        // Commit into in-memory indexes using one interned `Arc<str>` key per trace.
+        let trace_key = self.intern_trace_id(&edge.trace_id);
         let edge_id = edge.edge_id;
         let summary_hash = edge.summary_node_hash;
         self.trace_owner_tenant
-            .entry(trace_id.clone())
-            .or_insert_with(|| edge.tenant_id.clone());
+            .entry(Arc::clone(&trace_key))
+            .or_insert_with(|| Arc::<str>::from(edge.tenant_id.as_str()));
         {
-            let ref_set = self.by_trace_referenced.entry(trace_id.clone()).or_default();
+            let ref_set = self
+                .by_trace_referenced
+                .entry(Arc::clone(&trace_key))
+                .or_default();
             ref_set.insert(edge.pre_compaction_head);
             for &th in &edge.compacted_turn_hashes {
                 ref_set.insert(th);
@@ -2700,20 +2907,35 @@ impl CompactionEdgeIndex {
             }
         }
         self.by_trace_summary
-            .insert((trace_id.clone(), summary_hash), edge_id);
-        for &th in &edge.compacted_turn_hashes {
-            self.compacted_by_edge
-                .insert((trace_id.clone(), th), edge_id);
+            .entry(Arc::clone(&trace_key))
+            .or_default()
+            .insert(summary_hash, edge_id);
+        {
+            let compacted_map = self
+                .compacted_by_edge
+                .entry(Arc::clone(&trace_key))
+                .or_default();
+            compacted_map.reserve(edge.compacted_turn_hashes.len());
+            for &th in &edge.compacted_turn_hashes {
+                compacted_map.insert(th, edge_id);
+            }
         }
         if let Some(d) = computed_depth {
-            self.summary_depth.insert((trace_id.clone(), summary_hash), d);
+            self.summary_depth
+                .entry(Arc::clone(&trace_key))
+                .or_default()
+                .insert(summary_hash, d);
         } else if let Some(pairs) = updated_depths {
+            let depth_map = self
+                .summary_depth
+                .entry(Arc::clone(&trace_key))
+                .or_default();
             for (sh, d) in pairs {
-                self.summary_depth.insert((trace_id.clone(), sh), d);
+                depth_map.insert(sh, d);
             }
         }
         self.edges_by_id.insert(edge_id, edge.clone());
-        let trace_list = self.by_trace.entry(trace_id).or_default();
+        let trace_list = self.by_trace.entry(trace_key).or_default();
         trace_list.push(edge_id);
         trace_list.sort_by(|a, b| {
             let ea = &self.edges_by_id[a];
@@ -2723,11 +2945,34 @@ impl CompactionEdgeIndex {
                 .then_with(|| ea.timestamp_ns.cmp(&eb.timestamp_ns))
                 .then_with(|| ea.edge_id.cmp(&eb.edge_id))
         });
+        let tenant_key = self.intern_tenant_id(&edge.tenant_id);
+        self.approx_mem_bytes = self.approx_mem_bytes.saturating_add(delta_mem);
+        let t_used = self.tenant_mem_bytes.entry(tenant_key).or_insert(0);
+        *t_used = t_used.saturating_add(delta_mem);
 
         Ok((edge, true))
     }
 
     fn set_trace_head(&mut self, trace_id: &str, tenant_id: &str, head: [u8; 32]) -> Result<()> {
+        let enforce_id_cap_512 = !crate::cluster::apply_level::legacy_compaction_id_cap_active();
+        let enforce_mem_budget = !crate::cluster::apply_level::is_in_replicated_apply_scope();
+        self.set_trace_head_with_limits(
+            trace_id,
+            tenant_id,
+            head,
+            enforce_id_cap_512,
+            enforce_mem_budget,
+        )
+    }
+
+    fn set_trace_head_with_limits(
+        &mut self,
+        trace_id: &str,
+        tenant_id: &str,
+        head: [u8; 32],
+        enforce_id_cap_512: bool,
+        enforce_mem_budget: bool,
+    ) -> Result<()> {
         if tenant_id.trim().is_empty() {
             return Err(DbError::PermissionDenied(
                 "tenant_id must not be empty when recording a trace head".into(),
@@ -2738,22 +2983,48 @@ impl CompactionEdgeIndex {
                 "trace_id must not be empty when recording a trace head".into(),
             ));
         }
+        let id_cap = if enforce_id_cap_512 {
+            MAX_COMPACTION_ID_LEN
+        } else {
+            MAX_COMPACTION_STRING_LEN
+        };
+        if trace_id.len() > id_cap || tenant_id.len() > id_cap {
+            return Err(DbError::PayloadTooLarge(format!(
+                "trace head identifier exceeds cap ({id_cap} bytes)"
+            )));
+        }
         if head == [0u8; 32] {
             return Err(DbError::InvalidArgument(
                 "trace head hash must not be zero".into(),
             ));
         }
+        let is_new_trace = !self.trace_owner_tenant.contains_key(trace_id);
         if let Some(owner) = self.trace_owner_tenant.get(trace_id)
-            && owner != tenant_id
+            && owner.as_ref() != tenant_id
         {
             return Err(DbError::PermissionDenied(format!(
                 "trace '{trace_id}' belongs to another tenant; cross-tenant head update denied"
             )));
         }
+        let delta_mem = if is_new_trace {
+            trace_id.len().saturating_add(tenant_id.len()).saturating_add(512)
+        } else {
+            0
+        };
+        if enforce_mem_budget && delta_mem > 0 {
+            self.check_mem_budget(tenant_id, delta_mem)?;
+        }
+        let trace_key = self.intern_trace_id(trace_id);
+        let tenant_key = self.intern_tenant_id(tenant_id);
         self.trace_owner_tenant
-            .entry(trace_id.to_string())
-            .or_insert_with(|| tenant_id.to_string());
-        self.trace_heads.insert(trace_id.to_string(), head);
+            .entry(Arc::clone(&trace_key))
+            .or_insert_with(|| Arc::clone(&tenant_key));
+        self.trace_heads.insert(trace_key, head);
+        if delta_mem > 0 {
+            self.approx_mem_bytes = self.approx_mem_bytes.saturating_add(delta_mem);
+            let t_used = self.tenant_mem_bytes.entry(tenant_key).or_insert(0);
+            *t_used = t_used.saturating_add(delta_mem);
+        }
         Ok(())
     }
 
@@ -2764,7 +3035,7 @@ impl CompactionEdgeIndex {
             ));
         }
         if let Some(owner) = self.trace_owner_tenant.get(trace_id)
-            && owner != tenant_id
+            && owner.as_ref() != tenant_id
         {
             return Err(DbError::PermissionDenied(format!(
                 "trace '{trace_id}' belongs to another tenant; cross-tenant read denied"
@@ -2780,7 +3051,7 @@ impl CompactionEdgeIndex {
             ));
         }
         if let Some(owner) = self.trace_owner_tenant.get(trace_id)
-            && owner != tenant_id
+            && owner.as_ref() != tenant_id
         {
             return Err(DbError::PermissionDenied(format!(
                 "trace '{trace_id}' belongs to another tenant; cross-tenant compaction read denied"
@@ -2937,7 +3208,7 @@ fn parse_compaction_edges_log_bytes(
                         "compaction_edges.log frame AAD edge_id mismatch".into(),
                     ));
                 }
-                let _ = index.validate_and_insert_edge(edge)?;
+                let _ = index.validate_and_insert_edge_with_limits(edge, false, false)?;
             }
             COMPACTION_KIND_TRACE_HEAD => {
                 let (trace_id, tenant_id, head) = decode_trace_head_binary(raw_slice)?;
@@ -2947,7 +3218,7 @@ fn parse_compaction_edges_log_bytes(
                         "compaction_edges.log trace_head frame AAD mismatch".into(),
                     ));
                 }
-                index.set_trace_head(&trace_id, &tenant_id, head)?;
+                index.set_trace_head_with_limits(&trace_id, &tenant_id, head, false, false)?;
             }
             other => {
                 return Err(DbError::Corruption(format!(
@@ -3045,24 +3316,37 @@ fn load_compaction_edges_log(
 
 fn rollback_inserted_compaction_edge(idx: &mut CompactionEdgeIndex, edge: &CompactionEdge) {
     idx.edges_by_id.remove(&edge.edge_id);
-    idx.by_trace_summary
-        .remove(&(edge.trace_id.clone(), edge.summary_node_hash));
-    for &th in &edge.compacted_turn_hashes {
-        idx.compacted_by_edge
-            .remove(&(edge.trace_id.clone(), th));
+    if let Some(summaries) = idx.by_trace_summary.get_mut(edge.trace_id.as_str()) {
+        summaries.remove(&edge.summary_node_hash);
+        if summaries.is_empty() {
+            idx.by_trace_summary.remove(edge.trace_id.as_str());
+        }
     }
-    idx.summary_depth
-        .remove(&(edge.trace_id.clone(), edge.summary_node_hash));
-    if let Some(list) = idx.by_trace.get_mut(&edge.trace_id) {
+    if let Some(compacted) = idx.compacted_by_edge.get_mut(edge.trace_id.as_str()) {
+        for &th in &edge.compacted_turn_hashes {
+            compacted.remove(&th);
+        }
+        if compacted.is_empty() {
+            idx.compacted_by_edge.remove(edge.trace_id.as_str());
+        }
+    }
+    if let Some(depths) = idx.summary_depth.get_mut(edge.trace_id.as_str()) {
+        depths.remove(&edge.summary_node_hash);
+        if depths.is_empty() {
+            idx.summary_depth.remove(edge.trace_id.as_str());
+        }
+    }
+    if let Some(list) = idx.by_trace.get_mut(edge.trace_id.as_str()) {
         list.retain(|id| *id != edge.edge_id);
         if list.is_empty() {
-            idx.by_trace.remove(&edge.trace_id);
-            idx.by_trace_referenced.remove(&edge.trace_id);
-            if !idx.trace_heads.contains_key(&edge.trace_id) {
-                idx.trace_owner_tenant.remove(&edge.trace_id);
+            idx.by_trace.remove(edge.trace_id.as_str());
+            idx.by_trace_referenced.remove(edge.trace_id.as_str());
+            if !idx.trace_heads.contains_key(edge.trace_id.as_str()) {
+                idx.trace_owner_tenant.remove(edge.trace_id.as_str());
             }
         }
     }
+    idx.recompute_approx_mem_bytes();
 }
 
 #[derive(Debug, Default, Clone)]
@@ -3573,6 +3857,9 @@ impl MerkleReadHandle {
                 .index
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if idx.corrupted_chunks.contains_key(hash) {
+                return Ok(false);
+            }
             if idx.staged_index.contains_key(hash) || idx.chunks.contains_key(hash) {
                 return Ok(true);
             }
@@ -5999,10 +6286,34 @@ impl MerkleReadHandle {
         head: Hash256,
         max_bytes: usize,
     ) -> Result<Option<Vec<ChatMessage>>> {
+        self.reconstruct_messages_bounded_inner(head, max_bytes, 0, false)
+    }
+
+    /// Variant of [`Self::reconstruct_messages_bounded`] that charges `per_msg_overhead` bytes
+    /// per message against `max_bytes` while walking the DAG (stopping before loading chunks for
+    /// huge counts of tiny turns) and returns `Err(DbError::NotFound)` when a local message chunk
+    /// is missing so callers can distinguish unreadable DAG chains from size-limit refusals.
+    pub(crate) fn reconstruct_messages_bounded_with_overhead(
+        &self,
+        head: Hash256,
+        max_bytes: usize,
+        per_msg_overhead: usize,
+    ) -> Result<Option<Vec<ChatMessage>>> {
+        self.reconstruct_messages_bounded_inner(head, max_bytes, per_msg_overhead, true)
+    }
+
+    fn reconstruct_messages_bounded_inner(
+        &self,
+        head: Hash256,
+        max_bytes: usize,
+        per_msg_overhead: usize,
+        error_on_missing_local: bool,
+    ) -> Result<Option<Vec<ChatMessage>>> {
         let mut chain = Vec::new();
         let mut cur = Some(head);
         let mut total = 0usize;
         let mut seen = HashSet::new();
+        let min_per_node = per_msg_overhead.saturating_add(2);
         while let Some(h) = cur {
             if !seen.insert(h) {
                 return Err(DbError::Corruption("cycle detected in Merkle-DAG".into()));
@@ -6010,18 +6321,27 @@ impl MerkleReadHandle {
             let Some(node) = self.resolve_dag_node(h)? else {
                 return Err(DbError::NotFound(format!("DAG node {}", h.to_hex())));
             };
-            // Every stored message chunk is a JSON object (>= 2 bytes `{}`), so if the
-            // remaining chain depth alone exceeds `max_bytes`, bail out without walking
-            // tens of thousands of ancestors.
+            // Every stored message chunk is a JSON object (>= 2 bytes `{}`), plus any
+            // per-message memory overhead, so if the remaining chain depth alone exceeds
+            // `max_bytes`, bail out without walking tens of thousands of ancestors.
             if node.depth > 0
-                && total.saturating_add((node.depth as usize).saturating_mul(2)) > max_bytes
+                && total.saturating_add((node.depth as usize).saturating_mul(min_per_node))
+                    > max_bytes
             {
                 return Ok(None);
             }
             let Some(rl) = self.blob_raw_len(node.chunk_hash)? else {
+                if error_on_missing_local && self.remote_store.is_none() {
+                    return Err(DbError::NotFound(format!(
+                        "message chunk {}",
+                        node.chunk_hash.to_hex()
+                    )));
+                }
                 return Ok(None);
             };
-            total = total.saturating_add(rl as usize);
+            total = total
+                .saturating_add(rl as usize)
+                .saturating_add(per_msg_overhead);
             if total > max_bytes {
                 return Ok(None);
             }
@@ -6077,12 +6397,54 @@ pub struct PendingRemoteMerkleBatch {
     store: Arc<dyn ObjectStore>,
     prefix: String,
     first_pack_id: u32,
+    next_pack_id_after_attempt: u32,
+    pack_id_initialized: bool,
     solid_blocks: Vec<PendingRemoteSolidBlock>,
     chunks: Vec<(Hash256, Vec<u8>)>,
     dags: Vec<(Hash256, [u8; 109])>,
+    local_dir: PathBuf,
+    local_pack_reads: Vec<(u32, u64, u64)>,
+    local_dag_read: Option<(u64, u64)>,
+    restore_payloads_to_ram_on_error: bool,
+    has_more_local_windows: bool,
+    uploaded_packs: Vec<DecodedRemotePack>,
     pub_pack_id: u32,
     pub_pack_offset: u64,
     pub_dag_offset: u64,
+}
+
+fn estimate_remote_pack_count(
+    solid_blocks: &[PendingRemoteSolidBlock],
+    chunks: &[(Hash256, Vec<u8>)],
+    dag_count: usize,
+) -> u32 {
+    let mut packs = 0u32;
+    let mut cur_len = 12usize;
+    let mut push_item = |item_len: usize| {
+        if cur_len > 12 && cur_len.saturating_add(item_len).saturating_add(4) > MAX_REMOTE_TPAK_BYTES
+        {
+            packs = packs.saturating_add(1);
+            cur_len = 12;
+        }
+        cur_len = cur_len.saturating_add(item_len);
+    };
+    for sb in solid_blocks {
+        if sb.record_bytes.len() >= 48 && !sb.toc_entries.is_empty() {
+            push_item(sb.record_bytes.len());
+        }
+    }
+    for (_, buf) in chunks {
+        if buf.len() >= 44 {
+            push_item(buf.len());
+        }
+    }
+    for _ in 0..dag_count {
+        push_item(109);
+    }
+    if cur_len > 12 {
+        packs = packs.saturating_add(1);
+    }
+    packs.max(1)
 }
 
 type DecodedRemotePack = (
@@ -6098,29 +6460,219 @@ pub struct UploadedRemoteMerkleBatch {
     pub packs_uploaded: usize,
     pub puts_issued: usize,
     next_pack_id: u32,
+    pack_id_initialized: bool,
     pub_pack_id: u32,
     pub_pack_offset: u64,
     pub_dag_offset: u64,
     loaded_packs: Vec<DecodedRemotePack>,
 }
 
+fn discover_max_remote_pack_id(
+    store: &dyn ObjectStore,
+    prefix: &str,
+) -> Result<(u32, Vec<(u32, String)>)> {
+    let keys = store.list(&format!("{prefix}/merkle/packs/"))?;
+    let mut max_id = 0u32;
+    let mut existing_tidx_keys: Vec<(u32, String)> = Vec::new();
+    for k in keys {
+        if let Some(pid) = parse_remote_pack_id_from_key(&k, ".tidx") {
+            max_id = max_id.max(pid);
+            existing_tidx_keys.push((pid, k));
+        } else if let Some(pid) = parse_remote_pack_id_from_key(&k, ".tpak") {
+            max_id = max_id.max(pid);
+        }
+    }
+    Ok((max_id, existing_tidx_keys))
+}
+
+/// Compute the sibling path for the remote published watermark file outside `chunks/` so
+/// `chunks/` stays strictly restricted to known pack/log/marker files (`LocalRepack`, `VACUUM`,
+/// GDPR purge, and rollback compatibility). For `<data_dir>/chunks` this resolves to
+/// `<data_dir>/remote_published_watermark.meta`; for standalone non-`chunks` test directories
+/// such as `<base>/writer` and `<base>/reader` it scopes the sibling filename by directory name
+/// so adjacent stores under the same parent never share a watermark file.
+fn remote_published_watermark_path(dir: &Path) -> PathBuf {
+    let dir_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("chunks");
+    let file_name = if dir_name == "chunks" {
+        REMOTE_PUBLISHED_WATERMARK_FILE.to_string()
+    } else {
+        format!(".{dir_name}.{REMOTE_PUBLISHED_WATERMARK_FILE}")
+    };
+    match dir.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
+        _ => PathBuf::from(file_name),
+    }
+}
+
+fn write_remote_published_watermark(
+    dir: &Path,
+    prefix: &str,
+    pack_id: u32,
+    pack_offset: u64,
+    dag_offset: u64,
+    last_remote_pack_id: u32,
+) -> Result<()> {
+    let body = format!(
+        "version=1\nprefix={prefix}\npack_id={pack_id}\npack_offset={pack_offset}\ndag_offset={dag_offset}\nlast_remote_pack_id={last_remote_pack_id}\n"
+    );
+    let final_path = remote_published_watermark_path(dir);
+    let final_name = final_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(REMOTE_PUBLISHED_WATERMARK_FILE);
+    let tmp_path = final_path.with_file_name(format!("{final_name}.tmp.{}", std::process::id()));
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp_path)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp_path, &final_path)?;
+    if let Some(parent) = final_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        crate::storage::kernel_io::sync_dir(parent)?;
+    }
+    Ok(())
+}
+
+fn read_remote_published_watermark(dir: &Path, expected_prefix: &str) -> Option<(u32, u64, u64, u32)> {
+    let path = remote_published_watermark_path(dir);
+    let text = fs::read_to_string(path).ok()?;
+    let mut version = None;
+    let mut prefix = None;
+    let mut pack_id = None;
+    let mut pack_offset = None;
+    let mut dag_offset = None;
+    let mut last_remote_pack_id = Some(0u32);
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("version=") {
+            version = v.trim().parse::<u32>().ok();
+        } else if let Some(v) = line.strip_prefix("prefix=") {
+            prefix = Some(v.to_string());
+        } else if let Some(v) = line.strip_prefix("pack_id=") {
+            pack_id = v.trim().parse::<u32>().ok();
+        } else if let Some(v) = line.strip_prefix("pack_offset=") {
+            pack_offset = v.trim().parse::<u64>().ok();
+        } else if let Some(v) = line.strip_prefix("dag_offset=") {
+            dag_offset = v.trim().parse::<u64>().ok();
+        } else if let Some(v) = line.strip_prefix("last_remote_pack_id=") {
+            last_remote_pack_id = v.trim().parse::<u32>().ok();
+        }
+    }
+    if version != Some(1) || prefix.as_deref() != Some(expected_prefix) {
+        return None;
+    }
+    Some((pack_id?, pack_offset?, dag_offset?, last_remote_pack_id?))
+}
+
+pub(crate) fn remove_remote_published_watermark(dir: &Path) {
+    let path = remote_published_watermark_path(dir);
+    if path.exists() {
+        let _ = fs::remove_file(&path);
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = crate::storage::kernel_io::sync_dir(parent);
+        }
+    }
+    // Also remove any legacy in-dir watermark file if present from a prior dev build.
+    let legacy = dir.join(REMOTE_PUBLISHED_WATERMARK_FILE);
+    if legacy != path && legacy.exists() {
+        let _ = fs::remove_file(&legacy);
+        let _ = crate::storage::kernel_io::sync_dir(dir);
+    }
+}
+
 impl PendingRemoteMerkleBatch {
+    /// Whether additional bounded local pack or DAG windows remain unpublished beyond this batch.
+    pub fn has_more_local_windows(&self) -> bool {
+        self.has_more_local_windows
+    }
+
     /// Pack pending solid blocks, standalone chunks & DAG nodes into 64 MiB `.tpak` + compact
     /// `MTIX` v1/v2 `.tidx` packfiles and upload to `ObjectStore` 8-way in parallel completely OFF
-    /// any database lock (retains full 4 MiB solid Zstd compression in GCS/S3!).
+    /// any database lock (retains full 4 MiB solid Zstd compression in GCS/S3!). Any local pack
+    /// or DAG slices planned in `take_pending_remote_batch` are read here off-lock in bounded
+    /// ranges so callers never stall on disk I/O while holding the database write lock.
     pub fn upload(
         mut self,
     ) -> std::result::Result<UploadedRemoteMerkleBatch, Box<(DbError, PendingRemoteMerkleBatch)>> {
-        if self.solid_blocks.is_empty() && self.chunks.is_empty() && self.dags.is_empty() {
+        if self.solid_blocks.is_empty()
+            && self.chunks.is_empty()
+            && self.dags.is_empty()
+            && self.local_pack_reads.is_empty()
+            && self.local_dag_read.is_none()
+        {
             return Ok(UploadedRemoteMerkleBatch {
                 packs_uploaded: 0,
                 puts_issued: 0,
                 next_pack_id: self.first_pack_id,
+                pack_id_initialized: self.pack_id_initialized,
                 pub_pack_id: self.pub_pack_id,
                 pub_pack_offset: self.pub_pack_offset,
                 pub_dag_offset: self.pub_dag_offset,
                 loaded_packs: Vec::new(),
             });
+        }
+
+        // Perform bounded local pack & DAG file reads completely off the engine write lock.
+        let planned_pack_reads = std::mem::take(&mut self.local_pack_reads);
+        for &(pid, start_off, end_off) in &planned_pack_reads {
+            if let Err(e) = read_raw_records_from_pack_range(
+                &self.local_dir,
+                pid,
+                start_off,
+                end_off,
+                &mut self.solid_blocks,
+                &mut self.chunks,
+            ) {
+                self.local_pack_reads = planned_pack_reads;
+                return Err(Box::new((e, self)));
+            }
+        }
+        let planned_dag_read = self.local_dag_read.take();
+        if let Some((start_off, end_off)) = planned_dag_read {
+            let dag_path = self.local_dir.join("dag_nodes.log");
+            if dag_path.exists()
+                && let Err(e) =
+                    read_raw_dags_from_log_range(&dag_path, start_off, end_off, &mut self.dags)
+            {
+                self.local_dag_read = Some((start_off, end_off));
+                return Err(Box::new((e, self)));
+            }
+        }
+
+        if self.solid_blocks.is_empty() && self.chunks.is_empty() && self.dags.is_empty() {
+            return Ok(UploadedRemoteMerkleBatch {
+                packs_uploaded: 0,
+                puts_issued: 0,
+                next_pack_id: self.first_pack_id,
+                pack_id_initialized: self.pack_id_initialized,
+                pub_pack_id: self.pub_pack_id,
+                pub_pack_offset: self.pub_pack_offset,
+                pub_dag_offset: self.pub_dag_offset,
+                loaded_packs: Vec::new(),
+            });
+        }
+
+        // Refuse uploads until a remote pack-directory LIST has succeeded at least once so
+        // restarts never allocate an already-occupied pack ID.
+        if !self.pack_id_initialized {
+            match discover_max_remote_pack_id(self.store.as_ref(), &self.prefix) {
+                Ok((max_id, _)) => {
+                    self.first_pack_id = self.first_pack_id.max(max_id.saturating_add(1));
+                    self.pack_id_initialized = true;
+                }
+                Err(e) => return Err(Box::new((e, self))),
+            }
         }
 
         // Deduplicate chunks (solid blocks first so they preserve cross-chunk Zstd compression!)
@@ -6153,6 +6705,28 @@ impl PendingRemoteMerkleBatch {
             raw_solid_blocks: Vec<PendingRemoteSolidBlock>,
             raw_chunks: Vec<(Hash256, Vec<u8>)>,
             raw_dags: Vec<(Hash256, [u8; 109])>,
+        }
+
+        impl BuiltPack {
+            fn rebind_pack_id(&mut self, new_pack_id: u32) {
+                self.pack_id = new_pack_id;
+                self.tpak_bytes[8..12].copy_from_slice(&new_pack_id.to_le_bytes());
+                let body_len = self.tpak_bytes.len() - 4;
+                let tpak_crc = crc32c(&self.tpak_bytes[..body_len]);
+                self.tpak_bytes[body_len..].copy_from_slice(&tpak_crc.to_le_bytes());
+                for (_, loc) in &mut self.chunk_locs {
+                    loc.pack_id = (loc.pack_id & SOLID_PACK_BIT) | new_pack_id;
+                }
+                for (_, loc) in &mut self.dag_locs {
+                    loc.pack_id = new_pack_id;
+                }
+                self.tidx_bytes = encode_remote_pack_tidx(
+                    new_pack_id,
+                    &self.chunk_locs,
+                    &self.dag_locs,
+                    &self.solid_locs,
+                );
+            }
         }
 
         let finalize_pack = |pack_id: u32,
@@ -6193,6 +6767,7 @@ impl PendingRemoteMerkleBatch {
         };
 
         let mut packs: Vec<BuiltPack> = Vec::new();
+        let keep_raw = self.restore_payloads_to_ram_on_error;
         let mut cur_pack_id = self.first_pack_id.max(1);
         let mut cur_tpak = start_pack_buf(cur_pack_id);
         let mut cur_chunk_locs: Vec<(Hash256, RemoteChunkLoc)> = Vec::new();
@@ -6251,7 +6826,9 @@ impl PendingRemoteMerkleBatch {
                     ));
                 }
             }
-            cur_raw_solid_blocks.push(sb);
+            if keep_raw {
+                cur_raw_solid_blocks.push(sb);
+            }
         }
 
         for (h, buf) in standalone_chunks {
@@ -6295,7 +6872,9 @@ impl PendingRemoteMerkleBatch {
                     comp_len,
                 },
             ));
-            cur_raw_chunks.push((h, buf));
+            if keep_raw {
+                cur_raw_chunks.push((h, buf));
+            }
         }
 
         for (h, rec) in unique_dags {
@@ -6328,7 +6907,9 @@ impl PendingRemoteMerkleBatch {
                     offset,
                 },
             ));
-            cur_raw_dags.push((h, rec));
+            if keep_raw {
+                cur_raw_dags.push((h, rec));
+            }
         }
 
         if !cur_chunk_locs.is_empty() || !cur_dag_locs.is_empty() {
@@ -6350,6 +6931,7 @@ impl PendingRemoteMerkleBatch {
                 packs_uploaded: 0,
                 puts_issued: 0,
                 next_pack_id: cur_pack_id,
+                pack_id_initialized: self.pack_id_initialized,
                 pub_pack_id: self.pub_pack_id,
                 pub_pack_offset: self.pub_pack_offset,
                 pub_dag_offset: self.pub_dag_offset,
@@ -6357,32 +6939,95 @@ impl PendingRemoteMerkleBatch {
             });
         }
 
-        let put_with_retry = |key: &str, data: &[u8]| -> Result<()> {
+        let put_if_none_match_with_retry = |key: &str, data: &[u8]| -> Result<bool> {
             let mut last_err = None;
-            for _ in 0..3 {
-                match self.store.put(key, data) {
-                    Ok(()) => return Ok(()),
+            for attempt in 0..3u64 {
+                if attempt > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(50 * attempt));
+                }
+                match self.store.put_if_none_match(key, data) {
+                    Ok(true) => return Ok(true),
+                    Ok(false) => {
+                        // If a prior attempt in this retry loop returned an ambiguous transport
+                        // error, the object may have committed before the HTTP 200 was lost.
+                        // Verify byte-for-byte; a failed read-back is retried rather than
+                        // misclassified as another writer's conflict.
+                        if attempt > 0 {
+                            match self.store.get(key) {
+                                Ok(existing) if existing == data => return Ok(true),
+                                Ok(_) => return Ok(false),
+                                Err(e) => {
+                                    last_err = Some(e);
+                                    continue;
+                                }
+                            }
+                        }
+                        return Ok(false);
+                    }
                     Err(e) => last_err = Some(e),
                 }
             }
             Err(last_err.unwrap_or_else(|| DbError::Storage("remote object put retry exhausted".into())))
         };
 
-        // Upload `.tpak` payload FIRST, then `.tidx` pack directory (up to 8 packs in parallel over
-        // pooled Keep-Alive TLS 1.3 connections!) so stateless readers NEVER see a dangling `.tidx`.
+        let next_available_id = AtomicU32::new(cur_pack_id);
+        let puts_issued_total = AtomicUsize::new(0);
+        const MAX_PACK_ID_CONFLICT_RETRIES: usize = 16;
+
+        let upload_one_pack = |pack: &mut BuiltPack| -> Result<()> {
+            for _attempt in 0..MAX_PACK_ID_CONFLICT_RETRIES {
+                let tpak_key = remote_pack_key(&self.prefix, pack.pack_id);
+                let tidx_key = remote_pack_tidx_key(&self.prefix, pack.pack_id);
+                puts_issued_total.fetch_add(1, Ordering::Relaxed);
+                let created_tpak = put_if_none_match_with_retry(&tpak_key, &pack.tpak_bytes)?;
+                if created_tpak {
+                    puts_issued_total.fetch_add(1, Ordering::Relaxed);
+                    match put_if_none_match_with_retry(&tidx_key, &pack.tidx_bytes) {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => {
+                            // `Ok(false)` means `tidx_key` already exists in object storage; NEVER
+                            // delete `tpak_key` here because a live `.tidx` may reference it.
+                        }
+                        Err(e) => {
+                            // Clean up our uncommitted `.tpak` ONLY when `tidx_key` is confirmed
+                            // absent (`Ok(false)`). If `exists(&tidx_key)` returns `Ok(true)` or
+                            // `Err(_)` (ambiguous), keep `tpak_key` intact so a committed `.tidx`
+                            // is never orphaned.
+                            if matches!(self.store.exists(&tidx_key), Ok(false)) {
+                                let _ = self.store.delete(&tpak_key);
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                // Existing object at this pack ID: refresh the remote high-water mark and move
+                // to an unused pack ID without overwriting sealed packs.
+                let (max_id, _) = discover_max_remote_pack_id(self.store.as_ref(), &self.prefix)?;
+                let floor = max_id
+                    .max(pack.pack_id)
+                    .saturating_add(1);
+                next_available_id.fetch_max(floor, Ordering::AcqRel);
+                let new_id = next_available_id.fetch_add(1, Ordering::AcqRel);
+                pack.rebind_pack_id(new_id);
+            }
+            Err(DbError::Storage(format!(
+                "remote merkle pack upload exceeded {MAX_PACK_ID_CONFLICT_RETRIES} pack ID conflict retries"
+            )))
+        };
+
+        // Upload `.tpak` payload FIRST, then `.tidx` pack directory using conditional
+        // `put_if_none_match` (up to 8 packs in parallel) so readers never see a dangling `.tidx`
+        // and sealed remote packs are never overwritten.
         let pack_count = packs.len();
+        let pack_slots: Vec<Mutex<BuiltPack>> = packs.into_iter().map(Mutex::new).collect();
         let uploaded_flags: Vec<AtomicBool> =
             (0..pack_count).map(|_| AtomicBool::new(false)).collect();
         let first_err: Mutex<Option<DbError>> = Mutex::new(None);
         let cancel = AtomicBool::new(false);
 
         if pack_count == 1 {
-            let p = &packs[0];
-            let tpak_key = remote_pack_key(&self.prefix, p.pack_id);
-            let tidx_key = remote_pack_tidx_key(&self.prefix, p.pack_id);
-            match put_with_retry(&tpak_key, &p.tpak_bytes)
-                .and_then(|()| put_with_retry(&tidx_key, &p.tidx_bytes))
-            {
+            let mut p = pack_slots[0].lock().unwrap();
+            match upload_one_pack(&mut p) {
                 Ok(()) => uploaded_flags[0].store(true, Ordering::Release),
                 Err(e) => {
                     *first_err.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
@@ -6393,28 +7038,23 @@ impl PendingRemoteMerkleBatch {
             let next_idx = AtomicUsize::new(0);
             std::thread::scope(|scope| {
                 for _ in 0..concurrency {
-                    let packs_ref = &packs;
+                    let slots_ref = &pack_slots;
                     let flags_ref = &uploaded_flags;
                     let next_ref = &next_idx;
                     let cancel_ref = &cancel;
                     let err_ref = &first_err;
-                    let prefix_ref = &self.prefix;
-                    let put_fn = &put_with_retry;
+                    let upload_fn = &upload_one_pack;
                     scope.spawn(move || {
                         loop {
                             if cancel_ref.load(Ordering::Acquire) {
                                 break;
                             }
                             let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                            if idx >= packs_ref.len() {
+                            if idx >= slots_ref.len() {
                                 break;
                             }
-                            let p = &packs_ref[idx];
-                            let tpak_key = remote_pack_key(prefix_ref, p.pack_id);
-                            let tidx_key = remote_pack_tidx_key(prefix_ref, p.pack_id);
-                            match put_fn(&tpak_key, &p.tpak_bytes)
-                                .and_then(|()| put_fn(&tidx_key, &p.tidx_bytes))
-                            {
+                            let mut p = slots_ref[idx].lock().unwrap();
+                            match upload_fn(&mut p) {
                                 Ok(()) => flags_ref[idx].store(true, Ordering::Release),
                                 Err(e) => {
                                     cancel_ref.store(true, Ordering::Release);
@@ -6432,17 +7072,34 @@ impl PendingRemoteMerkleBatch {
             });
         }
 
+        let packs: Vec<BuiltPack> = pack_slots
+            .into_iter()
+            .map(|m| m.into_inner().unwrap())
+            .collect();
+
         if let Some(e) = first_err.into_inner().ok().flatten() {
             let mut rem_solids = Vec::new();
             let mut rem_chunks = Vec::new();
             let mut rem_dags = Vec::new();
+            let mut next_free_id = next_available_id.load(Ordering::Acquire).max(cur_pack_id);
             for (i, pack) in packs.into_iter().enumerate() {
-                if !uploaded_flags[i].load(Ordering::Acquire) {
+                next_free_id = next_free_id.max(pack.pack_id.saturating_add(1));
+                if uploaded_flags[i].load(Ordering::Acquire) {
+                    self.uploaded_packs.push((
+                        pack.pack_id,
+                        pack.chunk_locs,
+                        pack.dag_locs,
+                        pack.solid_locs,
+                    ));
+                } else {
                     rem_solids.extend(pack.raw_solid_blocks);
                     rem_chunks.extend(pack.raw_chunks);
                     rem_dags.extend(pack.raw_dags);
                 }
             }
+            self.first_pack_id = self.first_pack_id.max(next_free_id);
+            self.next_pack_id_after_attempt =
+                self.next_pack_id_after_attempt.max(next_free_id);
             self.solid_blocks = rem_solids;
             self.chunks = rem_chunks;
             self.dags = rem_dags;
@@ -6458,12 +7115,13 @@ impl PendingRemoteMerkleBatch {
                 pack.solid_locs,
             ));
         }
-        let puts_issued = loaded_packs.len().saturating_mul(2);
+        let puts_issued = puts_issued_total.load(Ordering::Relaxed);
 
         Ok(UploadedRemoteMerkleBatch {
             packs_uploaded: loaded_packs.len(),
             puts_issued,
-            next_pack_id: cur_pack_id,
+            next_pack_id: next_available_id.load(Ordering::Acquire),
+            pack_id_initialized: self.pack_id_initialized,
             pub_pack_id: self.pub_pack_id,
             pub_pack_offset: self.pub_pack_offset,
             pub_dag_offset: self.pub_dag_offset,
@@ -6510,13 +7168,51 @@ pub struct MerkleDagStore {
     remote_prewarm_started: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     next_remote_pack_id: u32,
+    remote_pack_id_initialized: bool,
     remote_published_pack_id: u32,
     remote_published_pack_offset: u64,
     remote_published_dag_offset: u64,
     pending_remote_solid_blocks: Vec<PendingRemoteSolidBlock>,
     pending_remote_chunks: Vec<(Hash256, Vec<u8>)>,
     pending_remote_dags: Vec<(Hash256, [u8; 109])>,
+    /// Earliest local `(pack_id, offset)` held in `pending_remote_solid_blocks`/`pending_remote_chunks`.
+    pending_ram_start_pack: Option<(u32, u64)>,
+    /// Earliest local `dag_nodes.log` offset held in `pending_remote_dags`.
+    pending_ram_start_dag: Option<u64>,
+    /// Approximate RAM currently held by pending remote upload copies.
+    pending_remote_ram_bytes: usize,
+    /// Upper bound on `pending_remote_ram_bytes` before spilling to disk-backed windowed publish.
+    max_pending_remote_ram_bytes: usize,
+    /// When `true`, RAM upload copies were dropped above `max_pending_remote_ram_bytes`; pending
+    /// data remains durable on local disk and will publish in bounded windows from the watermark.
+    pending_remote_ram_spilled: bool,
     pub stats: MerkleDagStats,
+}
+
+/// Fixed local Merkle store end-position captured at the start of a flush so bounded
+/// remote-upload windowing terminates once every byte accepted before flush start has been
+/// published, even while concurrent ingest continues appending new local packs or DAG records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemotePublishEndBound {
+    pub pack_id: u32,
+    pub pack_offset: u64,
+    pub dag_offset: u64,
+}
+
+impl MerkleDagStore {
+    /// Snapshot the current local pack and DAG log end positions so a flush's remote upload loop
+    /// can advance strictly up to this fixed bound without chasing concurrent ingest.
+    pub fn snapshot_remote_publish_end_bound(&mut self) -> Result<RemotePublishEndBound> {
+        if !self.pending_dag_buf.is_empty() {
+            self.flush_local_batch(false)?;
+        }
+        let dag_offset = self.dag_log.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(RemotePublishEndBound {
+            pack_id: self.active_pack_id,
+            pack_offset: self.active_pack_len,
+            dag_offset,
+        })
+    }
 }
 
 impl MerkleDagStore {
@@ -6635,6 +7331,7 @@ impl MerkleDagStore {
                             is_active: is_last,
                             repair_tail: repair_pins,
                             start_offset,
+                            key_ring: key_ring.as_ref(),
                         },
                         PackScanIndexes {
                             chunks: &mut chunks,
@@ -6654,6 +7351,7 @@ impl MerkleDagStore {
                         is_active: is_last,
                         repair_tail: repair_pins,
                         start_offset: 0,
+                        key_ring: key_ring.as_ref(),
                     },
                     PackScanIndexes {
                         chunks: &mut chunks,
@@ -6782,12 +7480,18 @@ impl MerkleDagStore {
             remote_prewarm_started: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(AtomicBool::new(false)),
             next_remote_pack_id: 1,
+            remote_pack_id_initialized: false,
             remote_published_pack_id: 0,
             remote_published_pack_offset: 0,
             remote_published_dag_offset: 0,
             pending_remote_solid_blocks: Vec::new(),
             pending_remote_chunks: Vec::new(),
             pending_remote_dags: Vec::new(),
+            pending_ram_start_pack: None,
+            pending_ram_start_dag: None,
+            pending_remote_ram_bytes: 0,
+            max_pending_remote_ram_bytes: MAX_PENDING_REMOTE_RAM_BYTES,
+            pending_remote_ram_spilled: false,
             stats,
         })
     }
@@ -6954,6 +7658,9 @@ impl MerkleDagStore {
                 .index
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if idx.corrupted_chunks.contains_key(hash) {
+                return Ok(false);
+            }
             idx.staged_index.contains_key(hash) || idx.chunks.contains_key(hash)
         };
         if in_ram {
@@ -7041,6 +7748,54 @@ impl MerkleDagStore {
         }
     }
 
+    /// Configure total and per-tenant memory budgets for the in-memory compaction edge index.
+    pub fn set_compaction_index_budget(
+        &mut self,
+        max_bytes: usize,
+        per_tenant_max_bytes: Option<usize>,
+    ) {
+        if let Ok(mut idx) = self.compaction_edges.write() {
+            idx.max_mem_bytes = max_bytes.max(1024);
+            idx.per_tenant_max_mem_bytes = per_tenant_max_bytes
+                .unwrap_or_else(|| {
+                    if idx.max_mem_bytes == usize::MAX {
+                        usize::MAX
+                    } else {
+                        (idx.max_mem_bytes / 4).max(1024)
+                    }
+                })
+                .min(idx.max_mem_bytes)
+                .max(1024);
+        }
+    }
+
+    /// Return `(approx_mem_bytes, max_mem_bytes, effective_per_tenant_cap)` for metrics & status.
+    pub fn compaction_index_mem_stats(&self) -> (usize, usize, usize) {
+        self.compaction_edges
+            .read()
+            .map(|idx| {
+                (
+                    idx.approx_mem_bytes,
+                    idx.max_mem_bytes,
+                    idx.effective_per_tenant_cap(),
+                )
+            })
+            .unwrap_or((0, usize::MAX, usize::MAX))
+    }
+
+    /// Read-only leader pre-proposal validation of compaction identifier caps and memory budgets.
+    pub fn pre_check_compaction_record(
+        &self,
+        edge: &CompactionEdge,
+        trace_head: Option<[u8; 32]>,
+    ) -> Result<()> {
+        let idx = self
+            .compaction_edges
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        idx.pre_check_edge_and_head(edge, trace_head)
+    }
+
     /// Persist a first-class [`CompactionEdge`] (`EDGE_COMPACTION_SUMMARY`) into the
     /// crash-safe, CRC32C-framed (and KMS AEAD-encrypted when a master key is active)
     /// `compaction_edges.log` and update the thread-safe in-memory compaction index.
@@ -7118,13 +7873,15 @@ impl MerkleDagStore {
             Ok(f) => f,
             Err(e) => {
                 if let Some(ph) = prev_head {
-                    idx.trace_heads.insert(trace_id.to_string(), ph);
+                    let tk = idx.intern_trace_id(trace_id);
+                    idx.trace_heads.insert(tk, ph);
                 } else {
                     idx.trace_heads.remove(trace_id);
                 }
                 if !had_owner {
                     idx.trace_owner_tenant.remove(trace_id);
                 }
+                idx.recompute_approx_mem_bytes();
                 return Err(e);
             }
         };
@@ -7133,13 +7890,15 @@ impl MerkleDagStore {
             let _ = self.compaction_log.set_len(orig_len);
             let _ = self.compaction_log.seek(SeekFrom::End(0));
             if let Some(ph) = prev_head {
-                idx.trace_heads.insert(trace_id.to_string(), ph);
+                let tk = idx.intern_trace_id(trace_id);
+                idx.trace_heads.insert(tk, ph);
             } else {
                 idx.trace_heads.remove(trace_id);
             }
             if !had_owner {
                 idx.trace_owner_tenant.remove(trace_id);
             }
+            idx.recompute_approx_mem_bytes();
             return Err(e.into());
         }
         self.compaction_log_dirty = true;
@@ -7255,20 +8014,41 @@ impl MerkleDagStore {
             clean
         };
         self.remote_prewarm_started.store(false, Ordering::Release);
+        self.remote_pack_id_initialized = false;
         // Discover highest existing remote pack ID so restarts never overwrite sealed remote packs,
         // and capture existing `.tidx` keys to overlap background pre-warming with pod boot!
         let mut existing_tidx_keys: Vec<(u32, String)> = Vec::new();
-        if let Ok(keys) = store.list(&format!("{eff_prefix}/merkle/packs/")) {
-            let mut max_id = 0u32;
-            for k in keys {
-                if let Some(pid) = parse_remote_pack_id_from_key(&k, ".tidx") {
-                    max_id = max_id.max(pid);
-                    existing_tidx_keys.push((pid, k));
-                } else if let Some(pid) = parse_remote_pack_id_from_key(&k, ".tpak") {
-                    max_id = max_id.max(pid);
-                }
+        let mut discovered_max_id: Option<u32> = None;
+        match discover_max_remote_pack_id(store.as_ref(), &eff_prefix) {
+            Ok((max_id, tidx_keys)) => {
+                self.next_remote_pack_id = self.next_remote_pack_id.max(max_id.saturating_add(1));
+                self.remote_pack_id_initialized = true;
+                existing_tidx_keys = tidx_keys;
+                discovered_max_id = Some(max_id);
             }
-            self.next_remote_pack_id = self.next_remote_pack_id.max(max_id.saturating_add(1));
+            Err(e) => {
+                eprintln!(
+                    "[trajectdb] remote merkle pack list failed during attach (uploads deferred until list succeeds): {e}"
+                );
+            }
+        }
+        // Restore persisted remote published watermark for this prefix when valid against local
+        // pack/DAG file bounds (and when the remote prefix was not confirmed empty after prior
+        // uploads), so quiet restarts avoid re-scanning and re-uploading already-published packs.
+        if let Some((wm_pack_id, wm_pack_off, wm_dag_off, wm_last_remote_id)) =
+            read_remote_published_watermark(&self.dir, &eff_prefix)
+        {
+            let remote_confirmed_empty =
+                discovered_max_id == Some(0) && wm_last_remote_id > 0;
+            let pack_bounds_ok = wm_pack_id < self.active_pack_id
+                || (wm_pack_id == self.active_pack_id && wm_pack_off <= self.active_pack_len);
+            let actual_dag_len = self.dag_log.metadata().map(|m| m.len()).unwrap_or(0);
+            let dag_bounds_ok = wm_dag_off <= actual_dag_len;
+            if !remote_confirmed_empty && pack_bounds_ok && dag_bounds_ok {
+                self.remote_published_pack_id = wm_pack_id;
+                self.remote_published_pack_offset = wm_pack_off;
+                self.remote_published_dag_offset = wm_dag_off;
+            }
         }
         self.remote_store = Some((store, eff_prefix));
         if !existing_tidx_keys.is_empty() {
@@ -7625,6 +8405,14 @@ impl MerkleDagStore {
         self.refresh_index_stats(ram_chunks, ram_nodes);
         self.pending_remote_solid_blocks.clear();
         self.pending_remote_chunks.clear();
+        self.pending_remote_dags.clear();
+        self.pending_ram_start_pack = None;
+        self.pending_ram_start_dag = None;
+        self.pending_remote_ram_bytes = 0;
+        self.pending_remote_ram_spilled = false;
+        self.remote_published_pack_id = 0;
+        self.remote_published_pack_offset = 0;
+        remove_remote_published_watermark(&self.dir);
         self.key_ring = Some(ring);
         self.require_encryption = true;
 
@@ -7678,7 +8466,7 @@ impl MerkleDagStore {
                 .filter_map(|(tid, head)| {
                     idx.trace_owner_tenant
                         .get(tid)
-                        .map(|tenant| (tid.clone(), tenant.clone(), *head))
+                        .map(|tenant| (tid.to_string(), tenant.to_string(), *head))
                 })
                 .collect();
             heads.sort_by(|a, b| a.0.cmp(&b.0));
@@ -8331,109 +9119,453 @@ impl MerkleDagStore {
         Ok(())
     }
 
+    /// Whether this store has local Merkle solid blocks, chunks, or DAG records not yet
+    /// published to its attached remote `ObjectStore`.
+    pub fn has_pending_remote_writes(&self) -> bool {
+        if self.remote_store.is_none() {
+            return false;
+        }
+        if !self.pending_remote_solid_blocks.is_empty()
+            || !self.pending_remote_chunks.is_empty()
+            || !self.pending_remote_dags.is_empty()
+            || !self.pending_dag_buf.is_empty()
+        {
+            return true;
+        }
+        let has_unpublished_pack_bytes = if self.remote_published_pack_id == 0 {
+            self.active_pack_id > 1 || self.active_pack_len > 0
+        } else {
+            self.active_pack_id > self.remote_published_pack_id
+                || (self.active_pack_id == self.remote_published_pack_id
+                    && self.active_pack_len > self.remote_published_pack_offset)
+        };
+        if has_unpublished_pack_bytes {
+            return true;
+        }
+        self.dag_log.metadata().map(|m| m.len()).unwrap_or(0) > self.remote_published_dag_offset
+    }
+
     /// Fsync local packfile + `dag_nodes.log` ONLY (zero S3 network I/O; used in Phase 1 of
     /// off-lock `TrajectDb::flush()` before releasing the global DB write lock!).
     pub fn sync_local_only(&mut self) -> Result<()> {
         self.flush_local_batch(true)
     }
 
-    /// Collect all unpublished remote solid blocks, chunks & DAG nodes into a
+    /// Approximate RAM currently held by pending remote Merkle upload buffers.
+    pub fn pending_remote_ram_bytes(&self) -> usize {
+        self.pending_remote_ram_bytes
+    }
+
+    /// Remove any persisted remote published watermark file so the next open or attach
+    /// republishes from local disk in bounded windows (e.g. after tape chunk restore).
+    pub fn reset_persisted_remote_watermark(dir: &Path) {
+        remove_remote_published_watermark(dir);
+    }
+
+    fn spill_pending_remote_ram_to_disk(&mut self) {
+        self.pending_remote_solid_blocks.clear();
+        self.pending_remote_solid_blocks.shrink_to(0);
+        self.pending_remote_chunks.clear();
+        self.pending_remote_chunks.shrink_to(0);
+        self.pending_remote_dags.clear();
+        self.pending_remote_dags.shrink_to(0);
+        self.pending_ram_start_pack = None;
+        self.pending_ram_start_dag = None;
+        self.pending_remote_ram_bytes = 0;
+        self.pending_remote_ram_spilled = true;
+    }
+
+    fn buffer_pending_remote_solid(
+        &mut self,
+        pack_id: u32,
+        record_offset: u64,
+        block: PendingRemoteSolidBlock,
+    ) {
+        if self.remote_store.is_none() || self.pending_remote_ram_spilled {
+            return;
+        }
+        let add = block.record_bytes.len().saturating_add(64);
+        if self.pending_remote_ram_bytes.saturating_add(add) > self.max_pending_remote_ram_bytes {
+            self.spill_pending_remote_ram_to_disk();
+            return;
+        }
+        if self.pending_ram_start_pack.is_none() {
+            self.pending_ram_start_pack = Some((pack_id, record_offset));
+        }
+        self.pending_remote_ram_bytes = self.pending_remote_ram_bytes.saturating_add(add);
+        self.pending_remote_solid_blocks.push(block);
+    }
+
+    fn buffer_pending_remote_chunk(
+        &mut self,
+        pack_id: u32,
+        record_offset: u64,
+        hash: Hash256,
+        buf: Vec<u8>,
+    ) {
+        if self.remote_store.is_none() || self.pending_remote_ram_spilled {
+            return;
+        }
+        let add = buf.len().saturating_add(64);
+        if self.pending_remote_ram_bytes.saturating_add(add) > self.max_pending_remote_ram_bytes {
+            self.spill_pending_remote_ram_to_disk();
+            return;
+        }
+        if self.pending_ram_start_pack.is_none() {
+            self.pending_ram_start_pack = Some((pack_id, record_offset));
+        }
+        self.pending_remote_ram_bytes = self.pending_remote_ram_bytes.saturating_add(add);
+        self.pending_remote_chunks.push((hash, buf));
+    }
+
+    fn buffer_pending_remote_dag(
+        &mut self,
+        dag_record_offset: u64,
+        node_hash: Hash256,
+        rec: [u8; 109],
+    ) {
+        if self.remote_store.is_none() || self.pending_remote_ram_spilled {
+            return;
+        }
+        let add = 160usize;
+        if self.pending_remote_ram_bytes.saturating_add(add) > self.max_pending_remote_ram_bytes {
+            self.spill_pending_remote_ram_to_disk();
+            return;
+        }
+        if self.pending_ram_start_dag.is_none() {
+            self.pending_ram_start_dag = Some(dag_record_offset);
+        }
+        self.pending_remote_ram_bytes = self.pending_remote_ram_bytes.saturating_add(add);
+        self.pending_remote_dags.push((node_hash, rec));
+    }
+
+    /// Collect unpublished remote solid blocks, chunks & DAG nodes into a bounded
     /// `PendingRemoteMerkleBatch` under a brief lock so the caller can release the DB lock BEFORE
-    /// uploading `.tpak` + `.tidx` packfiles to `ObjectStore`!
+    /// reading local packs from disk and uploading `.tpak` + `.tidx` packfiles to `ObjectStore`!
     pub fn take_pending_remote_batch(&mut self) -> Result<Option<PendingRemoteMerkleBatch>> {
+        self.take_pending_remote_batch_bounded(None)
+    }
+
+    /// Same as [`Self::take_pending_remote_batch`], bounded at an optional `end_bound` captured
+    /// when a flush started so continuous concurrent ingest cannot make one flush loop forever.
+    pub fn take_pending_remote_batch_bounded(
+        &mut self,
+        end_bound: Option<RemotePublishEndBound>,
+    ) -> Result<Option<PendingRemoteMerkleBatch>> {
         let Some((store, prefix)) = self.remote_store.clone() else {
             return Ok(None);
         };
+        if !self.pending_dag_buf.is_empty() {
+            self.flush_local_batch(false)?;
+        }
         let dag_len = self.dag_log.metadata().map(|m| m.len()).unwrap_or(0);
-        let mut solid_blocks = std::mem::take(&mut self.pending_remote_solid_blocks);
-        let mut chunks = std::mem::take(&mut self.pending_remote_chunks);
-        let mut dags = std::mem::take(&mut self.pending_remote_dags);
+        let tip_pack_pos = (self.active_pack_id, self.active_pack_len);
+        let target_pack_pos = end_bound.map_or(tip_pack_pos, |b| {
+            (b.pack_id, b.pack_offset).min(tip_pack_pos)
+        });
+        let target_dag_len = end_bound.map_or(dag_len, |b| b.dag_offset.min(dag_len));
 
-        // Also support the case where local chunks/DAGs were written BEFORE `attach_remote_store`
-        // was called: scan only local bytes beyond the last published watermark (ZERO decompression!).
-        if solid_blocks.is_empty()
-            && chunks.is_empty()
-            && (self.active_pack_id > self.remote_published_pack_id
-                || (self.active_pack_id == self.remote_published_pack_id
-                    && self.active_pack_len > self.remote_published_pack_offset))
+        // If concurrent ingest has already appended past `end_bound`, preserve the newer
+        // post-bound RAM buffers for the next flush and plan strictly up to `end_bound` from disk.
+        let preserve_post_bound_ram_pack = tip_pack_pos > target_pack_pos;
+        let preserve_post_bound_ram_dag = dag_len > target_dag_len;
+
+        let (ram_start_pack, mut solid_blocks, mut chunks) = if preserve_post_bound_ram_pack {
+            (None, Vec::new(), Vec::new())
+        } else {
+            let start = self.pending_ram_start_pack.take();
+            let sb = std::mem::take(&mut self.pending_remote_solid_blocks);
+            let ch = std::mem::take(&mut self.pending_remote_chunks);
+            (start, sb, ch)
+        };
+        let (ram_start_dag, mut dags) = if preserve_post_bound_ram_dag {
+            (None, Vec::new())
+        } else {
+            let start = self.pending_ram_start_dag.take();
+            let dg = std::mem::take(&mut self.pending_remote_dags);
+            (start, dg)
+        };
+        if !preserve_post_bound_ram_pack && !preserve_post_bound_ram_dag {
+            self.pending_remote_ram_bytes = 0;
+        }
+
+        let wm_pack_pos = if self.remote_published_pack_id == 0 {
+            (1u32, 0u64)
+        } else {
+            (
+                self.remote_published_pack_id,
+                self.remote_published_pack_offset,
+            )
+        };
+
+        // Close any disk gap between the persisted watermark and the earliest RAM-buffered record
+        // (for example, a blob accepted before a crash or tape restore followed by a new span
+        // before the first flush) or after spilling above the RAM cap: drop RAM copies and plan
+        // bounded disk reads from the watermark so no accepted byte is ever skipped past the
+        // watermark.
+        let need_disk_pack_window = if target_pack_pos <= wm_pack_pos {
+            false
+        } else if preserve_post_bound_ram_pack
+            || self.pending_remote_ram_spilled
+            || (solid_blocks.is_empty() && chunks.is_empty())
         {
-            let mut pack_ids = list_pack_ids(&self.dir)?;
+            true
+        } else {
+            ram_start_pack.is_none_or(|start| start > wm_pack_pos)
+        };
+        let need_disk_dag_window = if target_dag_len <= self.remote_published_dag_offset {
+            false
+        } else if preserve_post_bound_ram_dag
+            || self.pending_remote_ram_spilled
+            || dags.is_empty()
+        {
+            true
+        } else {
+            ram_start_dag.is_none_or(|start| start > self.remote_published_dag_offset)
+        };
+
+        let mut local_pack_reads: Vec<(u32, u64, u64)> = Vec::new();
+        let mut local_dag_read: Option<(u64, u64)> = None;
+        let (mut pub_pack_id, mut pub_pack_offset) = if target_pack_pos <= wm_pack_pos {
+            wm_pack_pos
+        } else {
+            target_pack_pos
+        };
+        let mut pub_dag_offset = target_dag_len.max(self.remote_published_dag_offset);
+        let mut more_pack_windows = false;
+        let mut more_dag_windows = false;
+
+        if need_disk_pack_window {
+            solid_blocks.clear();
+            chunks.clear();
+            let mut pack_ids: Vec<u32> = list_pack_ids(&self.dir)?
+                .into_iter()
+                .filter(|&pid| pid >= wm_pack_pos.0 && pid <= target_pack_pos.0)
+                .collect();
             pack_ids.sort_unstable();
-            for pid in pack_ids {
-                if pid < self.remote_published_pack_id {
-                    continue;
-                }
-                let start_off = if pid == self.remote_published_pack_id {
-                    self.remote_published_pack_offset
+            let mut window_len = 0usize;
+            let mut planned_bytes = 0u64;
+            for &pid in pack_ids.iter().take(REMOTE_PUBLISH_PACK_WINDOW) {
+                let start_off = if pid == wm_pack_pos.0 {
+                    wm_pack_pos.1
                 } else {
                     0
                 };
-                read_raw_records_from_pack(
-                    &self.dir,
-                    pid,
-                    start_off,
-                    &mut solid_blocks,
-                    &mut chunks,
-                )?;
+                let end_off = if pid == target_pack_pos.0 {
+                    target_pack_pos.1
+                } else if pid == self.active_pack_id {
+                    self.active_pack_len
+                } else {
+                    let p = pack_path(&self.dir, pid);
+                    fs::metadata(&p).map(|m| m.len()).unwrap_or(0)
+                };
+                let delta = end_off.saturating_sub(start_off);
+                if window_len > 0
+                    && planned_bytes.saturating_add(delta) > MAX_REMOTE_TPAK_BYTES as u64
+                {
+                    break;
+                }
+                if end_off > start_off {
+                    local_pack_reads.push((pid, start_off, end_off));
+                    planned_bytes = planned_bytes.saturating_add(delta);
+                }
+                window_len += 1;
+            }
+            more_pack_windows = pack_ids.len() > window_len;
+            let window = &pack_ids[..window_len];
+            if let Some(&last_pid) = window.last() {
+                if !more_pack_windows || last_pid >= target_pack_pos.0 {
+                    pub_pack_id = target_pack_pos.0;
+                    pub_pack_offset = target_pack_pos.1;
+                } else {
+                    pub_pack_id = last_pid.saturating_add(1);
+                    pub_pack_offset = 0;
+                }
             }
         }
-        if dags.is_empty() && dag_len > self.remote_published_dag_offset {
+        if need_disk_dag_window {
+            dags.clear();
             let dag_path = self.dir.join("dag_nodes.log");
             if dag_path.exists() {
-                read_raw_dags_from_log(&dag_path, self.remote_published_dag_offset, &mut dags)?;
+                let max_end = self
+                    .remote_published_dag_offset
+                    .saturating_add(REMOTE_DAG_WINDOW_BYTES);
+                let end_off = target_dag_len.min(max_end);
+                more_dag_windows = target_dag_len > end_off;
+                if end_off > self.remote_published_dag_offset {
+                    local_dag_read = Some((self.remote_published_dag_offset, end_off));
+                    pub_dag_offset = end_off;
+                }
             }
         }
 
-        if solid_blocks.is_empty() && chunks.is_empty() && dags.is_empty() {
+        if solid_blocks.is_empty()
+            && chunks.is_empty()
+            && dags.is_empty()
+            && local_pack_reads.is_empty()
+            && local_dag_read.is_none()
+        {
             return Ok(None);
         }
 
+        let local_pack_bytes: usize = local_pack_reads
+            .iter()
+            .map(|(_, s, e)| e.saturating_sub(*s) as usize)
+            .sum();
+        let local_dag_bytes: usize = local_dag_read
+            .map_or(0, |(s, e)| e.saturating_sub(s) as usize);
         let total_bytes: usize = solid_blocks
             .iter()
             .map(|b| b.record_bytes.len())
             .sum::<usize>()
-            + chunks.iter().map(|(_, b)| b.len()).sum::<usize>()
-            + dags.len().saturating_mul(109);
-        let est_packs = (total_bytes / MAX_REMOTE_TPAK_BYTES).saturating_add(1) as u32;
+            .saturating_add(chunks.iter().map(|(_, b)| b.len()).sum::<usize>())
+            .saturating_add(dags.len().saturating_mul(109))
+            .saturating_add(local_pack_bytes)
+            .saturating_add(local_dag_bytes);
+        let est_packs = estimate_remote_pack_count(&solid_blocks, &chunks, dags.len())
+            .max((total_bytes / MAX_REMOTE_TPAK_BYTES).saturating_add(1) as u32);
         let first_pack_id = self.next_remote_pack_id.max(1);
         self.next_remote_pack_id = first_pack_id.saturating_add(est_packs);
+        let restore_payloads_to_ram_on_error =
+            !need_disk_pack_window && !need_disk_dag_window;
 
         Ok(Some(PendingRemoteMerkleBatch {
             store,
             prefix,
             first_pack_id,
+            next_pack_id_after_attempt: self.next_remote_pack_id,
+            pack_id_initialized: self.remote_pack_id_initialized,
             solid_blocks,
             chunks,
             dags,
-            pub_pack_id: self.active_pack_id,
-            pub_pack_offset: self.active_pack_len,
-            pub_dag_offset: dag_len,
+            local_dir: self.dir.clone(),
+            local_pack_reads,
+            local_dag_read,
+            restore_payloads_to_ram_on_error,
+            has_more_local_windows: more_pack_windows || more_dag_windows,
+            uploaded_packs: Vec::new(),
+            pub_pack_id,
+            pub_pack_offset,
+            pub_dag_offset,
         }))
     }
 
     /// Phase 3 commit after `PendingRemoteMerkleBatch::upload` succeeds off-lock.
     pub fn record_uploaded_remote_batch(&mut self, uploaded: UploadedRemoteMerkleBatch) {
+        if uploaded.pack_id_initialized {
+            self.remote_pack_id_initialized = true;
+        }
         self.next_remote_pack_id = self.next_remote_pack_id.max(uploaded.next_pack_id);
+        let mut watermark_changed = false;
         if uploaded.pub_pack_id > self.remote_published_pack_id
             || (uploaded.pub_pack_id == self.remote_published_pack_id
                 && uploaded.pub_pack_offset > self.remote_published_pack_offset)
         {
             self.remote_published_pack_id = uploaded.pub_pack_id;
             self.remote_published_pack_offset = uploaded.pub_pack_offset;
+            watermark_changed = true;
         }
-        self.remote_published_dag_offset = self
-            .remote_published_dag_offset
-            .max(uploaded.pub_dag_offset);
+        if uploaded.pub_dag_offset > self.remote_published_dag_offset {
+            self.remote_published_dag_offset = uploaded.pub_dag_offset;
+            watermark_changed = true;
+        }
+        if self.pending_remote_ram_spilled {
+            let dag_len = self.dag_log.metadata().map(|m| m.len()).unwrap_or(0);
+            let packs_caught_up = self.remote_published_pack_id > self.active_pack_id
+                || (self.remote_published_pack_id == self.active_pack_id
+                    && self.remote_published_pack_offset >= self.active_pack_len);
+            if packs_caught_up && self.remote_published_dag_offset >= dag_len {
+                self.pending_remote_ram_spilled = false;
+            }
+        }
         if let Ok(mut dir) = self.remote_packs.write() {
             for (pid, chunk_locs, dag_locs, solid_locs) in uploaded.loaded_packs {
                 dir.insert_pack(pid, chunk_locs, dag_locs, solid_locs);
             }
         }
+        if watermark_changed
+            && let Some((_, ref prefix)) = self.remote_store
+        {
+            let last_remote_id = self.next_remote_pack_id.saturating_sub(1);
+            if let Err(e) = write_remote_published_watermark(
+                &self.dir,
+                prefix,
+                self.remote_published_pack_id,
+                self.remote_published_pack_offset,
+                self.remote_published_dag_offset,
+                last_remote_id,
+            ) {
+                eprintln!(
+                    "[trajectdb] failed to persist remote merkle watermark: {e}"
+                );
+            }
+        }
     }
 
     /// Restore any un-uploaded solid blocks/chunks/DAGs if an off-lock remote upload failed so the
-    /// next flush retries cleanly.
+    /// next flush retries cleanly without reusing pack IDs that were already allocated or uploaded.
+    /// Always records pack-ID initialization, advances `next_remote_pack_id`, and indexes any
+    /// packs that succeeded before returning early on disk-backed or RAM-capped spill paths.
     pub fn restore_failed_remote_batch(&mut self, mut failed: PendingRemoteMerkleBatch) {
+        if failed.pack_id_initialized {
+            self.remote_pack_id_initialized = true;
+        }
+        self.next_remote_pack_id = self
+            .next_remote_pack_id
+            .max(failed.next_pack_id_after_attempt)
+            .max(failed.first_pack_id);
+        if !failed.uploaded_packs.is_empty()
+            && let Ok(mut dir) = self.remote_packs.write()
+        {
+            for (pid, chunk_locs, dag_locs, solid_locs) in failed.uploaded_packs {
+                dir.insert_pack(pid, chunk_locs, dag_locs, solid_locs);
+            }
+        }
+        if !failed.restore_payloads_to_ram_on_error || self.pending_remote_ram_spilled {
+            self.spill_pending_remote_ram_to_disk();
+            return;
+        }
+        let restore_bytes: usize = failed
+            .solid_blocks
+            .iter()
+            .map(|b| b.record_bytes.len().saturating_add(64))
+            .sum::<usize>()
+            .saturating_add(
+                failed
+                    .chunks
+                    .iter()
+                    .map(|(_, b)| b.len().saturating_add(64))
+                    .sum::<usize>(),
+            )
+            .saturating_add(failed.dags.len().saturating_mul(160));
+        if self.pending_remote_ram_bytes.saturating_add(restore_bytes)
+            > self.max_pending_remote_ram_bytes
+        {
+            self.spill_pending_remote_ram_to_disk();
+            return;
+        }
+        let wm_pack_pos = if self.remote_published_pack_id == 0 {
+            (1u32, 0u64)
+        } else {
+            (
+                self.remote_published_pack_id,
+                self.remote_published_pack_offset,
+            )
+        };
+        if (!failed.solid_blocks.is_empty() || !failed.chunks.is_empty())
+            && self
+                .pending_ram_start_pack
+                .is_none_or(|cur| wm_pack_pos < cur)
+        {
+            self.pending_ram_start_pack = Some(wm_pack_pos);
+        }
+        if !failed.dags.is_empty()
+            && self
+                .pending_ram_start_dag
+                .is_none_or(|cur| self.remote_published_dag_offset < cur)
+        {
+            self.pending_ram_start_dag = Some(self.remote_published_dag_offset);
+        }
         failed
             .solid_blocks
             .append(&mut self.pending_remote_solid_blocks);
@@ -8442,6 +9574,9 @@ impl MerkleDagStore {
         self.pending_remote_chunks = failed.chunks;
         failed.dags.append(&mut self.pending_remote_dags);
         self.pending_remote_dags = failed.dags;
+        self.pending_remote_ram_bytes = self
+            .pending_remote_ram_bytes
+            .saturating_add(restore_bytes);
     }
 
     /// Publish all pending chunks & DAG nodes to the attached remote `ObjectStore` as batched 64 MiB
@@ -8449,133 +9584,21 @@ impl MerkleDagStore {
     /// across multi-GiB shards!). Returns the number of remote packfiles uploaded.
     pub fn publish_remote_packs(&mut self) -> Result<usize> {
         self.sync_local_only()?;
-        let Some((store, prefix)) = self.remote_store.clone() else {
+        if self.remote_store.is_none() {
             return Ok(0);
-        };
+        }
 
         let mut total_uploaded = 0usize;
-
-        // Fast path 1: upload any already-buffered live pending records first.
-        if !self.pending_remote_solid_blocks.is_empty()
-            || !self.pending_remote_chunks.is_empty()
-            || !self.pending_remote_dags.is_empty()
-        {
-            if let Some(batch) = self.take_pending_remote_batch()? {
-                match batch.upload() {
-                    Ok(uploaded) => {
-                        total_uploaded += uploaded.packs_uploaded;
-                        self.record_uploaded_remote_batch(uploaded);
-                    }
-                    Err(boxed) => {
-                        let (e, remaining) = *boxed;
-                        self.restore_failed_remote_batch(remaining);
-                        return Err(e);
-                    }
+        while let Some(batch) = self.take_pending_remote_batch()? {
+            match batch.upload() {
+                Ok(uploaded) => {
+                    total_uploaded += uploaded.packs_uploaded;
+                    self.record_uploaded_remote_batch(uploaded);
                 }
-            }
-            return Ok(total_uploaded);
-        }
-
-        // Fast path 2 (bulk-convert --publish-only / post-attach backfill): stream local `.pak`
-        // files in bounded windows (`REMOTE_PUBLISH_PACK_WINDOW` = 8 packs ≈ 512 MiB peak RAM)
-        // with ZERO Zstd decompression/recompression and 8-way parallel GCS/S3 PUTs!
-        if self.active_pack_id > self.remote_published_pack_id
-            || (self.active_pack_id == self.remote_published_pack_id
-                && self.active_pack_len > self.remote_published_pack_offset)
-        {
-            let mut pack_ids: Vec<u32> = list_pack_ids(&self.dir)?
-                .into_iter()
-                .filter(|&pid| pid >= self.remote_published_pack_id)
-                .collect();
-            pack_ids.sort_unstable();
-
-            for window in pack_ids.chunks(REMOTE_PUBLISH_PACK_WINDOW) {
-                let mut solid_blocks = Vec::new();
-                let mut chunks = Vec::new();
-                for &pid in window {
-                    let start_off = if pid == self.remote_published_pack_id {
-                        self.remote_published_pack_offset
-                    } else {
-                        0
-                    };
-                    read_raw_records_from_pack(
-                        &self.dir,
-                        pid,
-                        start_off,
-                        &mut solid_blocks,
-                        &mut chunks,
-                    )?;
-                }
-                let Some(&last_pid) = window.last() else {
-                    continue;
-                };
-                let (next_pub_pid, next_pub_off) = if last_pid >= self.active_pack_id {
-                    (self.active_pack_id, self.active_pack_len)
-                } else {
-                    (last_pid.saturating_add(1), 0)
-                };
-                if solid_blocks.is_empty() && chunks.is_empty() {
-                    self.remote_published_pack_id = next_pub_pid;
-                    self.remote_published_pack_offset = next_pub_off;
-                    continue;
-                }
-                let first_pack_id = self.next_remote_pack_id.max(1);
-                let batch = PendingRemoteMerkleBatch {
-                    store: Arc::clone(&store),
-                    prefix: prefix.clone(),
-                    first_pack_id,
-                    solid_blocks,
-                    chunks,
-                    dags: Vec::new(),
-                    pub_pack_id: next_pub_pid,
-                    pub_pack_offset: next_pub_off,
-                    pub_dag_offset: self.remote_published_dag_offset,
-                };
-                match batch.upload() {
-                    Ok(uploaded) => {
-                        total_uploaded += uploaded.packs_uploaded;
-                        self.record_uploaded_remote_batch(uploaded);
-                    }
-                    Err(boxed) => {
-                        let (e, remaining) = *boxed;
-                        self.restore_failed_remote_batch(remaining);
-                        return Err(e);
-                    }
-                }
-            }
-        }
-
-        // Finally stream unpublished `dag_nodes.log` records (109 B each).
-        let dag_len = self.dag_log.metadata().map(|m| m.len()).unwrap_or(0);
-        if dag_len > self.remote_published_dag_offset {
-            let dag_path = self.dir.join("dag_nodes.log");
-            if dag_path.exists() {
-                let mut dags = Vec::new();
-                read_raw_dags_from_log(&dag_path, self.remote_published_dag_offset, &mut dags)?;
-                if !dags.is_empty() {
-                    let first_pack_id = self.next_remote_pack_id.max(1);
-                    let batch = PendingRemoteMerkleBatch {
-                        store,
-                        prefix,
-                        first_pack_id,
-                        solid_blocks: Vec::new(),
-                        chunks: Vec::new(),
-                        dags,
-                        pub_pack_id: self.remote_published_pack_id,
-                        pub_pack_offset: self.remote_published_pack_offset,
-                        pub_dag_offset: dag_len,
-                    };
-                    match batch.upload() {
-                        Ok(uploaded) => {
-                            total_uploaded += uploaded.packs_uploaded;
-                            self.record_uploaded_remote_batch(uploaded);
-                        }
-                        Err(boxed) => {
-                            let (e, remaining) = *boxed;
-                            self.restore_failed_remote_batch(remaining);
-                            return Err(e);
-                        }
-                    }
+                Err(boxed) => {
+                    let (e, remaining) = *boxed;
+                    self.restore_failed_remote_batch(remaining);
+                    return Err(e);
                 }
             }
         }
@@ -8584,18 +9607,15 @@ impl MerkleDagStore {
     }
 
     /// Flush any staged DAG nodes in one batched write syscall, optionally fsyncing `active_pack`
-    /// strictly BEFORE `dag_log` for crash-safe pointer ordering, and (when `sync == true` with a
-    /// remote store attached) uploading batched 64 MiB `.tpak` + `.tidx` packfiles!
+    /// strictly BEFORE `dag_log` for crash-safe local pointer ordering (zero remote object-store
+    /// network I/O; remote `.tpak` + `.tidx` publication runs off-lock via
+    /// `take_pending_remote_batch` or explicit `publish_remote_packs`).
     pub fn flush_batch(&mut self, sync: bool) -> Result<()> {
-        self.flush_local_batch(sync)?;
-        if sync && self.remote_store.is_some() {
-            let _ = self.publish_remote_packs()?;
-        }
-        Ok(())
+        self.flush_local_batch(sync)
     }
 
     pub fn sync(&mut self) -> Result<()> {
-        self.flush_batch(true)
+        self.sync_local_only()
     }
 
     fn write_chunk(&mut self, hash: Hash256, raw: &[u8]) -> Result<()> {
@@ -8618,7 +9638,9 @@ impl MerkleDagStore {
                 .index
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            if idx.staged_index.contains_key(&hash) || idx.chunks.contains_key(&hash) {
+            if idx.staged_index.contains_key(&hash)
+                || (idx.chunks.contains_key(&hash) && !idx.corrupted_chunks.contains_key(&hash))
+            {
                 return Ok(0);
             }
             // If adding this chunk would overflow MAX_SOLID_BLOCK_RAW_BYTES, flush first.
@@ -8776,22 +9798,36 @@ impl MerkleDagStore {
         if self.active_pack_len + entry_len > 64 * 1024 * 1024 && self.active_pack_len > 0 {
             self.active_pack.sync_data()?;
             self.pack_dirty = false;
+            let prev_pack_id = self.active_pack_id;
             if !self
                 .corrupted_frames
                 .iter()
-                .any(|cf| cf.pack_id == self.active_pack_id)
+                .any(|cf| cf.pack_id == prev_pack_id)
             {
-                write_pack_idx_from_packfile(&self.dir, self.active_pack_id)?;
+                write_pack_idx_from_packfile(&self.dir, prev_pack_id)?;
+            } else {
+                let _ = fs::remove_file(pack_idx_path(&self.dir, prev_pack_id));
             }
-            self.active_pack_id += 1;
-            let p = pack_path(&self.dir, self.active_pack_id);
-            self.active_pack = OpenOptions::new()
+            let next_pack_id = prev_pack_id
+                .checked_add(1)
+                .ok_or_else(|| DbError::Storage("merkle pack id overflow".into()))?;
+            let p = pack_path(&self.dir, next_pack_id);
+            let existed = p.exists();
+            let new_pack = OpenOptions::new()
                 .create(true)
                 .truncate(false)
                 .read(true)
                 .write(true)
-                .open(p)?;
-            crate::storage::kernel_io::sync_dir(&self.dir)?;
+                .open(&p)?;
+            if let Err(e) = crate::storage::kernel_io::sync_dir(&self.dir) {
+                drop(new_pack);
+                if !existed {
+                    let _ = fs::remove_file(&p);
+                }
+                return Err(e.into());
+            }
+            self.active_pack_id = next_pack_id;
+            self.active_pack = new_pack;
             self.active_pack_len = 0;
         }
         Ok(())
@@ -8818,12 +9854,16 @@ impl MerkleDagStore {
                 le_u32(&pre.record_bytes[32..36])?;
             let block_comp_len =
                 le_u32(&pre.record_bytes[36..40])?;
-            self.pending_remote_solid_blocks.push(PendingRemoteSolidBlock {
-                record_bytes: pre.record_bytes.clone(),
-                block_raw_len,
-                block_comp_len,
-                toc_entries: pre.toc_entries.clone(),
-            });
+            self.buffer_pending_remote_solid(
+                self.active_pack_id,
+                block_offset,
+                PendingRemoteSolidBlock {
+                    record_bytes: pre.record_bytes.clone(),
+                    block_raw_len,
+                    block_comp_len,
+                    toc_entries: pre.toc_entries.clone(),
+                },
+            );
         }
         let solid_pack_id = self.active_pack_id | SOLID_PACK_BIT;
         let real_pack_id = self.active_pack_id;
@@ -8834,13 +9874,18 @@ impl MerkleDagStore {
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             for &(h, inner_off, raw_len) in &pre.toc_entries {
-                idx_w.corrupted_chunks.remove(&h);
-                idx_w.chunks.entry(h).or_insert(ChunkLocation {
+                let cleared = idx_w.corrupted_chunks.remove(&h).is_some();
+                let loc = ChunkLocation {
                     pack_id: solid_pack_id,
                     offset: block_offset,
                     compressed_len: inner_off,
                     raw_len,
-                });
+                };
+                if cleared {
+                    idx_w.chunks.insert(h, loc);
+                } else {
+                    idx_w.chunks.entry(h).or_insert(loc);
+                }
             }
             if let Some(arc_raw) = decompressed_cache {
                 idx_w.solid_cache_insert((real_pack_id, block_offset), arc_raw);
@@ -8901,7 +9946,7 @@ impl MerkleDagStore {
         self.active_pack_len += entry_len;
         self.pack_dirty = true;
         if self.remote_store.is_some() {
-            self.pending_remote_chunks.push((hash, buf));
+            self.buffer_pending_remote_chunk(self.active_pack_id, offset, hash, buf);
         }
 
         let (ram_chunks, ram_nodes) = {
@@ -8945,9 +9990,15 @@ impl MerkleDagStore {
         rec[101..105].copy_from_slice(&node.approx_tokens.to_le_bytes());
         let crc = crc32c(&rec[0..105]);
         rec[105..109].copy_from_slice(&crc.to_le_bytes());
+        let dag_record_offset = self
+            .dag_log
+            .metadata()
+            .map(|m| m.len())
+            .unwrap_or(0)
+            .saturating_add(self.pending_dag_buf.len() as u64);
         self.pending_dag_buf.extend_from_slice(&rec);
         if self.remote_store.is_some() {
-            self.pending_remote_dags.push((node.node_hash, rec));
+            self.buffer_pending_remote_dag(dag_record_offset, node.node_hash, rec);
         }
         self.queue_erased_journal_unmark(&node.node_hash);
         self.stats.total_physical_bytes += 109;
@@ -10158,27 +11209,32 @@ fn refresh_remote_pack_dir_inner(
     })
 }
 
-/// Zero-recompression reader for local `pack_NNNNNN.pak` files: solid Zstd blocks are passed
-/// straight through intact (parsing ONLY their tiny TOC without decompressing!) while standalone
-/// records are passed through byte-for-byte.
-fn read_raw_records_from_pack(
+/// Zero-recompression bounded-range reader for local `pack_NNNNNN.pak` files: reads ONLY
+/// `[start_offset..end_offset]` so concurrent appends past `end_offset` are never read and
+/// memory remains bounded to the planned window.
+fn read_raw_records_from_pack_range(
     dir: &Path,
     pack_id: u32,
     start_offset: u64,
+    end_offset: u64,
     out_solids: &mut Vec<PendingRemoteSolidBlock>,
     out_chunks: &mut Vec<(Hash256, Vec<u8>)>,
 ) -> Result<()> {
+    if end_offset <= start_offset {
+        return Ok(());
+    }
     let path = pack_path(dir, pack_id);
     if !path.exists() {
         return Ok(());
     }
     let mut f = File::open(&path)?;
     let file_len = f.metadata()?.len();
-    if start_offset >= file_len {
+    let clamped_end = end_offset.min(file_len);
+    if start_offset >= clamped_end {
         return Ok(());
     }
     f.seek(SeekFrom::Start(start_offset))?;
-    read_raw_pack_records(f, out_solids, out_chunks)
+    read_raw_pack_records(f.take(clamped_end - start_offset), out_solids, out_chunks)
 }
 
 fn read_raw_pack_records(
@@ -10254,14 +11310,27 @@ fn read_raw_dags_from_log(
     start_offset: u64,
     out: &mut Vec<(Hash256, [u8; 109])>,
 ) -> Result<()> {
+    read_raw_dags_from_log_range(path, start_offset, u64::MAX, out)
+}
+
+fn read_raw_dags_from_log_range(
+    path: &Path,
+    start_offset: u64,
+    end_offset: u64,
+    out: &mut Vec<(Hash256, [u8; 109])>,
+) -> Result<()> {
+    if end_offset <= start_offset {
+        return Ok(());
+    }
     let mut f = File::open(path)?;
     let file_len = f.metadata()?.len();
-    if start_offset >= file_len {
+    let clamped_end = end_offset.min(file_len);
+    if start_offset >= clamped_end {
         return Ok(());
     }
     f.seek(SeekFrom::Start(start_offset))?;
     let mut data = Vec::new();
-    f.read_to_end(&mut data)?;
+    f.take(clamped_end - start_offset).read_to_end(&mut data)?;
     let mut pos = 0usize;
     while pos + 109 <= data.len() {
         let rec_slice = &data[pos..pos + 109];
@@ -10532,12 +11601,14 @@ pub(crate) fn find_next_valid_pack_frame(data: &[u8], search_from: usize) -> Opt
     None
 }
 
-/// Inspect a `ZDF2` seekable solid block whose outer CRC32C failed: if the ZDF2 metadata header
-/// and TOC are still intact, verify each 64 KiB frame's independent `frame_crc32c` so unaffected
-/// chunks remain readable while ONLY chunks inside corrupted frame(s) are quarantined!
+/// Inspect a `ZDF2` seekable solid block whose outer CRC32C failed: verify the ZDF2 metadata
+/// header, per-frame CRCs, and each candidate TOC entry's decoded chunk bytes against its stored
+/// content hash so unaffected verified chunks remain readable while any entry in a damaged frame
+/// or with a damaged TOC offset/length/hash is quarantined rather than served as wrong bytes.
 fn inspect_corrupted_zdf2_block(
     payload: &[u8],
     block_raw_len: u32,
+    key_ring: Option<&KeyRing>,
 ) -> (Vec<SolidTocEntry>, Vec<Hash256>) {
     let Ok(toc_entries) = parse_seekable_dict_block_toc(payload) else {
         return (Vec::new(), Vec::new());
@@ -10549,74 +11620,47 @@ fn inspect_corrupted_zdf2_block(
     {
         return (Vec::new(), all_hashes());
     }
-    let (Some(toc_rel_off), Some(frames_rel_off), Some(dict_comp_len), Some(frame_count), Some(stored_meta_crc)) = (
+    let (Some(toc_rel_off), Some(frames_rel_off)) = (
         read_u32_le_opt(&payload[4..8]).map(|v| v as usize),
         read_u32_le_opt(&payload[8..12]).map(|v| v as usize),
-        read_u32_le_opt(&payload[16..20]).map(|v| v as usize),
-        read_u32_le_opt(&payload[20..24]).map(|v| v as usize),
-        read_u32_le_opt(&payload[56..60]),
     ) else {
         return (Vec::new(), all_hashes());
     };
-    if frame_count == 0 || frame_count > MAX_SEEKABLE_FRAMES {
-        return (Vec::new(), all_hashes());
-    }
-    let Some(table_bytes) = frame_count.checked_mul(ZDF2_FRAME_ENTRY_LEN) else {
-        return (Vec::new(), all_hashes());
-    };
-    let Some(expected_frames_off) = ZDF2_HEADER_LEN
-        .checked_add(table_bytes)
-        .and_then(|v| v.checked_add(dict_comp_len))
-    else {
-        return (Vec::new(), all_hashes());
-    };
-    if frames_rel_off != expected_frames_off
+    if frames_rel_off < ZDF2_HEADER_LEN
         || toc_rel_off < frames_rel_off
         || toc_rel_off > payload.len()
     {
         return (Vec::new(), all_hashes());
     }
-    let calc_meta_crc = crc32c_append(
-        crc32c(&payload[0..56]),
-        &payload[ZDF2_HEADER_LEN..frames_rel_off],
-    );
-    if calc_meta_crc != stored_meta_crc {
+    // Parse and verify metadata CRC, frame table, and dictionary (including AEAD key if encrypted).
+    // If metadata or decryption cannot be verified, quarantine every TOC entry.
+    let Ok(meta) =
+        parse_seekable_dict_meta("zdf2_salvage", block_raw_len, &payload[..frames_rel_off], key_ring)
+    else {
         return (Vec::new(), all_hashes());
-    }
+    };
 
     let frames_body = &payload[frames_rel_off..toc_rel_off];
-    let mut frame_ranges: Vec<(u32, u32, bool)> = Vec::with_capacity(frame_count);
-    let mut expected_raw_start = 0u32;
-    for fi in 0..frame_count {
-        let base = ZDF2_HEADER_LEN + fi * ZDF2_FRAME_ENTRY_LEN;
-        let (Some(raw_start), Some(raw_len), Some(comp_off), Some(comp_len), Some(frame_crc)) = (
-            read_u32_le_opt(&payload[base..base + 4]),
-            read_u32_le_opt(&payload[base + 4..base + 8]),
-            read_u32_le_opt(&payload[base + 8..base + 12]).map(|v| v as usize),
-            read_u32_le_opt(&payload[base + 12..base + 16]).map(|v| v as usize),
-            read_u32_le_opt(&payload[base + 16..base + 20]),
-        ) else {
-            return (Vec::new(), all_hashes());
-        };
-        if raw_start != expected_raw_start {
-            return (Vec::new(), all_hashes());
-        }
-        let Some(raw_end) = expected_raw_start.checked_add(raw_len) else {
-            return (Vec::new(), all_hashes());
-        };
-        expected_raw_start = raw_end;
-        let frame_ok = comp_off
+    let frame_count = meta.frames.len();
+    let mut frame_ok_flags: Vec<bool> = Vec::with_capacity(frame_count);
+    for f in &meta.frames {
+        let comp_off = f.comp_off as usize;
+        let comp_len = f.comp_len as usize;
+        let ok = comp_off
             .checked_add(comp_len)
             .filter(|&e| e <= frames_body.len())
-            .is_some_and(|e| crc32c(&frames_body[comp_off..e]) == frame_crc);
-        frame_ranges.push((raw_start, raw_end, frame_ok));
+            .is_some_and(|e| crc32c(&frames_body[comp_off..e]) == f.frame_crc32c);
+        frame_ok_flags.push(ok);
     }
-    if expected_raw_start != block_raw_len {
-        return (Vec::new(), all_hashes());
-    }
+    let all_frames_ok = frame_ok_flags.iter().all(|&ok| ok);
+    // Lazily decode good frames on demand so every salvaged TOC entry is content-hash verified.
+    let mut decoded_frames: Vec<Option<Option<Vec<u8>>>> = vec![None; frame_count];
 
     let mut healthy = Vec::with_capacity(toc_entries.len());
+    let mut healthy_set: HashSet<Hash256> = HashSet::with_capacity(toc_entries.len());
     let mut bad = Vec::new();
+    let mut recovered_bad: Vec<Hash256> = Vec::new();
+
     for (ch, inner_off, chunk_raw) in toc_entries {
         if chunk_raw == 0 || ch.0 == [0u8; 32] {
             if ch.0 != [0u8; 32] {
@@ -10632,14 +11676,80 @@ fn inspect_corrupted_zdf2_block(
             bad.push(ch);
             continue;
         }
-        let fi = frame_ranges.partition_point(|&(_, fend, _)| fend <= inner_off);
-        let ok = frame_ranges
-            .get(fi)
-            .is_some_and(|&(fstart, fend, fok)| fok && inner_off >= fstart && chunk_end <= fend);
-        if ok {
-            healthy.push((ch, inner_off, chunk_raw));
-        } else {
+        let Some(fi) = meta.find_frame(inner_off) else {
             bad.push(ch);
+            continue;
+        };
+        let fe = meta.frames[fi];
+        let fend = fe.raw_start.saturating_add(fe.raw_len);
+        if !frame_ok_flags[fi] || inner_off < fe.raw_start || chunk_end > fend {
+            bad.push(ch);
+            continue;
+        }
+        if decoded_frames[fi].is_none() {
+            let comp_off = fe.comp_off as usize;
+            let comp_end = comp_off + fe.comp_len as usize;
+            let dec = decode_seekable_dict_frame(
+                "zdf2_salvage",
+                &meta,
+                fi,
+                &frames_body[comp_off..comp_end],
+                key_ring,
+            )
+            .ok();
+            decoded_frames[fi] = Some(dec);
+        }
+        let Some(Some(ref frame_bytes)) = decoded_frames[fi] else {
+            bad.push(ch);
+            continue;
+        };
+        let rel = (inner_off - fe.raw_start) as usize;
+        let rel_end = rel + chunk_raw as usize;
+        if rel_end > frame_bytes.len() {
+            bad.push(ch);
+            continue;
+        }
+        let raw = &frame_bytes[rel..rel_end];
+        let mut bh = Blake3Hasher::new();
+        bh.update(&[0x00]);
+        bh.update(raw);
+        let computed = Hash256(bh.finalize());
+        if computed == ch {
+            healthy_set.insert(ch);
+            healthy.push((ch, inner_off, chunk_raw));
+            continue;
+        }
+        // Only when a frame CRC actually failed (so the outer CRC mismatch is explained by
+        // frame damage rather than TOC corruption), allow well-formed FM01 manifests whose
+        // key is the reassembled blob hash rather than the manifest hash.
+        if !all_frames_ok
+            && raw.len() >= 16
+            && &raw[..4] == FASTCDC_MANIFEST_MAGIC
+        {
+            let chunk_count =
+                read_u32_le_opt(&raw[12..16]).map_or(0, |v| v as usize);
+            if chunk_count
+                .checked_mul(32)
+                .and_then(|n| n.checked_add(16))
+                == Some(raw.len())
+            {
+                healthy_set.insert(ch);
+                healthy.push((ch, inner_off, chunk_raw));
+                continue;
+            }
+        }
+        // Content hash mismatch: the TOC entry's offset, length, or 32-byte hash is corrupt.
+        // Quarantine the TOC hash AND, if the 32-byte hash itself was the flipped field while
+        // offset/length remained valid, also quarantine the computed hash of the decoded slice
+        // so readers see Corruption instead of NotFound.
+        bad.push(ch);
+        if computed.0 != [0u8; 32] && computed != ch {
+            recovered_bad.push(computed);
+        }
+    }
+    for h in recovered_bad {
+        if !healthy_set.contains(&h) && !bad.contains(&h) {
+            bad.push(h);
         }
     }
     (healthy, bad)
@@ -10654,7 +11764,7 @@ fn inspect_corrupted_zdf2_block(
 ///   reaching EOF into the TOC (or an unparseable/zeroed TOC) is treated as a torn crash tail;
 ///   only a `ZDF2` block whose TOC is intact and untouched before the zero run with intact
 ///   interior frames returns `false` so per-frame quarantine is preserved.
-fn tail_ends_incomplete_pack(data: &[u8], start: usize) -> bool {
+fn tail_ends_incomplete_pack(data: &[u8], start: usize, key_ring: Option<&KeyRing>) -> bool {
     let mut t = start;
     while t < data.len() {
         if data[t] == 0 && data[t..].iter().all(|&b| b == 0) {
@@ -10703,7 +11813,10 @@ fn tail_ends_incomplete_pack(data: &[u8], start: usize) -> bool {
                         let Some(raw_len) = read_u32_le_opt(&data[t + 32..t + 36]) else {
                             return true;
                         };
-                        if !inspect_corrupted_zdf2_block(payload, raw_len).0.is_empty() {
+                        if !inspect_corrupted_zdf2_block(payload, raw_len, key_ring)
+                            .0
+                            .is_empty()
+                        {
                             return false;
                         }
                     }
@@ -10727,6 +11840,7 @@ fn scan_packfile_from_offset(
         is_active,
         repair_tail,
         start_offset,
+        key_ring,
     } = target;
     let PackScanIndexes {
         chunks,
@@ -10778,6 +11892,40 @@ fn scan_packfile_from_offset(
             chunks.clear();
             chunks.shrink_to(max_ram.min(4_096));
         }
+        Ok(())
+    };
+
+    let mut verified_existing_frames: HashMap<(u32, u64), bool> = HashMap::new();
+    let mut quarantine_chunk_if_unbacked = |h256: Hash256,
+                                            cur_abs_pos: u64,
+                                            err_msg: String,
+                                            chunks: &HashMap<Hash256, ChunkLocation>,
+                                            corrupted_chunks: &mut HashMap<Hash256, String>,
+                                            affected: &mut Vec<Hash256>|
+     -> Result<()> {
+        let existing_loc = if let Some(&loc) = chunks.get(&h256) {
+            Some(loc)
+        } else {
+            chunk_disk_idx
+                .get(&h256.0)?
+                .map(|raw| ChunkLocation::decode_fixed(&raw))
+        };
+        let has_intact_elsewhere = !corrupted_chunks.contains_key(&h256)
+            && existing_loc.is_some_and(|loc| {
+                let existing_pack_id = loc.pack_id & !SOLID_PACK_BIT;
+                if existing_pack_id == pack_id && loc.offset == cur_abs_pos {
+                    return false;
+                }
+                *verified_existing_frames
+                    .entry((existing_pack_id, loc.offset))
+                    .or_insert_with(|| {
+                        verify_pack_frame_crc_at(&pack_path(dir, existing_pack_id), loc.offset)
+                    })
+            });
+        if !has_intact_elsewhere {
+            corrupted_chunks.insert(h256, err_msg);
+        }
+        affected.push(h256);
         Ok(())
     };
 
@@ -10848,11 +11996,14 @@ fn scan_packfile_from_offset(
                                     let mut ch = [0u8; 32];
                                     ch.copy_from_slice(&recovered_payload[base..base + 32]);
                                     let h256 = Hash256(ch);
-                                    corrupted_chunks.insert(
+                                    quarantine_chunk_if_unbacked(
                                         h256,
+                                        abs_pos,
                                         format!("{detail} (corrupted chunk {})", h256.to_hex()),
-                                    );
-                                    affected.push(h256);
+                                        chunks,
+                                        corrupted_chunks,
+                                        &mut affected,
+                                    )?;
                                 }
                             }
                         }
@@ -10863,17 +12014,26 @@ fn scan_packfile_from_offset(
                             parse_seekable_dict_block_toc(&data[pos + 44..next_pos])
                     {
                         for (ch, _, _) in toc_entries {
-                            corrupted_chunks.insert(
+                            quarantine_chunk_if_unbacked(
                                 ch,
+                                abs_pos,
                                 format!("{detail} (corrupted chunk {})", ch.to_hex()),
-                            );
-                            affected.push(ch);
+                                chunks,
+                                corrupted_chunks,
+                                &mut affected,
+                            )?;
                         }
                     }
                 } else {
                     let h256 = Hash256(h);
-                    corrupted_chunks.insert(h256, detail.clone());
-                    affected.push(h256);
+                    quarantine_chunk_if_unbacked(
+                        h256,
+                        abs_pos,
+                        detail.clone(),
+                        chunks,
+                        corrupted_chunks,
+                        &mut affected,
+                    )?;
                 }
                 corrupted_frames.push(CorruptedPackFrame {
                     pack_id,
@@ -10917,7 +12077,7 @@ fn scan_packfile_from_offset(
             if is_active
                 && repair_tail
                 && !has_valid_after
-                && tail_ends_incomplete_pack(&data, pos)
+                && tail_ends_incomplete_pack(&data, pos, key_ring)
             {
                 torn_tail_rel = Some(pos);
                 break;
@@ -10928,7 +12088,7 @@ fn scan_packfile_from_offset(
             );
             let mut affected = Vec::new();
             if h == SOLID_DICT_BLOCK_SENTINEL {
-                let (healthy, bad) = inspect_corrupted_zdf2_block(payload, raw_len);
+                let (healthy, bad) = inspect_corrupted_zdf2_block(payload, raw_len, key_ring);
                 let solid_pid = pack_id | SOLID_PACK_BIT;
                 for (ch, inner_off, chunk_raw) in healthy {
                     corrupted_chunks.remove(&ch);
@@ -10946,11 +12106,14 @@ fn scan_packfile_from_offset(
                     }
                 }
                 for ch in bad {
-                    corrupted_chunks.insert(
+                    quarantine_chunk_if_unbacked(
                         ch,
+                        abs_pos,
                         format!("{detail} (corrupted chunk {})", ch.to_hex()),
-                    );
-                    affected.push(ch);
+                        chunks,
+                        corrupted_chunks,
+                        &mut affected,
+                    )?;
                 }
             } else if h == SOLID_BLOCK_SENTINEL {
                 if payload.len() >= 4 {
@@ -10962,21 +12125,27 @@ fn scan_packfile_from_offset(
                             let mut ch = [0u8; 32];
                             ch.copy_from_slice(&payload[base..base + 32]);
                             let h256 = Hash256(ch);
-                            corrupted_chunks.insert(
+                            quarantine_chunk_if_unbacked(
                                 h256,
+                                abs_pos,
                                 format!("{detail} (corrupted chunk {})", h256.to_hex()),
-                            );
-                            affected.push(h256);
+                                chunks,
+                                corrupted_chunks,
+                                &mut affected,
+                            )?;
                         }
                     }
                 }
             } else {
                 let h256 = Hash256(h);
-                corrupted_chunks.insert(
+                quarantine_chunk_if_unbacked(
                     h256,
+                    abs_pos,
                     format!("{detail} (corrupted chunk {})", h256.to_hex()),
-                );
-                affected.push(h256);
+                    chunks,
+                    corrupted_chunks,
+                    &mut affected,
+                )?;
             }
             corrupted_frames.push(CorruptedPackFrame {
                 pack_id,
@@ -12627,5 +13796,864 @@ mod tests {
         assert!(leftover.is_empty(), "staging dir was not cleaned up: {leftover:?}");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn set_compaction_index_budget_unlimited_keeps_per_tenant_unlimited() {
+        let dir = std::env::temp_dir().join(format!("tdb_cidx_unlim_{}", SpanId::new_random()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = MerkleDagStore::open(&dir).expect("open store");
+        store.set_compaction_index_budget(16 * 1024 * 1024, Some(4 * 1024 * 1024));
+        assert_eq!(store.compaction_index_mem_stats(), (0, 16_777_216, 4_194_304));
+        store.set_compaction_index_budget(usize::MAX, None);
+        assert_eq!(store.compaction_index_mem_stats(), (0, usize::MAX, usize::MAX));
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_compaction_edge_oversized_trace_id_rejected_and_positive_control() {
+        let root = std::env::temp_dir().join(format!(
+            "tdb_merkle_compaction_cap_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let mut store = MerkleDagStore::open(&root).unwrap();
+
+        // Positive control: normal trace_id succeeds and survives reopen.
+        let valid_turns = vec![[0x11u8; 32], [0x22u8; 32]];
+        let valid_edge = CompactionEdge::new(
+            "trace-normal-001",
+            "tenant-a",
+            1,
+            [0x01u8; 32],
+            valid_turns,
+            [0x33u8; 32],
+            None,
+            100,
+            20,
+            1_000,
+            "summary",
+            BTreeMap::new(),
+        );
+        let stored = store.record_compaction_edge(valid_edge).unwrap();
+        assert_eq!(
+            store
+                .compaction_edges_for_trace("trace-normal-001", "tenant-a")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(stored.trace_id, "trace-normal-001");
+
+        // Oversized trace_id (65,536 bytes) with many turns must be rejected cleanly.
+        let mut many_turns = Vec::with_capacity(500);
+        for i in 0..500u32 {
+            let mut h = [0u8; 32];
+            h[0..4].copy_from_slice(&(i + 1).to_le_bytes());
+            h[31] = 0xAA;
+            many_turns.push(h);
+        }
+        let huge_trace = "t".repeat(65_536);
+        let oversized = CompactionEdge::new(
+            huge_trace.clone(),
+            "tenant-a",
+            1,
+            [0x44u8; 32],
+            many_turns.clone(),
+            [0x55u8; 32],
+            None,
+            5_000,
+            100,
+            2_000,
+            "summary",
+            BTreeMap::new(),
+        );
+        let json_val = oversized.to_json();
+        let json_res = CompactionEdge::from_json(&json_val);
+        assert!(
+            matches!(json_res, Err(DbError::PayloadTooLarge(_))),
+            "CompactionEdge::from_json must reject oversized trace_id with PayloadTooLarge, got {json_res:?}"
+        );
+        let rec_res = store.record_compaction_edge(oversized.clone());
+        assert!(
+            matches!(rec_res, Err(DbError::PayloadTooLarge(_))),
+            "record_compaction_edge must reject oversized trace_id with PayloadTooLarge, got {rec_res:?}"
+        );
+        let head_res = store.record_trace_head(&huge_trace, "tenant-a", [0x66u8; 32]);
+        assert!(
+            matches!(head_res, Err(DbError::PayloadTooLarge(_))),
+            "record_trace_head must reject oversized trace_id with PayloadTooLarge, got {head_res:?}"
+        );
+
+        // Pre-upgrade log replay with a legacy 65,536-byte trace_id and 500 turns must use
+        // O(1) trace_id storage via nested Arc<str> maps rather than copying trace_id per turn.
+        let raw_bin = oversized.encode_binary().unwrap();
+        let frame = encode_compaction_log_frame(
+            COMPACTION_KIND_EDGE,
+            &oversized.edge_id,
+            &raw_bin,
+            None,
+            false,
+        )
+        .unwrap();
+        let mut legacy_idx = CompactionEdgeIndex::default();
+        let parsed = parse_compaction_edges_log_bytes(&frame, None, &mut legacy_idx).unwrap();
+        assert_eq!(parsed, frame.len());
+        assert_eq!(legacy_idx.compacted_by_edge.len(), 1);
+        assert_eq!(
+            legacy_idx
+                .compacted_by_edge
+                .get(huge_trace.as_str())
+                .map(HashMap::len),
+            Some(500)
+        );
+        assert!(
+            legacy_idx.approx_mem_bytes < 512 * 1024,
+            "nested trace index must keep memory bounded instead of cloning trace_id per turn (approx_mem_bytes={})",
+            legacy_idx.approx_mem_bytes
+        );
+
+        // Compaction index memory budget enforcement.
+        let mut bounded_idx = CompactionEdgeIndex {
+            max_mem_bytes: 2048,
+            ..Default::default()
+        };
+        let small_edge = CompactionEdge::new(
+            "trace-budget-ok",
+            "tenant-a",
+            1,
+            [0x71u8; 32],
+            vec![[0x72u8; 32]],
+            [0x73u8; 32],
+            None,
+            10,
+            5,
+            3_000,
+            "summary",
+            BTreeMap::new(),
+        );
+        assert!(bounded_idx.validate_and_insert_edge(small_edge).is_ok());
+        let big_edge = CompactionEdge::new(
+            "trace-budget-over",
+            "tenant-a",
+            1,
+            [0x81u8; 32],
+            many_turns,
+            [0x82u8; 32],
+            None,
+            5_000,
+            100,
+            4_000,
+            "summary",
+            BTreeMap::new(),
+        );
+        let budget_res = bounded_idx.validate_and_insert_edge(big_edge);
+        assert!(
+            matches!(budget_res, Err(DbError::PayloadTooLarge(_))),
+            "index budget cap must reject writes exceeding max_mem_bytes, got {budget_res:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_remote_pack_startup_list_failure_preserves_existing_packs() {
+        struct FailListRemoteStore {
+            inner: crate::storage::object_store::InMemoryObjectStore,
+            fail_list_remaining: AtomicUsize,
+        }
+
+        impl ObjectStore for FailListRemoteStore {
+            fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+                self.inner.put(key, data)
+            }
+            fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+                self.inner.put_if_none_match(key, data)
+            }
+            fn get(&self, key: &str) -> Result<Vec<u8>> {
+                self.inner.get(key)
+            }
+            fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+                self.inner.get_range(key, start, end_inclusive)
+            }
+            fn exists(&self, key: &str) -> Result<bool> {
+                self.inner.exists(key)
+            }
+            fn delete(&self, key: &str) -> Result<()> {
+                self.inner.delete(key)
+            }
+            fn list(&self, prefix: &str) -> Result<Vec<String>> {
+                loop {
+                    let cur = self.fail_list_remaining.load(Ordering::SeqCst);
+                    if cur == 0 {
+                        break;
+                    }
+                    if self
+                        .fail_list_remaining
+                        .compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                    {
+                        return Err(DbError::Storage("injected transient S3 LIST error".into()));
+                    }
+                }
+                self.inner.list(prefix)
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "tdb_merkle_list_fail_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let dir1 = base.join("writer1");
+        let dir2 = base.join("writer2");
+        let dir3 = base.join("writer3");
+        let reader_dir = base.join("reader");
+
+        let mock = Arc::new(FailListRemoteStore {
+            inner: crate::storage::object_store::InMemoryObjectStore::new(),
+            fail_list_remaining: AtomicUsize::new(0),
+        });
+        let store: Arc<dyn ObjectStore> = mock.clone();
+        let prefix = "shard_list_test/s0";
+
+        // Positive control: publish packs 1..=3 cleanly.
+        let mut writer1 = MerkleDagStore::open(&dir1).unwrap();
+        writer1.attach_remote_store(Arc::clone(&store), prefix);
+        let mut old_blobs = Vec::new();
+        for i in 1..=3u32 {
+            let data = format!("original-pack-{i}-payload-content").into_bytes();
+            let h = writer1.intern_blob(&data).unwrap();
+            assert_eq!(writer1.publish_remote_packs().unwrap(), 1);
+            old_blobs.push((h, data));
+        }
+        drop(writer1);
+
+        let pack1_tpak_before = store.get(&remote_pack_key(prefix, 1)).unwrap();
+        let pack1_tidx_before = store.get(&remote_pack_tidx_key(prefix, 1)).unwrap();
+        let pack3_tpak_before = store.get(&remote_pack_key(prefix, 3)).unwrap();
+
+        // Case 1: Single LIST failure at startup, then remote recovers before publish.
+        mock.fail_list_remaining.store(1, Ordering::SeqCst);
+        let mut writer2 = MerkleDagStore::open(&dir2).unwrap();
+        writer2.attach_remote_store(Arc::clone(&store), prefix);
+
+        let new_data = b"post-restart-pack-4-payload-content".to_vec();
+        let new_hash = writer2.intern_blob(&new_data).unwrap();
+        assert_eq!(writer2.publish_remote_packs().unwrap(), 1);
+        drop(writer2);
+
+        assert_eq!(
+            store.get(&remote_pack_key(prefix, 1)).unwrap(),
+            pack1_tpak_before,
+            "pack_00000001.tpak must NOT be overwritten after startup LIST failure"
+        );
+        assert_eq!(
+            store.get(&remote_pack_tidx_key(prefix, 1)).unwrap(),
+            pack1_tidx_before,
+            "pack_00000001.tidx must NOT be overwritten after startup LIST failure"
+        );
+        assert_eq!(
+            store.get(&remote_pack_key(prefix, 3)).unwrap(),
+            pack3_tpak_before
+        );
+        assert!(store.exists(&remote_pack_key(prefix, 4)).unwrap());
+
+        // Case 2: Persistent LIST failures must refuse upload without overwriting existing packs,
+        // then succeed once LIST recovers.
+        mock.fail_list_remaining.store(2, Ordering::SeqCst);
+        let mut writer3 = MerkleDagStore::open(&dir3).unwrap();
+        writer3.attach_remote_store(Arc::clone(&store), prefix);
+        let data5 = b"post-recovery-pack-5-payload-content".to_vec();
+        let hash5 = writer3.intern_blob(&data5).unwrap();
+        assert!(
+            writer3.publish_remote_packs().is_err(),
+            "publish must refuse uploading while remote pack LIST has never succeeded"
+        );
+        assert_eq!(store.get(&remote_pack_key(prefix, 1)).unwrap(), pack1_tpak_before);
+        // Now LIST succeeds; retry lands cleanly at pack 5.
+        assert_eq!(writer3.publish_remote_packs().unwrap(), 1);
+        assert!(store.exists(&remote_pack_key(prefix, 5)).unwrap());
+
+        // Case 3: Conditional put_if_none_match conflict when another writer occupies pack 6
+        // after startup LIST already succeeded -> preserves pack 6 and advances to pack 7!
+        let external_pack6 = b"external-writer-sealed-pack-6".to_vec();
+        store
+            .put(&remote_pack_key(prefix, 6), &external_pack6)
+            .unwrap();
+        let data7 = b"conflict-advanced-pack-7-payload".to_vec();
+        let hash7 = writer3.intern_blob(&data7).unwrap();
+        assert_eq!(writer3.publish_remote_packs().unwrap(), 1);
+        assert_eq!(
+            store.get(&remote_pack_key(prefix, 6)).unwrap(),
+            external_pack6,
+            "existing pack 6 must not be overwritten on conditional PUT conflict"
+        );
+        assert!(store.exists(&remote_pack_key(prefix, 7)).unwrap());
+        drop(writer3);
+
+        // Cold reader reads ALL original packs 1..=3 plus packs 4, 5, and 7 cleanly!
+        let mut reader = MerkleDagStore::open(&reader_dir).unwrap();
+        reader.attach_remote_store(Arc::clone(&store), prefix);
+        for (h, expected) in &old_blobs {
+            assert_eq!(reader.read_blob(*h).unwrap(), *expected);
+        }
+        assert_eq!(reader.read_blob(new_hash).unwrap(), new_data);
+        assert_eq!(reader.read_blob(hash5).unwrap(), data5);
+        assert_eq!(reader.read_blob(hash7).unwrap(), data7);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_corrupt_later_duplicate_copy_keeps_intact_earlier_chunk_readable() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_merkle_healthy_then_corrupt_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let hash_chunk = |raw: &[u8]| -> Hash256 {
+            let mut h = Blake3Hasher::new();
+            h.update(&[0x00]);
+            h.update(raw);
+            Hash256(h.finalize())
+        };
+
+        let shared_s = b"shared_system_prompt_payload_for_duplicate_copy_test_0001".repeat(64);
+        let uniq_a = b"unique_output_alpha_payload_for_block_one_0001".repeat(64);
+        let uniq_b = b"unique_output_beta_payload_for_block_two_0002".repeat(64);
+        let uniq_c = b"unique_output_gamma_payload_for_block_three_0003".repeat(64);
+
+        let h_s = hash_chunk(&shared_s);
+        let h_a = hash_chunk(&uniq_a);
+        let h_b = hash_chunk(&uniq_b);
+        let h_c = hash_chunk(&uniq_c);
+
+        let b1 = build_precompressed_solid_block_v1(
+            &[(h_s, shared_s.clone()), (h_a, uniq_a.clone())],
+            3,
+            None,
+        )
+        .unwrap();
+        let b2 = build_precompressed_solid_block_v1(
+            &[(h_s, shared_s.clone()), (h_b, uniq_b.clone())],
+            3,
+            None,
+        )
+        .unwrap();
+        let b3 = build_precompressed_solid_block_v1(&[(h_c, uniq_c.clone())], 3, None).unwrap();
+
+        let b1_len = b1.record_bytes.len();
+        let b2_len = b2.record_bytes.len();
+
+        {
+            let mut store = MerkleDagStore::open(&dir).unwrap();
+            store
+                .commit_precompressed_solid_blocks(vec![b1, b2, b3], 0, 0, 0)
+                .unwrap();
+            store.sync().unwrap();
+            assert_eq!(store.read_blob(h_s).unwrap(), shared_s);
+            assert_eq!(store.read_blob(h_a).unwrap(), uniq_a);
+            assert_eq!(store.read_blob(h_b).unwrap(), uniq_b);
+            assert_eq!(store.read_blob(h_c).unwrap(), uniq_c);
+        }
+
+        let p1 = pack_path(&dir, 1);
+        let mut pack_bytes = fs::read(&p1).unwrap();
+        let flip_idx = b1_len + 44 + 4 + 2 * 40 + 4;
+        assert!(flip_idx < b1_len + b2_len);
+        pack_bytes[flip_idx] ^= 0xFF;
+        fs::write(&p1, &pack_bytes).unwrap();
+
+        {
+            let mut reopened = MerkleDagStore::open(&dir).unwrap();
+            assert!(
+                !reopened.corrupted_frames().is_empty(),
+                "damaged B2 frame must still be recorded in corrupted_frames"
+            );
+            assert_eq!(
+                reopened
+                    .read_blob(h_s)
+                    .expect("intact earlier copy of S must remain readable"),
+                shared_s
+            );
+            assert_eq!(reopened.read_blob(h_a).unwrap(), uniq_a);
+            assert_eq!(reopened.read_blob(h_c).unwrap(), uniq_c);
+            assert!(
+                matches!(reopened.read_blob(h_b), Err(DbError::Corruption(_))),
+                "chunk unique to damaged B2 must stay quarantined"
+            );
+
+            // Re-ingesting quarantined chunk b must repair it instead of deduplicating away.
+            assert!(!reopened.read_handle().contains_chunk_fast(&h_b).unwrap());
+            let h_b2 = reopened.intern_blob(&uniq_b).unwrap();
+            assert_eq!(h_b2, h_b);
+            reopened.sync().unwrap();
+            assert_eq!(reopened.read_blob(h_b).unwrap(), uniq_b);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_solid_block_reingest_repairs_quarantined_chunk_with_stale_index_entry() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_solid_reingest_repair_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let payload = b"solid-block repairable payload for bit-rot recovery test 0123456789".repeat(8);
+        // 1. Store the chunk in a solid-block-enabled store (Balanced profile) and seal it.
+        let hash = {
+            let mut store = MerkleDagStore::open(&dir).unwrap();
+            assert!(store.use_solid_blocks(), "test requires solid-block mode");
+            let stored = store.intern_blob(&payload).unwrap();
+            store.sync().unwrap();
+            stored
+        };
+
+        // 2. Flip a byte inside the solid-block payload on disk so the frame CRC fails on reopen.
+        let p1 = pack_path(&dir, 1);
+        let mut raw = fs::read(&p1).unwrap();
+        let last_idx = raw.len() - 1;
+        raw[last_idx] ^= 0xFF;
+        fs::write(&p1, &raw).unwrap();
+
+        // 3. Reopen: the chunk is quarantined. Also verify repair succeeds even when `idx.chunks`
+        //    retains a stale ChunkLocation alongside `idx.corrupted_chunks` (as occurs when an
+        //    earlier indexed frame was bit-rotted or loaded from an index sidecar).
+        let mut store = MerkleDagStore::open(&dir).unwrap();
+        assert!(matches!(
+            store.read_handle().read_blob(hash),
+            Err(DbError::Corruption(_))
+        ));
+        {
+            let mut idx = store.index.write().unwrap();
+            assert!(
+                idx.corrupted_chunks.contains_key(&hash),
+                "bit-rotted solid chunk must be quarantined on open"
+            );
+            idx.chunks.insert(
+                hash,
+                ChunkLocation {
+                    pack_id: SOLID_PACK_BIT,
+                    offset: 0,
+                    compressed_len: 0,
+                    raw_len: payload.len() as u32,
+                },
+            );
+        }
+
+        // 4. Re-ingest the exact payload through solid-block staging (`stage_chunk_for_solid`).
+        let repaired = store.intern_blob(&payload).unwrap();
+        assert_eq!(repaired, hash);
+        store.sync().unwrap();
+
+        // Immediate read must succeed with intact bytes.
+        assert_eq!(store.read_handle().read_blob(hash).unwrap(), payload);
+        drop(store);
+
+        // 5. Reopen from disk and confirm the repaired solid copy remains readable durably.
+        let reopened = MerkleDagStore::open(&dir).unwrap();
+        assert_eq!(reopened.read_handle().read_blob(hash).unwrap(), payload);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct PartialFailPutObjectStore {
+        inner: crate::storage::object_store::InMemoryObjectStore,
+        fail_put_once_suffix: Mutex<Option<String>>,
+        fail_put_remaining: AtomicUsize,
+        put_keys: Mutex<Vec<String>>,
+    }
+
+    impl PartialFailPutObjectStore {
+        fn new() -> Self {
+            Self {
+                inner: crate::storage::object_store::InMemoryObjectStore::new(),
+                fail_put_once_suffix: Mutex::new(None),
+                fail_put_remaining: AtomicUsize::new(0),
+                put_keys: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ObjectStore for PartialFailPutObjectStore {
+        fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+            let should_fail = {
+                let g = self.fail_put_once_suffix.lock().unwrap();
+                g.as_deref().is_some_and(|suf| key.ends_with(suf))
+            };
+            if should_fail
+                && self
+                    .fail_put_remaining
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                        v.checked_sub(1)
+                    })
+                    .is_ok()
+            {
+                return Err(DbError::Storage(format!(
+                    "injected PUT failure for {key}"
+                )));
+            }
+            self.put_keys.lock().unwrap().push(key.to_string());
+            self.inner.put(key, data)
+        }
+
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+            let should_fail = {
+                let g = self.fail_put_once_suffix.lock().unwrap();
+                g.as_deref().is_some_and(|suf| key.ends_with(suf))
+            };
+            if should_fail
+                && self
+                    .fail_put_remaining
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                        v.checked_sub(1)
+                    })
+                    .is_ok()
+            {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                return Err(DbError::Storage(format!(
+                    "injected conditional PUT failure for {key}"
+                )));
+            }
+            self.put_keys.lock().unwrap().push(key.to_string());
+            self.inner.put_if_none_match(key, data)
+        }
+
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            self.inner.get(key)
+        }
+
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+            self.inner.get_range(key, start, end_inclusive)
+        }
+
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    #[test]
+    fn test_partial_failed_remote_merkle_upload_does_not_reuse_uploaded_pack_id() {
+        let base = std::env::temp_dir().join(format!(
+            "tdb_merkle_partial_upload_id_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let writer_dir = base.join("writer");
+        let reader_dir = base.join("reader");
+        let _ = fs::remove_dir_all(&base);
+
+        let fault_store = Arc::new(PartialFailPutObjectStore::new());
+        let obj_store: Arc<dyn ObjectStore> = fault_store.clone();
+        let prefix = "partial_upload/s0";
+
+        let mut writer = MerkleDagStore::open(&writer_dir).unwrap();
+        writer.attach_remote_store(Arc::clone(&obj_store), prefix);
+        // Keep all three ~32 MiB blobs in RAM so this test exercises the RAM-buffered multi-pack
+        // partial-upload recovery path without spilling to disk-backed windowing.
+        writer.max_pending_remote_ram_bytes = 256 * 1024 * 1024;
+
+        let blob_len = 32 * 1024 * 1024 + 4096;
+        let make_blob = |tag: u8| -> Vec<u8> {
+            let mut v = vec![tag; blob_len];
+            v[0..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+            v[blob_len - 1] = tag.wrapping_add(17);
+            v
+        };
+        let b1 = make_blob(0x11);
+        let b2 = make_blob(0x22);
+        let b3 = make_blob(0x33);
+        let h1 = writer.intern_blob(&b1).unwrap();
+        let h2 = writer.intern_blob(&b2).unwrap();
+        let h3 = writer.intern_blob(&b3).unwrap();
+        writer.sync_local_only().unwrap();
+
+        *fault_store.fail_put_once_suffix.lock().unwrap() = Some("pack_00000001.tpak".into());
+        fault_store.fail_put_remaining.store(3, Ordering::SeqCst);
+
+        let batch1 = writer
+            .take_pending_remote_batch()
+            .unwrap()
+            .expect("pending remote batch expected");
+        match batch1.upload() {
+            Ok(_) => panic!("first upload must fail on injected pack 1 .tpak error"),
+            Err(boxed) => {
+                let (_err, remaining) = *boxed;
+                writer.restore_failed_remote_batch(remaining);
+            }
+        }
+
+        let uploaded_in_pass1: HashSet<String> = fault_store
+            .inner
+            .list(&format!("{prefix}/merkle/packs/"))
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert!(
+            uploaded_in_pass1.contains(&remote_pack_key(prefix, 3)),
+            "precondition: pack 3 must have uploaded during partial first attempt; got {uploaded_in_pass1:?}"
+        );
+        fault_store.put_keys.lock().unwrap().clear();
+
+        let batch2 = writer
+            .take_pending_remote_batch()
+            .unwrap()
+            .expect("remaining pending records must be retried");
+        assert!(
+            batch2.first_pack_id > 3,
+            "retry batch must not reuse pack ID <= 3 that already uploaded; got first_pack_id={}",
+            batch2.first_pack_id
+        );
+        let uploaded2 = batch2.upload().map_err(|b| b.0).unwrap();
+        writer.record_uploaded_remote_batch(uploaded2);
+        let retry_puts = fault_store.put_keys.lock().unwrap().clone();
+        for key in &retry_puts {
+            assert!(
+                !uploaded_in_pass1.contains(key),
+                "retry must never target already-uploaded key {key}; retry_puts={retry_puts:?}"
+            );
+        }
+        drop(writer);
+
+        let mut reader = MerkleDagStore::open(&reader_dir).unwrap();
+        reader.attach_remote_store(Arc::clone(&obj_store), prefix);
+        assert_eq!(reader.read_blob(h1).expect("blob 1 must exist remotely").len(), blob_len);
+        assert_eq!(reader.read_blob(h2).expect("blob 2 must exist remotely").len(), blob_len);
+        assert_eq!(
+            reader
+                .read_blob(h3)
+                .expect("blob 3 uploaded in pack 3 must not be overwritten by retry")
+                .len(),
+            blob_len
+        );
+        assert_eq!(reader.read_blob(h3).unwrap()[8], 0x33);
+
+        drop(reader);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_partial_failed_disk_window_remote_merkle_upload_does_not_reuse_uploaded_pack_id() {
+        let base = std::env::temp_dir().join(format!(
+            "tdb_merkle_partial_disk_win_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let writer_dir = base.join("writer");
+        let reader_dir = base.join("reader");
+        let _ = fs::remove_dir_all(&base);
+
+        let fault_store = Arc::new(PartialFailPutObjectStore::new());
+        let obj_store: Arc<dyn ObjectStore> = fault_store.clone();
+        let prefix = "partial_disk_win/s0";
+
+        let mut writer = MerkleDagStore::open(&writer_dir).unwrap();
+        writer.attach_remote_store(Arc::clone(&obj_store), prefix);
+        // Force spill to disk-backed windowing so `restore_payloads_to_ram_on_error == false`.
+        writer.max_pending_remote_ram_bytes = 8 * 1024;
+
+        // `b1` (`64 MiB - 4 KiB`) fills local pack 1 just under 64 MiB; `b2` (`1 MiB`) rolls into
+        // local pack 2 so window 1 covers ONLY local pack 1 (`has_more_local_windows == true`).
+        // Appending 60 DAG nodes (`6,540 B > 4 KiB`) causes window 1's disk-backed `upload()`
+        // (`local_pack_reads = [pack 1]` + `local_dag_read`) to split across two remote `.tpak`
+        // packs (`pack 1` and `pack 2`).
+        let b1_len = 64 * 1024 * 1024 - 4096;
+        let b2_len = 1024 * 1024;
+        let make_blob = |len: usize, tag: u8| -> Vec<u8> {
+            let mut v = vec![tag; len];
+            v[0..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+            v[len - 1] = tag.wrapping_add(29);
+            v
+        };
+        let b1 = make_blob(b1_len, 0x41);
+        let b2 = make_blob(b2_len, 0x42);
+        let h1 = writer.intern_blob(&b1).unwrap();
+        let h2 = writer.intern_blob(&b2).unwrap();
+        let msgs: Vec<ChatMessage> = (0..60)
+            .map(|i| ChatMessage::new("user", format!("disk-window-dag-msg-{i}")))
+            .collect();
+        let (dag_head_opt, _) = writer.intern_messages(&msgs).unwrap();
+        let dag_head = dag_head_opt.expect("dag head expected");
+        writer.sync_local_only().unwrap();
+        assert!(
+            writer.pending_remote_ram_spilled,
+            "precondition: writer must have spilled pending remote uploads to disk"
+        );
+        assert!(
+            writer.active_pack_id >= 2,
+            "precondition: second blob must roll into local pack 2"
+        );
+
+        *fault_store.fail_put_once_suffix.lock().unwrap() = Some("pack_00000001.tpak".into());
+        fault_store.fail_put_remaining.store(3, Ordering::SeqCst);
+
+        let batch1 = writer
+            .take_pending_remote_batch()
+            .unwrap()
+            .expect("disk-backed first window expected");
+        assert!(
+            !batch1.restore_payloads_to_ram_on_error && !batch1.local_pack_reads.is_empty(),
+            "precondition: first window must be disk-backed"
+        );
+        assert!(
+            batch1.has_more_local_windows(),
+            "precondition: local pack 2 must remain in a subsequent window"
+        );
+        let wm_before = (
+            writer.remote_published_pack_id,
+            writer.remote_published_pack_offset,
+            writer.remote_published_dag_offset,
+        );
+        match batch1.upload() {
+            Ok(_) => panic!("first disk-backed window must fail on injected pack 1 .tpak error"),
+            Err(boxed) => {
+                let (_err, remaining) = *boxed;
+                writer.restore_failed_remote_batch(remaining);
+            }
+        }
+        assert_eq!(
+            (
+                writer.remote_published_pack_id,
+                writer.remote_published_pack_offset,
+                writer.remote_published_dag_offset,
+            ),
+            wm_before,
+            "failed partial disk-backed upload must not advance published watermark position"
+        );
+
+        let uploaded_in_pass1: HashSet<String> = fault_store
+            .inner
+            .list(&format!("{prefix}/merkle/packs/"))
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert!(
+            uploaded_in_pass1.contains(&remote_pack_key(prefix, 2)),
+            "precondition: pack 2 must have uploaded during partial first disk window; got {uploaded_in_pass1:?}"
+        );
+        assert!(
+            writer.remote_pack_id_initialized,
+            "restore_failed_remote_batch must record pack_id_initialized even on disk-backed early return"
+        );
+        assert!(
+            writer.next_remote_pack_id > 2,
+            "restore_failed_remote_batch must advance next_remote_pack_id past pack 2; got {}",
+            writer.next_remote_pack_id
+        );
+        fault_store.put_keys.lock().unwrap().clear();
+
+        // Retry window 1: must allocate pack IDs strictly > 2, never touch pack 2, and advance
+        // the watermark ONLY through window 1 (leaving local pack 2 pending for window 2).
+        let batch2 = writer
+            .take_pending_remote_batch()
+            .unwrap()
+            .expect("disk-backed retry of window 1 expected");
+        assert!(
+            batch2.first_pack_id > 2,
+            "disk-backed retry must not reuse uploaded pack ID <= 2; got first_pack_id={}",
+            batch2.first_pack_id
+        );
+        let uploaded2 = batch2.upload().map_err(|b| b.0).unwrap();
+        writer.record_uploaded_remote_batch(uploaded2);
+        let retry_puts = fault_store.put_keys.lock().unwrap().clone();
+        for key in &retry_puts {
+            assert!(
+                !uploaded_in_pass1.contains(key),
+                "disk-backed retry must never target already-uploaded key {key}; retry_puts={retry_puts:?}"
+            );
+        }
+        assert!(
+            writer.has_pending_remote_writes(),
+            "watermark after window 1 must stop at window 1 end, leaving local pack 2 pending"
+        );
+
+        // Drain remaining window(s) (local pack 2 containing b2 + message chunks).
+        while let Some(batch) = writer.take_pending_remote_batch().unwrap() {
+            let uploaded = batch.upload().map_err(|b| b.0).unwrap();
+            writer.record_uploaded_remote_batch(uploaded);
+        }
+        assert!(
+            !writer.has_pending_remote_writes(),
+            "all local windows must be published after draining remaining windows"
+        );
+        drop(writer);
+
+        let mut reader = MerkleDagStore::open(&reader_dir).unwrap();
+        reader.attach_remote_store(Arc::clone(&obj_store), prefix);
+        assert_eq!(reader.read_blob(h1).expect("blob 1 readable").len(), b1_len);
+        assert_eq!(reader.read_blob(h2).expect("blob 2 readable").len(), b2_len);
+        assert_eq!(reader.read_blob(h1).unwrap()[8], 0x41);
+        assert_eq!(reader.read_blob(h2).unwrap()[8], 0x42);
+        assert_eq!(
+            reader
+                .reconstruct_messages(dag_head)
+                .expect("DAG messages readable from remote packs")
+                .len(),
+            60
+        );
+
+        drop(reader);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_pending_remote_ram_cap_spills_to_disk_and_publishes_all_blobs() {
+        let base = std::env::temp_dir().join(format!(
+            "tdb_merkle_ram_cap_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let dir = base.join("writer");
+        let reader_dir = base.join("reader");
+        let store: Arc<dyn ObjectStore> = Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+        let prefix = "shard_ram_cap/s0";
+
+        let mut writer = MerkleDagStore::open(&dir).unwrap();
+        writer.attach_remote_store(Arc::clone(&store), prefix);
+        // Set a small RAM cap so we deterministically cross the threshold and spill to disk.
+        writer.max_pending_remote_ram_bytes = 8 * 1024;
+
+        let mut blobs = Vec::new();
+        for i in 0..16u32 {
+            let mut data = vec![0u8; 4096];
+            for (j, b) in data.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(131) as usize).wrapping_add(j.wrapping_mul(17))) as u8;
+            }
+            let h = writer.intern_blob(&data).unwrap();
+            blobs.push((h, data));
+            assert!(
+                writer.pending_remote_ram_bytes() <= 8 * 1024,
+                "pending remote RAM buffer must never exceed max_pending_remote_ram_bytes"
+            );
+        }
+        assert!(
+            writer.pending_remote_ram_spilled,
+            "exceeding RAM cap must spill pending upload copies to local disk"
+        );
+        assert_eq!(writer.pending_remote_ram_bytes(), 0);
+        assert!(writer.has_pending_remote_writes());
+
+        // Publish must stream all spilled blobs from local packs to the remote store.
+        assert!(writer.publish_remote_packs().unwrap() >= 1);
+        assert!(!writer.has_pending_remote_writes());
+        assert!(!writer.pending_remote_ram_spilled);
+        drop(writer);
+
+        let mut reader = MerkleDagStore::open(&reader_dir).unwrap();
+        reader.attach_remote_store(Arc::clone(&store), prefix);
+        for (h, expected) in &blobs {
+            assert_eq!(reader.read_blob(*h).unwrap(), *expected);
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -2111,3 +2111,1243 @@ fn test_iceberg_plain_refresh_writer_flusher_compactor_race_zero_duplicates() {
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn test_branch_writes_reject_reserved_cdc_blob_prefix() {
+    let dir = tmp_dir("br_reserved_cdc_prefix");
+    let _ = fs::remove_dir_all(&dir);
+    let mut cfg = DbConfig::new(&dir);
+    cfg.api_keys = vec!["admin-cdc-br-key".into()];
+    let db = TrajectDb::open(cfg).unwrap();
+
+    db.query("CREATE ROLE role_b WRITE API_KEY 'role-b-cdc-key'").unwrap();
+    db.query("GRANT ALL ON spans TO role_b").unwrap();
+    db.query("CREATE POLICY pol_b ON spans FOR role_b USING (project_id = 'B')").unwrap();
+    let role_b_hdr = ("authorization", "Bearer role-b-cdc-key");
+
+    let blob = db
+        .put_blob_fastcdc(b"stored attribute text payload for branch prefix check")
+        .unwrap();
+    let hash_hex = blob.blob_hash.to_hex();
+    let cdc_str = format!("__tdb_cdc__:{hash_hex}");
+    let cdc_json = format!("__tdb_cdc_json__:{hash_hex}");
+
+    let cr = handle_request(
+        &db,
+        &http_req("POST", "/api/v1/branches", "", vec![role_b_hdr], r#"{"name":"exp"}"#),
+    );
+    assert_eq!(cr.status, 201, "create branch failed: {}", String::from_utf8_lossy(&cr.body));
+
+    let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let sid = "00f067aa0ba902b7";
+    let span_json = |val: &str| {
+        format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"x","start_ns":1760000000000000000,"attributes":{{"project_id":"B","x":"{val}"}}}}"#
+        )
+    };
+    let span_str = span_json(&cdc_str);
+    let span_json_pref = span_json(&cdc_json);
+    let otlp_body = format!(
+        r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{tid}","spanId":"{sid}","name":"x","startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000","attributes":[{{"key":"project_id","value":{{"stringValue":"B"}}}},{{"key":"x","value":{{"stringValue":"{cdc_str}"}}}}]}}]}}]}}]}}"#
+    );
+
+    // REST /api/v1/branches/<name>/spans (both reserved prefixes)
+    for (label, body) in [
+        ("REST branch str prefix", span_str.as_str()),
+        ("REST branch json prefix", span_json_pref.as_str()),
+    ] {
+        let r = handle_request(
+            &db,
+            &http_req("POST", "/api/v1/branches/exp/spans", "", vec![role_b_hdr], body),
+        );
+        assert_eq!(r.status, 400, "{label}: expected 400, got {} ({})", r.status, String::from_utf8_lossy(&r.body));
+    }
+
+    // ?branch= query parameter on /api/v1/spans and /api/v1/spans/batch
+    for path in ["/api/v1/spans", "/api/v1/spans/batch"] {
+        let r = handle_request(
+            &db,
+            &http_req("POST", path, "branch=exp", vec![role_b_hdr], &span_str),
+        );
+        assert_eq!(r.status, 400, "{path} ?branch=: expected 400, got {} ({})", r.status, String::from_utf8_lossy(&r.body));
+    }
+
+    // X-TrajectDB-Branch header on /api/v1/spans and /api/v1/spans/batch
+    for path in ["/api/v1/spans", "/api/v1/spans/batch"] {
+        let r = handle_request(
+            &db,
+            &http_req(
+                "POST",
+                path,
+                "",
+                vec![role_b_hdr, ("x-trajectdb-branch", "exp")],
+                &span_str,
+            ),
+        );
+        assert_eq!(r.status, 400, "{path} header: expected 400, got {} ({})", r.status, String::from_utf8_lossy(&r.body));
+    }
+
+    // JSON body branch field on /api/v1/spans
+    let body_branch = format!(r#"{{"branch":"exp","spans":[{span_str}]}}"#);
+    let r = handle_request(
+        &db,
+        &http_req("POST", "/api/v1/spans", "", vec![role_b_hdr], &body_branch),
+    );
+    assert_eq!(r.status, 400, "body branch: expected 400, got {} ({})", r.status, String::from_utf8_lossy(&r.body));
+
+    // OTLP /v1/traces with ?branch= and with X-TrajectDB-Branch header
+    let r_otlp_q = handle_request(
+        &db,
+        &http_req("POST", "/v1/traces", "branch=exp", vec![role_b_hdr], &otlp_body),
+    );
+    assert_eq!(r_otlp_q.status, 400, "OTLP ?branch=: expected 400, got {} ({})", r_otlp_q.status, String::from_utf8_lossy(&r_otlp_q.body));
+
+    let r_otlp_h = handle_request(
+        &db,
+        &http_req(
+            "POST",
+            "/v1/traces",
+            "",
+            vec![role_b_hdr, ("x-trajectdb-branch", "exp")],
+            &otlp_body,
+        ),
+    );
+    assert_eq!(r_otlp_h.status, 400, "OTLP header: expected 400, got {} ({})", r_otlp_h.status, String::from_utf8_lossy(&r_otlp_h.body));
+
+    // SQL INSERT INTO spans BRANCH 'exp' and SQL via ?branch= / header
+    let sql_branch = format!(
+        "INSERT INTO spans BRANCH 'exp' (trace_id, span_id, name, start_ns, attributes) VALUES ('{tid}', '{sid}', 'x', 1760000000000000000, map('project_id', 'B', 'x', '{cdc_str}'))"
+    );
+    let sql_branch_meta = format!(
+        r#"INSERT INTO spans BRANCH 'exp' (trace_id, span_id, name, start_ns, metadata) VALUES ('{tid}', '{sid}', 'x', 1760000000000000000, '{{"project_id":"B","x":"{cdc_str}"}}')"#
+    );
+    let sql_plain = format!(
+        "INSERT INTO spans (trace_id, span_id, name, start_ns, attributes) VALUES ('{tid}', '{sid}', 'x', 1760000000000000000, map('project_id', 'B', 'x', '{cdc_str}'))"
+    );
+    let q_body = |sql: &str| {
+        JsonValue::Object(BTreeMap::from([("query".into(), JsonValue::String(sql.into()))]))
+            .to_canonical_string()
+    };
+    let r_sql = handle_request(
+        &db,
+        &http_req("POST", "/api/v1/query", "", vec![role_b_hdr], &q_body(&sql_branch)),
+    );
+    assert_eq!(r_sql.status, 400, "SQL BRANCH map: expected 400, got {} ({})", r_sql.status, String::from_utf8_lossy(&r_sql.body));
+
+    let r_sql_meta = handle_request(
+        &db,
+        &http_req("POST", "/api/v1/query", "", vec![role_b_hdr], &q_body(&sql_branch_meta)),
+    );
+    assert_eq!(r_sql_meta.status, 400, "SQL BRANCH metadata: expected 400, got {} ({})", r_sql_meta.status, String::from_utf8_lossy(&r_sql_meta.body));
+
+    let r_sql_q = handle_request(
+        &db,
+        &http_req("POST", "/api/v1/query", "branch=exp", vec![role_b_hdr], &q_body(&sql_plain)),
+    );
+    assert_eq!(r_sql_q.status, 400, "SQL ?branch=: expected 400, got {} ({})", r_sql_q.status, String::from_utf8_lossy(&r_sql_q.body));
+
+    let r_sql_h = handle_request(
+        &db,
+        &http_req(
+            "POST",
+            "/api/v1/query",
+            "",
+            vec![role_b_hdr, ("x-trajectdb-branch", "exp")],
+            &q_body(&sql_plain),
+        ),
+    );
+    assert_eq!(r_sql_h.status, 400, "SQL header: expected 400, got {} ({})", r_sql_h.status, String::from_utf8_lossy(&r_sql_h.body));
+
+    // MCP manage_branch write_spans (spans array + single span) and trajectdb_query_sql -> 200 with isError: true
+    let mcp_write_arr = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"manage_branch","arguments":{{"action":"write_spans","branch":"exp","spans":[{span_str}]}}}}}}"#
+    );
+    let mcp_write_one = format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"manage_branch","arguments":{{"action":"write_spans","branch":"exp","span":{span_str}}}}}}}"#
+    );
+    let mcp_sql = JsonValue::Object(BTreeMap::from([
+        ("jsonrpc".into(), JsonValue::String("2.0".into())),
+        ("id".into(), JsonValue::Int(3)),
+        ("method".into(), JsonValue::String("tools/call".into())),
+        (
+            "params".into(),
+            JsonValue::Object(BTreeMap::from([
+                ("name".into(), JsonValue::String("trajectdb_query_sql".into())),
+                (
+                    "arguments".into(),
+                    JsonValue::Object(BTreeMap::from([(
+                        "query".into(),
+                        JsonValue::String(sql_branch.clone()),
+                    )])),
+                ),
+            ])),
+        ),
+    ]))
+    .to_canonical_string();
+    for (label, body) in [
+        ("MCP write_spans array", mcp_write_arr.as_str()),
+        ("MCP write_spans single", mcp_write_one.as_str()),
+        ("MCP trajectdb_query_sql", mcp_sql.as_str()),
+    ] {
+        let r = handle_request(
+            &db,
+            &http_req("POST", "/mcp", "", vec![role_b_hdr], body),
+        );
+        assert_eq!(r.status, 200, "{label}: expected HTTP 200, got {}", r.status);
+        let parsed = parse_body(&r);
+        assert_eq!(
+            parsed
+                .get("result")
+                .and_then(|res| res.get("isError"))
+                .and_then(|v| v.as_bool()),
+            Some(true),
+            "{label}: expected isError: true, got {}",
+            String::from_utf8_lossy(&r.body)
+        );
+    }
+
+    // Branch must remain completely unchanged.
+    let list_before = handle_request(
+        &db,
+        &http_req("GET", "/api/v1/branches/exp/spans", "", vec![role_b_hdr], ""),
+    );
+    assert_eq!(list_before.status, 200);
+    assert_eq!(
+        parse_body(&list_before).get("span_count").and_then(|v| v.as_i64()),
+        Some(0),
+        "branch must have zero spans after rejected writes"
+    );
+
+    // In a transaction, INSERT must fail immediately before staging.
+    db.query_as_role("BEGIN", Some("role_b")).unwrap();
+    let tx_err = db
+        .query_as_role(&sql_branch, Some("role_b"))
+        .expect_err("INSERT with reserved prefix must fail inside a transaction");
+    assert!(
+        matches!(tx_err, trajectdb::error::DbError::InvalidArgument(_)),
+        "expected InvalidArgument in transaction, got {tx_err:?}"
+    );
+    db.query_as_role("ROLLBACK", Some("role_b")).unwrap();
+
+    let list_after_tx = handle_request(
+        &db,
+        &http_req("GET", "/api/v1/branches/exp/spans", "", vec![role_b_hdr], ""),
+    );
+    assert_eq!(list_after_tx.status, 200);
+    assert_eq!(
+        parse_body(&list_after_tx).get("span_count").and_then(|v| v.as_i64()),
+        Some(0),
+        "branch must remain unchanged after failed transaction INSERT"
+    );
+
+    // Reserved prefix inside text (not at the start) must succeed with 201 and remain unchanged.
+    let inside_str = format!("literal text {cdc_str} suffix");
+    let inside_json = format!("literal text {cdc_json} suffix");
+    let ok_body = format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"x","start_ns":1760000000000000000,"attributes":{{"project_id":"B","x":"{inside_str}","y":"{inside_json}"}}}}"#
+    );
+    let r_ok = handle_request(
+        &db,
+        &http_req("POST", "/api/v1/branches/exp/spans", "", vec![role_b_hdr], &ok_body),
+    );
+    assert_eq!(r_ok.status, 201, "interior prefix should succeed: {}", String::from_utf8_lossy(&r_ok.body));
+
+    let list_ok = handle_request(
+        &db,
+        &http_req("GET", "/api/v1/branches/exp/spans", "", vec![role_b_hdr], ""),
+    );
+    assert_eq!(list_ok.status, 200);
+    let list_val = parse_body(&list_ok);
+    assert_eq!(list_val.get("span_count").and_then(|v| v.as_i64()), Some(1));
+    let stored_attrs = list_val
+        .get("spans")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|s| s.get("attributes"))
+        .expect("stored span attributes");
+    assert_eq!(
+        stored_attrs.get("x").and_then(|v| v.as_str()),
+        Some(inside_str.as_str())
+    );
+    assert_eq!(
+        stored_attrs.get("y").and_then(|v| v.as_str()),
+        Some(inside_json.as_str())
+    );
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_branch_overlay_omits_reserved_cdc_prefix_attributes_across_reopen() {
+    let dir = tmp_dir("br_overlay_strip_cdc");
+    let _ = fs::remove_dir_all(&dir);
+    let open_db = || {
+        let mut cfg = DbConfig::new(&dir);
+        cfg.api_keys = vec!["admin-secret-cdc-ov".into()];
+        TrajectDb::open(cfg).unwrap()
+    };
+    let admin_hdr = ("authorization", "Bearer admin-secret-cdc-ov");
+
+    let db = open_db();
+    let known_str_payload = "stored-fastcdc-string-alpha-payload-9999";
+    let known_json_marker = "stored-fastcdc-json-alpha-payload-8888";
+    let known_json_payload = format!(r#"{{"secret":"{known_json_marker}"}}"#);
+    let known_str_hex = db
+        .put_blob_fastcdc(known_str_payload.as_bytes())
+        .unwrap()
+        .blob_hash
+        .to_hex();
+    let known_json_hex = db
+        .put_blob_fastcdc(known_json_payload.as_bytes())
+        .unwrap()
+        .blob_hash
+        .to_hex();
+    let unknown_hex = "1".repeat(64);
+
+    // Real long attribute `x` on `main` (>= 2048 bytes so it is offloaded via FastCDC).
+    let main_tid = TraceId::from_hex("4bf92f3577b34da6a3ce929d0e0e4736").unwrap();
+    let main_tid_hex = main_tid.to_hex();
+    let main_sid = SpanId::from_hex("00f067aa0ba90201").unwrap();
+    let main_sid_hex = main_sid.to_hex();
+    let ov_override_sid = SpanId::from_hex("00f067aa0ba90202").unwrap();
+    let ov_unknown_str_sid = SpanId::from_hex("00f067aa0ba90203").unwrap();
+    let ov_known_json_sid = SpanId::from_hex("00f067aa0ba90204").unwrap();
+    let ov_unknown_json_sid = SpanId::from_hex("00f067aa0ba90205").unwrap();
+    let base_ns = 1_760_000_000_000_000_000u64;
+    let long_main_x = "m".repeat(3000);
+
+    let mut main_span = Span {
+        trace_id: main_tid,
+        span_id: main_sid,
+        name: "main_long_x".into(),
+        kind: SpanKind::Llm,
+        step_index: 1,
+        start_ns: base_ns + 1_000,
+        end_ns: base_ns + 2_000,
+        status: SpanStatus::Ok,
+        output_text: "main_output".into(),
+        ..Span::default()
+    };
+    main_span
+        .attributes
+        .insert("x".into(), JsonValue::String(long_main_x.clone()));
+    main_span
+        .attributes
+        .insert("keep".into(), JsonValue::String("main_keep".into()));
+
+    let base_to_override = Span {
+        trace_id: main_tid,
+        span_id: ov_override_sid,
+        name: "base_override_orig".into(),
+        kind: SpanKind::Llm,
+        step_index: 2,
+        start_ns: base_ns + 3_000,
+        end_ns: base_ns + 4_000,
+        status: SpanStatus::Ok,
+        output_text: "orig_output".into(),
+        ..Span::default()
+    };
+
+    db.ingest_spans(vec![main_span, base_to_override]).unwrap();
+    db.flush().unwrap();
+
+    db.create_branch("exp", Some("main"), "default", "")
+        .unwrap();
+
+    let mk_overlay_span = |sid: SpanId, step: u32, name: &str, out: &str, keep: &str, x_val: String| {
+        let mut sp = Span {
+            trace_id: main_tid,
+            span_id: sid,
+            name: name.into(),
+            kind: SpanKind::Llm,
+            step_index: step,
+            start_ns: base_ns + (step as u64) * 10_000,
+            end_ns: base_ns + (step as u64) * 10_000 + 500,
+            status: SpanStatus::Ok,
+            output_text: out.into(),
+            ..Span::default()
+        };
+        sp.attributes.insert("x".into(), JsonValue::String(x_val));
+        sp.attributes
+            .insert("keep".into(), JsonValue::String(keep.into()));
+        sp
+    };
+
+    let mut ov_known_str = mk_overlay_span(
+        ov_override_sid,
+        2,
+        "ov_known_str",
+        "out_known_str",
+        "k1",
+        format!("__tdb_cdc__:{known_str_hex}"),
+    );
+    ov_known_str.attributes.insert(
+        "mid".into(),
+        JsonValue::String("inline __tdb_cdc__:not_a_prefix".into()),
+    );
+    let ov_unknown_str = mk_overlay_span(
+        ov_unknown_str_sid,
+        3,
+        "ov_unknown_str",
+        "out_unknown_str",
+        "k2",
+        format!("__tdb_cdc__:{unknown_hex}"),
+    );
+    let ov_known_json = mk_overlay_span(
+        ov_known_json_sid,
+        4,
+        "ov_known_json",
+        "out_known_json",
+        "k3",
+        format!("__tdb_cdc_json__:{known_json_hex}"),
+    );
+    let ov_unknown_json = mk_overlay_span(
+        ov_unknown_json_sid,
+        5,
+        "ov_unknown_json",
+        "out_unknown_json",
+        "k4",
+        format!("__tdb_cdc_json__:{unknown_hex}"),
+    );
+
+    db.branches
+        .write_spans_to_branch(
+            "exp",
+            "default",
+            vec![ov_known_str, ov_unknown_str, ov_known_json, ov_unknown_json],
+        )
+        .unwrap();
+
+    let expected_overlays = [
+        (ov_override_sid.to_hex(), "ov_known_str", "out_known_str", "k1"),
+        (
+            ov_unknown_str_sid.to_hex(),
+            "ov_unknown_str",
+            "out_unknown_str",
+            "k2",
+        ),
+        (
+            ov_known_json_sid.to_hex(),
+            "ov_known_json",
+            "out_known_json",
+            "k3",
+        ),
+        (
+            ov_unknown_json_sid.to_hex(),
+            "ov_unknown_json",
+            "out_unknown_json",
+            "k4",
+        ),
+    ];
+
+    let assert_span_array = |spans_arr: &[JsonValue], label: &str| {
+        assert_eq!(spans_arr.len(), 5, "{label}: expected 1 main + 4 overlay spans");
+
+        let main_obj = spans_arr
+            .iter()
+            .find(|s| s.get("span_id").and_then(JsonValue::as_str) == Some(main_sid_hex.as_str()))
+            .unwrap_or_else(|| panic!("{label}: missing main base span"));
+        assert_eq!(
+            main_obj
+                .get("attributes")
+                .and_then(|a| a.get("x"))
+                .and_then(JsonValue::as_str),
+            Some(long_main_x.as_str()),
+            "{label}: real long x on main must remain intact in branch view"
+        );
+        assert_eq!(
+            main_obj
+                .get("attributes")
+                .and_then(|a| a.get("keep"))
+                .and_then(JsonValue::as_str),
+            Some("main_keep"),
+            "{label}: main keep attribute"
+        );
+
+        for (sid_hex, exp_name, exp_out, exp_keep) in &expected_overlays {
+            let sp = spans_arr
+                .iter()
+                .find(|s| s.get("span_id").and_then(JsonValue::as_str) == Some(sid_hex.as_str()))
+                .unwrap_or_else(|| panic!("{label}: missing overlay span {exp_name}"));
+            assert_eq!(sp.get("name").and_then(JsonValue::as_str), Some(*exp_name), "{label}: {exp_name} name");
+            assert_eq!(
+                sp.get("output_text").and_then(JsonValue::as_str),
+                Some(*exp_out),
+                "{label}: {exp_name} output_text"
+            );
+            let attrs = sp
+                .get("attributes")
+                .and_then(JsonValue::as_object)
+                .unwrap_or_else(|| panic!("{label}: {exp_name} missing attributes"));
+            assert!(
+                !attrs.contains_key("x"),
+                "{label}: {exp_name} must omit reserved-prefix attribute x, got {attrs:?}"
+            );
+            assert_eq!(
+                attrs.get("keep").and_then(JsonValue::as_str),
+                Some(*exp_keep),
+                "{label}: {exp_name} must retain other attributes"
+            );
+            if *exp_name == "ov_known_str" {
+                assert_eq!(
+                    attrs.get("mid").and_then(JsonValue::as_str),
+                    Some("inline __tdb_cdc__:not_a_prefix"),
+                    "{label}: mid-string attribute must remain intact"
+                );
+            }
+        }
+    };
+
+    let assert_all_read_paths = |db: &TrajectDb, phase: &str| {
+        // 1. REST: GET /api/v1/branches/exp/spans
+        let rest_resp = handle_request(
+            db,
+            &http_req("GET", "/api/v1/branches/exp/spans", "", vec![admin_hdr], ""),
+        );
+        assert_eq!(
+            rest_resp.status,
+            200,
+            "{phase} REST branch spans failed: {}",
+            String::from_utf8_lossy(&rest_resp.body)
+        );
+        let rest_raw = String::from_utf8_lossy(&rest_resp.body);
+        assert!(!rest_raw.contains(known_str_payload), "{phase} REST returned blob string");
+        assert!(!rest_raw.contains(known_json_marker), "{phase} REST returned blob json");
+        assert!(!rest_raw.contains(&unknown_hex), "{phase} REST returned unknown hash");
+        let rest_json = parse_body(&rest_resp);
+        let rest_spans = rest_json.get("spans").and_then(JsonValue::as_array).unwrap();
+        assert_span_array(rest_spans, &format!("{phase} REST"));
+
+        // 2. MCP: manage_branch action=spans
+        let mcp_resp = handle_request(
+            db,
+            &http_req(
+                "POST",
+                "/mcp",
+                "",
+                vec![admin_hdr],
+                r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"manage_branch","arguments":{"action":"spans","branch":"exp"}}}"#,
+            ),
+        );
+        assert_eq!(
+            mcp_resp.status,
+            200,
+            "{phase} MCP manage_branch spans HTTP status: {}",
+            String::from_utf8_lossy(&mcp_resp.body)
+        );
+        let mcp_raw = String::from_utf8_lossy(&mcp_resp.body);
+        assert!(!mcp_raw.contains(r#""isError":true"#), "{phase} MCP error: {mcp_raw}");
+        assert!(!mcp_raw.contains(known_str_payload), "{phase} MCP returned blob string");
+        assert!(!mcp_raw.contains(known_json_marker), "{phase} MCP returned blob json");
+        assert!(!mcp_raw.contains(&unknown_hex), "{phase} MCP returned unknown hash");
+        let mcp_env = parse_body(&mcp_resp);
+        let mcp_text = mcp_env
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .and_then(JsonValue::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|c| c.get("text"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or_else(|| panic!("{phase} MCP missing text payload: {mcp_raw}"));
+        let mcp_payload = json::parse(mcp_text).unwrap();
+        let mcp_spans = mcp_payload.get("spans").and_then(JsonValue::as_array).unwrap();
+        assert_span_array(mcp_spans, &format!("{phase} MCP"));
+
+        // 3. SQL: SELECT * FROM spans BRANCH 'exp'
+        let sql_resp = handle_request(
+            db,
+            &http_req(
+                "POST",
+                "/api/v1/query",
+                "",
+                vec![admin_hdr],
+                r#"{"query":"SELECT * FROM spans BRANCH 'exp'"}"#,
+            ),
+        );
+        assert_eq!(
+            sql_resp.status,
+            200,
+            "{phase} SQL BRANCH query failed: {}",
+            String::from_utf8_lossy(&sql_resp.body)
+        );
+        let sql_raw = String::from_utf8_lossy(&sql_resp.body);
+        assert!(!sql_raw.contains(known_str_payload), "{phase} SQL returned blob string");
+        assert!(!sql_raw.contains(known_json_marker), "{phase} SQL returned blob json");
+        assert!(!sql_raw.contains(&unknown_hex), "{phase} SQL returned unknown hash");
+        let sql_json = parse_body(&sql_resp);
+        let rows = sql_json.get("rows").and_then(JsonValue::as_array).unwrap();
+        assert_eq!(rows.len(), 5, "{phase} SQL expected 5 rows");
+
+        let find_row = |sid: &str| {
+            rows.iter()
+                .find(|r| r.get("span_id").and_then(JsonValue::as_str) == Some(sid))
+                .and_then(JsonValue::as_object)
+                .unwrap_or_else(|| panic!("{phase} SQL missing span_id {sid} in {rows:?}"))
+        };
+        let parse_attrs = |cell: &JsonValue| -> BTreeMap<String, JsonValue> {
+            match cell {
+                JsonValue::Object(m) => m.clone(),
+                JsonValue::String(s) => json::parse(s)
+                    .unwrap()
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+                other => panic!("{phase} SQL unexpected attributes cell: {other:?}"),
+            }
+        };
+
+        let main_row = find_row(&main_sid_hex);
+        let main_attrs = parse_attrs(main_row.get("attributes").unwrap());
+        assert_eq!(
+            main_attrs.get("x").and_then(JsonValue::as_str),
+            Some(long_main_x.as_str()),
+            "{phase} SQL: real long x on main must remain intact"
+        );
+        for (sid_hex, exp_name, _exp_out, exp_keep) in &expected_overlays {
+            let row = find_row(sid_hex);
+            assert_eq!(
+                row.get("name").and_then(JsonValue::as_str),
+                Some(*exp_name),
+                "{phase} SQL {exp_name} name"
+            );
+            let attrs = parse_attrs(row.get("attributes").unwrap());
+            assert!(
+                !attrs.contains_key("x"),
+                "{phase} SQL {exp_name} must omit attribute x, got {attrs:?}"
+            );
+            assert_eq!(
+                attrs.get("keep").and_then(JsonValue::as_str),
+                Some(*exp_keep),
+                "{phase} SQL {exp_name} keep"
+            );
+            if *exp_name == "ov_known_str" {
+                assert_eq!(
+                    attrs.get("mid").and_then(JsonValue::as_str),
+                    Some("inline __tdb_cdc__:not_a_prefix"),
+                    "{phase} SQL: mid-string attribute must remain intact"
+                );
+            }
+        }
+
+        // Also verify output_text explicitly via SQL projection.
+        let sql_out_res = db
+            .query("SELECT span_id, output_text FROM spans BRANCH 'exp'")
+            .unwrap();
+        for (sid_hex, exp_name, exp_out, _) in &expected_overlays {
+            let row = sql_out_res
+                .rows
+                .iter()
+                .find(|r| r[0].as_str() == Some(sid_hex.as_str()))
+                .unwrap_or_else(|| panic!("{phase} SQL output_text missing {exp_name}"));
+            assert_eq!(
+                row[1].as_str(),
+                Some(*exp_out),
+                "{phase} SQL {exp_name} output_text"
+            );
+        }
+
+        let cnt_res = db
+            .query("SELECT count() FROM spans BRANCH 'exp' WHERE attributes.x LIKE '%alpha%'")
+            .unwrap();
+        assert_eq!(cnt_res.rows[0][0].as_i64(), Some(0), "{phase} SQL LIKE count must be 0");
+    };
+
+    assert_all_read_paths(&db, "before_reopen");
+    drop(db);
+
+    let db = open_db();
+    assert_all_read_paths(&db, "after_reopen");
+
+    // Merging the branch with stored reserved-prefix attributes into main returns 400.
+    let merge_resp = handle_request(
+        &db,
+        &http_req(
+            "POST",
+            "/api/v1/branches/merge",
+            "",
+            vec![admin_hdr],
+            r#"{"source":"exp","target":"main","policy":"source_wins"}"#,
+        ),
+    );
+    assert_eq!(
+        merge_resp.status,
+        400,
+        "merging branch with reserved prefix attributes into main must return 400, got {}: {}",
+        merge_resp.status,
+        String::from_utf8_lossy(&merge_resp.body)
+    );
+
+    // Real long `x` on `main` remains intact after the refused merge and after another reopen.
+    let assert_main_intact = |db: &TrajectDb, phase: &str| {
+        let main_rest = handle_request(
+            db,
+            &http_req(
+                "GET",
+                &format!("/api/v1/traces/{main_tid_hex}/spans"),
+                "",
+                vec![admin_hdr],
+                "",
+            ),
+        );
+        assert_eq!(main_rest.status, 200, "{phase} main trace spans");
+        let main_arr = parse_body(&main_rest);
+        let arr = main_arr.as_array().unwrap();
+        let main_sp = arr
+            .iter()
+            .find(|s| s.get("span_id").and_then(JsonValue::as_str) == Some(main_sid_hex.as_str()))
+            .unwrap();
+        assert_eq!(
+            main_sp
+                .get("attributes")
+                .and_then(|a| a.get("x"))
+                .and_then(JsonValue::as_str),
+            Some(long_main_x.as_str()),
+            "{phase}: long x on main must remain intact"
+        );
+        assert!(
+            arr.iter()
+                .all(|s| s.get("name").and_then(JsonValue::as_str) != Some("ov_unknown_str")),
+            "{phase}: refused merge must not write overlay spans to main"
+        );
+    };
+
+    assert_main_intact(&db, "after_refused_merge");
+    drop(db);
+    let db = open_db();
+    assert_main_intact(&db, "after_final_reopen");
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn coordinator_http_shards_sql_insert_spans_respects_request_branch() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use trajectdb::cluster::coordinator::spawn_coordinator;
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+    use trajectdb::server::http::spawn_server;
+
+    let raw_http_req = |addr: &str,
+                        method: &str,
+                        path: &str,
+                        body: &[u8],
+                        extra_headers: &[(&str, &str)]|
+     -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).expect("connect coordinator");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        let mut has_ct = false;
+        for (k, v) in extra_headers {
+            if k.eq_ignore_ascii_case("content-type") {
+                has_ct = true;
+            }
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !has_ct {
+            head.push_str("Content-Type: application/json\r\n");
+        }
+        head.push_str("\r\n");
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(body).unwrap();
+        stream.flush().unwrap();
+        let mut raw = Vec::new();
+        let _ = stream.read_to_end(&mut raw);
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("http header separator");
+        let header_str = String::from_utf8_lossy(&raw[..split]);
+        let status: u16 = header_str
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let resp_body = String::from_utf8_lossy(&raw[split + 4..]).into_owned();
+        (status, resp_body)
+    };
+
+    let dir = tmp_dir("coord_http_sql_insert_branch");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut dbs = Vec::new();
+    let mut servers = Vec::new();
+    let mut ring = ConsistentHashRing::new(64);
+    for sid in 0..2u32 {
+        let db = TrajectDb::open(DbConfig::new(dir.join(format!("shard_{sid}")))).unwrap();
+        let srv = spawn_server(db.clone(), "127.0.0.1:0", 2).unwrap();
+        ring.add_shard(sid, vec![format!("http://{}", srv.addr)]);
+        dbs.push(db);
+        servers.push(srv);
+    }
+    let coord = spawn_coordinator(ring, "127.0.0.1:0").unwrap();
+    let caddr = coord.addr.to_string();
+
+    // Create branch `exp` on both shards via coordinator.
+    let (st, body) = raw_http_req(&caddr, "POST", "/api/v1/branches", br#"{"name":"exp"}"#, &[]);
+    assert!(
+        (200..300).contains(&st),
+        "create branch exp failed ({st}): {body}"
+    );
+    for (sid, db) in dbs.iter().enumerate() {
+        assert!(
+            db.branches.get_branch("exp", "default").is_ok(),
+            "shard {sid} must have branch exp"
+        );
+    }
+
+    let main_span_count = |dbs: &[TrajectDb]| -> i64 {
+        dbs.iter()
+            .map(|db| {
+                db.query("SELECT count() FROM spans")
+                    .unwrap()
+                    .rows[0][0]
+                    .as_i64()
+                    .unwrap()
+            })
+            .sum()
+    };
+    let all_exp_spans = |dbs: &[TrajectDb]| -> Vec<Span> {
+        let mut out = Vec::new();
+        for db in dbs {
+            out.extend(db.list_branch_spans("exp", "default", None).unwrap());
+        }
+        out
+    };
+    let all_exp_overlay_names = |dbs: &[TrajectDb]| -> HashSet<String> {
+        let mut out = HashSet::new();
+        for db in dbs {
+            let meta = db.branches.get_branch("exp", "default").unwrap();
+            for sp in meta.overlay_spans.values() {
+                out.insert(sp.name.clone());
+            }
+        }
+        out
+    };
+    let post_query = |path: &str, query: &str, body_branch: Option<&str>, headers: &[(&str, &str)]| {
+        let mut m = BTreeMap::new();
+        m.insert("query".into(), JsonValue::String(query.into()));
+        if let Some(br) = body_branch {
+            m.insert("branch".into(), JsonValue::String(br.into()));
+        }
+        let payload = JsonValue::Object(m).to_canonical_string();
+        raw_http_req(&caddr, "POST", path, payload.as_bytes(), headers)
+    };
+
+    let lambda_expr = "arrayStringConcat(arrayMap(x -> upper(x), ['a','b']), '-')";
+
+    // 1. Body `"branch": "exp"`, plain constant values.
+    let tid1 = TraceId::new_random().to_hex();
+    let sql_body_plain = format!(
+        "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{tid1}', '00000000000000b1', 'body_plain', 'ok_plain')"
+    );
+    let (st, b) = post_query("/api/v1/query", &sql_body_plain, Some("exp"), &[]);
+    assert_eq!(st, 200, "body plain insert failed: {b}");
+    assert_eq!(main_span_count(&dbs), 0, "body plain must not write to main");
+    let exp = all_exp_spans(&dbs);
+    assert!(
+        exp.iter()
+            .any(|s| s.name == "body_plain" && s.output_text == "ok_plain"),
+        "body plain missing from exp: {exp:?}"
+    );
+
+    // 2. Body `"branch": "exp"`, lambda output_text.
+    let tid2 = TraceId::new_random().to_hex();
+    let sql_body_lambda = format!(
+        "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{tid2}', '00000000000000b2', 'body_lambda', {lambda_expr})"
+    );
+    let (st, b) = post_query("/api/v1/query", &sql_body_lambda, Some("exp"), &[]);
+    assert_eq!(st, 200, "body lambda insert failed: {b}");
+    assert_eq!(main_span_count(&dbs), 0, "body lambda must not write to main");
+    let exp = all_exp_spans(&dbs);
+    assert!(
+        exp.iter()
+            .any(|s| s.name == "body_lambda" && s.output_text == "A-B"),
+        "body lambda missing from exp: {exp:?}"
+    );
+
+    // 3. Query param `?branch=exp`, plain constant values.
+    let tid3 = TraceId::new_random().to_hex();
+    let sql_q_plain = format!(
+        "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{tid3}', '00000000000000b3', 'query_plain', 'ok_q')"
+    );
+    let (st, b) = post_query("/api/v1/query?branch=exp", &sql_q_plain, None, &[]);
+    assert_eq!(st, 200, "query plain insert failed: {b}");
+    assert_eq!(main_span_count(&dbs), 0, "query plain must not write to main");
+    let exp = all_exp_spans(&dbs);
+    assert!(
+        exp.iter()
+            .any(|s| s.name == "query_plain" && s.output_text == "ok_q"),
+        "query plain missing from exp: {exp:?}"
+    );
+
+    // 4. Query param `?branch=exp`, lambda output_text.
+    let tid4 = TraceId::new_random().to_hex();
+    let sql_q_lambda = format!(
+        "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{tid4}', '00000000000000b4', 'query_lambda', {lambda_expr})"
+    );
+    let (st, b) = post_query("/api/v1/query?branch=exp", &sql_q_lambda, None, &[]);
+    assert_eq!(st, 200, "query lambda insert failed: {b}");
+    assert_eq!(main_span_count(&dbs), 0, "query lambda must not write to main");
+    let exp = all_exp_spans(&dbs);
+    assert!(
+        exp.iter()
+            .any(|s| s.name == "query_lambda" && s.output_text == "A-B"),
+        "query lambda missing from exp: {exp:?}"
+    );
+
+    // 5. Header `X-TrajectDB-Branch: exp` control (plain and lambda).
+    let tid5 = TraceId::new_random().to_hex();
+    let sql_hdr_plain = format!(
+        "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{tid5}', '00000000000000b5', 'hdr_plain', 'ok_h')"
+    );
+    let (st, b) = post_query(
+        "/api/v1/query",
+        &sql_hdr_plain,
+        None,
+        &[("X-TrajectDB-Branch", "exp")],
+    );
+    assert_eq!(st, 200, "header plain insert failed: {b}");
+    assert_eq!(main_span_count(&dbs), 0, "header plain must not write to main");
+    let tid6 = TraceId::new_random().to_hex();
+    let sql_hdr_lambda = format!(
+        "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{tid6}', '00000000000000b6', 'hdr_lambda', {lambda_expr})"
+    );
+    let (st, b) = post_query(
+        "/api/v1/query",
+        &sql_hdr_lambda,
+        None,
+        &[("X-TrajectDB-Branch", "exp")],
+    );
+    assert_eq!(st, 200, "header lambda insert failed: {b}");
+    assert_eq!(main_span_count(&dbs), 0, "header lambda must not write to main");
+    let exp = all_exp_spans(&dbs);
+    assert_eq!(exp.len(), 6, "expected 6 spans on exp: {exp:?}");
+    assert!(exp.iter().any(|s| s.name == "hdr_plain" && s.output_text == "ok_h"));
+    assert!(exp.iter().any(|s| s.name == "hdr_lambda" && s.output_text == "A-B"));
+
+    // 6. Missing branch `typo`: constant values -> 404 via /api/v1/spans/batch,
+    // lambda fallback -> 400 Not found via /api/v1/query; nothing stored on main or exp.
+    for (label, path, body_br, expected_status, sql) in [
+        (
+            "typo_body_plain",
+            "/api/v1/query",
+            Some("typo"),
+            404u16,
+            format!(
+                "INSERT INTO spans (trace_id, span_id, name) VALUES ('{}', '00000000000000c1', 'typo_bp')",
+                TraceId::new_random().to_hex()
+            ),
+        ),
+        (
+            "typo_query_plain",
+            "/api/v1/query?branch=typo",
+            None,
+            404u16,
+            format!(
+                "INSERT INTO spans (trace_id, span_id, name) VALUES ('{}', '00000000000000c2', 'typo_qp')",
+                TraceId::new_random().to_hex()
+            ),
+        ),
+        (
+            "typo_body_lambda",
+            "/api/v1/query",
+            Some("typo"),
+            400u16,
+            format!(
+                "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{}', '00000000000000c3', 'typo_bl', {lambda_expr})",
+                TraceId::new_random().to_hex()
+            ),
+        ),
+        (
+            "typo_query_lambda",
+            "/api/v1/query?branch=typo",
+            None,
+            400u16,
+            format!(
+                "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{}', '00000000000000c4', 'typo_ql', {lambda_expr})",
+                TraceId::new_random().to_hex()
+            ),
+        ),
+    ] {
+        let (st, b) = post_query(path, &sql, body_br, &[]);
+        assert_eq!(st, expected_status, "{label}: expected {expected_status}, got {st}: {b}");
+        assert!(
+            b.contains("branch 'typo' not found"),
+            "{label}: expected missing-branch error message, got {b}"
+        );
+        assert_eq!(main_span_count(&dbs), 0, "{label}: nothing stored on main");
+        assert_eq!(all_exp_spans(&dbs).len(), 6, "{label}: exp untouched");
+    }
+
+    // 7. Controls: no branch, explicit `main` (body, query, header), and `?branch=main` overriding header.
+    let exp_overlay_before_main = all_exp_overlay_names(&dbs);
+    let main_cases = [
+        ("no_branch", "/api/v1/query", None, vec![]),
+        ("body_main", "/api/v1/query", Some("main"), vec![]),
+        ("query_main", "/api/v1/query?branch=main", None, vec![]),
+        (
+            "hdr_main",
+            "/api/v1/query",
+            None,
+            vec![("X-TrajectDB-Branch", "main")],
+        ),
+        (
+            "query_main_over_hdr_exp",
+            "/api/v1/query?branch=main",
+            None,
+            vec![("X-TrajectDB-Branch", "exp")],
+        ),
+        (
+            "query_empty_over_hdr_exp",
+            "/api/v1/query?branch=",
+            None,
+            vec![("X-TrajectDB-Branch", "exp")],
+        ),
+    ];
+    for (idx, (label, path, body_br, hdrs)) in main_cases.iter().enumerate() {
+        let tid = TraceId::new_random().to_hex();
+        let sid = format!("{:016x}", 0xd0 + idx as u64);
+        let sql = format!(
+            "INSERT INTO spans (trace_id, span_id, name) VALUES ('{tid}', '{sid}', '{label}')"
+        );
+        let (st, b) = post_query(path, &sql, *body_br, hdrs);
+        assert_eq!(st, 200, "{label}: expected 200, got {st}: {b}");
+    }
+    assert_eq!(
+        main_span_count(&dbs),
+        main_cases.len() as i64,
+        "main controls must land on main"
+    );
+    assert_eq!(
+        all_exp_overlay_names(&dbs),
+        exp_overlay_before_main,
+        "main controls must not write into exp overlay"
+    );
+
+    drop(coord);
+    drop(servers);
+    drop(dbs);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn coordinator_sql_insert_spans_with_dict_get_routes_to_request_branch() {
+    use std::io::{Read as _, Write as _};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use trajectdb::cluster::coordinator::{spawn_coordinator_with_config, CoordinatorConfig};
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+    use trajectdb::server::http::spawn_server;
+
+    let raw_http_req = |addr: &str,
+                        method: &str,
+                        path: &str,
+                        body: &[u8],
+                        extra_headers: &[(&str, &str)]|
+     -> (u16, String) {
+        let mut stream = std::net::TcpStream::connect(addr).expect("tcp connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        let mut has_ct = false;
+        for (k, v) in extra_headers {
+            if k.eq_ignore_ascii_case("content-type") {
+                has_ct = true;
+            }
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !has_ct {
+            head.push_str("Content-Type: application/json\r\n");
+        }
+        head.push_str("\r\n");
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(body).unwrap();
+        stream.flush().unwrap();
+        let mut raw = Vec::new();
+        let _ = stream.read_to_end(&mut raw);
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("http header separator");
+        let header_str = String::from_utf8_lossy(&raw[..split]);
+        let status: u16 = header_str
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let resp_body = String::from_utf8_lossy(&raw[split + 4..]).into_owned();
+        (status, resp_body)
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_coord_dict_insert_branch_{}",
+        TraceId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut dbs = Vec::new();
+    let mut servers = Vec::new();
+    let mut ring = ConsistentHashRing::new(64);
+    for sid in 0..2u32 {
+        let mut cfg = DbConfig::new(dir.join(format!("shard_{sid}")));
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        let db = Arc::new(TrajectDb::open(cfg).expect("open shard"));
+        let srv = spawn_server((*db).clone(), "127.0.0.1:0", 2).expect("spawn shard");
+        ring.add_shard(sid, vec![format!("http://{}", srv.addr)]);
+        dbs.push(db);
+        servers.push(srv);
+    }
+
+    let coord = spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0"))
+        .expect("spawn coordinator");
+    let caddr = coord.addr.to_string();
+
+    let post_query = |path: &str, query: &str, body_branch: Option<&str>, headers: &[(&str, &str)]| {
+        let mut m = BTreeMap::new();
+        m.insert("query".into(), JsonValue::String(query.into()));
+        if let Some(br) = body_branch {
+            m.insert("branch".into(), JsonValue::String(br.into()));
+        }
+        let payload = JsonValue::Object(m).to_canonical_string();
+        raw_http_req(&caddr, "POST", path, payload.as_bytes(), headers)
+    };
+    let main_span_count = |dbs: &[Arc<TrajectDb>]| -> i64 {
+        dbs.iter()
+            .map(|db| {
+                db.query("SELECT count() FROM spans")
+                    .unwrap()
+                    .rows[0][0]
+                    .as_i64()
+                    .unwrap()
+            })
+            .sum()
+    };
+    let all_exp_spans = |dbs: &[Arc<TrajectDb>]| -> Vec<Span> {
+        let mut out = Vec::new();
+        for db in dbs {
+            let meta = db.branches.get_branch("exp", "default").unwrap();
+            out.extend(meta.overlay_spans.values().cloned());
+        }
+        out
+    };
+
+    let (st, b) = post_query(
+        "/api/v1/query",
+        "CREATE DICTIONARY labels (key String, value String) PRIMARY KEY key SOURCE(TRAJECTDB()) LAYOUT(HASHED())",
+        None,
+        &[],
+    );
+    assert_eq!(st, 200, "CREATE DICTIONARY labels failed: {b}");
+    let (st, b) = raw_http_req(
+        &caddr,
+        "POST",
+        "/api/v1/dictionaries/labels/rows",
+        br#"{"rows":[{"key":"a","value":"good"},{"key":"b","value":"beta"}]}"#,
+        &[],
+    );
+    assert!((200..300).contains(&st), "upsert labels failed ({st}): {b}");
+
+    let (st, b) = raw_http_req(&caddr, "POST", "/api/v1/branches", br#"{"name":"exp"}"#, &[]);
+    assert!((200..300).contains(&st), "create branch exp failed ({st}): {b}");
+
+    // 1. Branch in body `"branch": "exp"`.
+    let tid1 = TraceId::new_random().to_hex();
+    let sql1 = format!(
+        "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{tid1}', '0000000000000d01', 'dict_body', dictGet('labels', 'value', 'a'))"
+    );
+    let (st, b) = post_query("/api/v1/query", &sql1, Some("exp"), &[]);
+    assert_eq!(st, 200, "dict body branch failed: {b}");
+    assert_eq!(main_span_count(&dbs), 0, "dict body branch must not write to main");
+    let exp = all_exp_spans(&dbs);
+    assert!(
+        exp.iter().any(|s| s.name == "dict_body" && s.output_text == "good"),
+        "dict_body missing from exp: {exp:?}"
+    );
+
+    // 2. Branch in query string `?branch=exp`.
+    let tid2 = TraceId::new_random().to_hex();
+    let sql2 = format!(
+        "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{tid2}', '0000000000000d02', 'dict_query', dictGet('labels', 'value', 'b'))"
+    );
+    let (st, b) = post_query("/api/v1/query?branch=exp", &sql2, None, &[]);
+    assert_eq!(st, 200, "dict ?branch=exp failed: {b}");
+    assert_eq!(main_span_count(&dbs), 0, "dict ?branch=exp must not write to main");
+    let exp = all_exp_spans(&dbs);
+    assert_eq!(exp.len(), 2, "expected 2 spans on exp: {exp:?}");
+    assert!(
+        exp.iter().any(|s| s.name == "dict_query" && s.output_text == "beta"),
+        "dict_query missing from exp: {exp:?}"
+    );
+
+    // 3. `?branch=main` overrides `X-TrajectDB-Branch: exp` -> lands on main, exp untouched.
+    let tid3 = TraceId::new_random().to_hex();
+    let sql3 = format!(
+        "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{tid3}', '0000000000000d03', 'dict_main_override', dictGet('labels', 'value', 'a'))"
+    );
+    let (st, b) = post_query(
+        "/api/v1/query?branch=main",
+        &sql3,
+        None,
+        &[("X-TrajectDB-Branch", "exp")],
+    );
+    assert_eq!(st, 200, "dict ?branch=main with header exp failed: {b}");
+    assert_eq!(main_span_count(&dbs), 1, "dict ?branch=main must land on main");
+    assert_eq!(all_exp_spans(&dbs).len(), 2, "exp must stay untouched by ?branch=main");
+    let main_text: Vec<String> = dbs
+        .iter()
+        .flat_map(|db| {
+            db.query("SELECT output_text FROM spans WHERE name = 'dict_main_override'")
+                .unwrap()
+                .rows
+                .into_iter()
+                .filter_map(|r| r[0].as_str().map(str::to_string))
+        })
+        .collect();
+    assert_eq!(main_text, vec!["good".to_string()]);
+
+    // 4. Non-existent branch name (body and ?branch=) -> error, nothing stored.
+    for (label, path, body_br) in [
+        ("missing_body", "/api/v1/query", Some("no_such_branch")),
+        ("missing_query", "/api/v1/query?branch=no_such_branch", None),
+    ] {
+        let tid = TraceId::new_random().to_hex();
+        let sql = format!(
+            "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{tid}', '0000000000000d99', '{label}', dictGet('labels', 'value', 'a'))"
+        );
+        let (st, b) = post_query(path, &sql, body_br, &[]);
+        assert!(
+            (st == 400 || st == 404) && b.contains("no_such_branch"),
+            "{label}: expected 400/404 naming unknown branch, got {st}: {b}"
+        );
+        assert_eq!(main_span_count(&dbs), 1, "{label}: main count must stay unchanged");
+        assert_eq!(all_exp_spans(&dbs).len(), 2, "{label}: exp count must stay unchanged");
+    }
+
+    drop(coord);
+    drop(servers);
+    drop(dbs);
+    let _ = fs::remove_dir_all(&dir);
+}

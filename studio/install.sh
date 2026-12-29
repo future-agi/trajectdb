@@ -12,20 +12,27 @@
 #   ./studio/install.sh
 #
 #   # Or directly via curl from GitHub:
-#   curl -fsSL https://raw.githubusercontent.com/future-agi/trajectdb/v1.13.2/studio/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/future-agi/trajectdb/v1.14.0/studio/install.sh | bash
 #
 #   # Optional custom install prefix or immediate launch:
 #   TRAJECTDB_STUDIO_BIN_DIR="$HOME/.local/bin" ./studio/install.sh --launch
 
 set -euo pipefail
 
-VERSION="${TRAJECTDB_VERSION:-v1.13.2}"
+VERSION="${TRAJECTDB_VERSION:-v1.14.0}"
 REPO="${TRAJECTDB_REPO:-future-agi/trajectdb}"
 REPO_RAW_BASE="${TRAJECTDB_STUDIO_RAW_URL:-https://raw.githubusercontent.com/${REPO}/${VERSION}/studio}"
 CHECKSUMS_URL="${TRAJECTDB_STUDIO_CHECKSUMS_URL:-https://github.com/${REPO}/releases/download/${VERSION}/SHA256SUMS.txt}"
 SHARE_DIR="${TRAJECTDB_STUDIO_SHARE_DIR:-$HOME/.local/share/trajectdb-studio}"
 BIN_DIR="${TRAJECTDB_STUDIO_BIN_DIR:-$HOME/.local/bin}"
 BIN_PATH="$BIN_DIR/trajectdb-studio"
+
+usage() {
+  echo "TrajectDB Studio Installer"
+  echo "  ./install.sh             Install trajectdb-studio to $BIN_PATH"
+  echo "  ./install.sh --launch    Install and immediately open in browser"
+  echo "  ./install.sh --uninstall Remove trajectdb-studio"
+}
 
 LAUNCH=0
 UNINSTALL=0
@@ -34,18 +41,23 @@ for arg in "$@"; do
     --launch) LAUNCH=1 ;;
     --uninstall) UNINSTALL=1 ;;
     -h|--help)
-      echo "TrajectDB Studio Installer"
-      echo "  ./install.sh             Install trajectdb-studio to $BIN_PATH"
-      echo "  ./install.sh --launch    Install and immediately open in browser"
-      echo "  ./install.sh --uninstall Remove trajectdb-studio"
+      usage
       exit 0
+      ;;
+    *)
+      echo "ERROR: Unknown option: ${arg}" >&2
+      usage >&2
+      exit 1
       ;;
   esac
 done
 
 if [[ "$UNINSTALL" -eq 1 ]]; then
-  rm -rf "$SHARE_DIR" "$BIN_PATH"
-  echo "Removed TrajectDB Studio ($BIN_PATH and $SHARE_DIR)."
+  rm -f "$BIN_PATH" "$SHARE_DIR/server.py" "$SHARE_DIR/index.html"
+  if [[ -d "$SHARE_DIR" ]]; then
+    rmdir "$SHARE_DIR" 2>/dev/null || true
+  fi
+  echo "Removed TrajectDB Studio ($BIN_PATH, $SHARE_DIR/server.py, $SHARE_DIR/index.html)."
   exit 0
 fi
 

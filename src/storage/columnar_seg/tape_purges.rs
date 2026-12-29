@@ -381,23 +381,35 @@ impl TapePurges {
         Ok(Some(log))
     }
 
-    pub(super) fn apply(&self, seg: &mut ColumnarSegment) -> Result<()> {
+    /// Return the sorted, deduplicated row indices of `seg` that this purge ledger names at or
+    /// above `lsn_cutoff`, without writing or mutating any `.tdv` file on disk.
+    ///
+    /// When `hidden_only` is `true`, only locally hidden (`.tdv`-deleted) rows are checked; when
+    /// `false`, live legacy-attribute candidates and all matching row indices are checked.
+    pub(super) fn matching_rows(
+        &self,
+        seg: &ColumnarSegment,
+        lsn_cutoff: u64,
+        hidden_only: bool,
+    ) -> Result<Vec<u32>> {
+        if hidden_only && seg.deleted_row_count() == 0 {
+            return Ok(Vec::new());
+        }
         let zm = &seg.zonemap;
-        let min_lsn = zm.min_lsn;
         let count = zm.row_count as usize;
         // Empty user IDs are not inserted into the segment Bloom filter.
-        let legacy = self.integer_users.latest >= min_lsn
+        let legacy = self.integer_users.latest >= lsn_cutoff
             && !self.integer_users.cutoffs.is_empty()
             && !matches!(seg.legacy_users, LegacyUserIndex::Empty);
         let users = legacy
-            || self.integer_users.may_match(&zm.user_bloom, min_lsn, count)
-            || self.users.may_match(&zm.user_bloom, min_lsn, count)
-            || (self.users.latest >= min_lsn
+            || self.integer_users.may_match(&zm.user_bloom, lsn_cutoff, count)
+            || self.users.may_match(&zm.user_bloom, lsn_cutoff, count)
+            || (self.users.latest >= lsn_cutoff
                 && !self.users.cutoffs.is_empty()
-                && self.users.matches(b"", min_lsn));
-        let traces = self.traces.may_match(&zm.trace_bloom, min_lsn, count);
+                && self.users.matches(b"", lsn_cutoff));
+        let traces = self.traces.may_match(&zm.trace_bloom, lsn_cutoff, count);
         if !users && !traces {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let mut mask = ColMask::default();
         if users {
@@ -417,6 +429,9 @@ impl TapePurges {
         let mut scratch = Vec::new();
         let mut candidates = Vec::new();
         for i in 0..count {
+            if hidden_only && !seg.is_row_deleted(i) {
+                continue;
+            }
             let by_user = if let Some(ids) = cols.user_ids.as_deref() {
                 // Preserve the original column-only comparison. Only empty
                 // legacy candidates need to decode the original typed attributes.
@@ -431,18 +446,18 @@ impl TapePurges {
                         text.as_bytes()
                     }
                 };
-                if legacy && value.is_empty() && !seg.is_row_deleted(i) {
+                if legacy && value.is_empty() && (hidden_only || !seg.is_row_deleted(i)) {
                     candidates.push(i);
                 }
                 let digest = hash(value);
                 [&self.users, &self.integer_users].iter().any(|target| {
-                    target.cutoffs.get(&digest).is_some_and(|&lsn| lsn >= min_lsn)
+                    target.cutoffs.get(&digest).is_some_and(|&lsn| lsn >= lsn_cutoff)
                 })
             } else {
                 false
             };
             let by_trace = cols.trace_ids.as_ref().and_then(|ids| ids.get(i))
-                .is_some_and(|id| self.traces.matches(&id.0, min_lsn));
+                .is_some_and(|id| self.traces.matches(&id.0, lsn_cutoff));
             if by_user || by_trace {
                 rows.push(i as u32);
             }
@@ -452,7 +467,7 @@ impl TapePurges {
             seg.visit_live_span_rows(&candidates, |row, sp| {
                 visited += 1;
                 if let SpanIdentity::Integer(id) = purge_identity(&sp)
-                    && self.integer_users.matches(id.to_string().as_bytes(), min_lsn)
+                    && self.integer_users.matches(id.to_string().as_bytes(), lsn_cutoff)
                 {
                     rows.push(row as u32);
                 }
@@ -463,12 +478,35 @@ impl TapePurges {
             rows.sort_unstable();
             rows.dedup();
         }
+        Ok(rows)
+    }
+
+    pub(super) fn apply(&self, seg: &mut ColumnarSegment) -> Result<()> {
+        let rows = self.matching_rows(seg, seg.zonemap.min_lsn, false)?;
         seg.mark_deleted_rows(&rows)?;
         Ok(())
     }
 }
 
 impl ColumnarStore {
+    /// Return the sorted row indices of `seg` hidden by the persisted tape purge ledger without
+    /// modifying the segment or its `.tdv` file.
+    pub(crate) fn tape_purge_hidden_rows(&self, seg: &ColumnarSegment) -> Result<Vec<u32>> {
+        match &self.tape_purges {
+            Some(purges) => purges.matching_rows(seg, seg.zonemap.min_lsn, false),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Return the sorted locally hidden (`.tdv`-deleted) row indices of `seg` named by the
+    /// persisted purge ledger at or above `seg.zonemap.max_lsn`, without modifying `.tdv` files.
+    pub(crate) fn tape_purge_erased_hidden_rows(&self, seg: &ColumnarSegment) -> Result<Vec<u32>> {
+        match &self.tape_purges {
+            Some(purges) => purges.matching_rows(seg, seg.zonemap.max_lsn, true),
+            None => Ok(Vec::new()),
+        }
+    }
+
     /// Only writable local databases initialize a ledger. A missing file needs WAL migration.
     pub(crate) fn init_tape_purges(&mut self) -> bool {
         if self.tape_purges.is_some() {
@@ -562,6 +600,13 @@ impl ColumnarStore {
 
     pub(crate) fn note_tape_trace_purge(&mut self, trace: TraceId, lsn: u64) -> bool {
         self.tape_purges.as_mut().is_some_and(|log| log.traces.note(hash(&trace.0), lsn))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_tape_trace_purge(&self, trace: TraceId) -> bool {
+        self.tape_purges
+            .as_ref()
+            .is_some_and(|log| log.traces.cutoffs.contains_key(&hash(&trace.0)))
     }
 
     fn write_tape_record(
@@ -898,6 +943,135 @@ mod tests {
         store.persist_tape_purges()?;
         assert_eq!(fs::read(&path)?, intact);
         store.ensure_tape_purges_ready()?;
+        drop(store);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn matching_rows_respects_lsn_cutoff_and_hidden_only_for_user_trace_and_integer_user()
+    -> Result<()> {
+        use crate::codec::json::JsonValue;
+        use crate::model::ids::{SpanId, TraceId};
+        use crate::model::span::Span;
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb-matching-rows-cutoff-hidden-{}",
+            TraceId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir)?;
+        let mut store = ColumnarStore::open(&dir)?;
+        assert!(store.init_tape_purges());
+        store.persist_tape_purges()?;
+
+        let t_alice = TraceId::new_random();
+        let t_traced = TraceId::new_random();
+        let t_int42 = TraceId::new_random();
+        let t_keep = TraceId::new_random();
+
+        let mut int42_span = Span {
+            trace_id: t_int42,
+            span_id: SpanId::new_random(),
+            name: "int42".into(),
+            user_id: String::new(),
+            start_ns: 100,
+            end_ns: 200,
+            ..Default::default()
+        };
+        int42_span
+            .attributes
+            .insert("user.id".into(), JsonValue::Int(42));
+
+        let spans = vec![
+            Span {
+                trace_id: t_alice,
+                span_id: SpanId::new_random(),
+                name: "alice_hidden".into(),
+                user_id: "alice".into(),
+                start_ns: 100,
+                end_ns: 200,
+                ..Default::default()
+            },
+            Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "alice_live".into(),
+                user_id: "alice".into(),
+                start_ns: 100,
+                end_ns: 200,
+                ..Default::default()
+            },
+            Span {
+                trace_id: t_traced,
+                span_id: SpanId::new_random(),
+                name: "traced_hidden".into(),
+                user_id: "bob".into(),
+                start_ns: 100,
+                end_ns: 200,
+                ..Default::default()
+            },
+            int42_span,
+            Span {
+                trace_id: t_keep,
+                span_id: SpanId::new_random(),
+                name: "keep_live".into(),
+                user_id: "keep".into(),
+                start_ns: 100,
+                end_ns: 200,
+                ..Default::default()
+            },
+        ];
+        // Segment spans LSN [10, 30]. Look up sorted row indices after flush.
+        store.flush_spans(&spans, 10, 30)?;
+        let sid = store.segments[0].zonemap.segment_id;
+        let flushed = store.segments[0].read_all_spans()?;
+        let row_of = |name: &str| -> u32 {
+            flushed
+                .iter()
+                .position(|sp| sp.name == name)
+                .unwrap_or_else(|| panic!("missing span {name}")) as u32
+        };
+        let r_alice_hidden = row_of("alice_hidden");
+        let r_alice_live = row_of("alice_live");
+        let r_traced_hidden = row_of("traced_hidden");
+        let r_int42 = row_of("int42");
+
+        // Hide alice_hidden, traced_hidden, and int42; alice_live and keep_live stay live.
+        let mut to_hide = vec![r_alice_hidden, r_traced_hidden, r_int42];
+        to_hide.sort_unstable();
+        store.soft_delete_rows_in_segment(sid, &to_hide)?;
+
+        // Record erasures at LSN 20 (between min_lsn=10 and max_lsn=30):
+        // min_lsn cutoff matches, max_lsn cutoff must NOT match!
+        store.record_tape_user_purge("alice", 20)?;
+        store.record_tape_trace_purge(t_traced, 20)?;
+        store.record_tape_user_purge("42", 20)?;
+
+        let seg = &store.segments[0];
+        let mut expected_min_all = vec![r_alice_hidden, r_alice_live, r_traced_hidden];
+        expected_min_all.sort_unstable();
+        let min_all = store.tape_purge_hidden_rows(seg)?;
+        assert_eq!(
+            min_all, expected_min_all,
+            "min_lsn + hidden_only=false skips deleted int42 row for legacy scan"
+        );
+        assert!(
+            store.tape_purge_erased_hidden_rows(seg)?.is_empty(),
+            "erasure at LSN 20 < max_lsn 30 must not match under max_lsn cutoff"
+        );
+
+        // Now record erasures at LSN 30 (== max_lsn) and 35 (> max_lsn):
+        // hidden_only=true returns ONLY hidden rows [alice_hidden, traced_hidden, int42] and skips alice_live!
+        store.record_tape_user_purge("alice", 30)?;
+        store.record_tape_trace_purge(t_traced, 31)?;
+        store.record_tape_user_purge("42", 35)?;
+
+        let erased_hidden = store.tape_purge_erased_hidden_rows(&store.segments[0])?;
+        assert_eq!(
+            erased_hidden, to_hide,
+            "max_lsn + hidden_only=true must match hidden user, hidden trace, and hidden legacy int user 42 only"
+        );
+
         drop(store);
         fs::remove_dir_all(dir)?;
         Ok(())

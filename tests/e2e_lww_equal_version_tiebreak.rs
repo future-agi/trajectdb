@@ -309,6 +309,108 @@ impl NativeTcpClient {
             }
         }
     }
+    fn insert_span_row_with_input(
+        &mut self,
+        tid_hex: &str,
+        sid_hex: &str,
+        name: &str,
+        input_json: &str,
+    ) {
+        let sql = "INSERT INTO spans (trace_id, span_id, name, input) VALUES";
+        write_varint(&mut self.writer, 1).unwrap();
+        write_ch_string(&mut self.writer, "q-mixed-input").unwrap();
+        self.writer.write_all(&[1u8]).unwrap();
+        write_ch_string(&mut self.writer, "tester").unwrap();
+        write_ch_string(&mut self.writer, "q-mixed-input").unwrap();
+        write_ch_string(&mut self.writer, "127.0.0.1:0").unwrap();
+        self.writer.write_all(&[1u8]).unwrap();
+        write_ch_string(&mut self.writer, "os_user").unwrap();
+        write_ch_string(&mut self.writer, "localhost").unwrap();
+        write_ch_string(&mut self.writer, "rust-test").unwrap();
+        write_varint(&mut self.writer, 24).unwrap();
+        write_varint(&mut self.writer, 8).unwrap();
+        write_varint(&mut self.writer, self.rev).unwrap();
+        write_ch_string(&mut self.writer, "quota-1").unwrap();
+        write_varint(&mut self.writer, 0).unwrap();
+        write_ch_string(&mut self.writer, "").unwrap();
+        write_varint(&mut self.writer, 2).unwrap();
+        write_varint(&mut self.writer, 0).unwrap();
+        write_ch_string(&mut self.writer, sql).unwrap();
+        self.send_empty_block();
+
+        let pkt = read_varint(&mut self.reader).expect("read sample packet");
+        assert_eq!(pkt, 1, "expected sample Server::Data (1), got {pkt}");
+        let _tbl = read_ch_string(&mut self.reader, 4096).unwrap();
+        loop {
+            match read_varint(&mut self.reader).unwrap() {
+                0 => break,
+                1 => {
+                    let mut b = [0u8; 1];
+                    self.reader.read_exact(&mut b).unwrap();
+                }
+                2 => {
+                    let mut b = [0u8; 4];
+                    self.reader.read_exact(&mut b).unwrap();
+                }
+                other => panic!("unexpected block info field {other}"),
+            }
+        }
+        let n_cols = read_varint(&mut self.reader).unwrap() as usize;
+        let n_rows = read_varint(&mut self.reader).unwrap() as usize;
+        assert_eq!(n_rows, 0);
+        for _ in 0..n_cols {
+            let _col_name = read_ch_string(&mut self.reader, 4096).unwrap();
+            let _col_ty = read_ch_string(&mut self.reader, 4096).unwrap();
+        }
+
+        write_varint(&mut self.writer, 2).unwrap();
+        write_ch_string(&mut self.writer, "").unwrap();
+        write_varint(&mut self.writer, 1).unwrap();
+        self.writer.write_all(&[0u8]).unwrap();
+        write_varint(&mut self.writer, 2).unwrap();
+        self.writer.write_all(&(-1i32).to_le_bytes()).unwrap();
+        write_varint(&mut self.writer, 0).unwrap();
+        write_varint(&mut self.writer, 4).unwrap();
+        write_varint(&mut self.writer, 1).unwrap();
+
+        write_ch_string(&mut self.writer, "trace_id").unwrap();
+        write_ch_string(&mut self.writer, "String").unwrap();
+        write_ch_string(&mut self.writer, tid_hex).unwrap();
+
+        write_ch_string(&mut self.writer, "span_id").unwrap();
+        write_ch_string(&mut self.writer, "String").unwrap();
+        write_ch_string(&mut self.writer, sid_hex).unwrap();
+
+        write_ch_string(&mut self.writer, "name").unwrap();
+        write_ch_string(&mut self.writer, "String").unwrap();
+        write_ch_string(&mut self.writer, name).unwrap();
+
+        write_ch_string(&mut self.writer, "input").unwrap();
+        write_ch_string(&mut self.writer, "String").unwrap();
+        write_ch_string(&mut self.writer, input_json).unwrap();
+        self.writer.flush().unwrap();
+
+        self.send_empty_block();
+        loop {
+            match read_varint(&mut self.reader).expect("read insert ack") {
+                3 => {
+                    let _rows = read_varint(&mut self.reader).unwrap();
+                    let _bytes = read_varint(&mut self.reader).unwrap();
+                    let _total = read_varint(&mut self.reader).unwrap();
+                }
+                5 => break,
+                2 => {
+                    let mut cbuf = [0u8; 4];
+                    self.reader.read_exact(&mut cbuf).unwrap();
+                    let code = i32::from_le_bytes(cbuf);
+                    let exc_name = read_ch_string(&mut self.reader, 64 * 1024).unwrap();
+                    let exc_msg = read_ch_string(&mut self.reader, 64 * 1024).unwrap();
+                    panic!("native insert failed with code {code} ({exc_name}): {exc_msg}");
+                }
+                other => panic!("unexpected native tcp packet {other}"),
+            }
+        }
+    }
 }
 
 fn ch_json_row(tid_hex: &str, sid_hex: &str, name: &str, version: u64, is_deleted: u8) -> String {
@@ -1252,4 +1354,87 @@ fn identical_equal_version_retry_is_noop_for_hll_rollups_non_retractable_mvs_and
         .expect("query updated output_text");
     assert_eq!(sql_out.rows.len(), 1);
     assert_eq!(sql_out.rows[0][0].as_str(), Some("payload-one-updated"));
+}
+
+#[test]
+fn sql_insert_and_native_tcp_preserve_large_mixed_input_and_openai_tool_calls() {
+    let dir = TempDirGuard::new("sql_tcp_mixed_input");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+    let tcp_srv =
+        spawn_clickhouse_tcp_server("127.0.0.1:0", db.clone()).expect("spawn native tcp");
+
+    let pad_2100 = "m".repeat(2100);
+    let mixed_input = format!(
+        r#"[{{"role":"user","content":"{pad_2100}"}},{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"get_weather","arguments":"{{\"city\":\"Paris\"}}"}}}}]}},{{"type":"function_call","call_id":"c1","name":"get_weather","arguments":"{{}}"}},{{"type":"function_call_output","call_id":"c1","output":"18C"}}]"#
+    );
+    assert!(mixed_input.len() >= 2048);
+
+    // 1. SQL INSERT INTO spans
+    let tid_sql = TraceId::new_random();
+    let sid_sql = SpanId::new_random();
+    let sql_escaped = mixed_input.replace('\'', "''");
+    db.query(&format!(
+        "INSERT INTO spans (trace_id, span_id, name, input_text) VALUES ('{}', '{}', 'sql_mixed', '{sql_escaped}')",
+        tid_sql.to_hex(),
+        sid_sql.to_hex()
+    ))
+    .expect("SQL INSERT INTO spans");
+
+    // 2. ClickHouse Native TCP INSERT INTO spans
+    let tid_tcp = TraceId::new_random();
+    let sid_tcp = SpanId::new_random();
+    let tcp_addr: SocketAddr = tcp_srv.addr;
+    let mut client = NativeTcpClient::connect(tcp_addr);
+    client.insert_span_row_with_input(
+        &tid_tcp.to_hex(),
+        &sid_tcp.to_hex(),
+        "tcp_mixed",
+        &mixed_input,
+    );
+
+    for (label, tid) in [("sql_insert", &tid_sql), ("native_tcp", &tid_tcp)] {
+        let spans = db
+            .get_trace_spans_hydrated(tid)
+            .unwrap_or_else(|e| panic!("{label}: get_trace_spans_hydrated failed: {e}"));
+        assert_eq!(spans.len(), 1, "{label}: expected 1 span");
+        let sp = &spans[0];
+        let raw_attr = sp
+            .attributes
+            .get("input")
+            .and_then(JsonValue::as_str)
+            .unwrap_or_else(|| panic!("{label}: attributes.input missing on large mixed input"));
+        assert!(
+            raw_attr.contains("get_weather") && raw_attr.contains("18C"),
+            "{label}: attributes.input lost mixed items: {raw_attr}"
+        );
+        assert_eq!(sp.input_messages.len(), 2, "{label}: expected 2 parsed messages");
+        assert_eq!(
+            sp.input_messages[1].tool_calls.len(),
+            1,
+            "{label}: nested OpenAI tool_calls lost"
+        );
+        assert_eq!(sp.input_messages[1].tool_calls[0].id, "call_1", "{label}");
+        assert_eq!(
+            sp.input_messages[1].tool_calls[0].name, "get_weather",
+            "{label}"
+        );
+        assert_eq!(
+            sp.input_messages[1].tool_calls[0].arguments,
+            r#"{"city":"Paris"}"#,
+            "{label}"
+        );
+        let qr = db
+            .query(&format!(
+                "SELECT input_text FROM spans WHERE trace_id = '{}'",
+                tid.to_hex()
+            ))
+            .expect("query input_text");
+        let txt = qr.rows[0][0].as_str().unwrap_or("");
+        assert!(
+            txt.contains("get_weather") && txt.contains("18C"),
+            "{label}: SQL input_text lost mixed items"
+        );
+    }
+
+    tcp_srv.stop();
 }

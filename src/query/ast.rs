@@ -1045,14 +1045,18 @@ pub(crate) fn combine_predicates(op: BinOp, terms: Vec<Expr>) -> Option<Expr> {
 /// The column name a map subscript was written with when the parser read it as a lookup on
 /// the span `attributes` map: `attrs_string` in `attrs_string['k']` or `t.attrs_string['k']`,
 /// and `attributes` in `attributes['k']`. It is `None` for the other `attributes` lookup forms
-/// (`attributes->'k'` and typed paths). The second field tells a subscript from
-/// `mapContains(attrs_string, 'k')`, which the parser reads as `attributes->'k' IS NOT NULL`
-/// ([`SubscriptForm`]).
+/// (`attributes->'k'` and typed paths), except `attributes_extra->'k'` which records its written
+/// name with [`SubscriptForm::Arrow`]. The second field distinguishes a subscript,
+/// `mapContains(attrs_string, 'k')` (which the parser reads as `attributes->'k' IS NOT NULL`),
+/// and `attributes_extra->'k'` ([`SubscriptForm`]).
 ///
-/// The executor uses it to read a custom table's own `Map` column of that name instead of the
-/// span attributes, as ClickHouse reads `m[k]` from the source's column `m`. It records only
-/// how the query was written, so it never takes part in expression equality: `attrs_string['k']`
-/// and `attributes['k']` compare equal, as they did before it existed.
+/// The executor uses subscript and `mapContains` names to read a custom table's own `Map` column
+/// of that name instead of the span attributes, as ClickHouse reads `m[k]` from the source's
+/// column `m`. [`SubscriptForm::Arrow`] is read only by the span `DELETE` metadata-map rewrite
+/// and is treated identically to an unnamed arrow by all other readers ([`Self::written_column`]
+/// returns `None`). This field records only how the query was written, so it never takes part in
+/// expression equality: `attrs_string['k']` and `attributes['k']`, as well as
+/// `attributes_extra->'k'` and `attributes->'k'`, compare equal.
 #[derive(Debug, Clone, Default)]
 pub struct SubscriptSource(pub Option<String>, pub SubscriptForm);
 
@@ -1066,6 +1070,9 @@ pub enum SubscriptForm {
     /// `JsonExtract` inside that `IsNull`. On a custom `Map` column the two differ: a missing
     /// key gives the value type's default, so `m['k'] IS NOT NULL` is true there.
     MapContains,
+    /// An arrow lookup (`attributes_extra->'k'`). Read only by the span `DELETE` metadata-map
+    /// rewrite; all other readers treat it identically to an unnamed arrow lookup.
+    Arrow,
 }
 
 impl PartialEq for SubscriptSource {
@@ -1077,8 +1084,11 @@ impl PartialEq for SubscriptSource {
 impl SubscriptSource {
     /// `column` (the parser's `attributes` or `<qualifier>.attributes`) spelled with the column
     /// name the subscript was written with, keeping any qualifier. `None` when there is no
-    /// written name.
+    /// written name or for [`SubscriptForm::Arrow`].
     pub fn written_column(&self, column: &str) -> Option<String> {
+        if self.1 == SubscriptForm::Arrow {
+            return None;
+        }
         let written = self.0.as_deref()?;
         Some(match column.rsplit_once('.') {
             Some((qualifier, _)) => format!("{qualifier}.{written}"),
@@ -1090,6 +1100,10 @@ impl SubscriptSource {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Literal(Literal),
+    /// 1-based SELECT-list column position written directly as a positive integer literal
+    /// in `ORDER BY`, `GROUP BY`, or `LIMIT BY` (distinct from a constant expression that
+    /// folds or merges to an integer).
+    Ordinal(usize),
     Column(String),
     JsonExtract {
         column: String,

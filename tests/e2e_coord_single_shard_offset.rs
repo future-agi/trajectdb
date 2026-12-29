@@ -170,3 +170,188 @@ fn broadcast_dimension_single_read_applies_offset_once() {
     assert_eq!(rows, s(&["x", "y", "z"]));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn ingest_priority_spans(coord: &str, tid: &str, items: &[(u64, i64)]) {
+    let spans: Vec<String> = items
+        .iter()
+        .map(|(id, priority)| {
+            format!(
+                r#"{{"trace_id":"{tid}","span_id":"{:016x}","name":"s{id}","attributes":{{"priority":{priority}}}}}"#,
+                id
+            )
+        })
+        .collect();
+    let body = format!("[{}]", spans.join(","));
+    let (st, resp) = http_request(coord, "POST", "/api/v1/spans/batch", &body);
+    assert!((200..300).contains(&st), "ingest failed {st}: {resp}");
+}
+
+fn json_span_ids(addr: &str, sql: &str) -> (Vec<String>, u64) {
+    let body = format!(
+        r#"{{"query":{}}}"#,
+        trajectdb::codec::json::JsonValue::String(sql.into()).to_canonical_string()
+    );
+    let (st, resp) = http_request(addr, "POST", "/api/v1/query", &body);
+    assert_eq!(st, 200, "query failed for `{sql}`: {resp}");
+    let v = trajectdb::codec::json::parse(&resp)
+        .unwrap_or_else(|e| panic!("invalid JSON ({e}): {resp}"));
+    let span_id_idx = v
+        .get("columns")
+        .and_then(|c| c.as_array())
+        .and_then(|cols| cols.iter().position(|c| c.as_str() == Some("span_id")))
+        .unwrap_or_else(|| panic!("missing span_id column for `{sql}`: {resp}"));
+    let ids = query_rows(&resp)
+        .into_iter()
+        .map(|r| r[span_id_idx].clone())
+        .collect();
+    (ids, json_field_u64(&resp, "shards_queried").unwrap_or(0))
+}
+
+fn clickhouse_span_ids(addr: &str, sql: &str) -> Vec<String> {
+    let body = format!("{sql} FORMAT JSONEachRow");
+    let (st, _, bytes) = http_raw(
+        addr,
+        "POST",
+        "/",
+        &[("Content-Type", "text/plain")],
+        body.as_bytes(),
+    );
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    assert_eq!(st, 200, "clickhouse http failed for `{sql}`: {text}");
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let v = trajectdb::codec::json::parse(l).unwrap_or_else(|e| panic!("{e}: {l}"));
+            let sid = v
+                .get("span_id")
+                .unwrap_or_else(|| panic!("no span_id in {l}"));
+            sid.as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| sid.to_canonical_string())
+        })
+        .collect()
+}
+
+fn hex_span_ids(ids: &[u64]) -> Vec<String> {
+    ids.iter().map(|id| format!("{id:016x}")).collect()
+}
+
+#[test]
+fn one_shard_ring_preserves_wildcard_order_by_attribute() {
+    let dir = make_temp_dir("tdb_one_attr_order");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_c, coord) = spawn_coordinator(std::slice::from_ref(&a0), &[]);
+    wait_ready(&coord, Duration::from_secs(30));
+    ingest_priority_spans(&coord, TID, &[(1, 30), (2, 10), (3, 20)]);
+
+    let want = hex_span_ids(&[1, 3, 2]);
+    let queries = [
+        "SELECT *, attributes.priority FROM spans ORDER BY attributes.priority DESC LIMIT 5"
+            .to_string(),
+        "SELECT s.*, s.attributes.priority FROM spans s ORDER BY s.attributes.priority DESC LIMIT 5"
+            .to_string(),
+        format!(
+            "SELECT *, attributes.priority FROM spans WHERE trace_id = '{TID}' ORDER BY attributes.priority DESC LIMIT 5"
+        ),
+        format!(
+            "SELECT s.*, s.attributes.priority FROM spans s WHERE s.trace_id = '{TID}' ORDER BY s.attributes.priority DESC LIMIT 5"
+        ),
+    ];
+    for sql in &queries {
+        let (rows, sq) = json_span_ids(&coord, sql);
+        assert_eq!(sq, 1, "expected single shard for `{sql}`");
+        assert_eq!(rows, want, "JSON coordinator order for `{sql}`");
+        assert_eq!(
+            clickhouse_span_ids(&coord, sql),
+            want,
+            "clickhouse coordinator order for `{sql}`"
+        );
+        let (direct, _) = json_span_ids(&a0, sql);
+        assert_eq!(direct, want, "direct shard order for `{sql}`");
+    }
+
+    for sql in [
+        "SELECT *, attributes.priority FROM spans ORDER BY attributes.priority DESC LIMIT 1 OFFSET 1",
+        "SELECT s.*, s.attributes.priority FROM spans s ORDER BY s.attributes.priority DESC LIMIT 1 OFFSET 1",
+    ] {
+        let (rows, sq) = json_span_ids(&coord, sql);
+        assert_eq!(sq, 1, "expected single shard for `{sql}`");
+        assert_eq!(rows, hex_span_ids(&[3]), "LIMIT 1 OFFSET 1 order for `{sql}`");
+    }
+
+    let (empty, sq) = json_span_ids(
+        &coord,
+        "SELECT *, attributes.priority FROM spans ORDER BY attributes.priority DESC LIMIT 0",
+    );
+    assert_eq!(sq, 1);
+    assert!(
+        empty.is_empty(),
+        "expected empty result for LIMIT 0, got {empty:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn trace_pinned_three_shard_ring_preserves_wildcard_order_by_attribute() {
+    let dir = make_temp_dir("tdb_three_attr_order");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let (_s2, a2) = spawn_shard(&dir, "s2");
+    let addrs = vec![a0.clone(), a1.clone(), a2.clone()];
+    let (_c, coord) = spawn_coordinator(&addrs, &[]);
+    ingest_priority_spans(&coord, TID, &[(1, 30), (2, 10), (3, 20)]);
+
+    // Populate other traces across shards so non-pinned queries fan out to multiple shards.
+    for i in 0..8u64 {
+        let tid = format!("{:032x}", 0x2000 + i * 7919);
+        ingest_priority_spans(&coord, &tid, &[(100 + i, 99)]);
+        ingest_trace(&coord, &tid, &[&format!("other_{i}")]);
+    }
+
+    let want = hex_span_ids(&[1, 3, 2]);
+    let queries = [
+        format!(
+            "SELECT *, attributes.priority FROM spans WHERE trace_id = '{TID}' ORDER BY attributes.priority DESC LIMIT 5"
+        ),
+        format!(
+            "SELECT s.*, s.attributes.priority FROM spans s WHERE s.trace_id = '{TID}' ORDER BY s.attributes.priority DESC LIMIT 5"
+        ),
+    ];
+    for sql in &queries {
+        let (rows, sq) = json_span_ids(&coord, sql);
+        assert_eq!(sq, 1, "expected pinned single shard for `{sql}`");
+        assert_eq!(rows, want, "JSON coordinator order for `{sql}`");
+        assert_eq!(
+            clickhouse_span_ids(&coord, sql),
+            want,
+            "clickhouse coordinator order for `{sql}`"
+        );
+    }
+
+    for sql in [
+        format!(
+            "SELECT *, attributes.priority FROM spans WHERE trace_id = '{TID}' ORDER BY attributes.priority DESC LIMIT 1 OFFSET 1"
+        ),
+        format!(
+            "SELECT s.*, s.attributes.priority FROM spans s WHERE s.trace_id = '{TID}' ORDER BY s.attributes.priority DESC LIMIT 1 OFFSET 1"
+        ),
+    ] {
+        let (rows, sq) = json_span_ids(&coord, &sql);
+        assert_eq!(sq, 1, "expected pinned single shard for `{sql}`");
+        assert_eq!(rows, hex_span_ids(&[3]), "LIMIT 1 OFFSET 1 order for `{sql}`");
+    }
+
+    // Multi-shard control: unpinned ORDER BY DESC + LIMIT/OFFSET still sorts globally across shards.
+    let (other_rows, sq) = json_query(
+        &coord,
+        "SELECT name FROM spans WHERE name LIKE 'other_%' ORDER BY name DESC LIMIT 2 OFFSET 1",
+    );
+    assert!(
+        sq >= 2,
+        "expected multi-shard fan-out, got shards_queried={sq}"
+    );
+    assert_eq!(other_rows, s(&["other_6", "other_5"]));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

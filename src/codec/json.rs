@@ -32,6 +32,42 @@ pub fn format_f64_shortest(f: f64) -> String {
     f.to_string()
 }
 
+/// Strip an optional JSONPath root prefix from `path`.
+///
+/// Trims surrounding whitespace, strips a leading `$` only when it is the entire path or is
+/// followed by `.` or `[`, and then strips one leading `.`. Any other leading `$` belongs to
+/// the key name and is kept unless pre-level-3 replicated apply semantics
+/// (`legacy_dotted_attr_row_path_active()`) are active on a `full` build. Edge builds always
+/// keep a leading `$` that starts a key name.
+#[inline]
+pub(crate) fn strip_json_path_root(path: &str) -> &str {
+    let trimmed = path.trim();
+    let rest = if let Some(after_dollar) = trimmed.strip_prefix('$') {
+        if after_dollar.is_empty()
+            || after_dollar.starts_with('.')
+            || after_dollar.starts_with('[')
+        {
+            after_dollar
+        } else {
+            #[cfg(feature = "full")]
+            {
+                if crate::cluster::apply_level::legacy_dotted_attr_row_path_active() {
+                    after_dollar
+                } else {
+                    trimmed
+                }
+            }
+            #[cfg(not(feature = "full"))]
+            {
+                trimmed
+            }
+        }
+    } else {
+        trimmed
+    };
+    rest.strip_prefix('.').unwrap_or(rest)
+}
+
 /// Internal sentinel object key used by [`JsonValue::to_internal_string`] and [`parse_internal`]
 /// to round-trip IEEE-754 non-finite `f64` bit patterns (`+inf`, `-inf`, quiet/signaling `NaN`
 /// with exact payloads) losslessly inside valid RFC-8259 JSON frames (WAL, `.ctseg`, `.tseg`).
@@ -60,7 +96,7 @@ enum NonFiniteWriteMode {
     Text,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub enum JsonValue {
     Null,
     Bool(bool),
@@ -73,6 +109,191 @@ pub enum JsonValue {
     String(String),
     Array(Vec<JsonValue>),
     Object(BTreeMap<String, JsonValue>),
+}
+
+impl JsonValue {
+    /// Iteratively drop a potentially deeply nested `JsonValue` without using O(depth) stack.
+    pub fn drop_iterative(mut self) {
+        let mut stack: Vec<JsonValue> = match &mut self {
+            JsonValue::Array(arr) if !arr.is_empty() => std::mem::take(arr),
+            JsonValue::Object(map) if !map.is_empty() => {
+                std::mem::take(map).into_values().collect()
+            }
+            _ => return,
+        };
+        while let Some(mut val) = stack.pop() {
+            match &mut val {
+                JsonValue::Array(arr) => stack.append(arr),
+                JsonValue::Object(map) => {
+                    let owned = std::mem::take(map);
+                    stack.extend(owned.into_values());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// If one value is `JsonValue::Bool` and the other is a numeric scalar, return the pair with the
+/// `Bool` converted to `JsonValue::Int(1)` / `JsonValue::Int(0)`. Otherwise return `None`.
+#[inline]
+pub fn bool_as_number(a: &JsonValue, b: &JsonValue) -> Option<(JsonValue, JsonValue)> {
+    let is_num = |v: &JsonValue| {
+        #[cfg(feature = "full")]
+        {
+            matches!(v, JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_))
+        }
+        #[cfg(not(feature = "full"))]
+        {
+            matches!(v, JsonValue::Int(_) | JsonValue::Float(_))
+        }
+    };
+    match (a, b) {
+        (JsonValue::Bool(v), other) if is_num(other) => {
+            Some((JsonValue::Int(i64::from(*v)), other.clone()))
+        }
+        (other, JsonValue::Bool(v)) if is_num(other) => {
+            Some((other.clone(), JsonValue::Int(i64::from(*v))))
+        }
+        _ => None,
+    }
+}
+
+impl Clone for JsonValue {
+    fn clone(&self) -> Self {
+        match self {
+            JsonValue::Null => return JsonValue::Null,
+            JsonValue::Bool(b) => return JsonValue::Bool(*b),
+            JsonValue::Int(i) => return JsonValue::Int(*i),
+            #[cfg(feature = "full")]
+            JsonValue::UInt(u) => return JsonValue::UInt(*u),
+            JsonValue::Float(f) => return JsonValue::Float(*f),
+            JsonValue::String(s) => return JsonValue::String(s.clone()),
+            JsonValue::Array(a) if a.is_empty() => return JsonValue::Array(Vec::new()),
+            JsonValue::Object(m) if m.is_empty() => return JsonValue::Object(BTreeMap::new()),
+            _ => {}
+        }
+        enum Frame<'a> {
+            Arr {
+                iter: std::slice::Iter<'a, JsonValue>,
+                out: Vec<JsonValue>,
+            },
+            Obj {
+                iter: std::collections::btree_map::Iter<'a, String, JsonValue>,
+                out: BTreeMap<String, JsonValue>,
+                pending_key: Option<&'a str>,
+            },
+        }
+        let mut stack: Vec<Frame<'_>> = Vec::new();
+        let mut cur: Option<&JsonValue> = Some(self);
+        let mut completed: Option<JsonValue> = None;
+
+        loop {
+            if let Some(val) = cur.take() {
+                match val {
+                    JsonValue::Null => completed = Some(JsonValue::Null),
+                    JsonValue::Bool(b) => completed = Some(JsonValue::Bool(*b)),
+                    JsonValue::Int(i) => completed = Some(JsonValue::Int(*i)),
+                    #[cfg(feature = "full")]
+                    JsonValue::UInt(u) => completed = Some(JsonValue::UInt(*u)),
+                    JsonValue::Float(f) => completed = Some(JsonValue::Float(*f)),
+                    JsonValue::String(s) => completed = Some(JsonValue::String(s.clone())),
+                    JsonValue::Array(a) if a.is_empty() => {
+                        completed = Some(JsonValue::Array(Vec::new()));
+                    }
+                    JsonValue::Object(m) if m.is_empty() => {
+                        completed = Some(JsonValue::Object(BTreeMap::new()));
+                    }
+                    JsonValue::Array(a) => {
+                        stack.push(Frame::Arr {
+                            iter: a.iter(),
+                            out: Vec::with_capacity(a.len()),
+                        });
+                    }
+                    JsonValue::Object(m) => {
+                        stack.push(Frame::Obj {
+                            iter: m.iter(),
+                            out: BTreeMap::new(),
+                            pending_key: None,
+                        });
+                    }
+                }
+            }
+
+            if let Some(done) = completed.take() {
+                match stack.last_mut() {
+                    None => return done,
+                    Some(Frame::Arr { out, .. }) => out.push(done),
+                    Some(Frame::Obj {
+                        out, pending_key, ..
+                    }) => {
+                        if let Some(k) = pending_key.take() {
+                            out.insert(k.to_string(), done);
+                        }
+                    }
+                }
+            }
+
+            match stack.last_mut() {
+                None => unreachable!("JsonValue::clone stack emptied without result"),
+                Some(Frame::Arr { iter, .. }) => {
+                    if let Some(next_v) = iter.next() {
+                        cur = Some(next_v);
+                    } else if let Some(Frame::Arr { out, .. }) = stack.pop() {
+                        completed = Some(JsonValue::Array(out));
+                    }
+                }
+                Some(Frame::Obj {
+                    iter, pending_key, ..
+                }) => {
+                    if let Some((k, next_v)) = iter.next() {
+                        *pending_key = Some(k.as_str());
+                        cur = Some(next_v);
+                    } else if let Some(Frame::Obj { out, .. }) = stack.pop() {
+                        completed = Some(JsonValue::Object(out));
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl PartialEq for JsonValue {
+    fn eq(&self, other: &Self) -> bool {
+        let mut stack: Vec<(&JsonValue, &JsonValue)> = vec![(self, other)];
+        while let Some((a, b)) = stack.pop() {
+            match (a, b) {
+                (JsonValue::Null, JsonValue::Null) => {}
+                (JsonValue::Bool(x), JsonValue::Bool(y)) if x == y => {}
+                (JsonValue::Int(x), JsonValue::Int(y)) if x == y => {}
+                #[cfg(feature = "full")]
+                (JsonValue::UInt(x), JsonValue::UInt(y)) if x == y => {}
+                (JsonValue::Float(x), JsonValue::Float(y)) if x == y => {}
+                (JsonValue::String(x), JsonValue::String(y)) if x == y => {}
+                (JsonValue::Array(x), JsonValue::Array(y)) => {
+                    if x.len() != y.len() {
+                        return false;
+                    }
+                    for (xi, yi) in x.iter().zip(y.iter()) {
+                        stack.push((xi, yi));
+                    }
+                }
+                (JsonValue::Object(x), JsonValue::Object(y)) => {
+                    if x.len() != y.len() {
+                        return false;
+                    }
+                    for ((xk, xv), (yk, yv)) in x.iter().zip(y.iter()) {
+                        if xk != yk {
+                            return false;
+                        }
+                        stack.push((xv, yv));
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
 }
 
 /// Numeric arrow steps are encoded as dotted components by the SQL parser.
@@ -180,8 +401,7 @@ impl JsonValue {
     /// Evaluate a JSONPath expression like `$.output.steps[1].error.code` or `output.code`.
     pub fn json_path(&self, path: &str) -> Option<&JsonValue> {
         let mut curr = self;
-        let trimmed = path.trim().strip_prefix('$').unwrap_or(path.trim());
-        let trimmed = trimmed.strip_prefix('.').unwrap_or(trimmed);
+        let trimmed = strip_json_path_root(path);
         if trimmed.is_empty() {
             return Some(curr);
         }
@@ -357,19 +577,22 @@ impl JsonValue {
     /// `JsonValue::Null`, matching canonical RFC-8259 JSON serialization.
     #[cfg(feature = "full")]
     pub fn canonicalize_non_finite_in_place(&mut self) {
-        match self {
-            JsonValue::Float(f) if !f.is_finite() => *self = JsonValue::Null,
-            JsonValue::Array(arr) => {
-                for v in arr {
-                    v.canonicalize_non_finite_in_place();
+        let mut stack: Vec<&mut JsonValue> = vec![self];
+        while let Some(val) = stack.pop() {
+            match val {
+                JsonValue::Float(f) if !f.is_finite() => *val = JsonValue::Null,
+                JsonValue::Array(arr) => {
+                    for v in arr.iter_mut() {
+                        stack.push(v);
+                    }
                 }
-            }
-            JsonValue::Object(map) => {
-                for v in map.values_mut() {
-                    v.canonicalize_non_finite_in_place();
+                JsonValue::Object(map) => {
+                    for v in map.values_mut() {
+                        stack.push(v);
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
     }
 
@@ -387,43 +610,81 @@ impl JsonValue {
 
     #[cfg(not(feature = "full"))]
     pub(crate) fn write_compact(&self, out: &mut String) {
-        match self {
-            JsonValue::Null => out.push_str("null"),
-            JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            JsonValue::Int(i) => push_i64(out, *i),
-            JsonValue::Float(f) => {
-                if f.is_finite() {
-                    let s = f.to_string();
-                    out.push_str(&s);
-                    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
-                        out.push_str(".0");
+        enum Frame<'a> {
+            Val(&'a JsonValue),
+            Arr {
+                iter: std::slice::Iter<'a, JsonValue>,
+                first: bool,
+            },
+            Obj {
+                iter: std::collections::btree_map::Iter<'a, String, JsonValue>,
+                first: bool,
+            },
+        }
+        let mut stack = vec![Frame::Val(self)];
+        while let Some(top) = stack.last_mut() {
+            match top {
+                Frame::Val(v) => {
+                    let v = *v;
+                    stack.pop();
+                    match v {
+                        JsonValue::Null => out.push_str("null"),
+                        JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+                        JsonValue::Int(i) => push_i64(out, *i),
+                        JsonValue::Float(f) => {
+                            if f.is_finite() {
+                                let s = f.to_string();
+                                out.push_str(&s);
+                                if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+                                    out.push_str(".0");
+                                }
+                            } else {
+                                out.push_str("null");
+                            }
+                        }
+                        JsonValue::String(s) => write_escaped_str(s, out),
+                        JsonValue::Array(arr) => {
+                            out.push('[');
+                            stack.push(Frame::Arr {
+                                iter: arr.iter(),
+                                first: true,
+                            });
+                        }
+                        JsonValue::Object(map) => {
+                            out.push('{');
+                            stack.push(Frame::Obj {
+                                iter: map.iter(),
+                                first: true,
+                            });
+                        }
                     }
-                } else {
-                    out.push_str("null");
                 }
-            }
-            JsonValue::String(s) => write_escaped_str(s, out),
-            JsonValue::Array(arr) => {
-                out.push('[');
-                for (i, item) in arr.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
+                Frame::Arr { iter, first } => {
+                    if let Some(item) = iter.next() {
+                        if !*first {
+                            out.push(',');
+                        }
+                        *first = false;
+                        stack.push(Frame::Val(item));
+                    } else {
+                        out.push(']');
+                        stack.pop();
                     }
-                    item.write_compact(out);
                 }
-                out.push(']');
-            }
-            JsonValue::Object(map) => {
-                out.push('{');
-                for (i, (k, v)) in map.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
+                Frame::Obj { iter, first } => {
+                    if let Some((k, v)) = iter.next() {
+                        if !*first {
+                            out.push(',');
+                        }
+                        *first = false;
+                        write_escaped_str(k, out);
+                        out.push(':');
+                        stack.push(Frame::Val(v));
+                    } else {
+                        out.push('}');
+                        stack.pop();
                     }
-                    write_escaped_str(k, out);
-                    out.push(':');
-                    v.write_compact(out);
                 }
-                out.push('}');
             }
         }
     }
@@ -435,117 +696,208 @@ impl JsonValue {
 
     #[cfg(feature = "full")]
     fn write_compact_with_mode(&self, out: &mut String, mode: NonFiniteWriteMode) {
-        match self {
-            JsonValue::Null => out.push_str("null"),
-            JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            JsonValue::Int(i) => push_i64(out, *i),
-            JsonValue::UInt(u) => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "{u}");
-            }
-            JsonValue::Float(f) => {
-                if f.is_finite() {
-                    let s = f.to_string();
-                    out.push_str(&s);
-                    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
-                        out.push_str(".0");
-                    }
-                } else {
-                    match mode {
-                        NonFiniteWriteMode::JsonNull => out.push_str("null"),
-                        NonFiniteWriteMode::InternalBits => {
+        enum Frame<'a> {
+            Val(&'a JsonValue),
+            Arr {
+                iter: std::slice::Iter<'a, JsonValue>,
+                first: bool,
+            },
+            Obj {
+                iter: std::collections::btree_map::Iter<'a, String, JsonValue>,
+                first: bool,
+            },
+        }
+        let mut stack = vec![Frame::Val(self)];
+        while let Some(top) = stack.last_mut() {
+            match top {
+                Frame::Val(v) => {
+                    let v = *v;
+                    stack.pop();
+                    match v {
+                        JsonValue::Null => out.push_str("null"),
+                        JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+                        JsonValue::Int(i) => push_i64(out, *i),
+                        JsonValue::UInt(u) => {
                             use std::fmt::Write as _;
-                            out.push_str("{\"\\u0000__tdb_f64_bits\":\"");
-                            let _ = write!(out, "{:016x}", f.to_bits());
-                            out.push_str("\"}");
+                            let _ = write!(out, "{u}");
                         }
-                        NonFiniteWriteMode::Text => {
-                            if f.is_nan() {
-                                out.push_str("nan");
-                            } else if f.is_sign_negative() {
-                                out.push_str("-inf");
+                        JsonValue::Float(f) => {
+                            if f.is_finite() {
+                                let s = f.to_string();
+                                out.push_str(&s);
+                                if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+                                    out.push_str(".0");
+                                }
                             } else {
-                                out.push_str("inf");
+                                match mode {
+                                    NonFiniteWriteMode::JsonNull => out.push_str("null"),
+                                    NonFiniteWriteMode::InternalBits => {
+                                        use std::fmt::Write as _;
+                                        out.push_str("{\"\\u0000__tdb_f64_bits\":\"");
+                                        let _ = write!(out, "{:016x}", f.to_bits());
+                                        out.push_str("\"}");
+                                    }
+                                    NonFiniteWriteMode::Text => {
+                                        if f.is_nan() {
+                                            out.push_str("nan");
+                                        } else if f.is_sign_negative() {
+                                            out.push_str("-inf");
+                                        } else {
+                                            out.push_str("inf");
+                                        }
+                                    }
+                                }
                             }
                         }
+                        JsonValue::String(s) => write_escaped_str(s, out),
+                        JsonValue::Array(arr) => {
+                            out.push('[');
+                            stack.push(Frame::Arr {
+                                iter: arr.iter(),
+                                first: true,
+                            });
+                        }
+                        JsonValue::Object(map) => {
+                            out.push('{');
+                            stack.push(Frame::Obj {
+                                iter: map.iter(),
+                                first: true,
+                            });
+                        }
                     }
                 }
-            }
-            JsonValue::String(s) => write_escaped_str(s, out),
-            JsonValue::Array(arr) => {
-                out.push('[');
-                for (i, item) in arr.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    item.write_compact_with_mode(out, mode);
-                }
-                out.push(']');
-            }
-            JsonValue::Object(map) => {
-                out.push('{');
-                for (i, (k, v)) in map.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    if mode == NonFiniteWriteMode::InternalBits
-                        && let Some(rest) = k.strip_prefix(INTERNAL_KEY_PREFIX)
-                    {
-                        let mut escaped_key =
-                            String::with_capacity(INTERNAL_KEY_ESCAPE_PREFIX.len() + rest.len());
-                        escaped_key.push_str(INTERNAL_KEY_ESCAPE_PREFIX);
-                        escaped_key.push_str(rest);
-                        write_escaped_str(&escaped_key, out);
+                Frame::Arr { iter, first } => {
+                    if let Some(item) = iter.next() {
+                        if !*first {
+                            out.push(',');
+                        }
+                        *first = false;
+                        stack.push(Frame::Val(item));
                     } else {
-                        write_escaped_str(k, out);
+                        out.push(']');
+                        stack.pop();
                     }
-                    out.push(':');
-                    v.write_compact_with_mode(out, mode);
                 }
-                out.push('}');
+                Frame::Obj { iter, first } => {
+                    if let Some((k, v)) = iter.next() {
+                        if !*first {
+                            out.push(',');
+                        }
+                        *first = false;
+                        if mode == NonFiniteWriteMode::InternalBits
+                            && let Some(rest) = k.strip_prefix(INTERNAL_KEY_PREFIX)
+                        {
+                            let mut escaped_key = String::with_capacity(
+                                INTERNAL_KEY_ESCAPE_PREFIX.len() + rest.len(),
+                            );
+                            escaped_key.push_str(INTERNAL_KEY_ESCAPE_PREFIX);
+                            escaped_key.push_str(rest);
+                            write_escaped_str(&escaped_key, out);
+                        } else {
+                            write_escaped_str(k, out);
+                        }
+                        out.push(':');
+                        stack.push(Frame::Val(v));
+                    } else {
+                        out.push('}');
+                        stack.pop();
+                    }
+                }
             }
         }
     }
 
     fn write_pretty(&self, out: &mut String, indent: usize) {
-        match self {
-            JsonValue::Array(arr) if !arr.is_empty() => {
-                out.push_str("[\n");
-                for (i, item) in arr.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(",\n");
+        enum Frame<'a> {
+            Val(&'a JsonValue, usize),
+            Arr {
+                iter: std::slice::Iter<'a, JsonValue>,
+                indent: usize,
+                first: bool,
+            },
+            Obj {
+                iter: std::collections::btree_map::Iter<'a, String, JsonValue>,
+                indent: usize,
+                first: bool,
+            },
+        }
+        let mut stack = vec![Frame::Val(self, indent)];
+        while let Some(top) = stack.last_mut() {
+            match top {
+                Frame::Val(v, ind) => {
+                    let (v, ind) = (*v, *ind);
+                    stack.pop();
+                    match v {
+                        JsonValue::Array(arr) if !arr.is_empty() => {
+                            out.push_str("[\n");
+                            stack.push(Frame::Arr {
+                                iter: arr.iter(),
+                                indent: ind,
+                                first: true,
+                            });
+                        }
+                        JsonValue::Object(map) if !map.is_empty() => {
+                            out.push_str("{\n");
+                            stack.push(Frame::Obj {
+                                iter: map.iter(),
+                                indent: ind,
+                                first: true,
+                            });
+                        }
+                        _ => v.write_compact(out),
                     }
-                    for _ in 0..indent + 2 {
-                        out.push(' ');
+                }
+                Frame::Arr {
+                    iter,
+                    indent,
+                    first,
+                } => {
+                    let ind = *indent;
+                    if let Some(item) = iter.next() {
+                        if !*first {
+                            out.push_str(",\n");
+                        }
+                        *first = false;
+                        for _ in 0..ind + 2 {
+                            out.push(' ');
+                        }
+                        stack.push(Frame::Val(item, ind + 2));
+                    } else {
+                        out.push('\n');
+                        for _ in 0..ind {
+                            out.push(' ');
+                        }
+                        out.push(']');
+                        stack.pop();
                     }
-                    item.write_pretty(out, indent + 2);
                 }
-                out.push('\n');
-                for _ in 0..indent {
-                    out.push(' ');
+                Frame::Obj {
+                    iter,
+                    indent,
+                    first,
+                } => {
+                    let ind = *indent;
+                    if let Some((k, v)) = iter.next() {
+                        if !*first {
+                            out.push_str(",\n");
+                        }
+                        *first = false;
+                        for _ in 0..ind + 2 {
+                            out.push(' ');
+                        }
+                        write_escaped_str(k, out);
+                        out.push_str(": ");
+                        stack.push(Frame::Val(v, ind + 2));
+                    } else {
+                        out.push('\n');
+                        for _ in 0..ind {
+                            out.push(' ');
+                        }
+                        out.push('}');
+                        stack.pop();
+                    }
                 }
-                out.push(']');
             }
-            JsonValue::Object(map) if !map.is_empty() => {
-                out.push_str("{\n");
-                for (i, (k, v)) in map.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(",\n");
-                    }
-                    for _ in 0..indent + 2 {
-                        out.push(' ');
-                    }
-                    write_escaped_str(k, out);
-                    out.push_str(": ");
-                    v.write_pretty(out, indent + 2);
-                }
-                out.push('\n');
-                for _ in 0..indent {
-                    out.push(' ');
-                }
-                out.push('}');
-            }
-            _ => self.write_compact(out),
         }
     }
 }
@@ -800,24 +1152,63 @@ pub fn parse_tagged_internal(input: &str) -> Result<JsonValue> {
     }
 }
 
+/// Parse RFC-8259 JSON with a caller-specified maximum container nesting depth.
+///
+/// Only compiled under the `full` feature so edge/WASM builds keep the fixed 128-level parser
+/// with zero binary-size overhead.
+#[cfg(feature = "full")]
+pub(crate) fn parse_with_depth_limit(input: &str, max_depth: usize) -> Result<JsonValue> {
+    parse_with_mode_and_depth(input, false, None, false, max_depth)
+}
+
 fn parse_with_mode(
     input: &str,
     #[cfg(feature = "full")] preserve_large_u64: bool,
     #[cfg(feature = "full")] preserve_u64_columns: Option<&std::collections::HashSet<String>>,
     #[cfg(feature = "full")] decode_internal_floats: bool,
 ) -> Result<JsonValue> {
-    let mut parser = Parser {
+    #[cfg(feature = "full")]
+    {
+        parse_with_mode_and_depth(
+            input,
+            preserve_large_u64,
+            preserve_u64_columns,
+            decode_internal_floats,
+            128,
+        )
+    }
+    #[cfg(not(feature = "full"))]
+    {
+        run_parser(Parser {
+            src: input,
+            bytes: input.as_bytes(),
+            pos: 0,
+            depth: 0,
+        })
+    }
+}
+
+#[cfg(feature = "full")]
+fn parse_with_mode_and_depth(
+    input: &str,
+    preserve_large_u64: bool,
+    preserve_u64_columns: Option<&std::collections::HashSet<String>>,
+    decode_internal_floats: bool,
+    max_depth: usize,
+) -> Result<JsonValue> {
+    run_parser(Parser {
         src: input,
         bytes: input.as_bytes(),
         pos: 0,
         depth: 0,
-        #[cfg(feature = "full")]
+        max_depth,
         preserve_large_u64,
-        #[cfg(feature = "full")]
         preserve_u64_columns,
-        #[cfg(feature = "full")]
         decode_internal_floats,
-    };
+    })
+}
+
+fn run_parser(mut parser: Parser<'_>) -> Result<JsonValue> {
     parser.skip_ws();
     let val = parser.parse_value()?;
     parser.skip_ws();
@@ -838,6 +1229,8 @@ struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
     depth: usize,
+    #[cfg(feature = "full")]
+    max_depth: usize,
     #[cfg(feature = "full")]
     preserve_large_u64: bool,
     #[cfg(feature = "full")]
@@ -861,7 +1254,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_value(&mut self) -> Result<JsonValue> {
-        if self.depth > 128 {
+        #[cfg(feature = "full")]
+        let max_depth = self.max_depth;
+        #[cfg(not(feature = "full"))]
+        let max_depth = 128;
+        if self.depth > max_depth {
             return Err(json_err("maximum nesting depth exceeded"));
         }
         self.skip_ws();
@@ -1229,6 +1626,70 @@ mod tests {
         let canon = v.to_canonical_string();
         let reparsed = parse(&canon).unwrap();
         assert_eq!(v, reparsed);
+    }
+
+    #[test]
+    fn json_path_keeps_dollar_in_key() {
+        let v = parse(r#"{"$a":1,"b":2,"$items":[7]}"#).unwrap();
+        assert_eq!(v.json_path("$a"), Some(&JsonValue::Int(1)));
+        assert_eq!(v.json_path("$b"), None);
+        assert_eq!(v.json_path("$items[0]"), Some(&JsonValue::Int(7)));
+        assert_eq!(v.json_path("$"), Some(&v));
+        assert_eq!(v.json_path("$.b"), Some(&JsonValue::Int(2)));
+        assert_eq!(v.json_path("b"), Some(&JsonValue::Int(2)));
+        assert_eq!(v.json_path("$.$a"), Some(&JsonValue::Int(1)));
+        assert_eq!(v.json_path("$.$items[0]"), Some(&JsonValue::Int(7)));
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn json_path_dollar_key_follows_apply_level() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH, with_worker_legacy_dotted_attr_row_path,
+        };
+
+        let v = parse(r#"{"$a":1,"b":2,"$items":[7]}"#).unwrap();
+        let assert_new = |label: &str| {
+            assert_eq!(v.json_path("$a"), Some(&JsonValue::Int(1)), "{label}: $a");
+            assert_eq!(v.json_path("$b"), None, "{label}: $b");
+            assert_eq!(v.json_path("$items[0]"), Some(&JsonValue::Int(7)), "{label}: $items[0]");
+            assert_eq!(v.json_path("$"), Some(&v), "{label}: $");
+            assert_eq!(v.json_path("$.b"), Some(&JsonValue::Int(2)), "{label}: $.b");
+            assert_eq!(v.json_path("b"), Some(&JsonValue::Int(2)), "{label}: b");
+            assert_eq!(v.json_path("$.$a"), Some(&JsonValue::Int(1)), "{label}: $.$a");
+        };
+        let assert_legacy = |label: &str| {
+            assert_eq!(v.json_path("$a"), None, "{label}: $a");
+            assert_eq!(v.json_path("$b"), Some(&JsonValue::Int(2)), "{label}: $b");
+            assert_eq!(v.json_path("$items[0]"), None, "{label}: $items[0]");
+            assert_eq!(v.json_path("$"), Some(&v), "{label}: $");
+            assert_eq!(v.json_path("$.b"), Some(&JsonValue::Int(2)), "{label}: $.b");
+            assert_eq!(v.json_path("b"), Some(&JsonValue::Int(2)), "{label}: b");
+            assert_eq!(v.json_path("$.$a"), Some(&JsonValue::Int(1)), "{label}: $.$a");
+        };
+
+        assert_new("direct");
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 800, || {
+            assert_legacy("unstamped");
+        });
+        for level in [1u32, LEVEL_DOTTED_ATTR_ROW_PATH - 1] {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 800 + u64::from(level), || {
+                let _lvl = ApplyLevelScope::enter(level);
+                assert_legacy(&format!("level_{level}"));
+            });
+        }
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 803, || {
+            let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+            assert_new("level_3");
+            with_worker_legacy_dotted_attr_row_path(true, || {
+                assert_legacy("level_3_worker_legacy");
+            });
+            assert_new("level_3_after_worker_restore");
+        });
+        with_worker_legacy_dotted_attr_row_path(true, || {
+            assert_legacy("direct_worker_legacy");
+        });
+        assert_new("direct_after_worker_restore");
     }
 
     #[cfg(feature = "full")]

@@ -22,10 +22,14 @@ Option B is the universal installer (Linux amd64/arm64 & macOS arm64, SHA-256 ve
 <!-- illustrative -->
 ```bash
 # Option B: Universal installer (Linux amd64/arm64 & macOS arm64) — download, inspect, then run
-curl -fsSL https://raw.githubusercontent.com/future-agi/trajectdb/main/scripts/install.sh -o /tmp/trajectdb-install.sh
-less /tmp/trajectdb-install.sh
-bash /tmp/trajectdb-install.sh
-rm -f /tmp/trajectdb-install.sh
+(
+  set -euo pipefail
+  stage="$(mktemp -d)"
+  trap 'rm -rf "$stage"' EXIT
+  curl -fsSL https://raw.githubusercontent.com/future-agi/trajectdb/v1.14.0/scripts/install.sh -o "$stage/install.sh"
+  less "$stage/install.sh" || cat "$stage/install.sh"
+  bash "$stage/install.sh"
+)
 
 # Launch a demo with sample agent traces, MCP calls, wide attributes, eval scores, a memory and the web UI.
 "$HOME/.local/bin/trajectdb" quickstart

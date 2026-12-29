@@ -391,7 +391,7 @@ def main() -> None:
         special_ids = {"room:1": b"R1R1", "cam/1": b"C1C1", "a+b": b"ABAB"}
         for track_id, payload in special_ids.items():
             created = client.create_media_track(
-                {"track_id": track_id, "modality": "AUDIO", "codec": "opus"}
+                {"track_id": track_id, "modality": "AUDIO", "codec": "pcm16"}
             )
             assert created["track_id"] == track_id, created
             chunk = client.append_media_chunk(track_id, 0, 1000, payload)
@@ -400,13 +400,75 @@ def main() -> None:
             wav = client.slice_audio_wav(track_id, 0, 1000)
             assert wav[:4] == b"RIFF" and wav[8:12] == b"WAVE", track_id
             assert wav[44:] == payload, (track_id, wav[44:])
+        # Compressed codecs without WAV decoding must refuse WAV export instead of returning noise.
+        client.create_media_track(
+            {"track_id": "opus_reject", "modality": "AUDIO", "codec": "opus"}
+        )
+        client.append_media_chunk("opus_reject", 0, 1000, b"OggS")
+        try:
+            client.slice_audio_wav("opus_reject", 0, 1000)
+        except Exception as exc:
+            err_msg = str(exc)
+            assert "400" in err_msg or "WAV export" in err_msg, (
+                f"unexpected error for opus WAV slice: {exc!r}"
+            )
+        else:
+            raise AssertionError(
+                "opus WAV slice must fail instead of returning compressed bytes"
+            )
         listed = client.query("SELECT track_id FROM media_tracks ORDER BY track_id")
         assert [r["track_id"] for r in listed["rows"]] == [
             "a+b",
             "cam/1",
+            "opus_reject",
             "py_audio_trk",
             "room:1",
         ], listed
+
+        # 9. Batch mode snapshots input_messages at span creation so later appends do not alter earlier spans
+        batch_client = TrajectClient(
+            f"http://127.0.0.1:{port}",
+            batch_export=True,
+            batch_flush_secs=60.0,
+        )
+        try:
+            batch_trace_id = None
+            batch_msgs = [
+                {"role": "system", "content": "You are a helpful coding assistant."},
+                {"role": "user", "content": "How should we handle retries?"},
+            ]
+            with batch_client.span(
+                "batch_agent", kind="AGENT", agent_name="BatchDemoAgent"
+            ) as root:
+                batch_trace_id = root["trace_id"]
+                with batch_client.span(
+                    "chat_1",
+                    kind="LLM",
+                    model="claude-4-sonnet",
+                    input_messages=batch_msgs,
+                ) as sp:
+                    sp["output_text"] = "Calling search_docs"
+                batch_msgs.append({"role": "assistant", "content": "Calling search_docs"})
+                batch_msgs.append({"role": "tool", "content": "Found retry docs"})
+                with batch_client.span(
+                    "chat_2",
+                    kind="LLM",
+                    model="claude-4-sonnet",
+                    input_messages=batch_msgs,
+                ) as sp:
+                    sp["output_text"] = "Use exponential backoff."
+            assert batch_client.batch_processor is not None
+            batch_client.batch_processor.flush(5.0)
+            batch_plan = batch_client.create_replay_plan(batch_trace_id, step=1)
+            assert len(batch_plan["reconstructed_messages"]) == 2, (
+                f"expected 2 reconstructed messages for chat_1, got {len(batch_plan['reconstructed_messages'])}"
+            )
+            batch_plan_2 = batch_client.create_replay_plan(batch_trace_id, step=2)
+            assert len(batch_plan_2["reconstructed_messages"]) == 4, (
+                f"expected 4 reconstructed messages for chat_2, got {len(batch_plan_2['reconstructed_messages'])}"
+            )
+        finally:
+            batch_client.close(timeout=5.0)
 
         check_lost_reply_retry(port)
         print("Python E2E SDK v0.3 test PASSED! Stats:", json.dumps(st, indent=2))
@@ -425,10 +487,12 @@ if __name__ == "__main__":
     main()
     import unittest
     import test_retry_and_batch_safety
+    import test_sdk_hardening
     import test_trajectory_paging
     suite = unittest.TestSuite([
         unittest.defaultTestLoader.loadTestsFromModule(test_trajectory_paging),
         unittest.defaultTestLoader.loadTestsFromModule(test_retry_and_batch_safety),
+        unittest.defaultTestLoader.loadTestsFromModule(test_sdk_hardening),
     ])
     if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():
         sys.exit(1)

@@ -568,7 +568,7 @@ impl ShardSplitTransport for FaultInjectingTransport {
         self.inner.get_trace_spans(shard_id, endpoints, trace_id)
     }
 
-    fn compute_migrating_digest(
+    fn compute_migrating_digest_with_options(
         &self,
         shard_id: u32,
         endpoints: &[String],
@@ -576,17 +576,21 @@ impl ShardSplitTransport for FaultInjectingTransport {
         target_ring: &ConsistentHashRing,
         target_shard_id: u32,
         page_size: usize,
+        max_attempts: u32,
+        redact_pii: bool,
     ) -> Result<PartitionDigest> {
-        let mut d = self.inner.compute_migrating_digest(
+        let mut d = self.inner.compute_migrating_digest_with_options(
             shard_id,
             endpoints,
             export_id,
             target_ring,
             target_shard_id,
             page_size,
+            max_attempts,
+            redact_pii,
         )?;
         if shard_id == 2
-            && export_id.contains("-vtgt-")
+            && (export_id.contains("-vtgt-") || export_id.contains("-vm-tgt-"))
             && self.corrupt_target_digest.load(Ordering::Acquire)
         {
             d.blake3_digest[0] ^= 0xFF;

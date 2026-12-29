@@ -1900,3 +1900,77 @@ fn test_07_tdv_export_pagination_cold_tape_archival_and_catalog_masking() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn shuffle_join_refuses_search_and_trajectory_predicates() {
+    let dir = make_temp_dir("shuffle_refuse_search");
+    let mut shard_dbs = Vec::new();
+    let mut shard_srvs = Vec::new();
+    let mut ring_entries = Vec::new();
+    for sid in 0..2u32 {
+        let db = TrajectDb::open(DbConfig::new(dir.join(format!("shard_{sid}")))).unwrap();
+        let srv = spawn_server(db.clone(), "127.0.0.1:0", 2).unwrap();
+        ring_entries.push((sid, srv.addr.clone()));
+        shard_dbs.push(db);
+        shard_srvs.push(srv);
+    }
+
+    let mut ring = ConsistentHashRing::new(16);
+    for (sid, addr) in &ring_entries {
+        ring.add_shard(*sid, vec![format!("http://{addr}")]);
+    }
+    let coord = spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0"))
+        .expect("spawn coordinator");
+    let coord_addr = coord.addr.clone();
+
+    // Seed spans and scores on both shards.
+    for (sid, db) in shard_dbs.iter().enumerate() {
+        let tid = TraceId::new_random();
+        let sp = Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            name: "refund_tool".into(),
+            kind: SpanKind::Tool,
+            model: "gpt-4o".into(),
+            output_text: "customer requested refund processed".into(),
+            start_ns: 1_731_844_800_000_000_000 + (sid as u64) * 1_000_000,
+            end_ns: 1_731_844_800_001_000_000 + (sid as u64) * 1_000_000,
+            status: SpanStatus::Ok,
+            ..Span::default()
+        };
+        db.ingest_span(sp).unwrap();
+        db.put_scores(vec![trajectdb::model::eval::EvalScore {
+                score_id: format!("sc-search-{sid}"),
+                trace_id: tid,
+                span_id: None,
+                name: "helpfulness".into(),
+                value_num: Some(1.0),
+                value_bool: None,
+                value_cat: None,
+                source: trajectdb::model::eval::ScoreSource::Heuristic,
+                evaluator_version: String::new(),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                rationale: String::new(),
+                created_ns: 1_731_844_800_000_000_000,
+                version_ns: 0,
+            }])
+            .unwrap();
+    }
+
+    for sql in [
+        "SELECT count(*) FROM spans s JOIN scores c ON s.trace_id = c.trace_id WHERE MATCHES 'refund'",
+        "SELECT count(*) FROM spans s JOIN scores c ON s.trace_id = c.trace_id WHERE NOT MATCHES 'refund'",
+        "SELECT count(*) FROM spans s JOIN scores c ON s.trace_id = c.trace_id WHERE SIMILAR_TO 'refund' TOP 5",
+        "SELECT count(*) FROM spans s JOIN scores c ON s.trace_id = c.trace_id WHERE s.TRAJECTORY 'TOOL(refund_tool)'",
+    ] {
+        let (st, doc) = coord_query(&coord_addr, sql);
+        assert_eq!(st, 400, "expected 400 for shuffle search/trajectory `{sql}`, got {st}: {doc:?}");
+    }
+
+    coord.stop();
+    for srv in shard_srvs {
+        srv.stop();
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

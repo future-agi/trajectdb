@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use trajectdb::cluster::apply_level::{
-    ApplyLevelScope, LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP, LEVEL_MCAP_SPEC_DECODE,
-    LEVEL_MEMORY_HTTP_GEO_GATE, LEVEL_RL_SIGNAL_TENANT_SCOPE_FILTER,
+    APPLY_LEVEL_MAX, ApplyLevelScope, LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP,
+    LEVEL_MCAP_SPEC_DECODE, LEVEL_RL_SIGNAL_TENANT_SCOPE_FILTER,
     LEVEL_SENSOR_FRAME_NULL_ALIGNMENT,
 };
 use trajectdb::cluster::geo_replication::{GeoResidencyPolicy, RegionId};
@@ -1454,7 +1454,7 @@ fn mcap_legacy_0x0a_data_end_and_apply_level_gate() {
     }
 
     // 3. Level-1 Multi-Raft apply matches dev for spec 0x0F DataEnd and linked-block LZ4:
-    //    both fail at level 1 (500) and succeed at level 2 (201).
+    //    both fail at level 1 (400) and succeed at level 2 (201).
     let mut w_spec = McapWriter::new(
         McapHeader::default(),
         McapWriteOptions {
@@ -1492,7 +1492,7 @@ fn mcap_legacy_0x0a_data_end_and_apply_level_gate() {
         );
         assert_eq!(
             resp_0f.status,
-            500,
+            400,
             "level-1 apply must reject spec 0x0F DataEnd like v1.12.0"
         );
         let resp_legacy = handle_request(
@@ -1587,7 +1587,7 @@ fn mcap_legacy_0x0a_data_end_and_apply_level_gate() {
             );
             assert_eq!(
                 r.status,
-                500,
+                400,
                 "unstamped level-1 MCAP apply must reject {label} like v1.12.0, got {}: {}",
                 r.status,
                 String::from_utf8_lossy(&r.body)
@@ -1672,7 +1672,7 @@ fn mcap_legacy_0x0a_data_end_and_apply_level_gate() {
                 body: linked_mcap_lvl1,
             },
         );
-        assert_eq!(resp.status, 500);
+        assert_eq!(resp.status, 400);
         let body = String::from_utf8_lossy(&resp.body);
         assert!(
             body.contains("B.Indep=0"),
@@ -2112,7 +2112,7 @@ fn geo_gate_all_four_paths_respect_apply_level_after_restart() {
                 .expect("propose level 2 adoption")
         );
         group.apply_committed().expect("apply adopt level 2");
-        assert_eq!(group.status().unwrap().apply_level, LEVEL_MEMORY_HTTP_GEO_GATE);
+        assert_eq!(group.status().unwrap().apply_level, APPLY_LEVEL_MAX);
 
         let mr_cases = [
             (
@@ -2267,7 +2267,7 @@ fn official_writer_mcap_fixture_lz4_linked_and_spec_opcodes() {
     assert_eq!(first_msg.get("step_index").and_then(JsonValue::as_u64), Some(0));
     assert_eq!(last_msg.get("step_index").and_then(JsonValue::as_u64), Some(159));
 
-    // 3. HTTP direct write, level-1 unstamped (500), level-2 (201), and real Multi-Raft shard (201).
+    // 3. HTTP direct write, level-1 unstamped (400), level-2 (201), and real Multi-Raft shard (201).
     let dir = TempDir::new("official_mcap_fixture");
     let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
     let mut headers = HashMap::new();
@@ -2303,7 +2303,7 @@ fn official_writer_mcap_fixture_lz4_linked_and_spec_opcodes() {
             },
         );
         assert_eq!(
-            resp.status, 500,
+            resp.status, 400,
             "unstamped level-1 apply must reject official linked-LZ4/0x0F fixture like v1.12.0"
         );
     }
@@ -2667,7 +2667,7 @@ fn multiraft_level2_geo_trace_tenant_stamping_is_replica_deterministic() {
         for (i, n) in nodes.iter().enumerate() {
             if let Ok(st) = n.shard_status(0)
                 && st.role == RaftRole::Leader
-                && st.apply_level == 2
+                && st.apply_level == APPLY_LEVEL_MAX
             {
                 found = Some(i);
                 break;
@@ -3278,7 +3278,7 @@ fn multiraft_level2_branch_merge_stamps_eval_trace_tenants() {
             .expect("propose level 2 adoption")
     );
     group.apply_committed().expect("apply adopt level 2");
-    assert_eq!(group.status().unwrap().apply_level, 2);
+    assert_eq!(group.status().unwrap().apply_level, APPLY_LEVEL_MAX);
 
     // 3. Merge `exp_http` via replicated HTTP `POST /api/v1/branches/merge`.
     let http_merge = MultiRaftCmd::ApplyLocalHttpWrite {
@@ -3758,7 +3758,7 @@ fn multiraft_level2_geo_precheck_refuses_annotations_ch_scores_and_rls_scores_be
     group.apply_committed().expect("apply election noop");
     assert!(group.maybe_propose_apply_level_adoption().expect("adopt l2"));
     group.apply_committed().expect("apply adopt l2");
-    assert_eq!(group.status().unwrap().apply_level, 2);
+    assert_eq!(group.status().unwrap().apply_level, APPLY_LEVEL_MAX);
 
     let mk_cmd = |path: &str, query: &str, body: &str, token: &str| {
         MultiRaftCmd::ApplyLocalHttpWrite {
@@ -3969,7 +3969,7 @@ fn multiraft_level2_branch_remerge_skips_already_merged_re_pinned_org_spans() {
         assert!(Instant::now() < deadline, "timed out waiting for level-2 leader");
         if let Some(i) = nodes.iter().position(|n| {
             n.shard_status(0)
-                .is_ok_and(|st| st.role == RaftRole::Leader && st.apply_level == 2)
+                .is_ok_and(|st| st.role == RaftRole::Leader && st.apply_level == APPLY_LEVEL_MAX)
         }) {
             break i;
         }
@@ -4231,7 +4231,7 @@ fn multiraft_level2_chained_branch_merge_and_clickhouse_dialect_precheck() {
     group.apply_committed().expect("apply election noop");
     assert!(group.maybe_propose_apply_level_adoption().expect("adopt l2"));
     group.apply_committed().expect("apply adopt l2");
-    assert_eq!(group.status().unwrap().apply_level, 2);
+    assert_eq!(group.status().unwrap().apply_level, APPLY_LEVEL_MAX);
 
     // 1. Pre-record an applied migration `v_already_applied` so we can verify re-sending that
     //    exact version + checksum skips precheck and returns HTTP 200 idempotently.
@@ -4553,7 +4553,7 @@ fn multiraft_level2_mcp_standard_dialect_database_rewrite_and_prepared_execute_b
     group.apply_committed().expect("apply election noop");
     assert!(group.maybe_propose_apply_level_adoption().expect("adopt l2"));
     group.apply_committed().expect("apply adopt l2");
-    assert_eq!(group.status().unwrap().apply_level, 2);
+    assert_eq!(group.status().unwrap().apply_level, APPLY_LEVEL_MAX);
 
     // Prepare persistent statements `pm_denied` and parameterized `pm_param` on the shard.
     for prep_sql in [
@@ -4972,7 +4972,7 @@ fn multiraft_level2_mcp_standard_dialect_database_rewrite_and_prepared_execute_b
         sgroup.apply_committed().expect("apply election noop");
         assert!(sgroup.maybe_propose_apply_level_adoption().expect("adopt l2"));
         sgroup.apply_committed().expect("apply adopt l2");
-        assert_eq!(sgroup.status().unwrap().apply_level, 2);
+        assert_eq!(sgroup.status().unwrap().apply_level, APPLY_LEVEL_MAX);
 
         // Prepare `su_denied` and `su_ok` under superuser role `super_ops` via MCP!
         for prep_sql in [
@@ -5241,7 +5241,7 @@ fn multiraft_level2_edge_sync_manifest_with_memories_is_accepted_while_push_enfo
     group.apply_committed().expect("apply election noop");
     assert!(group.maybe_propose_apply_level_adoption().expect("adopt l2"));
     group.apply_committed().expect("apply adopt l2");
-    assert_eq!(group.status().unwrap().apply_level, 2);
+    assert_eq!(group.status().unwrap().apply_level, APPLY_LEVEL_MAX);
 
     let mk_edge_cmd = |body: &[u8]| MultiRaftCmd::ApplyLocalHttpWrite {
         fencing_term: 0,
@@ -5295,4 +5295,189 @@ fn multiraft_level2_edge_sync_manifest_with_memories_is_accepted_while_push_enfo
         log_len_before,
         "refused push mode edge/sync must not append to Raft log"
     );
+}
+
+#[test]
+fn sensor_frame_omitted_pose_and_control_hz_are_absent_not_fabricated() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+    use trajectdb::robotics::SensorFrame;
+
+    let dir = TempDir::new("sensor_frame_optional_pose_hz");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+
+    // Guide sample omitting both ee_pose and control_hz, plus a second frame with explicit nulls.
+    let r1 = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/robotics/frames".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: br#"{"trace_id":"aa112233445566778899aabbccddeeff","frame_id":"sample-frame","embodiment_id":"arm-west","episode_id":"demo_absent","step_index":0,"joint_positions":[0.4,-0.2],"vla_latency_ms":7.5}"#.to_vec(),
+        },
+    );
+    assert_eq!(r1.status, 201, "absent pose/hz frame failed: {}", String::from_utf8_lossy(&r1.body));
+    let r2 = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/robotics/frames".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: br#"{"trace_id":"aa112233445566778899aabbccddeeff","frame_id":"null-frame","embodiment_id":"arm-west","episode_id":"demo_absent","step_index":1,"control_hz":null,"ee_pose":null,"joint_positions":[0.5,-0.1]}"#.to_vec(),
+        },
+    );
+    assert_eq!(r2.status, 201, "explicit null pose/hz frame failed: {}", String::from_utf8_lossy(&r2.body));
+
+    // Positive control: explicit control_hz=15.0 and 7-element ee_pose are preserved accurately.
+    let r_ctrl = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/robotics/frames".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: br#"{"trace_id":"aa112233445566778899aabbccddeeff","frame_id":"explicit-frame","embodiment_id":"arm-west","episode_id":"demo_explicit","step_index":0,"control_hz":15.0,"ee_pose":[0.1,0.2,0.3,0.0,0.0,0.0,1.0],"joint_positions":[0.4,-0.2]}"#.to_vec(),
+        },
+    );
+    assert_eq!(r_ctrl.status, 201);
+
+    // Numeric string control_hz ("15.0") must still be accepted with 201 (matching v1.13.2
+    // as_f64() text-number coercion), while non-finite strings ("NaN", "inf") must return 400.
+    let r_str_hz = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/robotics/frames".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: br#"{"trace_id":"aa112233445566778899aabbccddeeff","frame_id":"str-hz-frame","embodiment_id":"arm-west","episode_id":"demo_str_hz","step_index":0,"control_hz":"15.0","joint_positions":[0.4]}"#.to_vec(),
+        },
+    );
+    assert_eq!(
+        r_str_hz.status,
+        201,
+        "stringified numeric control_hz \"15.0\" must be accepted with 201, got {}: {}",
+        r_str_hz.status,
+        String::from_utf8_lossy(&r_str_hz.body)
+    );
+    for bad_hz in [r#""NaN""#, r#""inf""#, r#""not-a-number""#] {
+        let bad_body = format!(
+            r#"{{"episode_id":"demo_bad_hz","frame_id":"bad-hz","control_hz":{bad_hz},"joint_positions":[0.4]}}"#
+        );
+        let r_bad = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/robotics/frames".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: bad_body.into_bytes(),
+            },
+        );
+        assert_eq!(
+            r_bad.status,
+            400,
+            "control_hz={bad_hz} must be rejected with 400, got {}",
+            r_bad.status
+        );
+    }
+
+    // Short ee_pose (< 7 elements) must be refused with 400 rather than padded with zeros.
+    let r_short = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/robotics/frames".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: br#"{"episode_id":"demo_short","frame_id":"short-pose","ee_pose":[0.1,0.2,0.3]}"#.to_vec(),
+        },
+    );
+    assert_eq!(
+        r_short.status,
+        400,
+        "ee_pose with fewer than 7 elements must be rejected with 400, got {}",
+        r_short.status
+    );
+
+    // Verify both live and across WAL reopen!
+    drop(db);
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen db");
+
+    // SQL control_hz must return NULL for demo_absent and 15.0 for demo_explicit.
+    let sql_abs = db
+        .query("SELECT control_hz FROM sensor_frames WHERE episode_id = 'demo_absent' ORDER BY step_index")
+        .unwrap();
+    assert_eq!(
+        sql_abs.rows,
+        vec![vec![JsonValue::Null], vec![JsonValue::Null]],
+        "omitted/null control_hz must return NULL in SQL, not fabricated 50 Hz"
+    );
+    let sql_exp = db
+        .query("SELECT control_hz FROM sensor_frames WHERE episode_id = 'demo_explicit'")
+        .unwrap();
+    assert_eq!(sql_exp.rows, vec![vec![JsonValue::Float(15.0)]]);
+    let sql_str_hz = db
+        .query("SELECT control_hz FROM sensor_frames WHERE episode_id = 'demo_str_hz'")
+        .unwrap();
+    assert_eq!(
+        sql_str_hz.rows,
+        vec![vec![JsonValue::Float(15.0)]],
+        "stringified control_hz \"15.0\" must read back as 15.0 in SQL"
+    );
+    let desc = db.query("DESCRIBE sensor_frames").unwrap();
+    let hz_col = desc
+        .rows
+        .iter()
+        .find(|r| r.first().and_then(JsonValue::as_str) == Some("control_hz"))
+        .expect("DESCRIBE sensor_frames must include control_hz");
+    assert_eq!(
+        hz_col.get(1).and_then(JsonValue::as_str),
+        Some("Nullable(Float64)"),
+        "DESCRIBE sensor_frames control_hz must report Nullable(Float64)"
+    );
+
+    // LeRobot export for demo_absent must omit fps and omit observation.ee_pose on both steps.
+    let ep_abs = db.export_lerobot_episode("demo_absent").unwrap();
+    assert!(
+        ep_abs.get("fps").is_none(),
+        "LeRobot export must omit fps when control_hz is absent, got {:?}",
+        ep_abs.get("fps")
+    );
+    let steps = ep_abs.get("steps").and_then(JsonValue::as_array).unwrap();
+    assert_eq!(steps.len(), 2);
+    for (i, st) in steps.iter().enumerate() {
+        assert!(
+            st.get("observation.ee_pose").is_none(),
+            "step {i} must omit observation.ee_pose when ee_pose was absent/null, got {:?}",
+            st.get("observation.ee_pose")
+        );
+    }
+
+    // Positive control export keeps fps=15.0 and observation.ee_pose.
+    let ep_exp = db.export_lerobot_episode("demo_explicit").unwrap();
+    assert_eq!(ep_exp.get("fps"), Some(&JsonValue::Float(15.0)));
+    assert!(
+        ep_exp.get("steps").and_then(JsonValue::as_array).unwrap()[0]
+            .get("observation.ee_pose")
+            .is_some()
+    );
+
+    // Rolling-upgrade parity: pre-upgrade level-2 record (only nan_positional=true) still decodes
+    // with 50.0 Hz and [0.0; 7], and apply level 2 preserves legacy defaults during replicated apply.
+    let legacy_l2_bytes = br#"{"nan_positional":true,"frame_id":"l2","episode_id":"ep_l2","joint_positions":[0.4,-0.2]}"#;
+    let decoded_l2 = SensorFrame::decode_bin(legacy_l2_bytes).unwrap();
+    assert_eq!(decoded_l2.control_hz, 50.0);
+    assert_eq!(decoded_l2.ee_pose, [0.0; 7]);
+    {
+        let _lvl2 = ApplyLevelScope::enter(2);
+        let parsed_l2 = SensorFrame::from_json(
+            &json::parse(r#"{"frame_id":"l2_apply","episode_id":"ep_l2","ee_pose":[0.1,0.2,0.3]}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(parsed_l2.control_hz, 50.0);
+        assert_eq!(parsed_l2.ee_pose, [0.1, 0.2, 0.3, 0.0, 0.0, 0.0, 0.0]);
+    }
 }

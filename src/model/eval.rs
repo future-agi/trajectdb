@@ -791,6 +791,49 @@ impl EvalScore {
     }
 }
 
+/// Returns `true` when [`EvalScore::from_json`] derives a fixed (non-random) `score_id`
+/// directly from `v` — because the row provides an explicit `score_id`/`id`, an
+/// `idempotency_key`/`dedup_key`, an evaluator/annotator/version string column, or an explicit
+/// numeric/timestamp version (`version_ns`/`_version`/`_peerdb_version`/`updated_at`).
+pub(crate) fn score_json_has_fixed_id(v: &JsonValue) -> bool {
+    let non_empty_str = |keys: &[&str]| -> Option<&str> {
+        keys.iter()
+            .filter_map(|k| v.get(k).and_then(|x| x.as_str()).map(str::trim))
+            .find(|s| !s.is_empty())
+    };
+    let first_non_null = |keys: &[&str]| -> Option<&JsonValue> {
+        keys.iter()
+            .filter_map(|k| v.get(k))
+            .find(|val| !matches!(val, JsonValue::Null))
+    };
+    if non_empty_str(&["score_id", "id"])
+        .filter(|s| !is_nil_uuid_or_zero_hex(s))
+        .is_some()
+    {
+        return true;
+    }
+    if non_empty_str(&["idempotency_key", "dedup_key"]).is_some() {
+        return true;
+    }
+    if non_empty_str(&[
+        "evaluator_version",
+        "custom_eval_config_id",
+        "config_id",
+        "annotator_id",
+        "annotator",
+        "version",
+    ])
+    .is_some()
+    {
+        return true;
+    }
+    v.get("version_ns")
+        .and_then(|x| x.as_u64())
+        .or_else(|| first_non_null(&["_version", "_peerdb_version"]).and_then(|x| x.as_u64()))
+        .or_else(|| v.get("updated_at").and_then(parse_timestamp_to_ns))
+        .is_some()
+}
+
 /// Deterministically derive a canonical 128-bit `TraceId` for session-level evaluations where
 /// `trace_id` is absent, empty, or the nil UUID (`00000000-0000-0000-0000-000000000000`).
 pub fn derive_session_trace_id(session_id: &str) -> TraceId {
@@ -1132,6 +1175,24 @@ impl DatasetSnapshot {
             "items".into(),
             JsonValue::Array(self.items.iter().map(|i| i.to_json()).collect()),
         );
+        JsonValue::Object(m)
+    }
+
+    /// Metadata-only JSON representation (`name`, `version`, optional `parent_version`,
+    /// `description`, `created_ns`, `item_count`) without `items`.
+    pub fn to_summary_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("name".into(), JsonValue::String(self.name.clone()));
+        m.insert("version".into(), JsonValue::Int(self.version as i64));
+        if let Some(pv) = self.parent_version {
+            m.insert("parent_version".into(), JsonValue::Int(pv as i64));
+        }
+        m.insert(
+            "description".into(),
+            JsonValue::String(self.description.clone()),
+        );
+        m.insert("created_ns".into(), JsonValue::Int(self.created_ns as i64));
+        m.insert("item_count".into(), JsonValue::Int(self.items.len() as i64));
         JsonValue::Object(m)
     }
 

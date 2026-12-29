@@ -878,6 +878,138 @@ impl OidcConfig {
         Ok(cfg)
     }
 
+    /// Deterministic fingerprint of effective OIDC access settings (issuer, audience, allowed
+    /// algorithms, clock skew, claims, `tenant_rls_column`, default/admin/write roles, `jwks_uri`,
+    /// hashed shared secret, and fixed JWKS keys when no `jwks_uri` is configured).
+    pub fn rebalance_fingerprint(&self) -> String {
+        use crate::crypto::blake3::Blake3Hasher;
+
+        fn hash_opt(h: &mut Blake3Hasher, tag: &[u8], val: Option<&str>) {
+            h.update(tag);
+            if let Some(s) = val.map(str::trim).filter(|s| !s.is_empty()) {
+                h.update(b"1:");
+                h.update(s.as_bytes());
+            } else {
+                h.update(b"0");
+            }
+            h.update(b"\0");
+        }
+
+        let mut h = Blake3Hasher::new();
+        h.update(b"tdb-rebal-oidc-v1\0");
+        h.update(self.issuer.trim().as_bytes());
+        h.update(b"\0");
+        h.update(self.audience.trim().as_bytes());
+        h.update(b"\0");
+        let mut algs: Vec<String> = self
+            .allowed_algs
+            .iter()
+            .map(|a| a.trim().to_ascii_uppercase())
+            .collect();
+        algs.sort();
+        algs.dedup();
+        h.update((algs.len() as u64).to_le_bytes().as_slice());
+        for a in &algs {
+            h.update(a.as_bytes());
+            h.update(b"\0");
+        }
+        h.update(self.clock_skew_secs.to_le_bytes().as_slice());
+        h.update(self.role_claim.trim().as_bytes());
+        h.update(b"\0");
+        h.update(self.tenant_claim.trim().as_bytes());
+        h.update(b"\0");
+        h.update(self.tenant_rls_column.trim().to_ascii_lowercase().as_bytes());
+        h.update(b"\0");
+        h.update(self.default_role.trim().as_bytes());
+        h.update(b"\0");
+
+        let mut admins: Vec<String> = self
+            .admin_roles
+            .iter()
+            .map(|r| r.trim().to_ascii_lowercase())
+            .filter(|r| !r.is_empty())
+            .collect();
+        admins.sort();
+        admins.dedup();
+        h.update((admins.len() as u64).to_le_bytes().as_slice());
+        for r in &admins {
+            h.update(r.as_bytes());
+            h.update(b"\0");
+        }
+
+        let mut writers: Vec<String> = self
+            .write_roles
+            .iter()
+            .map(|r| r.trim().to_ascii_lowercase())
+            .filter(|r| !r.is_empty())
+            .collect();
+        writers.sort();
+        writers.dedup();
+        h.update((writers.len() as u64).to_le_bytes().as_slice());
+        for r in &writers {
+            h.update(r.as_bytes());
+            h.update(b"\0");
+        }
+
+        let trimmed_uri = self
+            .jwks_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty());
+        hash_opt(&mut h, b"jwks_uri:", trimmed_uri);
+
+        if let Some(sec) = self.hs256_secret.as_deref().filter(|s| !s.is_empty()) {
+            h.update(b"hs256:1:");
+            let mut sh = Blake3Hasher::new();
+            sh.update(b"tdb-oidc-hs256\0");
+            sh.update(sec.as_bytes());
+            h.update(&sh.finalize());
+        } else {
+            h.update(b"hs256:0");
+        }
+        h.update(b"\0");
+
+        // Hash fixed JWKS keys when no dynamic jwks_uri is configured so key mismatches are caught
+        // without false positives from live JWKS rotation timing differences.
+        if trimmed_uri.is_none() {
+            let mut key_digests: Vec<[u8; 32]> = self
+                .jwks
+                .iter()
+                .map(|jwk| {
+                    let mut kh = Blake3Hasher::new();
+                    kh.update(b"tdb-oidc-jwk-v1\0");
+                    kh.update(jwk.kty.trim().as_bytes());
+                    kh.update(b"\0");
+                    hash_opt(&mut kh, b"kid:", jwk.kid.as_deref());
+                    hash_opt(&mut kh, b"alg:", jwk.alg.as_deref());
+                    hash_opt(&mut kh, b"use:", jwk.key_use.as_deref());
+                    hash_opt(&mut kh, b"n:", jwk.n.as_deref());
+                    hash_opt(&mut kh, b"e:", jwk.e.as_deref());
+                    if let Some(k) = jwk.k.as_deref().filter(|s| !s.is_empty()) {
+                        kh.update(b"k:1:");
+                        let mut mat = Blake3Hasher::new();
+                        mat.update(b"tdb-oidc-jwk-oct\0");
+                        mat.update(k.as_bytes());
+                        kh.update(&mat.finalize());
+                    } else {
+                        kh.update(b"k:0");
+                    }
+                    kh.finalize()
+                })
+                .collect();
+            key_digests.sort();
+            key_digests.dedup();
+            h.update((key_digests.len() as u64).to_le_bytes().as_slice());
+            for d in &key_digests {
+                h.update(d);
+            }
+        } else {
+            h.update(0u64.to_le_bytes().as_slice());
+        }
+
+        crate::codec::base64::hex_encode(&h.finalize())
+    }
+
     pub fn to_public_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         m.insert("issuer".into(), JsonValue::String(self.issuer.clone()));
@@ -1161,6 +1293,13 @@ impl OidcVerifier {
 
     pub fn config_snapshot(&self) -> Option<OidcConfig> {
         self.config.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn config_fingerprint(&self) -> Option<String> {
+        self.config
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(OidcConfig::rebalance_fingerprint))
     }
 
     /// Explicitly fetch and validate keys from the configured `jwks_uri` over pure-Rust HTTPS/HTTP
@@ -9074,6 +9213,17 @@ impl KmsEnvelopeManager {
         Self::open_with_cache_capacity(provider, key_id, envelope_path, cache_ttl, 1024)
     }
 
+    /// Open an existing `KmsEnvelopeManager` without creating directories, creating
+    /// `envelopes.json`, or generating a new key when the file is missing or uninitialized.
+    pub fn open_existing(
+        provider: Arc<dyn KmsProvider>,
+        key_id: impl Into<String>,
+        envelope_path: impl AsRef<Path>,
+        cache_ttl: Duration,
+    ) -> Result<Self> {
+        Self::open_internal(provider, key_id, envelope_path, cache_ttl, 1024, false)
+    }
+
     /// Open a `KmsEnvelopeManager` with an explicit [`KmsDekCache`] maximum entry capacity.
     pub fn open_with_cache_capacity(
         provider: Arc<dyn KmsProvider>,
@@ -9082,12 +9232,49 @@ impl KmsEnvelopeManager {
         cache_ttl: Duration,
         max_cache_entries: usize,
     ) -> Result<Self> {
+        Self::open_internal(
+            provider,
+            key_id,
+            envelope_path,
+            cache_ttl,
+            max_cache_entries,
+            true,
+        )
+    }
+
+    fn open_internal(
+        provider: Arc<dyn KmsProvider>,
+        key_id: impl Into<String>,
+        envelope_path: impl AsRef<Path>,
+        cache_ttl: Duration,
+        max_cache_entries: usize,
+        allow_create: bool,
+    ) -> Result<Self> {
         let envelope_path = envelope_path.as_ref().to_path_buf();
-        if let Some(parent) = envelope_path.parent() {
+        if allow_create
+            && let Some(parent) = envelope_path.parent()
+        {
             fs::create_dir_all(parent)?;
         }
-        let (active_kid, envelopes, stored_kdf) = if envelope_path.exists() {
-            let text = fs::read_to_string(&envelope_path)?;
+        let text_opt = if allow_create {
+            if envelope_path.exists() {
+                Some(fs::read_to_string(&envelope_path)?)
+            } else {
+                None
+            }
+        } else {
+            match fs::read_to_string(&envelope_path) {
+                Ok(t) => Some(t),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(DbError::NotFound(format!(
+                        "KMS envelope file '{}' does not exist",
+                        envelope_path.display()
+                    )));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let (active_kid, envelopes, stored_kdf) = if let Some(text) = text_opt {
             let parsed = json::parse(&text)?;
             let active = parsed
                 .get("active_kid")
@@ -9111,6 +9298,12 @@ impl KmsEnvelopeManager {
         } else {
             (0, BTreeMap::new(), None)
         };
+        if !allow_create && (active_kid == 0 || envelopes.is_empty()) {
+            return Err(DbError::Corruption(format!(
+                "KMS envelope file '{}' has no wrapped DEK versions",
+                envelope_path.display()
+            )));
+        }
         let has_legacy_envelopes = envelopes.values().any(|e| e.legacy_kdf);
         provider.bind_envelope_kdf(stored_kdf.as_ref(), has_legacy_envelopes)?;
 
@@ -12244,9 +12437,9 @@ mod tests {
         let guard = al.shared.inner.lock().unwrap();
         let writers = 8usize;
         let mut handles = Vec::with_capacity(writers);
-        for i in 0..writers {
+        let spawn_failing_writer = |i: usize| {
             let logger = Arc::clone(&al);
-            handles.push(std::thread::spawn(move || {
+            std::thread::spawn(move || {
                 logger.log_event(
                     format!("writer-{i}"),
                     "writer",
@@ -12255,7 +12448,26 @@ mod tests {
                     format!("INSERT INTO fail_{i} VALUES (1)"),
                     "requested",
                 )
-            }));
+            })
+        };
+        handles.push(spawn_failing_writer(0));
+
+        let leader_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = al.shared.group_commit.state.lock().unwrap();
+            if st.leader_active && st.pending.is_empty() {
+                break;
+            }
+            drop(st);
+            assert!(
+                Instant::now() < leader_deadline,
+                "timed out waiting for leader to drain initial failing audit batch"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        for i in 1..writers {
+            handles.push(spawn_failing_writer(i));
         }
 
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -12284,9 +12496,9 @@ mod tests {
         fs::remove_dir(&anchor_tmp).unwrap();
         let guard = al.shared.inner.lock().unwrap();
         let mut recovery_handles = Vec::with_capacity(writers);
-        for i in 0..writers {
+        let spawn_recovery_writer = |i: usize| {
             let logger = Arc::clone(&al);
-            recovery_handles.push(std::thread::spawn(move || {
+            std::thread::spawn(move || {
                 logger
                     .log_event(
                         format!("recover-{i}"),
@@ -12297,7 +12509,26 @@ mod tests {
                         "requested",
                     )
                     .unwrap()
-            }));
+            })
+        };
+        recovery_handles.push(spawn_recovery_writer(0));
+
+        let recovery_leader_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = al.shared.group_commit.state.lock().unwrap();
+            if st.leader_active && st.pending.is_empty() {
+                break;
+            }
+            drop(st);
+            assert!(
+                Instant::now() < recovery_leader_deadline,
+                "timed out waiting for leader to drain initial recovery audit batch"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        for i in 1..writers {
+            recovery_handles.push(spawn_recovery_writer(i));
         }
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {

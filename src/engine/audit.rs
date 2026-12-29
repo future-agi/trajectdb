@@ -177,7 +177,8 @@ pub(crate) fn outcome<T>(result: &Result<T>) -> &'static str {
         Ok(_) => "allow",
         Err(DbError::PermissionDenied(_)) => "deny",
         Err(DbError::InvalidArgument(msg) | DbError::QueryExec(msg))
-            if msg.to_ascii_lowercase().contains("permission denied") =>
+            if crate::error::is_rights_refusal_text(msg)
+                || msg.contains(crate::query::executor::REPLICATED_POLICY_REFUSAL_MSG) =>
         {
             "deny"
         }
@@ -188,7 +189,7 @@ pub(crate) fn outcome<T>(result: &Result<T>) -> &'static str {
 pub(crate) fn requires_intent(stmt: &crate::query::ast::Statement) -> bool {
     // COMMIT is permitted in a read-only session but can publish staged writes.
     matches!(stmt, crate::query::ast::Statement::CommitTx { .. })
-        || !crate::query::executor::is_read_only_sql_stmt(stmt)
+        || !crate::query::executor::stmt_never_writes(stmt)
 }
 
 impl TrajectDb {
@@ -247,5 +248,49 @@ impl TrajectDb {
             );
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod outcome_tests {
+    use super::outcome;
+    use crate::error::DbError;
+
+    #[test]
+    fn audit_outcome_distinguishes_rights_refusal_from_echoed_client_value() {
+        assert_eq!(outcome::<()>(&Ok(())), "allow");
+        assert_eq!(
+            outcome::<()>(&Err(DbError::PermissionDenied("denied".into()))),
+            "deny"
+        );
+        for msg in [
+            "permission denied: x",
+            "permission denied for role 'a' on table 't'",
+            "Permission denied on dictionary 'd'",
+            "allowed_local_root '/x' is inaccessible: Permission denied (os error 13)",
+        ] {
+            assert_eq!(
+                outcome::<()>(&Err(DbError::InvalidArgument(msg.into()))),
+                "deny",
+                "InvalidArgument({msg:?})"
+            );
+            assert_eq!(
+                outcome::<()>(&Err(DbError::QueryExec(msg.into()))),
+                "deny",
+                "QueryExec({msg:?})"
+            );
+        }
+        assert_eq!(
+            outcome::<()>(&Err(DbError::InvalidArgument(
+                "unsupported dateAdd unit 'permission denied'".into()
+            ))),
+            "error"
+        );
+        assert_eq!(
+            outcome::<()>(&Err(DbError::QueryExec(
+                "unsupported dateAdd unit 'permission denied'".into()
+            ))),
+            "error"
+        );
     }
 }

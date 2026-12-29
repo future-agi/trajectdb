@@ -23,7 +23,8 @@ use arrow_array::{
     Array, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array, Decimal128Array,
     FixedSizeBinaryArray, FixedSizeListArray, Float16Array, Float32Array, Float64Array, Int16Array,
     Int32Array, Int64Array, Int8Array, LargeBinaryArray, LargeListArray, LargeStringArray,
-    ListArray, RecordBatch, StringArray, StringViewArray, StructArray, Time32MillisecondArray,
+    ListArray, MapArray, RecordBatch, StringArray, StringViewArray, StructArray,
+    Time32MillisecondArray,
     Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
     TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt16Array,
     UInt32Array, UInt64Array, UInt8Array,
@@ -166,10 +167,27 @@ pub fn resolve_snapshot_from_metadata(
     metadata: &JsonValue,
     target: &IcebergReadTarget,
 ) -> Result<Option<IcebergResolvedSnapshot>> {
+    resolve_snapshot_from_metadata_with_mode(
+        metadata,
+        target,
+        crate::cluster::apply_level::legacy_lake_reader_active(),
+    )
+}
+
+pub(crate) fn resolve_snapshot_from_metadata_with_mode(
+    metadata: &JsonValue,
+    target: &IcebergReadTarget,
+    legacy: bool,
+) -> Result<Option<IcebergResolvedSnapshot>> {
     let snapshots = metadata
         .get("snapshots")
         .and_then(|v| v.as_array())
         .unwrap_or(&[]);
+
+    let current_schema_id = metadata
+        .get("current-schema-id")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0) as i32;
 
     let build_resolved = |snap: &JsonValue,
                           ref_name: Option<String>,
@@ -195,7 +213,14 @@ pub fn resolve_snapshot_from_metadata(
                 DbError::Corruption("Iceberg snapshot missing 'manifest-list' path".into())
             })?
             .to_string();
-        let schema_id = snap.get("schema-id").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let schema_id = if legacy {
+            snap.get("schema-id").and_then(|v| v.as_i64()).unwrap_or(0) as i32
+        } else {
+            snap.get("schema-id")
+                .and_then(|v| v.as_i64())
+                .map(|id| id as i32)
+                .unwrap_or(current_schema_id)
+        };
         Ok(IcebergResolvedSnapshot {
             snapshot_id,
             sequence_number,
@@ -275,44 +300,325 @@ pub fn resolve_snapshot_from_metadata(
             Ok(Some(build_resolved(snap, Some(name.clone()), Some(ref_type))?))
         }
         IcebergReadTarget::TimestampMs(target_ts_ms) => {
-            // Walk snapshot-log first (canonical main history timeline), falling back to snapshots array.
-            let mut best: Option<(i64, usize, &JsonValue)> = None;
-            if let Some(log) = metadata.get("snapshot-log").and_then(|v| v.as_array()) {
+            if legacy {
+                // Pre-level-3 (v1.13.2) timestamp resolution: walk snapshot-log skipping expired
+                // snapshots, then fall back to the full snapshots array.
+                let mut best: Option<(i64, usize, &JsonValue)> = None;
+                if let Some(log) = metadata.get("snapshot-log").and_then(|v| v.as_array()) {
+                    for (ord, entry) in log.iter().enumerate() {
+                        let ts = entry.get("timestamp-ms").and_then(|v| v.as_i64());
+                        let sid = entry.get("snapshot-id").and_then(|v| v.as_i64());
+                        if let (Some(ts), Some(sid)) = (ts, sid)
+                            && ts <= *target_ts_ms
+                            && let Some(snap) = snapshots
+                                .iter()
+                                .find(|s| s.get("snapshot-id").and_then(|v| v.as_i64()) == Some(sid))
+                            && best
+                                .as_ref()
+                                .is_none_or(|(bts, bord, _)| (ts, ord) >= (*bts, *bord))
+                        {
+                            best = Some((ts, ord, snap));
+                        }
+                    }
+                }
+                if best.is_none() {
+                    for (ord, snap) in snapshots.iter().enumerate() {
+                        if let Some(ts) = snap.get("timestamp-ms").and_then(|v| v.as_i64())
+                            && ts <= *target_ts_ms
+                            && best
+                                .as_ref()
+                                .is_none_or(|(bts, bord, _)| (ts, ord) >= (*bts, *bord))
+                        {
+                            best = Some((ts, ord, snap));
+                        }
+                    }
+                }
+                let Some((_, _, snap)) = best else {
+                    return Err(DbError::NotFound(format!(
+                        "no Iceberg snapshot exists at or before timestamp {target_ts_ms} ms"
+                    )));
+                };
+                return Ok(Some(build_resolved(snap, None, None)?));
+            }
+            // Walk snapshot-log first (canonical main history timeline). Pick the last log entry
+            // at or before `target_ts_ms` BEFORE checking `snapshots` so an expired snapshot in
+            // that window returns NotFound for direct queries (or deterministic InvalidArgument
+            // inside replicated Multi-Raft entries so followers record the error without halting)
+            // rather than silently falling back to an older snapshot.
+            let timestamp_refusal = |msg: String| {
+                if crate::cluster::apply_level::forwarded_apply_level().is_some()
+                    || crate::engine::in_replicated_apply()
+                {
+                    DbError::InvalidArgument(msg)
+                } else {
+                    DbError::NotFound(msg)
+                }
+            };
+            if let Some(log) = metadata.get("snapshot-log").and_then(|v| v.as_array())
+                && !log.is_empty()
+            {
+                let mut best_entry: Option<(i64, usize, i64)> = None;
                 for (ord, entry) in log.iter().enumerate() {
                     let ts = entry.get("timestamp-ms").and_then(|v| v.as_i64());
                     let sid = entry.get("snapshot-id").and_then(|v| v.as_i64());
                     if let (Some(ts), Some(sid)) = (ts, sid)
                         && ts <= *target_ts_ms
-                        && let Some(snap) = snapshots
-                            .iter()
-                            .find(|s| s.get("snapshot-id").and_then(|v| v.as_i64()) == Some(sid))
-                        && best
+                        && best_entry
                             .as_ref()
                             .is_none_or(|(bts, bord, _)| (ts, ord) >= (*bts, *bord))
                     {
-                        best = Some((ts, ord, snap));
+                        best_entry = Some((ts, ord, sid));
                     }
                 }
+                let Some((_, _, sid)) = best_entry else {
+                    return Err(timestamp_refusal(format!(
+                        "no Iceberg snapshot exists at or before timestamp {target_ts_ms} ms"
+                    )));
+                };
+                let snap = snapshots
+                    .iter()
+                    .find(|s| s.get("snapshot-id").and_then(|v| v.as_i64()) == Some(sid))
+                    .ok_or_else(|| {
+                        timestamp_refusal(format!(
+                            "Iceberg snapshot {sid} at or before timestamp {target_ts_ms} ms is no longer available"
+                        ))
+                    })?;
+                return Ok(Some(build_resolved(snap, None, None)?));
             }
-            if best.is_none() {
-                for (ord, snap) in snapshots.iter().enumerate() {
-                    if let Some(ts) = snap.get("timestamp-ms").and_then(|v| v.as_i64())
-                        && ts <= *target_ts_ms
-                        && best
-                            .as_ref()
-                            .is_none_or(|(bts, bord, _)| (ts, ord) >= (*bts, *bord))
-                    {
-                        best = Some((ts, ord, snap));
-                    }
+            // Only when `snapshot-log` is absent or empty, fall back to `snapshots` restricted
+            // strictly to `main`'s ancestor chain (never snapshots from another branch).
+            let main_head = metadata
+                .get("refs")
+                .and_then(|r| r.get("main"))
+                .and_then(|m| m.get("snapshot-id"))
+                .and_then(|v| v.as_i64())
+                .or_else(|| {
+                    metadata
+                        .get("current-snapshot-id")
+                        .and_then(|v| v.as_i64())
+                        .filter(|&id| id > 0)
+                });
+            let mut main_ancestors: HashSet<i64> = HashSet::new();
+            let mut cur_opt = main_head;
+            while let Some(cur_id) = cur_opt {
+                if !main_ancestors.insert(cur_id) {
+                    break;
+                }
+                cur_opt = snapshots
+                    .iter()
+                    .find(|s| s.get("snapshot-id").and_then(|v| v.as_i64()) == Some(cur_id))
+                    .and_then(|s| s.get("parent-snapshot-id"))
+                    .and_then(|v| v.as_i64())
+                    .filter(|&pid| pid > 0);
+            }
+            let mut best: Option<(i64, usize, &JsonValue)> = None;
+            for (ord, snap) in snapshots.iter().enumerate() {
+                if let Some(sid) = snap.get("snapshot-id").and_then(|v| v.as_i64())
+                    && main_ancestors.contains(&sid)
+                    && let Some(ts) = snap.get("timestamp-ms").and_then(|v| v.as_i64())
+                    && ts <= *target_ts_ms
+                    && best
+                        .as_ref()
+                        .is_none_or(|(bts, bord, _)| (ts, ord) >= (*bts, *bord))
+                {
+                    best = Some((ts, ord, snap));
                 }
             }
             let Some((_, _, snap)) = best else {
-                return Err(DbError::NotFound(format!(
+                return Err(timestamp_refusal(format!(
                     "no Iceberg snapshot exists at or before timestamp {target_ts_ms} ms"
                 )));
             };
             Ok(Some(build_resolved(snap, None, None)?))
         }
+    }
+}
+
+/// Server timestamp in Unix milliseconds for Iceberg catalog metadata.
+///
+/// At apply level >= `LEVEL_ICEBERG_MONOTONIC_TIMESTAMPS`, Multi-Raft replicated apply derives the
+/// timestamp from the leader-stamped Raft log entry (`purge_floor_ns`) so every replica records
+/// identical `last-updated-ms` and server-assigned log timestamps regardless of clock skew or
+/// catch-up delay. Outside replicated apply (or at lower apply levels during rolling upgrades),
+/// this reads the local system clock.
+fn iceberg_server_now_ms() -> i64 {
+    if crate::cluster::apply_level::iceberg_monotonic_timestamps_active()
+        && let Some(floor_ns) = crate::engine::replicated_apply_floor_ns()
+    {
+        return (floor_ns / 1_000_000) as i64;
+    }
+    (now_unix_nanos() / 1_000_000) as i64
+}
+
+const MAX_MAIN_LOG_FUTURE_SKEW_MS: i64 = 86_400_000;
+const ICEBERG_LOG_DISORDER_TOLERANCE_MS: i64 = 60_000;
+
+fn max_log_timestamp_ms(meta: &BTreeMap<String, JsonValue>, key: &str) -> i64 {
+    meta.get(key)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|e| e.get("timestamp-ms").and_then(|v| v.as_i64()))
+                .fold(i64::MIN, i64::max)
+        })
+        .unwrap_or(i64::MIN)
+}
+
+/// Compute a monotonic timestamp for a new `main` `snapshot-log` entry or a server-chosen `main`
+/// snapshot timestamp strictly against `main`'s own `snapshot-log`.
+///
+/// - `last-updated-ms`, `metadata-log`, and side branches are never consulted here so a fast clock
+///   on a side branch cannot shift `main` into the future.
+/// - Entries in `main`'s `snapshot-log` that lie more than one day (`86,400,000` ms) ahead of
+///   `candidate_ms` (for example a client-supplied timestamp in microseconds) are skipped so one
+///   outlier cannot push all subsequent commits into the far future while avoiding any refusal.
+pub(crate) fn main_snapshot_timestamp_ms(
+    meta: &BTreeMap<String, JsonValue>,
+    candidate_ms: i64,
+) -> i64 {
+    let max_allowed = candidate_ms.saturating_add(MAX_MAIN_LOG_FUTURE_SKEW_MS);
+    let floor = meta
+        .get("snapshot-log")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|e| e.get("timestamp-ms").and_then(|v| v.as_i64()))
+                .filter(|&ts| ts <= max_allowed)
+                .fold(i64::MIN, i64::max)
+        })
+        .unwrap_or(i64::MIN);
+    if floor != i64::MIN && candidate_ms < floor {
+        floor.saturating_add(1)
+    } else {
+        candidate_ms
+    }
+}
+
+pub(crate) fn monotonic_last_updated_ms(
+    meta: &BTreeMap<String, JsonValue>,
+    candidate_ms: i64,
+    prev_updated_ms: i64,
+) -> i64 {
+    candidate_ms
+        .max(prev_updated_ms)
+        .max(max_log_timestamp_ms(meta, "snapshot-log"))
+        .max(max_log_timestamp_ms(meta, "metadata-log"))
+}
+
+/// Repair out-of-order `snapshot-log` / `metadata-log` histories whose backward drop reaches or
+/// exceeds Iceberg's 60-second reader tolerance (`60,000` ms) without modifying any snapshot's own
+/// `timestamp-ms` field.
+///
+/// - Logs whose maximum backward drop is strictly below 60 seconds are left untouched because
+///   Apache Iceberg readers accept minor clock jitter under one minute.
+/// - When repair is needed, keeps the longest non-decreasing subsequence (breaking length ties
+///   toward smaller ending values so future outliers are moved rather than valid entries) and
+///   moves each displaced entry to the timestamp of the next kept entry (or the last kept entry
+///   when no kept entry follows), preserving existing `AS OF TIMESTAMP` answers for valid entries.
+/// - Deterministic across replicas (uses no wall clock).
+pub(crate) fn repair_unsorted_iceberg_logs(meta: &mut BTreeMap<String, JsonValue>) {
+    for log_key in ["snapshot-log", "metadata-log"] {
+        if let Some(JsonValue::Array(entries)) = meta.get_mut(log_key) {
+            let indexed_ts: Vec<(usize, i64)> = entries
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, e)| {
+                    e.get("timestamp-ms")
+                        .and_then(|v| v.as_i64())
+                        .map(|ts| (idx, ts))
+                })
+                .collect();
+            let n = indexed_ts.len();
+            if n < 2 {
+                continue;
+            }
+            let mut running_max = i64::MIN;
+            let mut needs_repair = false;
+            for &(_, t) in &indexed_ts {
+                if running_max != i64::MIN
+                    && running_max.saturating_sub(t) >= ICEBERG_LOG_DISORDER_TOLERANCE_MS
+                {
+                    needs_repair = true;
+                    break;
+                }
+                if t > running_max {
+                    running_max = t;
+                }
+            }
+            if !needs_repair {
+                continue;
+            }
+
+            // Longest Non-Decreasing Subsequence (patience sorting with `<=` so equal timestamps
+            // extend the run and ties keep the smaller ending timestamp).
+            let mut tails_val: Vec<i64> = Vec::with_capacity(n);
+            let mut tails_pos: Vec<usize> = Vec::with_capacity(n);
+            let mut prev_pos: Vec<Option<usize>> = vec![None; n];
+            for (i, &(_, val)) in indexed_ts.iter().enumerate() {
+                let pos = tails_val.partition_point(|&v| v <= val);
+                if pos > 0 {
+                    prev_pos[i] = Some(tails_pos[pos - 1]);
+                }
+                if pos == tails_val.len() {
+                    tails_val.push(val);
+                    tails_pos.push(i);
+                } else {
+                    tails_val[pos] = val;
+                    tails_pos[pos] = i;
+                }
+            }
+            let mut kept = vec![false; n];
+            let mut cur = tails_pos.last().copied();
+            while let Some(k) = cur {
+                kept[k] = true;
+                cur = prev_pos[k];
+            }
+
+            // Precompute the next kept timestamp for each position (or the last kept timestamp if
+            // no kept entry follows).
+            let last_kept_ts = indexed_ts
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(i, &(_, t))| kept[i].then_some(t));
+            let mut next_kept_ts = vec![last_kept_ts.unwrap_or(0); n];
+            let mut upcoming: Option<i64> = None;
+            for i in (0..n).rev() {
+                if kept[i] {
+                    upcoming = Some(indexed_ts[i].1);
+                } else if let Some(nt) = upcoming {
+                    next_kept_ts[i] = nt;
+                }
+            }
+
+            for (i, &(entry_idx, orig_ts)) in indexed_ts.iter().enumerate() {
+                if !kept[i] {
+                    let target_ts = next_kept_ts[i];
+                    if target_ts != orig_ts
+                        && let JsonValue::Object(obj) = &mut entries[entry_idx]
+                    {
+                        obj.insert("timestamp-ms".into(), JsonValue::Int(target_ts));
+                    }
+                }
+            }
+        }
+    }
+    let cur_updated = meta
+        .get("last-updated-ms")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(i64::MIN);
+    let snap_max = meta
+        .get("snapshots")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| s.get("timestamp-ms").and_then(|v| v.as_i64()))
+                .fold(i64::MIN, i64::max)
+        })
+        .unwrap_or(i64::MIN);
+    let repaired_updated = monotonic_last_updated_ms(meta, snap_max, cur_updated);
+    if repaired_updated != i64::MIN && repaired_updated > cur_updated {
+        meta.insert("last-updated-ms".into(), JsonValue::Int(repaired_updated));
     }
 }
 
@@ -562,6 +868,77 @@ fn next_replicated_metadata_version(
 }
 
 const MAX_ICEBERG_SCHEMA_DEPTH: usize = 32;
+const MAX_ICEBERG_METADATA_DEPTH: usize = 96;
+/// Maximum JSON container nesting depth accepted when reading or validating `catalog_state.json`
+/// (`json::parse` request depth of 128 plus up to 6 catalog wrapper containers, rounded up).
+const MAX_CATALOG_STATE_JSON_DEPTH: usize = 160;
+
+/// Iteratively verify that a user-supplied JSON value stays within bounded nesting depth,
+/// total node count, and estimated serialized byte size so catalog state always stays parseable.
+fn validate_bounded_json_value(
+    val: &JsonValue,
+    label: &str,
+    max_depth: usize,
+    max_nodes: usize,
+    max_bytes: usize,
+) -> Result<()> {
+    let mut stack: Vec<(&JsonValue, usize)> = vec![(val, 0)];
+    let mut nodes: usize = 0;
+    let mut est_bytes: usize = 0;
+    while let Some((cur, depth)) = stack.pop() {
+        nodes = nodes.saturating_add(1);
+        if nodes > max_nodes {
+            return Err(DbError::InvalidArgument(format!(
+                "Iceberg {label} exceeds maximum node count ({max_nodes})"
+            )));
+        }
+        match cur {
+            JsonValue::Null => {
+                est_bytes = est_bytes.saturating_add(4);
+            }
+            JsonValue::Bool(b) => {
+                est_bytes = est_bytes.saturating_add(if *b { 4 } else { 5 });
+            }
+            JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_) => {
+                est_bytes = est_bytes.saturating_add(24);
+            }
+            JsonValue::String(s) => {
+                est_bytes = est_bytes.saturating_add(s.len().saturating_add(2));
+            }
+            JsonValue::Array(arr) => {
+                let next_depth = depth + 1;
+                if next_depth > max_depth {
+                    return Err(DbError::InvalidArgument(format!(
+                        "Iceberg {label} nesting depth exceeds limit ({max_depth})"
+                    )));
+                }
+                est_bytes = est_bytes.saturating_add(2 + arr.len());
+                for item in arr {
+                    stack.push((item, next_depth));
+                }
+            }
+            JsonValue::Object(map) => {
+                let next_depth = depth + 1;
+                if next_depth > max_depth {
+                    return Err(DbError::InvalidArgument(format!(
+                        "Iceberg {label} nesting depth exceeds limit ({max_depth})"
+                    )));
+                }
+                est_bytes = est_bytes.saturating_add(2);
+                for (k, v) in map {
+                    est_bytes = est_bytes.saturating_add(k.len().saturating_add(4));
+                    stack.push((v, next_depth));
+                }
+            }
+        }
+        if est_bytes > max_bytes {
+            return Err(DbError::InvalidArgument(format!(
+                "Iceberg {label} exceeds maximum byte size ({max_bytes})"
+            )));
+        }
+    }
+    Ok(())
+}
 
 fn collect_explicit_schema_ids(
     val: &JsonValue,
@@ -1690,6 +2067,130 @@ fn iceberg_error(code: u16, err_type: &str, message: impl Into<String>) -> (u16,
     (code, JsonValue::Object(outer))
 }
 
+pub(crate) const ICEBERG_TABLE_FOLDER_UNWRITABLE_MSG: &str =
+    "Table location directory is not writable";
+
+fn iceberg_table_folder_bad_request_json() -> String {
+    iceberg_error(
+        400,
+        "BadRequestException",
+        ICEBERG_TABLE_FOLDER_UNWRITABLE_MSG,
+    )
+    .1
+    .to_canonical_string()
+}
+
+fn is_symlink_loop_io_error(err: &std::io::Error) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        err.raw_os_error() == Some(40)
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        err.raw_os_error() == Some(62)
+    }
+    #[cfg(windows)]
+    {
+        err.raw_os_error() == Some(1921)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        windows,
+    )))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+fn classify_table_folder_io_error(err: &std::io::Error) -> DbError {
+    if is_symlink_loop_io_error(err) {
+        return DbError::InvalidArgument(iceberg_table_folder_bad_request_json());
+    }
+    match err.kind() {
+        std::io::ErrorKind::PermissionDenied
+        | std::io::ErrorKind::ReadOnlyFilesystem
+        | std::io::ErrorKind::NotADirectory
+        | std::io::ErrorKind::AlreadyExists
+        | std::io::ErrorKind::NotFound
+        | std::io::ErrorKind::InvalidFilename => {
+            DbError::InvalidArgument(iceberg_table_folder_bad_request_json())
+        }
+        _ => DbError::ResourceExhausted(
+            "Iceberg table location check failed temporarily; retry".into(),
+        ),
+    }
+}
+
+fn classify_table_folder_error(err: DbError) -> DbError {
+    match err {
+        DbError::InvalidArgument(_) => {
+            DbError::InvalidArgument(iceberg_table_folder_bad_request_json())
+        }
+        DbError::Io(ref io_err) => classify_table_folder_io_error(io_err),
+        _ => DbError::ResourceExhausted(
+            "Iceberg table location check failed temporarily; retry".into(),
+        ),
+    }
+}
+
+fn try_metadata_folder<F>(meta_dir: &Path, meta_ver: i64, writer: F) -> Result<()>
+where
+    F: FnOnce(&Path, &[u8]) -> Result<()>,
+{
+    match fs::symlink_metadata(meta_dir) {
+        Ok(md) => {
+            if md.file_type().is_symlink() || !md.file_type().is_dir() {
+                return Err(DbError::InvalidArgument(
+                    iceberg_table_folder_bad_request_json(),
+                ));
+            }
+            for target_name in [
+                format!("v{meta_ver}.metadata.json"),
+                "version-hint.text".to_string(),
+            ] {
+                let target_path = meta_dir.join(target_name);
+                match fs::symlink_metadata(&target_path) {
+                    Ok(target_md) => {
+                        if target_md.file_type().is_symlink() || target_md.file_type().is_dir() {
+                            return Err(DbError::InvalidArgument(
+                                iceberg_table_folder_bad_request_json(),
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(classify_table_folder_io_error(&e)),
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(classify_table_folder_io_error(&e)),
+    }
+
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let check_path = meta_dir.join(format!(
+        ".v{meta_ver}.metadata.json.{}.{seq}.check",
+        std::process::id(),
+    ));
+    writer(&check_path, b"0").map_err(classify_table_folder_error)?;
+    let _ = fs::remove_file(&check_path);
+    Ok(())
+}
+
 fn string_map_to_json(props: &BTreeMap<String, String>) -> JsonValue {
     let mut m = BTreeMap::new();
     for (k, v) in props {
@@ -1793,10 +2294,10 @@ impl IcebergRestCatalog {
         }
         let state_path = dir.join("catalog_state.json");
         let loaded = if state_path.exists() {
-            let raw = read_file_bounded_nofollow(&state_path, MAX_EXTERNAL_FILE_BYTES)?;
+            let raw = read_file_bounded_nofollow(&state_path, u64::MAX)?;
             let text = std::str::from_utf8(&raw)
                 .map_err(|e| DbError::Corruption(format!("catalog_state.json UTF-8 error: {e}")))?;
-            let parsed = json::parse(text)?;
+            let parsed = json::parse_with_depth_limit(text, MAX_CATALOG_STATE_JSON_DEPTH)?;
             CatalogState::from_json(&parsed)?
         } else {
             CatalogState::default()
@@ -1898,6 +2399,11 @@ impl IcebergRestCatalog {
 
     fn persist_state(&self, state: &CatalogState) -> Result<()> {
         let serialized = state.to_json().to_canonical_string();
+        json::parse_with_depth_limit(&serialized, MAX_CATALOG_STATE_JSON_DEPTH).map_err(|e| {
+            DbError::InvalidArgument(format!(
+                "catalog_state.json failed serialization round-trip validation: {e}"
+            ))
+        })?;
         atomic_write_file(&self.state_path, serialized.as_bytes())?;
         self.state_generation.fetch_add(1, Ordering::Release);
         Ok(())
@@ -2322,7 +2828,7 @@ impl IcebergRestCatalog {
         } else {
             generate_uuid_v4()
         };
-        let now_ms = (now_unix_nanos() / 1_000_000) as i64;
+        let now_ms = iceberg_server_now_ms();
 
         let mut merged_props = BTreeMap::new();
         merged_props.insert("write.format.default".into(), "parquet".into());
@@ -2411,6 +2917,137 @@ impl IcebergRestCatalog {
         (200, load_table_result_json(&metadata_location, &metadata_val))
     }
 
+    /// Leader-side pre-check for Iceberg REST `create_table` with an explicit local `location`.
+    ///
+    /// Under the catalog lock, returns `Ok(())` without touching the filesystem for bucket URIs,
+    /// malformed identifiers or URIs, missing namespaces, existing tables, or overlapping table
+    /// locations, and reads the next metadata version `n`. After releasing the lock, checks that
+    /// `<location>/metadata`, `v{n}.metadata.json`, and `version-hint.text` are not blocked by a
+    /// symlink or unexpected file/directory type, then probes writability via `atomic_write_file`
+    /// on a unique hidden check file and removes it.
+    pub fn check_new_table_folder(
+        &self,
+        namespace: &str,
+        name: &str,
+        location: &str,
+    ) -> Result<()> {
+        self.check_new_table_folder_with_writer(namespace, name, location, atomic_write_file)
+    }
+
+    fn check_new_table_folder_with_writer<F>(
+        &self,
+        namespace: &str,
+        name: &str,
+        location: &str,
+        writer: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&Path, &[u8]) -> Result<()>,
+    {
+        let (meta_dir, meta_ver) = {
+            let guard = self.state.read().map_err(|_| {
+                DbError::ResourceExhausted("Iceberg catalog lock poisoned".into())
+            })?;
+            if validate_iceberg_ident(namespace).is_err()
+                || validate_iceberg_ident(name).is_err()
+                || validate_catalog_location_uri(location).is_err()
+            {
+                return Ok(());
+            }
+            let Some(local_tbl) = local_path_from_uri(location) else {
+                return Ok(());
+            };
+            let Some(ns_entry) = guard.namespaces.get(namespace) else {
+                return Ok(());
+            };
+            if ns_entry.tables.contains_key(name) {
+                return Ok(());
+            }
+            if table_overlaps_any(&guard, None, location).is_some() {
+                return Ok(());
+            }
+            let meta_dir = local_tbl.join("metadata");
+            if table_overlaps_any(&guard, None, &meta_dir.to_string_lossy()).is_some() {
+                return Ok(());
+            }
+            let meta_dir_key = self.deterministic_meta_dir_key(&meta_dir);
+            let prior_dropped = guard.dropped_metadata_versions.get(&meta_dir_key).copied();
+            let meta_ver = next_replicated_metadata_version(None, None, prior_dropped, 0)
+                .map_err(|_| {
+                    DbError::ResourceExhausted(
+                        "Iceberg table location check failed temporarily; retry".into(),
+                    )
+                })?;
+            (meta_dir, meta_ver)
+        };
+
+        try_metadata_folder(&meta_dir, meta_ver, writer)
+    }
+
+    /// Leader-side pre-check for replicated Iceberg REST `commit_table` and snapshot `refs`
+    /// writes against an existing table whose metadata directory resides outside `self.catalog_dir`.
+    ///
+    /// Under the catalog read lock, returns `Ok(())` without touching the filesystem when the
+    /// table is missing or its `effective_local_metadata_dir` falls inside `self.catalog_dir`
+    /// (including bucket URIs and deleted external `metadata` directories), and computes the next
+    /// metadata version `n` from `last-sequence-number + added`. After releasing the lock,
+    /// delegates to [`try_metadata_folder`].
+    pub fn check_table_folder(&self, namespace: &str, name: &str, added: usize) -> Result<()> {
+        self.check_table_folder_with_writer(namespace, name, added, atomic_write_file)
+    }
+
+    fn check_table_folder_with_writer<F>(
+        &self,
+        namespace: &str,
+        name: &str,
+        added: usize,
+        writer: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&Path, &[u8]) -> Result<()>,
+    {
+        let (meta_dir, meta_ver) = {
+            let guard = self.state.read().map_err(|_| {
+                DbError::ResourceExhausted("Iceberg catalog lock poisoned".into())
+            })?;
+            let Some(existing_table) = guard
+                .namespaces
+                .get(namespace)
+                .and_then(|ns_entry| ns_entry.tables.get(name))
+            else {
+                return Ok(());
+            };
+            let meta_dir = self.effective_local_metadata_dir(
+                namespace,
+                name,
+                &existing_table.metadata_location,
+            );
+            if meta_dir.starts_with(&self.catalog_dir) {
+                return Ok(());
+            }
+            let cur_seq = existing_table
+                .metadata
+                .get("last-sequence-number")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let added_i64 = i64::try_from(added).unwrap_or(i64::MAX);
+            let meta_ver = next_replicated_metadata_version(
+                Some(&existing_table.metadata_location),
+                Some(&existing_table.metadata),
+                None,
+                cur_seq.saturating_add(added_i64),
+            )
+            .map_err(|_| {
+                DbError::ResourceExhausted(
+                    "Iceberg table location check failed temporarily; retry".into(),
+                )
+            })?;
+            (meta_dir, meta_ver)
+        };
+
+        try_metadata_folder(&meta_dir, meta_ver, writer)
+    }
+
     fn create_table_local_metadata_dir(
         &self,
         namespace: &str,
@@ -2460,6 +3097,13 @@ impl IcebergRestCatalog {
         validate_catalog_location_uri(&report.table_location)?;
         reject_control_and_nul(&report.metadata_path, "metadata_path")?;
 
+        validate_bounded_json_value(
+            &metadata_json,
+            "exported table metadata",
+            MAX_ICEBERG_METADATA_DEPTH,
+            1_000_000,
+            MAX_EXTERNAL_FILE_BYTES as usize,
+        )?;
         let JsonValue::Object(ref mut meta_obj) = metadata_json else {
             return Err(DbError::InvalidArgument(
                 "exported Iceberg metadata_json must be a JSON object".into(),
@@ -2533,6 +3177,15 @@ impl IcebergRestCatalog {
                 format!("Table does not exist: {namespace}.{name}"),
             );
         };
+        if crate::cluster::apply_level::iceberg_monotonic_timestamps_active()
+            && let JsonValue::Object(mut repaired) = table.metadata.clone()
+        {
+            repair_unsorted_iceberg_logs(&mut repaired);
+            return (
+                200,
+                load_table_result_json(&table.metadata_location, &JsonValue::Object(repaired)),
+            );
+        }
         (
             200,
             load_table_result_json(&table.metadata_location, &table.metadata),
@@ -2667,13 +3320,22 @@ impl IcebergRestCatalog {
                 "table sequence number overflow",
             );
         };
+        let monotonic_ts = crate::cluster::apply_level::iceberg_monotonic_timestamps_active();
+        if monotonic_ts {
+            repair_unsorted_iceberg_logs(&mut updated_meta);
+        }
         let prev_updated_ms = updated_meta
             .get("last-updated-ms")
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
-        let ts_ms = new_snapshot
-            .timestamp_ms
-            .unwrap_or_else(|| (now_unix_nanos() / 1_000_000) as i64);
+        let raw_now_ms = iceberg_server_now_ms();
+        let ts_ms = new_snapshot.timestamp_ms.unwrap_or_else(|| {
+            if monotonic_ts {
+                main_snapshot_timestamp_ms(&updated_meta, raw_now_ms)
+            } else {
+                raw_now_ms
+            }
+        });
 
         // Append previous metadata location to `metadata-log`.
         let mut meta_log = updated_meta
@@ -2736,14 +3398,22 @@ impl IcebergRestCatalog {
                 .and_then(|v| v.as_array())
                 .map(<[JsonValue]>::to_vec)
                 .unwrap_or_default();
+            let log_ts = if monotonic_ts {
+                main_snapshot_timestamp_ms(&updated_meta, ts_ms)
+            } else {
+                ts_ms
+            };
             let mut snap_log_entry = BTreeMap::new();
-            snap_log_entry.insert("timestamp-ms".into(), JsonValue::Int(ts_ms));
+            snap_log_entry.insert("timestamp-ms".into(), JsonValue::Int(log_ts));
             snap_log_entry.insert(
                 "snapshot-id".into(),
                 JsonValue::Int(new_snapshot.snapshot_id),
             );
             snapshot_log.push(JsonValue::Object(snap_log_entry));
             updated_meta.insert("snapshot-log".into(), JsonValue::Array(snapshot_log));
+            if monotonic_ts {
+                repair_unsorted_iceberg_logs(&mut updated_meta);
+            }
         }
 
         let mut refs = updated_meta
@@ -2798,7 +3468,12 @@ impl IcebergRestCatalog {
             last_snap.insert("sequence-number".into(), JsonValue::Int(next_ver));
         }
         updated_meta.insert("last-sequence-number".into(), JsonValue::Int(next_ver));
-        updated_meta.insert("last-updated-ms".into(), JsonValue::Int(ts_ms));
+        let final_updated_ms = if monotonic_ts {
+            monotonic_last_updated_ms(&updated_meta, ts_ms.max(raw_now_ms), prev_updated_ms)
+        } else {
+            ts_ms
+        };
+        updated_meta.insert("last-updated-ms".into(), JsonValue::Int(final_updated_ms));
 
         let new_metadata_val = JsonValue::Object(updated_meta);
         let new_meta_path = meta_dir.join(format!("v{next_ver}.metadata.json"));
@@ -2849,6 +3524,27 @@ impl IcebergRestCatalog {
         requirements: &[JsonValue],
         updates: &[JsonValue],
     ) -> (u16, JsonValue) {
+        let staged_commit_v3 = crate::cluster::multi_raft::current_raft_apply_entry().is_none()
+            || crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+                crate::cluster::apply_level::LEVEL_ICEBERG_STAGED_COMMIT,
+            );
+        self.commit_table_updates_with_mode(
+            namespace,
+            name,
+            requirements,
+            updates,
+            staged_commit_v3,
+        )
+    }
+
+    pub(crate) fn commit_table_updates_with_mode(
+        &self,
+        namespace: &str,
+        name: &str,
+        requirements: &[JsonValue],
+        updates: &[JsonValue],
+        staged_commit_v3: bool,
+    ) -> (u16, JsonValue) {
         if let Err(e) = validate_iceberg_ident(namespace) {
             return iceberg_error(400, "BadRequestException", e.to_string());
         }
@@ -2879,6 +3575,7 @@ impl IcebergRestCatalog {
 
         // 1. Validate ALL requirements atomically against existing table metadata.
         let mut req_ref_names: Vec<String> = Vec::new();
+        let mut has_assert_table_uuid = false;
         for req in requirements {
             let Some(req_type) = req.get("type").and_then(|v| v.as_str()) else {
                 return iceberg_error(
@@ -2917,6 +3614,7 @@ impl IcebergRestCatalog {
                             ),
                         );
                     }
+                    has_assert_table_uuid = true;
                 }
                 "assert-ref-snapshot-id" => {
                     let ref_name = req
@@ -3105,7 +3803,10 @@ impl IcebergRestCatalog {
             );
         };
         let mut updated_table_location = existing_table.table_location.clone();
-        let now_ms = (now_unix_nanos() / 1_000_000) as i64;
+        if crate::cluster::apply_level::iceberg_monotonic_timestamps_active() {
+            repair_unsorted_iceberg_logs(&mut updated_meta);
+        }
+        let now_ms = iceberg_server_now_ms();
         let prev_updated_ms = updated_meta
             .get("last-updated-ms")
             .and_then(|v| v.as_i64())
@@ -3134,7 +3835,7 @@ impl IcebergRestCatalog {
         let mut last_added_schema_id: Option<i64> = None;
         let mut last_added_spec_id: Option<i64> = None;
         let mut last_added_sort_order_id: Option<i64> = None;
-        let mut added_snapshots: Vec<(i64, i64)> = Vec::new();
+        let mut added_snapshots: Vec<(i64, i64, Option<i64>)> = Vec::new();
         let mut explicitly_ref_targeted_snaps: HashSet<i64> = HashSet::new();
 
         // 2. Apply every update in order.
@@ -3234,8 +3935,8 @@ impl IcebergRestCatalog {
                                 Some(v) => v,
                                 None => {
                                     return iceberg_error(
-                                        500,
-                                        "InternalServerError",
+                                        400,
+                                        "BadRequestException",
                                         "schema-id overflow",
                                     );
                                 }
@@ -3430,8 +4131,8 @@ impl IcebergRestCatalog {
                                 Some(v) => v,
                                 None => {
                                     return iceberg_error(
-                                        500,
-                                        "InternalServerError",
+                                        400,
+                                        "BadRequestException",
                                         "sort-order order-id overflow",
                                     );
                                 }
@@ -3625,7 +4326,13 @@ impl IcebergRestCatalog {
                     let snap_ts = snap
                         .get("timestamp-ms")
                         .and_then(|v| v.as_i64())
-                        .unwrap_or(now_ms);
+                        .unwrap_or_else(|| {
+                            if crate::cluster::apply_level::iceberg_monotonic_timestamps_active() {
+                                main_snapshot_timestamp_ms(&updated_meta, now_ms)
+                            } else {
+                                now_ms
+                            }
+                        });
                     let cur_schema_id = updated_meta
                         .get("current-schema-id")
                         .and_then(|v| v.as_i64())
@@ -3635,6 +4342,11 @@ impl IcebergRestCatalog {
                         .and_then(|v| v.as_i64())
                         .unwrap_or(cur_schema_id);
 
+                    let explicit_parent_snap_id = match snap.get("parent-snapshot-id") {
+                        Some(JsonValue::Null) => None,
+                        Some(v) => v.as_i64().filter(|&id| id >= 0),
+                        None => None,
+                    };
                     let parent_snap_id = match snap.get("parent-snapshot-id") {
                         Some(JsonValue::Null) => None,
                         Some(v) => v.as_i64().filter(|&id| id >= 0),
@@ -3691,7 +4403,7 @@ impl IcebergRestCatalog {
                     snapshots.push(JsonValue::Object(snap_obj));
                     updated_meta.insert("snapshots".into(), JsonValue::Array(snapshots));
                     updated_meta.insert("last-sequence-number".into(), JsonValue::Int(new_seq));
-                    added_snapshots.push((sid, snap_ts));
+                    added_snapshots.push((sid, snap_ts, explicit_parent_snap_id));
                 }
                 "set-snapshot-ref" => {
                     let Some(ref_name) = u.get("ref-name").and_then(|v| v.as_str()) else {
@@ -3811,16 +4523,26 @@ impl IcebergRestCatalog {
                             .and_then(|v| v.as_array())
                             .map(<[JsonValue]>::to_vec)
                             .unwrap_or_default();
-                        let snap_ts = added_snapshots
+                        let monotonic_ts =
+                            crate::cluster::apply_level::iceberg_monotonic_timestamps_active();
+                        let raw_snap_ts = added_snapshots
                             .iter()
-                            .find(|(id, _)| *id == sid)
-                            .map(|(_, ts)| *ts)
+                            .find(|(id, _, _)| *id == sid)
+                            .map(|(_, ts, _)| *ts)
                             .unwrap_or(now_ms);
+                        let log_ts = if monotonic_ts {
+                            main_snapshot_timestamp_ms(&updated_meta, raw_snap_ts)
+                        } else {
+                            raw_snap_ts
+                        };
                         let mut log_entry = BTreeMap::new();
-                        log_entry.insert("timestamp-ms".into(), JsonValue::Int(snap_ts));
+                        log_entry.insert("timestamp-ms".into(), JsonValue::Int(log_ts));
                         log_entry.insert("snapshot-id".into(), JsonValue::Int(sid));
                         snapshot_log.push(JsonValue::Object(log_entry));
                         updated_meta.insert("snapshot-log".into(), JsonValue::Array(snapshot_log));
+                        if monotonic_ts {
+                            repair_unsorted_iceberg_logs(&mut updated_meta);
+                        }
                     }
                 }
                 "remove-snapshot-ref" => {
@@ -3902,7 +4624,32 @@ impl IcebergRestCatalog {
                             .and_then(|v| v.as_i64())
                             .is_none_or(|id| !to_remove.contains(&id))
                     });
-                    updated_meta.insert("snapshots".into(), JsonValue::Array(snapshots));
+                    if staged_commit_v3 {
+                        let live_ids: HashSet<i64> = snapshots
+                            .iter()
+                            .filter_map(|s| s.get("snapshot-id").and_then(|v| v.as_i64()))
+                            .collect();
+                        updated_meta.insert("snapshots".into(), JsonValue::Array(snapshots));
+                        if let Some(log) = updated_meta
+                            .get("snapshot-log")
+                            .and_then(|v| v.as_array())
+                            .map(<[JsonValue]>::to_vec)
+                        {
+                            let last_missing = log.iter().rposition(|entry| {
+                                entry
+                                    .get("snapshot-id")
+                                    .and_then(|v| v.as_i64())
+                                    .is_some_and(|sid| !live_ids.contains(&sid))
+                            });
+                            if let Some(cut) = last_missing {
+                                let trimmed = log.into_iter().skip(cut + 1).collect();
+                                updated_meta
+                                    .insert("snapshot-log".into(), JsonValue::Array(trimmed));
+                            }
+                        }
+                    } else {
+                        updated_meta.insert("snapshots".into(), JsonValue::Array(snapshots));
+                    }
                 }
                 "set-statistics" | "add-statistics" => {
                     if let Some(stats_val) = u.get("statistics") {
@@ -3966,13 +4713,29 @@ impl IcebergRestCatalog {
             }
         }
 
-        // 3. Backwards compatibility: if a caller sent `add-snapshot` without an explicit
-        // `set-snapshot-ref`, advance the target ref (from single `assert-ref-snapshot-id` or `main`).
-        for &(sid, snap_ts) in &added_snapshots {
-            if explicitly_ref_targeted_snaps.contains(&sid) {
+        // 3. Backwards compatibility: advance the target ref ONLY for legacy callers that did not
+        // send `set-snapshot-ref` and are not issuing a standard Iceberg REST staged commit
+        // (`assert-table-uuid` without `assert-ref-snapshot-id`). Also never silently rewind an
+        // existing ref to a snapshot whose explicit `parent-snapshot-id` does not match the
+        // current ref head.
+        let is_staged_rest_commit =
+            staged_commit_v3 && has_assert_table_uuid && req_ref_names.is_empty();
+        for &(sid, snap_ts, explicit_parent) in &added_snapshots {
+            if explicitly_ref_targeted_snaps.contains(&sid) || is_staged_rest_commit {
                 continue;
             }
             let target_ref = default_fallback_ref.as_str();
+            if staged_commit_v3
+                && req_ref_names.is_empty()
+                && let Some(pid) = explicit_parent
+                && let Some(cur_head) = extract_current_snapshot_id(
+                    &JsonValue::Object(updated_meta.clone()),
+                    target_ref,
+                )
+                && cur_head != pid
+            {
+                continue;
+            }
             let mut refs = updated_meta
                 .get("refs")
                 .and_then(|v| v.as_object())
@@ -4006,11 +4769,21 @@ impl IcebergRestCatalog {
                     .and_then(|v| v.as_array())
                     .map(<[JsonValue]>::to_vec)
                     .unwrap_or_default();
+                let monotonic_ts =
+                    crate::cluster::apply_level::iceberg_monotonic_timestamps_active();
+                let log_ts = if monotonic_ts {
+                    main_snapshot_timestamp_ms(&updated_meta, snap_ts)
+                } else {
+                    snap_ts
+                };
                 let mut log_entry = BTreeMap::new();
-                log_entry.insert("timestamp-ms".into(), JsonValue::Int(snap_ts));
+                log_entry.insert("timestamp-ms".into(), JsonValue::Int(log_ts));
                 log_entry.insert("snapshot-id".into(), JsonValue::Int(sid));
                 snapshot_log.push(JsonValue::Object(log_entry));
                 updated_meta.insert("snapshot-log".into(), JsonValue::Array(snapshot_log));
+                if monotonic_ts {
+                    repair_unsorted_iceberg_logs(&mut updated_meta);
+                }
             }
         }
 
@@ -4028,7 +4801,21 @@ impl IcebergRestCatalog {
         );
         meta_log.push(JsonValue::Object(prev_log_entry));
         updated_meta.insert("metadata-log".into(), JsonValue::Array(meta_log));
-        updated_meta.insert("last-updated-ms".into(), JsonValue::Int(now_ms));
+        let max_added_snap_ts = added_snapshots
+            .iter()
+            .map(|&(_, ts, _)| ts)
+            .fold(i64::MIN, i64::max);
+        let final_updated_ms =
+            if crate::cluster::apply_level::iceberg_monotonic_timestamps_active() {
+                monotonic_last_updated_ms(
+                    &updated_meta,
+                    now_ms.max(max_added_snap_ts),
+                    prev_updated_ms,
+                )
+            } else {
+                now_ms
+            };
+        updated_meta.insert("last-updated-ms".into(), JsonValue::Int(final_updated_ms));
 
         let final_seq = updated_meta
             .get("last-sequence-number")
@@ -4050,7 +4837,7 @@ impl IcebergRestCatalog {
         };
         if next_ver > final_seq {
             let delta = next_ver - final_seq;
-            let added_ids: HashSet<i64> = added_snapshots.iter().map(|(id, _)| *id).collect();
+            let added_ids: HashSet<i64> = added_snapshots.iter().map(|(id, _, _)| *id).collect();
             if !added_ids.is_empty()
                 && let Some(JsonValue::Array(snaps)) = updated_meta.get_mut("snapshots")
             {
@@ -4246,11 +5033,20 @@ impl IcebergRestCatalog {
             .get("last-sequence-number")
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
+        let monotonic_ts = crate::cluster::apply_level::iceberg_monotonic_timestamps_active();
+        if monotonic_ts {
+            repair_unsorted_iceberg_logs(&mut updated_meta);
+        }
         let prev_updated_ms = updated_meta
             .get("last-updated-ms")
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
-        let ts_ms = (now_unix_nanos() / 1_000_000) as i64;
+        let raw_now_ms = iceberg_server_now_ms();
+        let main_log_ts = if monotonic_ts {
+            main_snapshot_timestamp_ms(&updated_meta, raw_now_ms)
+        } else {
+            raw_now_ms
+        };
 
         let mut meta_log = updated_meta
             .get("metadata-log")
@@ -4291,12 +5087,20 @@ impl IcebergRestCatalog {
                 .map(<[JsonValue]>::to_vec)
                 .unwrap_or_default();
             let mut snap_log_entry = BTreeMap::new();
-            snap_log_entry.insert("timestamp-ms".into(), JsonValue::Int(ts_ms));
+            snap_log_entry.insert("timestamp-ms".into(), JsonValue::Int(main_log_ts));
             snap_log_entry.insert("snapshot-id".into(), JsonValue::Int(snapshot_id));
             snapshot_log.push(JsonValue::Object(snap_log_entry));
             updated_meta.insert("snapshot-log".into(), JsonValue::Array(snapshot_log));
+            if monotonic_ts {
+                repair_unsorted_iceberg_logs(&mut updated_meta);
+            }
         }
-        updated_meta.insert("last-updated-ms".into(), JsonValue::Int(ts_ms));
+        let final_updated_ms = if monotonic_ts {
+            monotonic_last_updated_ms(&updated_meta, raw_now_ms.max(main_log_ts), prev_updated_ms)
+        } else {
+            raw_now_ms
+        };
+        updated_meta.insert("last-updated-ms".into(), JsonValue::Int(final_updated_ms));
 
         let v2_semantics = crate::cluster::apply_level::apply_semantics_at_least(
             crate::cluster::apply_level::LEVEL_ICEBERG_CATALOG_V2,
@@ -4430,11 +5234,19 @@ impl IcebergRestCatalog {
             .get("last-sequence-number")
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
+        if crate::cluster::apply_level::iceberg_monotonic_timestamps_active() {
+            repair_unsorted_iceberg_logs(&mut updated_meta);
+        }
         let prev_updated_ms = updated_meta
             .get("last-updated-ms")
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
-        let ts_ms = (now_unix_nanos() / 1_000_000) as i64;
+        let raw_now_ms = iceberg_server_now_ms();
+        let ts_ms = if crate::cluster::apply_level::iceberg_monotonic_timestamps_active() {
+            monotonic_last_updated_ms(&updated_meta, raw_now_ms, prev_updated_ms)
+        } else {
+            raw_now_ms
+        };
 
         let mut meta_log = updated_meta
             .get("metadata-log")
@@ -5858,6 +6670,30 @@ impl ExternalTableRegistry {
         Ok(guard.get(&key).cloned())
     }
 
+    /// Return all registered external tables sorted by name.
+    pub(crate) fn list_all_tables(&self) -> Result<Vec<ExternalTableDef>> {
+        let guard = self.tables.read().map_err(|_| {
+            DbError::LockPoisoned("ExternalTableRegistry lock poisoned".into())
+        })?;
+        let mut out: Vec<ExternalTableDef> = guard.values().cloned().collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    /// Bounded existence check for an external table name (case-insensitive).
+    /// Returns `Ok(None)` when busy after `timeout`, or `Err(DbError::LockPoisoned)`.
+    pub(crate) fn contains_bounded(
+        &self,
+        name: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Option<bool>> {
+        let key = name.trim().to_ascii_lowercase();
+        match crate::engine::try_read_bounded(&self.tables, timeout)? {
+            crate::engine::TryReadTimed::Guard(guard) => Ok(Some(guard.contains_key(&key))),
+            crate::engine::TryReadTimed::Busy => Ok(None),
+        }
+    }
+
     /// List all registered external tables in deterministic sorted order.
     pub fn list(&self) -> Result<Vec<ExternalTableDef>> {
         let guard = self.tables.read().map_err(|_| {
@@ -5905,6 +6741,7 @@ fn arrow_cell_to_json(
     row_idx: usize,
     cell_bytes_acc: &mut usize,
     max_cell_bytes: usize,
+    legacy: bool,
 ) -> Result<JsonValue> {
     let charge = |acc: &mut usize, delta: usize| -> Result<()> {
         *acc = acc.saturating_add(delta);
@@ -6224,6 +7061,7 @@ fn arrow_cell_to_json(
                     i,
                     cell_bytes_acc,
                     max_cell_bytes,
+                    legacy,
                 )?);
             }
             Ok(JsonValue::Array(out))
@@ -6241,6 +7079,7 @@ fn arrow_cell_to_json(
                     i,
                     cell_bytes_acc,
                     max_cell_bytes,
+                    legacy,
                 )?);
             }
             Ok(JsonValue::Array(out))
@@ -6258,6 +7097,7 @@ fn arrow_cell_to_json(
                     i,
                     cell_bytes_acc,
                     max_cell_bytes,
+                    legacy,
                 )?);
             }
             Ok(JsonValue::Array(out))
@@ -6274,8 +7114,58 @@ fn arrow_cell_to_json(
                     row_idx,
                     cell_bytes_acc,
                     max_cell_bytes,
+                    legacy,
                 )?;
                 m.insert(field.name().clone(), val);
+            }
+            Ok(JsonValue::Object(m))
+        }
+        DataType::Map(_, _) if !legacy => {
+            let a = array
+                .as_any()
+                .downcast_ref::<MapArray>()
+                .ok_or_else(|| DbError::Codec("Arrow MapArray downcast failed".into()))?;
+            let entries = a.value(row_idx);
+            if entries.num_columns() < 2 {
+                return Err(DbError::Codec(
+                    "Arrow MapArray entries struct missing key/value columns".into(),
+                ));
+            }
+            let keys = entries.column(0);
+            let vals = entries.column(1);
+            let mut m = BTreeMap::new();
+            if entries.is_empty() {
+                charge(cell_bytes_acc, 1)?;
+            }
+            for i in 0..entries.len() {
+                if entries.is_null(i) {
+                    charge(cell_bytes_acc, 1)?;
+                    continue;
+                }
+                let key_val = arrow_cell_to_json(
+                    keys.as_ref(),
+                    i,
+                    cell_bytes_acc,
+                    max_cell_bytes,
+                    legacy,
+                )?;
+                let key_str = match key_val {
+                    JsonValue::String(s) => s,
+                    JsonValue::Int(n) => n.to_string(),
+                    JsonValue::UInt(n) => n.to_string(),
+                    JsonValue::Float(f) => f.to_string(),
+                    JsonValue::Bool(b) => b.to_string(),
+                    JsonValue::Null => "null".to_string(),
+                    other => other.to_canonical_string(),
+                };
+                let val = arrow_cell_to_json(
+                    vals.as_ref(),
+                    i,
+                    cell_bytes_acc,
+                    max_cell_bytes,
+                    legacy,
+                )?;
+                m.insert(key_str, val);
             }
             Ok(JsonValue::Object(m))
         }
@@ -6292,6 +7182,7 @@ fn append_record_batch_rows_named(
     max_rows: usize,
     cell_bytes_acc: &mut usize,
     max_cell_bytes: usize,
+    legacy: bool,
 ) -> Result<()> {
     let num_rows = batch.num_rows();
     if out_rows.len().saturating_add(num_rows) > max_rows {
@@ -6310,6 +7201,7 @@ fn append_record_batch_rows_named(
                 r,
                 cell_bytes_acc,
                 max_cell_bytes,
+                legacy,
             )?;
             row_map.insert((*col_name).to_string(), val);
         }
@@ -6352,6 +7244,7 @@ fn read_parquet_source_to_rows_bounded<T: ChunkReader + 'static>(
     max_rows: usize,
     cell_bytes_acc: &mut usize,
     max_cell_bytes: usize,
+    legacy: bool,
 ) -> Result<ExternalRowSet> {
     read_parquet_source_to_rows_with_field_ids(
         source,
@@ -6361,9 +7254,11 @@ fn read_parquet_source_to_rows_bounded<T: ChunkReader + 'static>(
         max_rows,
         cell_bytes_acc,
         max_cell_bytes,
+        legacy,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_parquet_source_to_rows_with_field_ids<T: ChunkReader + 'static>(
     source: T,
     projected_columns: Option<&[String]>,
@@ -6372,6 +7267,7 @@ fn read_parquet_source_to_rows_with_field_ids<T: ChunkReader + 'static>(
     max_rows: usize,
     cell_bytes_acc: &mut usize,
     max_cell_bytes: usize,
+    legacy: bool,
 ) -> Result<ExternalRowSet> {
     let mut builder = ParquetRecordBatchReaderBuilder::try_new(source)
         .map_err(|e| DbError::Corruption(format!("Parquet reader open failed: {e}")))?;
@@ -6525,6 +7421,7 @@ fn read_parquet_source_to_rows_with_field_ids<T: ChunkReader + 'static>(
             max_rows,
             cell_bytes_acc,
             max_cell_bytes,
+            legacy,
         )?;
         if !missing_projected.is_empty() {
             for row in &mut rows[start_idx..] {
@@ -6566,6 +7463,7 @@ pub fn read_parquet_bytes_to_rows_bounded(
     max_rows: usize,
     max_cell_bytes: usize,
 ) -> Result<ExternalRowSet> {
+    let legacy = crate::cluster::apply_level::legacy_lake_reader_active();
     let mut cell_bytes_acc = 0usize;
     read_parquet_source_to_rows_bounded(
         Bytes::copy_from_slice(bytes),
@@ -6574,6 +7472,7 @@ pub fn read_parquet_bytes_to_rows_bounded(
         max_rows,
         &mut cell_bytes_acc,
         max_cell_bytes,
+        legacy,
     )
 }
 
@@ -6614,6 +7513,7 @@ pub fn read_parquet_file_to_rows_bounded(
             safe_path.display()
         )));
     }
+    let legacy = crate::cluster::apply_level::legacy_lake_reader_active();
     let mut cell_bytes_acc = 0usize;
     read_parquet_source_to_rows_bounded(
         file,
@@ -6622,6 +7522,7 @@ pub fn read_parquet_file_to_rows_bounded(
         max_rows,
         &mut cell_bytes_acc,
         max_cell_bytes,
+        legacy,
     )
 }
 
@@ -7420,7 +8321,7 @@ enum IcebergSource {
     },
 }
 
-fn parse_metadata_version_num(fname: &str) -> Option<i64> {
+fn parse_metadata_version_num_legacy(fname: &str) -> Option<i64> {
     let rest = fname.strip_prefix('v')?.strip_suffix(".metadata.json")?;
     rest.parse::<i64>().ok()
 }
@@ -7428,6 +8329,7 @@ fn parse_metadata_version_num(fname: &str) -> Option<i64> {
 fn resolve_local_iceberg_metadata_path(
     target: &Path,
     allowed_local_dir: &Path,
+    legacy: bool,
 ) -> Result<(PathBuf, PathBuf)> {
     let md = fs::symlink_metadata(target).map_err(DbError::Io)?;
     if md.file_type().is_symlink() {
@@ -7466,29 +8368,49 @@ fn resolve_local_iceberg_metadata_path(
         return Ok((target.to_path_buf(), candidate));
     }
 
-    // Fallback: pick highest `v{N}.metadata.json` in `metadata/`.
-    let mut best_num: Option<(i64, PathBuf)> = None;
-    let mut best_lex: Option<(String, PathBuf)> = None;
-    for entry in fs::read_dir(&meta_dir).map_err(DbError::Io)? {
-        let entry = entry.map_err(DbError::Io)?;
-        let fname = entry.file_name().to_string_lossy().into_owned();
-        if !fname.ends_with(".metadata.json") {
-            continue;
-        }
-        let candidate = validate_local_external_path(&entry.path(), allowed_local_dir)?;
-        if let Some(num) = parse_metadata_version_num(&fname) {
-            if best_num.as_ref().is_none_or(|(b, _)| num > *b) {
-                best_num = Some((num, candidate));
+    if legacy {
+        // Pre-level-3 (v1.13.2): prefer highest `v{N}.metadata.json`, else lexicographical max.
+        let mut best_num: Option<(i64, PathBuf)> = None;
+        let mut best_lex: Option<(String, PathBuf)> = None;
+        for entry in fs::read_dir(&meta_dir).map_err(DbError::Io)? {
+            let entry = entry.map_err(DbError::Io)?;
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if !fname.ends_with(".metadata.json") {
+                continue;
             }
-        } else if best_lex.as_ref().is_none_or(|(b, _)| fname > *b) {
-            best_lex = Some((fname, candidate));
+            let candidate = validate_local_external_path(&entry.path(), allowed_local_dir)?;
+            if let Some(num) = parse_metadata_version_num_legacy(&fname) {
+                if best_num.as_ref().is_none_or(|(b, _)| num > *b) {
+                    best_num = Some((num, candidate));
+                }
+            } else if best_lex.as_ref().is_none_or(|(b, _)| fname > *b) {
+                best_lex = Some((fname, candidate));
+            }
         }
-    }
-    if let Some(p) = best_num
-        .map(|(_, p)| p)
-        .or_else(|| best_lex.map(|(_, p)| p))
-    {
-        return Ok((target.to_path_buf(), p));
+        if let Some(p) = best_num
+            .map(|(_, p)| p)
+            .or_else(|| best_lex.map(|(_, p)| p))
+        {
+            return Ok((target.to_path_buf(), p));
+        }
+    } else {
+        // Fallback: pick latest metadata file in `metadata/` using shared writer/reader ordering.
+        let mut candidates: HashMap<String, PathBuf> = HashMap::new();
+        for entry in fs::read_dir(&meta_dir).map_err(DbError::Io)? {
+            let entry = entry.map_err(DbError::Io)?;
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if fname.starts_with('.') || !fname.ends_with(".metadata.json") {
+                continue;
+            }
+            let candidate = validate_local_external_path(&entry.path(), allowed_local_dir)?;
+            candidates.insert(fname, candidate);
+        }
+        if let Some(best_name) =
+            crate::storage::iceberg::pick_latest_metadata_filename(candidates.keys().cloned())
+            && let Some(p) = candidates.remove(&best_name)
+        {
+            return Ok((target.to_path_buf(), p));
+        }
     }
     Err(DbError::NotFound(format!(
         "no Iceberg metadata.json found under '{}'",
@@ -7546,6 +8468,7 @@ fn canonicalize_existing_ancestor(path: &Path) -> PathBuf {
 fn resolve_remote_iceberg_metadata_key(
     store: &Arc<dyn ObjectStore>,
     key: &str,
+    legacy: bool,
 ) -> Result<(String, String)> {
     let trimmed = collapse_remote_object_key(key.trim_matches('/'));
     if trimmed.ends_with(".metadata.json") {
@@ -7576,23 +8499,47 @@ fn resolve_remote_iceberg_metadata_key(
     }
     let meta_prefix = format!("{trimmed}/metadata/");
     let keys = store.list(&meta_prefix)?;
-    let mut best_num: Option<(i64, String)> = None;
-    let mut best_lex: Option<String> = None;
-    for k in keys {
-        if !k.ends_with(".metadata.json") {
-            continue;
-        }
-        let fname = k.rsplit('/').next().unwrap_or(&k);
-        if let Some(num) = parse_metadata_version_num(fname) {
-            if best_num.as_ref().is_none_or(|(b, _)| num > *b) {
-                best_num = Some((num, k));
+    if legacy {
+        let mut best_num: Option<(i64, String)> = None;
+        let mut best_lex: Option<String> = None;
+        for k in keys {
+            if !k.ends_with(".metadata.json") {
+                continue;
             }
-        } else if best_lex.as_ref().is_none_or(|b| k > *b) {
-            best_lex = Some(k);
+            let fname = k.rsplit('/').next().unwrap_or(&k);
+            if let Some(num) = parse_metadata_version_num_legacy(fname) {
+                if best_num.as_ref().is_none_or(|(b, _)| num > *b) {
+                    best_num = Some((num, k));
+                }
+            } else if best_lex.as_ref().is_none_or(|b| k > *b) {
+                best_lex = Some(k);
+            }
         }
-    }
-    if let Some(meta_key) = best_num.map(|(_, k)| k).or(best_lex) {
-        return Ok((trimmed.to_string(), meta_key));
+        if let Some(meta_key) = best_num.map(|(_, k)| k).or(best_lex) {
+            return Ok((trimmed.to_string(), meta_key));
+        }
+    } else {
+        let trimmed_meta_prefix = meta_prefix.trim_start_matches('/');
+        let mut candidates: HashMap<String, String> = HashMap::new();
+        for k in keys {
+            if !k.ends_with(".metadata.json") {
+                continue;
+            }
+            let clean = k.trim_start_matches('/');
+            let Some(fname) = clean.strip_prefix(trimmed_meta_prefix) else {
+                continue;
+            };
+            if fname.is_empty() || fname.starts_with('.') || fname.contains('/') {
+                continue;
+            }
+            candidates.insert(fname.to_string(), k);
+        }
+        if let Some(best_name) =
+            crate::storage::iceberg::pick_latest_metadata_filename(candidates.keys().cloned())
+            && let Some(meta_key) = candidates.remove(&best_name)
+        {
+            return Ok((trimmed.to_string(), meta_key));
+        }
     }
     Err(DbError::NotFound(format!(
         "no Iceberg metadata.json found under object-store prefix '{meta_prefix}'"
@@ -7824,9 +8771,40 @@ impl IcebergSource {
     }
 }
 
+/// Select the schema id to apply for an Iceberg read target.
+///
+/// Current table reads (`Current`) and mutable branch refs read using the table's
+/// `current-schema-id` (`None`), while historical reads (`SnapshotId`, `TimestampMs`,
+/// and immutable tag refs) use the snapshot's schema id (which falls back to
+/// `current-schema-id` when the snapshot omits `schema-id`).
+pub(crate) fn target_iceberg_schema_id(
+    target: &IcebergReadTarget,
+    resolved_snap: Option<&IcebergResolvedSnapshot>,
+) -> Option<i32> {
+    let snap = resolved_snap?;
+    match target {
+        IcebergReadTarget::Current => None,
+        IcebergReadTarget::RefName(_) => {
+            if snap
+                .ref_type
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("tag"))
+            {
+                Some(snap.schema_id)
+            } else {
+                None
+            }
+        }
+        IcebergReadTarget::SnapshotId(_) | IcebergReadTarget::TimestampMs(_) => {
+            Some(snap.schema_id)
+        }
+    }
+}
+
 fn extract_iceberg_schema_fields(
     metadata: &JsonValue,
     explicit_schema_id: Option<i32>,
+    legacy: bool,
 ) -> Vec<(i32, String)> {
     let target_id = explicit_schema_id
         .map(|id| id as i64)
@@ -7836,13 +8814,16 @@ fn extract_iceberg_schema_fields(
                 .and_then(|v| v.as_i64())
                 .unwrap_or(0)
         });
-    let Some(schemas) = metadata.get("schemas").and_then(|v| v.as_array()) else {
-        return Vec::new();
+    let chosen = if let Some(schemas) = metadata.get("schemas").and_then(|v| v.as_array()) {
+        schemas
+            .iter()
+            .find(|s| s.get("schema-id").and_then(|v| v.as_i64()) == Some(target_id))
+            .or_else(|| schemas.first())
+    } else if !legacy {
+        metadata.get("schema")
+    } else {
+        None
     };
-    let chosen = schemas
-        .iter()
-        .find(|s| s.get("schema-id").and_then(|v| v.as_i64()) == Some(target_id))
-        .or_else(|| schemas.first());
     let Some(schema_obj) = chosen else {
         return Vec::new();
     };
@@ -7939,6 +8920,7 @@ fn read_iceberg_parquet_artifact_rows(
     max_rows: usize,
     cell_bytes_acc: &mut usize,
     max_cell_bytes: usize,
+    legacy: bool,
 ) -> Result<ExternalRowSet> {
     match (source, source.resolve_artifact_location(uri)?) {
         (IcebergSource::Local { .. }, ExternalLocation::LocalPath(p)) => {
@@ -7958,6 +8940,7 @@ fn read_iceberg_parquet_artifact_rows(
                 max_rows,
                 cell_bytes_acc,
                 max_cell_bytes,
+                legacy,
             )
         }
         (IcebergSource::Remote { store, .. }, ExternalLocation::ObjectStoreUri { key, .. }) => {
@@ -7976,6 +8959,7 @@ fn read_iceberg_parquet_artifact_rows(
                 max_rows,
                 cell_bytes_acc,
                 max_cell_bytes,
+                legacy,
             )
         }
         _ => Err(DbError::InvalidArgument(
@@ -8140,17 +9124,24 @@ pub fn read_iceberg_table_at_target_bounded(
     max_cell_bytes: usize,
     max_data_files: usize,
 ) -> Result<ExternalRowSet> {
+    let legacy = crate::cluster::apply_level::legacy_lake_reader_active();
     let loc = validate_external_location(table_location, allowed_local_dir)?;
-    let (source, metadata_bytes) = match loc {
+    let (source, metadata_name, metadata_bytes) = match loc {
         ExternalLocation::LocalPath(local_path) => {
             let (table_root, meta_path) =
-                resolve_local_iceberg_metadata_path(&local_path, allowed_local_dir)?;
+                resolve_local_iceberg_metadata_path(&local_path, allowed_local_dir, legacy)?;
             let bytes = read_file_bounded_nofollow(&meta_path, max_file_bytes)?;
+            let meta_name = meta_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
             (
                 IcebergSource::Local {
                     table_root,
                     allowed_local_dir: allowed_local_dir.to_path_buf(),
                 },
+                meta_name,
                 bytes,
             )
         }
@@ -8171,7 +9162,8 @@ pub fn read_iceberg_table_at_target_bounded(
             let relative_key = key.strip_prefix(&bucket_prefix).ok_or_else(|| {
                 DbError::InvalidArgument("Iceberg URI bucket differs from store".into())
             })?;
-            let (prefix, meta_key) = resolve_remote_iceberg_metadata_key(store, relative_key)?;
+            let (prefix, meta_key) =
+                resolve_remote_iceberg_metadata_key(store, relative_key, legacy)?;
             let table_prefix = format!("{bucket_prefix}{prefix}");
             let bytes = store.get_bounded(&meta_key, max_file_bytes)?;
             if (bytes.len() as u64) > max_file_bytes {
@@ -8186,12 +9178,18 @@ pub fn read_iceberg_table_at_target_bounded(
                     bucket_prefix,
                     store: Arc::clone(store),
                 },
+                meta_key,
                 bytes,
             )
         }
     };
 
-    let meta_str = std::str::from_utf8(&metadata_bytes)
+    let decoded_metadata = crate::storage::iceberg::decode_iceberg_metadata_bytes(
+        &metadata_name,
+        &metadata_bytes,
+        max_file_bytes,
+    )?;
+    let meta_str = std::str::from_utf8(&decoded_metadata)
         .map_err(|e| DbError::Corruption(format!("Iceberg metadata.json UTF-8 error: {e}")))?;
     let metadata = json::parse(meta_str)?;
     let fmt_ver = metadata
@@ -8204,11 +9202,13 @@ pub fn read_iceberg_table_at_target_bounded(
         )));
     }
 
-    let resolved_snap = resolve_snapshot_from_metadata(&metadata, target)?;
-    let schema_fields = extract_iceberg_schema_fields(
-        &metadata,
-        resolved_snap.as_ref().map(|s| s.schema_id),
-    );
+    let resolved_snap = resolve_snapshot_from_metadata_with_mode(&metadata, target, legacy)?;
+    let explicit_schema_id = if legacy {
+        resolved_snap.as_ref().map(|s| s.schema_id)
+    } else {
+        target_iceberg_schema_id(target, resolved_snap.as_ref())
+    };
+    let schema_fields = extract_iceberg_schema_fields(&metadata, explicit_schema_id, legacy);
     let schema_columns: Vec<String> = schema_fields.iter().map(|(_, n)| n.clone()).collect();
     let field_id_to_name: HashMap<i32, String> = schema_fields.into_iter().collect();
     let fallback_columns = if let Some(proj) = projected_columns {
@@ -8323,7 +9323,19 @@ pub fn read_iceberg_table_at_target_bounded(
     }
 
     // Decode every DELETE manifest (`content == 1`) and load active Position Delete (`content == 1`)
-    // and Equality Delete (`content == 2`) Parquet files ONCE for the entire scan!
+    // and Equality Delete (`content == 2`) Parquet files that can apply to the surviving data files!
+    let data_norm_paths: Vec<String> = data_files
+        .iter()
+        .map(|df| source.canonical_delete_match_key(&df.file_path))
+        .collect();
+    let data_norm_set: HashSet<&str> = data_norm_paths.iter().map(String::as_str).collect();
+    let min_data_seq = data_files
+        .iter()
+        .map(|df| df.data_sequence_number)
+        .min()
+        .unwrap_or(0);
+    let mut norm_path_cache: HashMap<String, String> = HashMap::new();
+
     let mut cell_bytes_acc = 0usize;
     let mut pos_deletes: Vec<LoadedPositionDeleteFile> = Vec::new();
     let mut eq_deletes: Vec<LoadedEqualityDeleteFile> = Vec::new();
@@ -8343,6 +9355,33 @@ pub fn read_iceberg_table_at_target_bounded(
             let content = del_file.get("content").and_then(|v| v.as_i64()).unwrap_or(0);
             if content != 1 && content != 2 {
                 continue;
+            }
+            let delete_seq = entry
+                .get("sequence_number")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(*manifest_seq);
+            if !legacy {
+                if (content == 1 && delete_seq < min_data_seq)
+                    || (content == 2 && delete_seq <= min_data_seq)
+                {
+                    continue;
+                }
+                if content == 1
+                    && let Some(target_candidates) =
+                        crate::storage::external_lake::extract_single_pos_delete_target_paths(
+                            del_file,
+                        )
+                {
+                    let matches_active = target_candidates.into_iter().any(|cand| {
+                        let norm = norm_path_cache
+                            .entry(cand)
+                            .or_insert_with_key(|k| source.canonical_delete_match_key(k));
+                        data_norm_set.contains(norm.as_str())
+                    });
+                    if !matches_active {
+                        continue;
+                    }
+                }
             }
             if pos_deletes.len().saturating_add(eq_deletes.len()) >= max_delete_files {
                 return Err(DbError::PayloadTooLarge(format!(
@@ -8367,10 +9406,6 @@ pub fn read_iceberg_table_at_target_bounded(
                         "Iceberg delete manifest entry missing data_file.file_path".into(),
                     )
                 })?;
-            let delete_seq = entry
-                .get("sequence_number")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(*manifest_seq);
 
             if content == 1 {
                 // Position Delete File (`file_path: Utf8` field_id=2147483546, `pos: Int64` field_id=2147483545)
@@ -8390,6 +9425,7 @@ pub fn read_iceberg_table_at_target_bounded(
                     MAX_EXTERNAL_ROWS,
                     &mut cell_bytes_acc,
                     max_cell_bytes,
+                    legacy,
                 )?;
                 let mut by_file: HashMap<String, HashSet<i64>> = HashMap::new();
                 for r in del_rows {
@@ -8399,8 +9435,25 @@ pub fn read_iceberg_table_at_target_bounded(
                     let Some(pos) = r.get("pos").and_then(|v| v.as_i64()) else {
                         continue;
                     };
-                    let norm = source.canonical_delete_match_key(fp);
-                    by_file.entry(norm).or_default().insert(pos);
+                    let norm = if let Some(cached) = norm_path_cache.get(fp) {
+                        cached.as_str()
+                    } else {
+                        let computed = source.canonical_delete_match_key(fp);
+                        norm_path_cache
+                            .entry(fp.to_string())
+                            .or_insert(computed)
+                            .as_str()
+                    };
+                    if !legacy && !data_norm_set.contains(norm) {
+                        continue;
+                    }
+                    if let Some(set) = by_file.get_mut(norm) {
+                        set.insert(pos);
+                    } else {
+                        let mut set = HashSet::new();
+                        set.insert(pos);
+                        by_file.insert(norm.to_string(), set);
+                    }
                 }
                 pos_deletes.push(LoadedPositionDeleteFile {
                     delete_sequence_number: delete_seq,
@@ -8427,6 +9480,7 @@ pub fn read_iceberg_table_at_target_bounded(
                     MAX_EXTERNAL_ROWS,
                     &mut cell_bytes_acc,
                     max_cell_bytes,
+                    legacy,
                 )?;
                 let key_columns: Vec<String> = if !eq_ids.is_empty() {
                     let mut mapped = Vec::with_capacity(eq_ids.len());
@@ -8472,11 +9526,40 @@ pub fn read_iceberg_table_at_target_bounded(
         }
     }
 
+    // Canonicalize projected column names against the Iceberg table schema once (exact match
+    // first, then ASCII case-insensitive fallback) so schema-evolved older data files that lack
+    // a newly added column still emit the canonical column name matching newer data files!
+    let canonical_projected: Option<Vec<String>> = if legacy {
+        None
+    } else {
+        projected_columns.map(|proj| {
+            proj.iter()
+                .map(|wanted| {
+                    schema_columns
+                        .iter()
+                        .find(|sc| *sc == wanted)
+                        .or_else(|| {
+                            schema_columns
+                                .iter()
+                                .find(|sc| sc.eq_ignore_ascii_case(wanted))
+                        })
+                        .cloned()
+                        .unwrap_or_else(|| wanted.clone())
+                })
+                .collect()
+        })
+    };
+    let canonical_proj_slice: Option<&[String]> = if legacy {
+        projected_columns
+    } else {
+        canonical_projected.as_deref()
+    };
+
     let mut result_columns: Vec<String> = Vec::new();
     let mut all_rows: Vec<BTreeMap<String, JsonValue>> = Vec::new();
 
-    for df in &data_files {
-        let df_norm_path = source.canonical_delete_match_key(&df.file_path);
+    for (df_idx, df) in data_files.iter().enumerate() {
+        let df_norm_path = &data_norm_paths[df_idx];
 
         // Iceberg v2 spec:
         // - Position deletes apply when `data_sequence_number <= delete_sequence_number`.
@@ -8485,7 +9568,7 @@ pub fn read_iceberg_table_at_target_bounded(
         let applicable_pos: Vec<&HashSet<i64>> = pos_deletes
             .iter()
             .filter(|pd| df.data_sequence_number <= pd.delete_sequence_number)
-            .filter_map(|pd| pd.positions_by_file.get(&df_norm_path))
+            .filter_map(|pd| pd.positions_by_file.get(df_norm_path))
             .collect();
 
         let applicable_eq: Vec<&LoadedEqualityDeleteFile> = eq_deletes
@@ -8497,14 +9580,19 @@ pub fn read_iceberg_table_at_target_bounded(
         // the equality key columns in the Parquet projection so we can evaluate equality deletes,
         // then strip any unrequested columns before returning!
         let mut extra_eq_proj: Option<Vec<String>> = None;
-        if let Some(proj) = projected_columns
+        if let Some(proj) = canonical_proj_slice
             && !applicable_eq.is_empty()
         {
             let mut merged = proj.to_vec();
             let mut added_extra = false;
             for ed in &applicable_eq {
                 for kc in &ed.key_columns {
-                    if !merged.iter().any(|c| c.eq_ignore_ascii_case(kc)) {
+                    let already = if legacy {
+                        merged.iter().any(|c| c.eq_ignore_ascii_case(kc))
+                    } else {
+                        merged.iter().any(|c| c == kc)
+                    };
+                    if !already {
                         merged.push(kc.clone());
                         added_extra = true;
                     }
@@ -8516,7 +9604,7 @@ pub fn read_iceberg_table_at_target_bounded(
         }
         let read_proj: Option<&[String]> = match &extra_eq_proj {
             Some(v) => Some(v.as_slice()),
-            None => projected_columns,
+            None => canonical_proj_slice,
         };
 
         let raw_row_cap = if applicable_pos.is_empty() && applicable_eq.is_empty() {
@@ -8534,18 +9622,26 @@ pub fn read_iceberg_table_at_target_bounded(
             raw_row_cap,
             &mut cell_bytes_acc,
             max_cell_bytes,
+            legacy,
         )?;
 
         if result_columns.is_empty() {
-            result_columns = if let Some(proj) = projected_columns {
+            result_columns = if let Some(proj) = canonical_proj_slice {
                 proj.iter()
                     .map(|wanted| {
-                        cols.iter()
-                            .find(|c| c.eq_ignore_ascii_case(wanted))
-                            .cloned()
-                            .unwrap_or_else(|| wanted.clone())
+                        if legacy {
+                            cols.iter().find(|c| c.eq_ignore_ascii_case(wanted))
+                        } else {
+                            cols.iter()
+                                .find(|c| *c == wanted)
+                                .or_else(|| cols.iter().find(|c| c.eq_ignore_ascii_case(wanted)))
+                        }
+                        .cloned()
+                        .unwrap_or_else(|| wanted.clone())
                     })
                     .collect()
+            } else if !legacy && !schema_columns.is_empty() {
+                schema_columns.clone()
             } else {
                 cols
             };
@@ -8580,10 +9676,19 @@ pub fn read_iceberg_table_at_target_bounded(
                     continue;
                 }
             }
-            if extra_eq_proj.is_some()
-                && let Some(proj) = projected_columns
-            {
-                row.retain(|k, _| proj.iter().any(|p| p.eq_ignore_ascii_case(k)));
+            if extra_eq_proj.is_some() {
+                if legacy {
+                    if let Some(proj) = projected_columns {
+                        row.retain(|k, _| proj.iter().any(|p| p.eq_ignore_ascii_case(k)));
+                    }
+                } else {
+                    row.retain(|k, _| result_columns.iter().any(|rc| rc == k));
+                }
+            } else if !legacy && projected_columns.is_none() && !schema_columns.is_empty() {
+                row.retain(|k, _| schema_columns.iter().any(|sc| sc == k));
+                for sc in &schema_columns {
+                    row.entry(sc.clone()).or_insert(JsonValue::Null);
+                }
             }
             if all_rows.len() >= max_rows {
                 return Err(DbError::PayloadTooLarge(format!(
@@ -10130,6 +11235,969 @@ mod tests {
         assert_eq!((st1, st2), (200, 200));
         assert_peers_match("recreate_after_unpurged_drop", &b1, &b2, 6);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_iceberg_nested_defaults_and_statistics_preserve_catalog_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_iceberg_default_depth_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let cat = IcebergRestCatalog::open(&dir, "file:///tmp/wh").unwrap();
+        assert_eq!(cat.create_namespace("acme", BTreeMap::new()).0, 200);
+
+        // Positive control: shallow valid initial-default and write-default succeed and reopen.
+        let valid_schema = json::parse(
+            r#"{"type":"struct","fields":[{"id":1,"name":"a","type":"string","initial-default":"ok","write-default":[1,2]}]}"#,
+        )
+        .unwrap();
+        let (st_ok, _) = cat.create_table_from_spec(
+            "acme",
+            "valid_tbl",
+            Some(&valid_schema),
+            None,
+            None,
+            BTreeMap::new(),
+            None,
+        );
+        assert_eq!(st_ok, 200, "positive control valid defaults must succeed");
+        let reopened_ok = IcebergRestCatalog::open(&dir, "file:///tmp/wh")
+            .expect("positive control catalog must reopen cleanly");
+        assert_eq!(reopened_ok.load_table("acme", "valid_tbl").0, 200);
+
+        // Build 122 nested empty arrays: parses in request JSON and persists/reopens in catalog_state.json.
+        let deep_arrays = format!("{}{}", "[".repeat(122), "]".repeat(122));
+        let deep_arrays_val = json::parse(&deep_arrays).unwrap();
+
+        // 1. create_table_from_spec with deeply nested write-default succeeds (200), preserves value, and reopens.
+        let deep_write_schema = json::parse(&format!(
+            r#"{{"type":"struct","fields":[{{"id":1,"name":"a","type":"string","write-default":{deep_arrays}}}]}}"#
+        ))
+        .unwrap();
+        let (st_wd, _) = cat.create_table_from_spec(
+            "acme",
+            "deep_wd",
+            Some(&deep_write_schema),
+            None,
+            None,
+            BTreeMap::new(),
+            None,
+        );
+        assert_eq!(
+            st_wd, 200,
+            "deeply nested write-default on create_table must succeed with 200"
+        );
+        let reopened_wd = IcebergRestCatalog::open(&dir, "file:///tmp/wh")
+            .expect("catalog must reopen cleanly after deeply nested write-default");
+        let (st_load_wd, load_wd) = reopened_wd.load_table("acme", "deep_wd");
+        assert_eq!(st_load_wd, 200);
+        assert_eq!(
+            load_wd
+                .get("metadata")
+                .unwrap()
+                .get("schemas")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .get("fields")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .get("write-default")
+                .unwrap(),
+            &deep_arrays_val
+        );
+
+        // 2. create_table_from_spec with deeply nested initial-default succeeds (200), preserves value, and reopens.
+        let deep_init_schema = json::parse(&format!(
+            r#"{{"type":"struct","fields":[{{"id":1,"name":"a","type":"string","initial-default":{deep_arrays}}}]}}"#
+        ))
+        .unwrap();
+        let (st_id, _) = cat.create_table_from_spec(
+            "acme",
+            "deep_id",
+            Some(&deep_init_schema),
+            None,
+            None,
+            BTreeMap::new(),
+            None,
+        );
+        assert_eq!(
+            st_id, 200,
+            "deeply nested initial-default on create_table must succeed with 200"
+        );
+        let reopened_id = IcebergRestCatalog::open(&dir, "file:///tmp/wh")
+            .expect("catalog must reopen cleanly after deeply nested initial-default");
+        let (st_load_id, load_id) = reopened_id.load_table("acme", "deep_id");
+        assert_eq!(st_load_id, 200);
+        assert_eq!(
+            load_id
+                .get("metadata")
+                .unwrap()
+                .get("schemas")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .get("fields")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .get("initial-default")
+                .unwrap(),
+            &deep_arrays_val
+        );
+
+        // 3. commit_table_updates add-schema with deeply nested write-default succeeds (200), preserves value, and reopens.
+        let add_schema_updates = json::parse(&format!(
+            r#"[{{"action":"add-schema","schema":{{"type":"struct","fields":[{{"id":1,"name":"a","type":"string","write-default":{deep_arrays}}}]}}}}]"#
+        ))
+        .unwrap();
+        let (st_add, _) = cat.commit_table_updates(
+            "acme",
+            "valid_tbl",
+            &[],
+            add_schema_updates.as_array().unwrap(),
+        );
+        assert_eq!(
+            st_add, 200,
+            "deeply nested write-default on add-schema must succeed with 200"
+        );
+        let reopened_add = IcebergRestCatalog::open(&dir, "file:///tmp/wh")
+            .expect("catalog must reopen cleanly after deeply nested add-schema");
+        let (st_load_add, load_add) = reopened_add.load_table("acme", "valid_tbl");
+        assert_eq!(st_load_add, 200);
+        let schemas_after_add = load_add
+            .get("metadata")
+            .unwrap()
+            .get("schemas")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            schemas_after_add
+                .last()
+                .unwrap()
+                .get("fields")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .get("write-default")
+                .unwrap(),
+            &deep_arrays_val
+        );
+
+        // 4. Sibling path: set-statistics and set-partition-statistics with deeply nested JSON succeed (200) and reopen.
+        let deep_stats = json::parse(&format!(
+            r#"[{{"action":"set-statistics","statistics":{{"snapshot-id":1,"blob":{deep_arrays}}}}}]"#
+        ))
+        .unwrap();
+        let (st_stats, _) = cat.commit_table_updates(
+            "acme",
+            "valid_tbl",
+            &[],
+            deep_stats.as_array().unwrap(),
+        );
+        assert_eq!(
+            st_stats, 200,
+            "deeply nested statistics payload must succeed with 200"
+        );
+        let deep_part_stats = json::parse(&format!(
+            r#"[{{"action":"set-partition-statistics","statistics":{{"snapshot-id":1,"blob":{deep_arrays}}}}}]"#
+        ))
+        .unwrap();
+        let (st_pstats, _) = cat.commit_table_updates(
+            "acme",
+            "valid_tbl",
+            &[],
+            deep_part_stats.as_array().unwrap(),
+        );
+        assert_eq!(
+            st_pstats, 200,
+            "deeply nested partition-statistics payload must succeed with 200"
+        );
+        let reopened_stats = IcebergRestCatalog::open(&dir, "file:///tmp/wh")
+            .expect("catalog must reopen cleanly after deeply nested statistics updates");
+        let (_, load_stats) = reopened_stats.load_table("acme", "valid_tbl");
+        assert_eq!(
+            load_stats
+                .get("metadata")
+                .unwrap()
+                .get("statistics")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .get("blob")
+                .unwrap(),
+            &deep_arrays_val
+        );
+        assert_eq!(
+            load_stats
+                .get("metadata")
+                .unwrap()
+                .get("partition-statistics")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .get("blob")
+                .unwrap(),
+            &deep_arrays_val
+        );
+
+        // 5. Deeply nested struct combined with nested defaults succeeds (200), preserves leaf values, and reopens.
+        let arr30 = format!("{}{}", "[".repeat(30), "]".repeat(30));
+        let arr30_val = json::parse(&arr30).unwrap();
+        let mut nested_struct = format!(
+            r#"{{"type":"struct","fields":[{{"id":100,"name":"leaf","type":"string","write-default":{arr30}}}]}}"#
+        );
+        for lvl in (1..=15).rev() {
+            nested_struct = format!(
+                r#"{{"type":"struct","fields":[{{"id":{lvl},"name":"s{lvl}","type":{nested_struct}}}]}}"#
+            );
+        }
+        let deep_struct_schema = json::parse(&nested_struct).unwrap();
+        let (st_combo, _) = cat.create_table_from_spec(
+            "acme",
+            "deep_combo_tbl",
+            Some(&deep_struct_schema),
+            None,
+            None,
+            BTreeMap::new(),
+            None,
+        );
+        assert_eq!(
+            st_combo, 200,
+            "nested struct + 30-array default must succeed"
+        );
+        let arr33 = format!("{}{}", "[".repeat(33), "]".repeat(33));
+        let arr33_val = json::parse(&arr33).unwrap();
+        let mut over_budget = format!(
+            r#"{{"type":"struct","fields":[{{"id":100,"name":"leaf","type":"string","write-default":{arr33}}}]}}"#
+        );
+        for lvl in (1..=15).rev() {
+            over_budget = format!(
+                r#"{{"type":"struct","fields":[{{"id":{lvl},"name":"s{lvl}","type":{over_budget}}}]}}"#
+            );
+        }
+        let over_schema = json::parse(&over_budget).unwrap();
+        let (st_over, _) = cat.create_table_from_spec(
+            "acme",
+            "deep_over_tbl",
+            Some(&over_schema),
+            None,
+            None,
+            BTreeMap::new(),
+            None,
+        );
+        assert_eq!(
+            st_over, 200,
+            "nested struct + 33-array default must succeed with 200"
+        );
+        let reopened_final = IcebergRestCatalog::open(&dir, "file:///tmp/wh")
+            .expect("catalog must reopen cleanly after nested struct default updates");
+        let extract_leaf_default = |tbl: &str| -> JsonValue {
+            let (st, v) = reopened_final.load_table("acme", tbl);
+            assert_eq!(st, 200);
+            let mut cur = &v
+                .get("metadata")
+                .unwrap()
+                .get("schemas")
+                .unwrap()
+                .as_array()
+                .unwrap()[0];
+            for _ in 0..15 {
+                cur = cur
+                    .get("fields")
+                    .unwrap()
+                    .as_array()
+                    .unwrap()[0]
+                    .get("type")
+                    .unwrap();
+            }
+            cur.get("fields")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .get("write-default")
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(extract_leaf_default("deep_combo_tbl"), arr30_val);
+        assert_eq!(extract_leaf_default("deep_over_tbl"), arr33_val);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalog_second_run_after_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_iceberg_second_run_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let big_default = "x".repeat(70 * 1024);
+        let five_k_nulls = JsonValue::Array(vec![JsonValue::Null; 5_000]);
+        let arr40 = json::parse(&format!("{}{}", "[".repeat(40), "]".repeat(40))).unwrap();
+        let arr124_one = json::parse(&format!("{}1{}", "[".repeat(124), "]".repeat(124))).unwrap();
+        let big_stats = "s".repeat(300 * 1024);
+        let seventeen_k_nulls = JsonValue::Array(vec![JsonValue::Null; 17_000]);
+        let arr122_one = json::parse(&format!("{}1{}", "[".repeat(122), "]".repeat(122))).unwrap();
+
+        let schema_d = json::parse(&format!(
+            r#"{{"type":"struct","fields":[
+                {{"id":1,"name":"c1","type":"string","initial-default":"{big_default}"}},
+                {{"id":2,"name":"c2","type":"string","write-default":{}}},
+                {{"id":3,"name":"c3","type":"string","initial-default":{}}},
+                {{"id":4,"name":"c4","type":"string","write-default":{}}}
+            ]}}"#,
+            five_k_nulls.to_canonical_string(),
+            arr40.to_canonical_string(),
+            arr124_one.to_canonical_string(),
+        ))
+        .unwrap();
+        let schema_s = json::parse(
+            r#"{"type":"struct","fields":[{"id":1,"name":"id","type":"long","required":true}]}"#,
+        )
+        .unwrap();
+
+        let commit_stats_1 = json::parse(&format!(
+            r#"[{{"action":"set-statistics","statistics":{{"snapshot-id":1,"blob":"{big_stats}"}}}}]"#
+        ))
+        .unwrap();
+        let commit_stats_2 = json::parse(&format!(
+            r#"[{{"action":"set-statistics","statistics":{{"snapshot-id":2,"blob":{}}}}}]"#,
+            arr40.to_canonical_string()
+        ))
+        .unwrap();
+        let commit_pstats_1 = json::parse(&format!(
+            r#"[{{"action":"set-partition-statistics","statistics":{{"snapshot-id":1,"blob":{}}}}}]"#,
+            seventeen_k_nulls.to_canonical_string()
+        ))
+        .unwrap();
+        let commit_add_schema = json::parse(&format!(
+            r#"[{{"action":"add-schema","schema":{{"type":"struct","fields":[{{"id":1,"name":"id","type":"long","required":true}},{{"id":2,"name":"deep","type":"string","write-default":{}}}]}}}}]"#,
+            arr122_one.to_canonical_string()
+        ))
+        .unwrap();
+
+        let run_ops = |cat: &IcebergRestCatalog, expect_create_status: u16| {
+            let (st_d, _) = cat.create_table_from_spec(
+                "acme",
+                "d",
+                Some(&schema_d),
+                None,
+                None,
+                BTreeMap::new(),
+                None,
+            );
+            assert_eq!(st_d, expect_create_status, "create d status");
+            let (st_s, _) = cat.create_table_from_spec(
+                "acme",
+                "s",
+                Some(&schema_s),
+                None,
+                None,
+                BTreeMap::new(),
+                None,
+            );
+            assert_eq!(st_s, expect_create_status, "create s status");
+
+            for (label, updates) in [
+                ("set-statistics-1", &commit_stats_1),
+                ("set-statistics-2", &commit_stats_2),
+                ("set-partition-statistics-1", &commit_pstats_1),
+                ("add-schema", &commit_add_schema),
+            ] {
+                let (st, body) =
+                    cat.commit_table_updates("acme", "s", &[], updates.as_array().unwrap());
+                assert_eq!(st, 200, "{label} commit failed: {body:?}");
+            }
+        };
+
+        let cat1 = IcebergRestCatalog::open(&dir, "file:///tmp/wh").unwrap();
+        assert_eq!(cat1.create_namespace("acme", BTreeMap::new()).0, 200);
+        run_ops(&cat1, 200);
+        drop(cat1);
+
+        let cat2 = IcebergRestCatalog::open(&dir, "file:///tmp/wh")
+            .expect("first reopen must succeed");
+        let (_, load_s1) = cat2.load_table("acme", "s");
+        let s1_meta = load_s1.get("metadata").unwrap();
+        let schemas_len = s1_meta.get("schemas").unwrap().as_array().unwrap().len();
+        let stats_len = s1_meta.get("statistics").unwrap().as_array().unwrap().len();
+        let pstats_len = s1_meta
+            .get("partition-statistics")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len();
+        assert_eq!((schemas_len, stats_len, pstats_len), (2, 2, 1));
+
+        run_ops(&cat2, 409);
+        drop(cat2);
+
+        let cat3 = IcebergRestCatalog::open(&dir, "file:///tmp/wh")
+            .expect("second reopen must succeed");
+        let (st_d3, load_d3) = cat3.load_table("acme", "d");
+        assert_eq!(st_d3, 200);
+        let d_fields = load_d3
+            .get("metadata")
+            .unwrap()
+            .get("schemas")
+            .unwrap()
+            .as_array()
+            .unwrap()[0]
+            .get("fields")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            d_fields[0].get("initial-default").unwrap(),
+            &JsonValue::String(big_default)
+        );
+        assert_eq!(d_fields[1].get("write-default").unwrap(), &five_k_nulls);
+        assert_eq!(d_fields[2].get("initial-default").unwrap(), &arr40);
+        assert_eq!(d_fields[3].get("write-default").unwrap(), &arr124_one);
+
+        let (st_s3, load_s3) = cat3.load_table("acme", "s");
+        assert_eq!(st_s3, 200);
+        let s3_meta = load_s3.get("metadata").unwrap();
+        let s3_schemas = s3_meta.get("schemas").unwrap().as_array().unwrap();
+        let s3_stats = s3_meta.get("statistics").unwrap().as_array().unwrap();
+        let s3_pstats = s3_meta
+            .get("partition-statistics")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(s3_schemas.len(), schemas_len);
+        assert_eq!(s3_stats.len(), stats_len);
+        assert_eq!(s3_pstats.len(), pstats_len);
+        assert_eq!(
+            s3_stats[0].get("blob").unwrap(),
+            &JsonValue::String(big_stats)
+        );
+        assert_eq!(s3_stats[1].get("blob").unwrap(), &arr40);
+        assert_eq!(s3_pstats[0].get("blob").unwrap(), &seventeen_k_nulls);
+        assert_eq!(
+            s3_schemas[1].get("fields").unwrap().as_array().unwrap()[1]
+                .get("write-default")
+                .unwrap(),
+            &arr122_one
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalog_state_opens_at_full_request_depth() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_iceberg_full_depth_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let arr124_one_str = format!("{}1{}", "[".repeat(124), "]".repeat(124));
+        let arr124_one_val = json::parse(&arr124_one_str).unwrap();
+        let hand_written = format!(
+            r#"{{"version":1,"namespaces":{{"acme":{{"properties":{{}},"tables":{{"deep_t":{{"table_location":"file:///tmp/wh/acme/deep_t","metadata_location":"file:///tmp/wh/acme/deep_t/metadata/v0.metadata.json","metadata":{{"format-version":2,"table-uuid":"11111111-1111-4111-8111-111111111111","location":"file:///tmp/wh/acme/deep_t","last-sequence-number":0,"last-updated-ms":0,"last-column-id":1,"current-schema-id":0,"schemas":[{{"type":"struct","schema-id":0,"fields":[{{"id":1,"name":"a","type":"string","required":false,"write-default":{arr124_one_str}}}]}}],"default-spec-id":0,"partition-specs":[{{"spec-id":0,"fields":[]}}],"last-partition-id":999,"default-sort-order-id":0,"sort-orders":[{{"order-id":0,"fields":[]}}],"properties":{{}},"snapshots":[],"snapshot-log":[],"metadata-log":[],"refs":{{}}}}}}}}}}}}}}"#
+        );
+
+        // Global json::parse keeps its 128-level limit and refuses the wrapped state file.
+        assert!(
+            json::parse(&hand_written).is_err(),
+            "global json::parse must still refuse catalog_state.json nested beyond 128 containers"
+        );
+
+        let state_path = dir.join("catalog_state.json");
+        fs::write(&state_path, hand_written.as_bytes()).unwrap();
+
+        let cat = IcebergRestCatalog::open(&dir, "file:///tmp/wh")
+            .expect("catalog open must accept full request nesting depth in catalog_state.json");
+        let (st_load, load_val) = cat.load_table("acme", "deep_t");
+        assert_eq!(st_load, 200);
+        assert_eq!(
+            load_val
+                .get("metadata")
+                .unwrap()
+                .get("schemas")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .get("fields")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .get("write-default")
+                .unwrap(),
+            &arr124_one_val
+        );
+
+        // Saving a new namespace persists cleanly and reopens with full fidelity.
+        assert_eq!(cat.create_namespace("beta", BTreeMap::new()).0, 200);
+        drop(cat);
+
+        let persisted_raw = fs::read_to_string(&state_path).unwrap();
+        assert!(
+            json::parse(&persisted_raw).is_err(),
+            "global json::parse must still refuse persisted catalog_state.json nested beyond 128 containers"
+        );
+
+        let reopened = IcebergRestCatalog::open(&dir, "file:///tmp/wh")
+            .expect("reopening after saving a new namespace must succeed");
+        let (st_ns, ns_val) = reopened.list_namespaces(None);
+        assert_eq!(st_ns, 200);
+        let ns_list = ns_val.get("namespaces").unwrap().as_array().unwrap();
+        assert!(
+            ns_list
+                .iter()
+                .any(|n| n.as_array().and_then(|a| a.first()).and_then(|x| x.as_str()) == Some("beta")),
+            "new namespace beta must persist across reopen: {ns_val:?}"
+        );
+        let (st_load2, load_val2) = reopened.load_table("acme", "deep_t");
+        assert_eq!(st_load2, 200);
+        assert_eq!(
+            load_val2
+                .get("metadata")
+                .unwrap()
+                .get("schemas")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .get("fields")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .get("write-default")
+                .unwrap(),
+            &arr124_one_val
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalog_state_above_256_mib_persists_reopens_and_shrinks() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_iceberg_above_256m_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cat = IcebergRestCatalog::open(&dir, "").unwrap();
+        let mut big_props = BTreeMap::new();
+        big_props.insert("pad".into(), "x".repeat(257 * 1024 * 1024));
+        let (st_ns, _) = cat.create_namespace("big", big_props);
+        assert_eq!(st_ns, 200, "catalog state above 256 MiB must persist");
+
+        let (st_tbl, _) = cat.create_table_from_spec(
+            "big",
+            "t",
+            None,
+            None,
+            None,
+            BTreeMap::new(),
+            None,
+        );
+        assert_eq!(st_tbl, 200, "creating table in >256 MiB catalog must succeed");
+        let state_len = fs::metadata(dir.join("catalog_state.json")).unwrap().len();
+        assert!(
+            state_len > MAX_EXTERNAL_FILE_BYTES,
+            "expected catalog_state.json > 256 MiB, got {state_len}"
+        );
+        drop(cat);
+
+        // Reopen over the >256 MiB state file and verify drop with purgeRequested=true shrinks it.
+        let reopened = IcebergRestCatalog::open(&dir, "")
+            .expect("IcebergRestCatalog::open must load >256 MiB catalog_state.json");
+        assert_eq!(reopened.load_table("big", "t").0, 200);
+        assert_eq!(
+            reopened.drop_table_with_purge("big", "t", true).0,
+            204,
+            "drop_table_with_purge on >256 MiB catalog must succeed"
+        );
+        assert_eq!(reopened.drop_namespace("big").0, 204);
+        let shrunk_len = fs::metadata(dir.join("catalog_state.json")).unwrap().len();
+        assert!(
+            shrunk_len < 1024,
+            "expected shrunk catalog_state.json after drops, got {shrunk_len}"
+        );
+        drop(reopened);
+
+        // Symlinked catalog_state.json must still be refused by O_NOFOLLOW.
+        #[cfg(unix)]
+        {
+            let target = dir.join("real_state.json");
+            fs::write(&target, r#"{"namespaces":{}}"#).unwrap();
+            let state_file = dir.join("catalog_state.json");
+            fs::remove_file(&state_file).unwrap();
+            std::os::unix::fs::symlink(&target, &state_file).unwrap();
+            assert!(
+                IcebergRestCatalog::open(&dir, "").is_err(),
+                "symlinked catalog_state.json must still fail open"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_new_table_folder_skips_missing_namespace_existing_table_overlap_and_classifies_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_iceberg_check_folder_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cat = IcebergRestCatalog::open(dir.join("cat"), "").unwrap();
+
+        // Missing namespace -> Ok and writes nothing.
+        let missing_ns_loc = dir.join("missing_ns_tbl");
+        cat.check_new_table_folder("no_such_ns", "t", &missing_ns_loc.to_string_lossy())
+            .expect("missing namespace must return Ok");
+        assert!(
+            !missing_ns_loc.exists(),
+            "missing namespace check must not create any directory"
+        );
+
+        assert_eq!(cat.create_namespace("n", BTreeMap::new()).0, 200);
+
+        // Bucket address and wrong form -> Ok and writes nothing.
+        cat.check_new_table_folder("n", "t", "s3://bucket/t")
+            .expect("s3 location must return Ok");
+        cat.check_new_table_folder("n", "t", "gs://bucket/t")
+            .expect("gs location must return Ok");
+        cat.check_new_table_folder("n", "t", "http://bad/t")
+            .expect("unsupported scheme must return Ok");
+        fs::create_dir_all(dir.join("x")).unwrap();
+        let dotdot_loc = dir.join("x").join("..").join("escape");
+        cat.check_new_table_folder("n", "t", &dotdot_loc.to_string_lossy())
+            .expect("dotdot location must return Ok");
+        assert!(
+            !dir.join("escape").exists(),
+            "dotdot location check must not create escaped directory"
+        );
+        cat.check_new_table_folder("n", "bad.name", &missing_ns_loc.to_string_lossy())
+            .expect("invalid table ident must return Ok");
+        assert!(!missing_ns_loc.exists());
+
+        // Create an existing table at `<dir>/existing`.
+        let existing_loc = dir.join("existing");
+        let (st, _) = cat.create_table_from_spec(
+            "n",
+            "t_existing",
+            None,
+            None,
+            None,
+            BTreeMap::new(),
+            Some(existing_loc.to_string_lossy().into_owned()),
+        );
+        assert_eq!(st, 200);
+
+        // Existing table -> Ok and writes nothing to the candidate location.
+        let dup_loc = dir.join("dup_unused");
+        cat.check_new_table_folder("n", "t_existing", &dup_loc.to_string_lossy())
+            .expect("existing table must return Ok");
+        assert!(
+            !dup_loc.exists(),
+            "existing table check must not create any directory"
+        );
+
+        // Overlapping table location (child and exact) -> Ok and writes nothing.
+        let overlap_child = existing_loc.join("sub_tbl");
+        cat.check_new_table_folder("n", "t_overlap", &overlap_child.to_string_lossy())
+            .expect("overlapping child location must return Ok");
+        assert!(
+            !overlap_child.exists(),
+            "overlap check must not create any directory"
+        );
+        cat.check_new_table_folder("n", "t_overlap_same", &existing_loc.to_string_lossy())
+            .expect("overlapping exact location must return Ok");
+
+        // StorageFull -> ResourceExhausted (503).
+        let full_loc = dir.join("disk_full_tbl");
+        let full_err = cat
+            .check_new_table_folder_with_writer(
+                "n",
+                "t_full",
+                &full_loc.to_string_lossy(),
+                |_, _| Err(DbError::Io(std::io::Error::from(std::io::ErrorKind::StorageFull))),
+            )
+            .expect_err("StorageFull must return Err");
+        assert!(
+            matches!(full_err, DbError::ResourceExhausted(_)),
+            "StorageFull must map to ResourceExhausted, got {full_err:?}"
+        );
+
+        // All path-fault ErrorKinds -> InvalidArgument with Iceberg 400 JSON and fixed words.
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::ReadOnlyFilesystem,
+            std::io::ErrorKind::NotADirectory,
+            std::io::ErrorKind::AlreadyExists,
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::InvalidFilename,
+        ] {
+            let err = classify_table_folder_error(DbError::Io(std::io::Error::from(kind)));
+            let DbError::InvalidArgument(msg) = err else {
+                panic!("expected InvalidArgument for {kind:?}, got {err:?}");
+            };
+            let parsed = json::parse(&msg).expect("Iceberg JSON error");
+            let obj = parsed.get("error").and_then(|v| v.as_object()).unwrap();
+            assert_eq!(obj.get("code"), Some(&JsonValue::Int(400)));
+            assert_eq!(
+                obj.get("type").and_then(|v| v.as_str()),
+                Some("BadRequestException")
+            );
+            let text = obj.get("message").and_then(|v| v.as_str()).unwrap();
+            assert!(!text.is_empty());
+            assert!(!text.contains(&dir.to_string_lossy().into_owned()));
+        }
+
+        // file:// URI pointing through a blocking file -> InvalidArgument with no path.
+        let file_uri_blocker = dir.join("f_uri");
+        fs::write(&file_uri_blocker, b"file").unwrap();
+        let blocked_file_uri = local_file_uri(&file_uri_blocker.join("t"));
+        let file_uri_err = cat
+            .check_new_table_folder("n", "t_blocked_uri", &blocked_file_uri)
+            .expect_err("file:// URI with blocking file parent must be refused");
+        assert!(
+            matches!(&file_uri_err, DbError::InvalidArgument(m) if !m.contains(&blocked_file_uri)),
+            "file:// blocked location must map to InvalidArgument without path, got {file_uri_err:?}"
+        );
+
+        // Ordinary file blocking parent -> InvalidArgument with no path.
+        let file_blocker = dir.join("f");
+        fs::write(&file_blocker, b"file").unwrap();
+        let blocked_loc = file_blocker.join("t").to_string_lossy().into_owned();
+        let err = cat
+            .check_new_table_folder("n", "t_blocked", &blocked_loc)
+            .expect_err("file parent must be refused");
+        match err {
+            DbError::InvalidArgument(msg) => {
+                assert!(!msg.contains(&blocked_loc), "must not include path: {msg}");
+                let parsed = json::parse(&msg).unwrap();
+                assert_eq!(
+                    parsed.get("error").and_then(|e| e.get("code")),
+                    Some(&JsonValue::Int(400))
+                );
+            }
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+
+        // Symlinked v0.metadata.json, version-hint.text, and symlink loops -> InvalidArgument.
+        #[cfg(unix)]
+        {
+            let target_file = dir.join("sym_target.txt");
+            fs::write(&target_file, b"ok").unwrap();
+            for fname in ["v0.metadata.json", "version-hint.text"] {
+                let sym_loc = dir.join(format!("sym_{fname}"));
+                fs::create_dir_all(sym_loc.join("metadata")).unwrap();
+                std::os::unix::fs::symlink(&target_file, sym_loc.join("metadata").join(fname))
+                    .unwrap();
+                let err = cat
+                    .check_new_table_folder("n", "t_sym", &sym_loc.to_string_lossy())
+                    .expect_err("symlinked metadata file must be refused");
+                assert!(
+                    matches!(err, DbError::InvalidArgument(_)),
+                    "symlinked {fname} must map to InvalidArgument, got {err:?}"
+                );
+            }
+
+            // Self-referential symlink folder -> InvalidArgument (HTTP 400), not 503 retry.
+            let loop_self = dir.join("loop_self");
+            std::os::unix::fs::symlink(&loop_self, &loop_self).unwrap();
+            let loop_self_loc = loop_self.to_string_lossy().into_owned();
+            let loop_err = cat
+                .check_new_table_folder("n", "t_loop_self", &loop_self_loc)
+                .expect_err("self-referential symlink folder must be refused");
+            match loop_err {
+                DbError::InvalidArgument(msg) => {
+                    assert!(!msg.contains(&loop_self_loc), "must not include path: {msg}");
+                    let parsed = json::parse(&msg).expect("Iceberg JSON error");
+                    assert_eq!(
+                        parsed.get("error").and_then(|e| e.get("code")),
+                        Some(&JsonValue::Int(400))
+                    );
+                }
+                other => {
+                    panic!("self-referential symlink must map to InvalidArgument, got {other:?}")
+                }
+            }
+
+            // Mutual symlink cycle (loop_a -> loop_b -> loop_a) -> InvalidArgument (HTTP 400).
+            let loop_a = dir.join("loop_a");
+            let loop_b = dir.join("loop_b");
+            std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+            std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+            let loop_cycle_loc = loop_a.join("t").to_string_lossy().into_owned();
+            let cycle_err = cat
+                .check_new_table_folder("n", "t_loop_cycle", &loop_cycle_loc)
+                .expect_err("mutual symlink cycle must be refused");
+            assert!(
+                matches!(&cycle_err, DbError::InvalidArgument(m) if !m.contains(&loop_cycle_loc)),
+                "mutual symlink cycle must map to InvalidArgument without path, got {cycle_err:?}"
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            let loop_err = classify_table_folder_error(DbError::Io(
+                std::io::Error::from_raw_os_error(1921),
+            ));
+            assert!(
+                matches!(loop_err, DbError::InvalidArgument(_)),
+                "ERROR_CANT_RESOLVE_FILENAME must map to InvalidArgument, got {loop_err:?}"
+            );
+        }
+
+        // Writable folder -> Ok and probe file is deleted.
+        let good_loc = dir.join("good_tbl");
+        cat.check_new_table_folder("n", "t_good", &good_loc.to_string_lossy())
+            .expect("writable folder must return Ok");
+        let leftover: Vec<_> = fs::read_dir(good_loc.join("metadata")).unwrap().collect();
+        assert!(
+            leftover.is_empty(),
+            "probe file must be removed after check, found {leftover:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_table_folder_with_writer_skips_missing_and_catalog_dir_and_classifies_storage_full() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_iceberg_check_table_folder_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cat_dir = dir.join("cat");
+        let cat = IcebergRestCatalog::open(&cat_dir, "").unwrap();
+        assert_eq!(cat.create_namespace("n", BTreeMap::new()).0, 200);
+
+        // 1. Missing table (and missing namespace) -> Ok and writer is never called.
+        cat.check_table_folder_with_writer("no_such_ns", "t", 1, |_, _| {
+            panic!("writer must not be called for missing namespace");
+        })
+        .expect("missing namespace must return Ok");
+        cat.check_table_folder_with_writer("n", "missing_tbl", 1, |_, _| {
+            panic!("writer must not be called for missing table");
+        })
+        .expect("missing table must return Ok");
+
+        // 2. Default table inside catalog_dir -> Ok and writer is never called.
+        assert_eq!(
+            cat.create_table_from_spec("n", "t_default", None, None, None, BTreeMap::new(), None)
+                .0,
+            200
+        );
+        cat.check_table_folder_with_writer("n", "t_default", 1, |_, _| {
+            panic!("writer must not be called for default catalog_dir table");
+        })
+        .expect("default table inside catalog_dir must return Ok");
+
+        // 3. Explicit table location inside catalog_dir -> Ok and writer is never called.
+        let inside_loc = cat_dir.join("explicit_inside").join("t_inside");
+        assert_eq!(
+            cat.create_table_from_spec(
+                "n",
+                "t_inside",
+                None,
+                None,
+                None,
+                BTreeMap::new(),
+                Some(inside_loc.to_string_lossy().into_owned()),
+            )
+            .0,
+            200
+        );
+        cat.check_table_folder_with_writer("n", "t_inside", 1, |_, _| {
+            panic!("writer must not be called for explicit location inside catalog_dir");
+        })
+        .expect("explicit table inside catalog_dir must return Ok");
+
+        // 4. External table with StorageFull writer -> ResourceExhausted (HTTP 503).
+        let ext_loc = dir.join("lake").join("t_ext");
+        assert_eq!(
+            cat.create_table_from_spec(
+                "n",
+                "t_ext",
+                None,
+                None,
+                None,
+                BTreeMap::new(),
+                Some(ext_loc.to_string_lossy().into_owned()),
+            )
+            .0,
+            200
+        );
+        let full_err = cat
+            .check_table_folder_with_writer("n", "t_ext", 1, |_, _| {
+                Err(DbError::Io(std::io::Error::from(
+                    std::io::ErrorKind::StorageFull,
+                )))
+            })
+            .expect_err("StorageFull must fail");
+        assert!(
+            matches!(full_err, DbError::ResourceExhausted(_)),
+            "StorageFull must map to ResourceExhausted, got {full_err:?}"
+        );
+
+        // 5. External table with blocking directory at v2.metadata.json:
+        //    added=2 targets v2 -> InvalidArgument (400 Iceberg JSON, no path);
+        //    added=1 targets v1 -> Ok and probe file is cleaned up.
+        fs::create_dir_all(ext_loc.join("metadata").join("v2.metadata.json")).unwrap();
+        let blocked_err = cat
+            .check_table_folder("n", "t_ext", 2)
+            .expect_err("v2 dir must refuse added=2");
+        match blocked_err {
+            DbError::InvalidArgument(msg) => {
+                assert!(
+                    !msg.contains(&dir.to_string_lossy().into_owned()),
+                    "must not expose path: {msg}"
+                );
+                let parsed = json::parse(&msg).expect("Iceberg JSON error");
+                assert_eq!(
+                    parsed.get("error").and_then(|e| e.get("code")),
+                    Some(&JsonValue::Int(400))
+                );
+            }
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+        cat.check_table_folder("n", "t_ext", 1)
+            .expect("v1 is free so added=1 must succeed");
+        let leftovers: Vec<String> = fs::read_dir(ext_loc.join("metadata"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".check"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover check files: {leftovers:?}");
+
+        // 6. External table whose metadata folder was deleted -> falls back inside catalog_dir ->
+        //    Ok and writer is never called, and metadata folder is not recreated.
+        fs::remove_dir_all(ext_loc.join("metadata")).unwrap();
+        cat.check_table_folder_with_writer("n", "t_ext", 1, |_, _| {
+            panic!("writer must not be called when external metadata folder is deleted");
+        })
+        .expect("deleted external metadata folder must return Ok");
+        assert!(
+            !ext_loc.join("metadata").exists(),
+            "check_table_folder must not recreate deleted external metadata folder"
+        );
+
+        drop(cat);
         let _ = fs::remove_dir_all(&dir);
     }
 }

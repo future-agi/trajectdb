@@ -353,6 +353,7 @@ pub fn spawn_pgwire_server_with_config(db: TrajectDb, mut cfg: PgWireConfig) -> 
                     let cancel_c = cancel_registry.clone();
                     if thread::Builder::new()
                         .name("trajectdb-pgwire-sess".into())
+                        .stack_size(8 * 1024 * 1024)
                         .spawn(move || {
                             struct ConnSlotGuard(Arc<AtomicUsize>);
                             impl Drop for ConnSlotGuard {
@@ -6214,6 +6215,7 @@ fn pg_permission_state(msg: &str) -> &'static str {
 }
 
 fn pg_statement_state(msg: &str) -> &'static str {
+    let detail = msg.strip_prefix("Invalid argument: ").unwrap_or(msg);
     if msg.starts_with("SQLSTATE 0A000: ") {
         "0A000"
     } else if msg.starts_with(crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_PREFIX) {
@@ -6224,18 +6226,27 @@ fn pg_statement_state(msg: &str) -> &'static str {
     } else if msg.starts_with("permission denied: ") {
         // Some statement checks still return InvalidArgument for a denied query.
         "42501"
-    } else if msg.strip_prefix("Invalid argument: ").unwrap_or(msg)
-        == "cannot parse number in comparison (SQLSTATE 22P02)"
+    } else if detail.starts_with("UNIQUE / PRIMARY KEY constraint violated on '") {
+        // Duplicate primary or unique key (`unique_violation`).
+        "23505"
+    } else if detail.starts_with("NOT NULL / PRIMARY KEY constraint violated on '")
+        || detail.starts_with("cannot insert NULL into non-Nullable column '")
     {
+        // Missing value for a NOT NULL / non-Nullable / PRIMARY KEY column (`not_null_violation`).
+        "23502"
+    } else if detail.starts_with("serialization conflict on '") {
+        // Concurrent transaction write conflict (`serialization_failure`).
+        "40001"
+    } else if detail == "cannot parse number in comparison (SQLSTATE 22P02)" {
         "22P02"
-    } else if is_container_text_refusal(msg.strip_prefix("Invalid argument: ").unwrap_or(msg)) {
+    } else if is_container_text_refusal(detail) {
         // A value of the wrong type for an `Array`, `Tuple` or `Map` column: PostgreSQL reports
         // an expression of the wrong type for a column as datatype_mismatch.
         "42804"
-    } else if is_temporal_range_refusal(msg.strip_prefix("Invalid argument: ").unwrap_or(msg)) {
+    } else if is_temporal_range_refusal(detail) {
         // Out-of-range date, timestamp, or timezone field (`datetime_field_overflow`).
         "22008"
-    } else if is_temporal_syntax_refusal(msg.strip_prefix("Invalid argument: ").unwrap_or(msg)) {
+    } else if is_temporal_syntax_refusal(detail) {
         // Malformed date, timestamp, or interval string literal/parameter (`invalid_datetime_format`).
         "22007"
     } else if msg.starts_with("unknown table ")
@@ -6281,12 +6292,32 @@ pub(crate) fn pg_shard_sqlstate(msg: &str) -> Option<&'static str> {
     pg_shard_sqlstate_at(msg, 0)
 }
 
+/// SQLSTATE for a failure returned by `commit_tx_in` / `commit_tx_in_chained`: preserve
+/// specific integrity, permission, I/O, and serialization codes (`23505`, `23502`, `40001`,
+/// `25006`, etc.) while keeping `40001` (`serialization_failure`) for any otherwise unmapped
+/// commit conflict so drivers continue retrying real transaction write conflicts.
+fn pg_commit_sqlstate(error: &DbError) -> &'static str {
+    match pg_sqlstate(error, false) {
+        "42000" => "40001",
+        state => state,
+    }
+}
+
 /// The tagged message inside a coordinator's Multi-Raft write failure, if `msg` is one.
 fn strip_multiraft_write_failure(msg: &str) -> Option<&str> {
     let (sid, inner) = msg
         .strip_prefix("Multi-Raft quorum write failed for shard ")?
         .split_once(": ")?;
     (!sid.is_empty() && sid.bytes().all(|b| b.is_ascii_digit())).then_some(inner)
+}
+
+/// The underlying error text inside a ClickHouse HTTP plain-text exception
+/// (`Code: <n>. DB::Exception: <message>`), if `msg` carries that prefix.
+fn strip_clickhouse_exception_prefix(msg: &str) -> Option<&str> {
+    let rest = msg.trim_start().strip_prefix("Code: ")?;
+    let (code, tail) = rest.split_once(". DB::Exception: ")?;
+    let digits = code.strip_prefix('-').unwrap_or(code);
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(tail.trim())
 }
 
 // A shard can itself be a coordinator, so bodies may nest. Bound the nesting.
@@ -6307,6 +6338,10 @@ fn pg_shard_sqlstate_at(msg: &str, depth: usize) -> Option<&'static str> {
     if let Some(inner) = strip_multiraft_write_failure(msg) {
         return Some(pg_relayed_error_state(None, inner, false));
     }
+    // Plain-text ClickHouse HTTP exception returned directly from a shard write route.
+    if let Some(inner) = strip_clickhouse_exception_prefix(msg) {
+        return Some(pg_relayed_error_state(None, inner, false));
+    }
     None
 }
 
@@ -6321,10 +6356,19 @@ fn pg_shard_body_sqlstate(status: Option<&str>, json: &str, depth: usize) -> Opt
                 .as_str()?
                 .strip_prefix("HTTP ")?
                 .split_once(": ")?;
-            pg_shard_body_sqlstate(Some(status), inner, depth + 1).or_else(|| {
-                strip_multiraft_write_failure(inner)
-                    .map(|error| pg_relayed_error_state(Some(status), error, false))
-            })
+            pg_shard_body_sqlstate(Some(status), inner, depth + 1)
+                .or_else(|| {
+                    strip_multiraft_write_failure(inner)
+                        .map(|error| pg_relayed_error_state(Some(status), error, false))
+                })
+                .or_else(|| {
+                    strip_clickhouse_exception_prefix(inner)
+                        .map(|error| pg_relayed_error_state(Some(status), error, false))
+                })
+                .or_else(|| {
+                    let state = pg_relayed_error_state(Some(status), inner, false);
+                    (state != "42000").then_some(state)
+                })
         });
     }
     let error = body.get("error")?.as_str()?;
@@ -6343,12 +6387,15 @@ fn pg_shard_body_sqlstate(status: Option<&str>, json: &str, depth: usize) -> Opt
 /// The code for the message of a relayed shard error, from its leading `DbError` tag and the
 /// shard's HTTP status. `retry_hint` is set when the reply carried `retry_after_ms`.
 fn pg_relayed_error_state(status: Option<&str>, error: &str, retry_hint: bool) -> &'static str {
+    let error = strip_clickhouse_exception_prefix(error).unwrap_or(error);
     if error.starts_with("Query parse error: ") {
         "42601"
     } else if let Some(detail) = error.strip_prefix("Not found: ") {
         pg_missing_object_state(detail)
     } else if let Some(detail) = error.strip_prefix("Permission denied: ") {
         pg_permission_state(detail)
+    } else if error.starts_with("Conflict: ") {
+        "40001"
     } else if status == Some("504") || error.starts_with("Timeout exceeded: ") {
         "57014"
     } else if status == Some("429") || error.starts_with("Resource exhausted: ") {
@@ -7446,7 +7493,7 @@ fn exec_pg_sql(
         if *tx_state == PgTxState::InTx || db.in_transaction_in(ctx.session_id) {
             db.commit_tx_in(ctx.session_id).map_err(|e| {
                 *tx_state = PgTxState::Idle;
-                ("40001".into(), e.to_string())
+                (pg_commit_sqlstate(&e).into(), e.to_string())
             })?;
             *tx_state = PgTxState::Idle;
             session_params.insert("transaction_read_only".into(), idle_ro.into());
@@ -7468,7 +7515,7 @@ fn exec_pg_sql(
             if let Err(e) = db.commit_tx_in_chained(ctx.session_id, true) {
                 *tx_state = PgTxState::Idle;
                 session_params.insert("transaction_read_only".into(), idle_ro.into());
-                return Err(("40001".into(), e.to_string()));
+                return Err((pg_commit_sqlstate(&e).into(), e.to_string()));
             }
             "COMMIT"
         } else {
@@ -7538,7 +7585,11 @@ fn exec_pg_sql(
         }
         db.savepoint_in(ctx.session_id, sp_name).map_err(|e| {
             *tx_state = PgTxState::Failed;
-            ("25P01".into(), e.to_string())
+            let code = match e {
+                crate::error::DbError::ResourceExhausted(_) => "54000",
+                _ => "25P01",
+            };
+            (code.into(), e.to_string())
         })?;
         return Ok(pg_command_ok("SAVEPOINT"));
     }
@@ -7558,34 +7609,26 @@ fn exec_pg_sql(
                 "RELEASE SAVEPOINT can only be used in transaction blocks".into(),
             ));
         }
-        let target = sp_name.to_ascii_lowercase();
-        let released = {
-            let mut guard = db
-                .inner
-                .write()
-                .map_err(|e| ("XX000".into(), e.to_string()))?;
-            let Some(tx) = guard.active_txs.get_mut(ctx.session_id) else {
+        match db.release_savepoint_in(ctx.session_id, sp_name) {
+            Ok(()) => return Ok(pg_command_ok("RELEASE")),
+            Err(crate::error::DbError::NotFound(_)) => {
+                *tx_state = PgTxState::Failed;
+                return Err((
+                    "3B001".into(),
+                    format!("savepoint \"{sp_name}\" does not exist"),
+                ));
+            }
+            Err(crate::error::DbError::InvalidArgument(_)) => {
                 return Err((
                     "25P01".into(),
                     "RELEASE SAVEPOINT can only be used in transaction blocks".into(),
                 ));
-            };
-            if let Some(pos) = tx.savepoints.iter().rposition(|(n, _, _, _)| n == &target) {
-                // Pop the named savepoint and any later nested savepoints while keeping staged writes.
-                tx.savepoints.truncate(pos);
-                true
-            } else {
-                false
             }
-        };
-        if !released {
-            *tx_state = PgTxState::Failed;
-            return Err((
-                "3B001".into(),
-                format!("savepoint \"{sp_name}\" does not exist"),
-            ));
+            Err(e) => {
+                *tx_state = PgTxState::Failed;
+                return Err(("XX000".into(), e.to_string()));
+            }
         }
-        return Ok(pg_command_ok("RELEASE"));
     }
 
     // A role change this session cannot apply is refused, never acknowledged without effect.
@@ -8691,7 +8734,7 @@ impl PgCatalogAccess {
                 deny_all: true,
             };
         };
-        let Ok(Some(rdef)) = guard.eval_lsm.get_role(rn) else {
+        let Ok(Some((rdef, policies))) = guard.role_and_policies_for_auth(rn) else {
             return Self {
                 role_filter: PgRoleTableFilter::None,
                 explicit_allowed_tables: std::collections::HashSet::new(),
@@ -8708,22 +8751,18 @@ impl PgCatalogAccess {
             .map(|t| t.to_ascii_lowercase())
             .collect();
         let mut tenant_values = Vec::new();
-        if !is_admin
-            && let Ok(policies) = guard.eval_lsm.all_policies()
-        {
+        if !is_admin {
             for p in policies {
-                if p.role_name.eq_ignore_ascii_case(rn) {
-                    let col = p.filter_column.trim().to_ascii_lowercase();
-                    if matches!(
-                        col.as_str(),
-                        "project_id" | "tenant_id" | "org_id" | "workspace_id"
-                    ) && !p.filter_value.trim().is_empty()
-                        && !tenant_values
-                            .iter()
-                            .any(|v: &String| v.eq_ignore_ascii_case(p.filter_value.trim()))
-                    {
-                        tenant_values.push(p.filter_value.trim().to_string());
-                    }
+                let col = p.filter_column.trim().to_ascii_lowercase();
+                if matches!(
+                    col.as_str(),
+                    "project_id" | "tenant_id" | "org_id" | "workspace_id"
+                ) && !p.filter_value.trim().is_empty()
+                    && !tenant_values
+                        .iter()
+                        .any(|v: &String| v.eq_ignore_ascii_case(p.filter_value.trim()))
+                {
+                    tenant_values.push(p.filter_value.trim().to_string());
                 }
             }
         }
@@ -18913,4 +18952,291 @@ ORDER BY 1,2"#;
     ));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pgwire_public_and_catalog_qualified_order_by_limit_and_where_match_short_name() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    fn write_msg(stream: &mut TcpStream, tag: u8, payload: &[u8]) {
+        let len = (payload.len() + 4) as u32;
+        stream.write_all(&[tag]).unwrap();
+        stream.write_all(&len.to_be_bytes()).unwrap();
+        stream.write_all(payload).unwrap();
+    }
+
+    fn read_msg(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+        let mut hdr = [0u8; 5];
+        stream.read_exact(&mut hdr).unwrap();
+        let tag = hdr[0];
+        let len = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+        let mut body = vec![0u8; len - 4];
+        stream.read_exact(&mut body).unwrap();
+        (tag, body)
+    }
+
+    fn parse_data_row(body: &[u8]) -> Vec<Option<String>> {
+        let n = u16::from_be_bytes(body[0..2].try_into().unwrap()) as usize;
+        let mut pos = 2usize;
+        let mut row = Vec::with_capacity(n);
+        for _ in 0..n {
+            let len = i32::from_be_bytes(body[pos..pos + 4].try_into().unwrap());
+            pos += 4;
+            if len < 0 {
+                row.push(None);
+            } else {
+                let ulen = len as usize;
+                row.push(Some(
+                    String::from_utf8(body[pos..pos + ulen].to_vec()).unwrap(),
+                ));
+                pos += ulen;
+            }
+        }
+        row
+    }
+
+    fn simple_query(stream: &mut TcpStream, sql: &str) -> Vec<Vec<Option<String>>> {
+        let mut payload = sql.as_bytes().to_vec();
+        payload.push(0);
+        write_msg(stream, b'Q', &payload);
+        stream.flush().unwrap();
+        let mut rows = Vec::new();
+        loop {
+            let (tag, body) = read_msg(stream);
+            match tag {
+                b'D' => rows.push(parse_data_row(&body)),
+                b'E' => panic!(
+                    "PG simple query error for `{sql}`: {}",
+                    String::from_utf8_lossy(&body)
+                ),
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        rows
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_pgwire_public_order_by_limit_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+    db.query("CREATE TABLE events (ts Int64, v String) ENGINE = MergeTree ORDER BY ts")
+        .unwrap();
+    db.query("INSERT INTO events VALUES (1, 'first'), (2, 'second'), (3, 'third')")
+        .unwrap();
+
+    let pg = spawn_pgwire_server_with_config(db.clone(), PgWireConfig::new("127.0.0.1:0")).unwrap();
+    let mut stream = TcpStream::connect(&pg.addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+
+    // PostgreSQL v3.0 startup handshake
+    let mut startup = Vec::new();
+    startup.extend_from_slice(&196608u32.to_be_bytes());
+    startup.extend_from_slice(b"user\0trajectdb\0\0");
+    let total_len = (startup.len() + 4) as u32;
+    stream.write_all(&total_len.to_be_bytes()).unwrap();
+    stream.write_all(&startup).unwrap();
+    stream.flush().unwrap();
+    loop {
+        let (tag, body) = read_msg(&mut stream);
+        match tag {
+            b'Z' => break,
+            b'E' => panic!("PG startup error: {}", String::from_utf8_lossy(&body)),
+            _ => {}
+        }
+    }
+
+    let expected_top1 = simple_query(
+        &mut stream,
+        "SELECT ts, v FROM events ORDER BY events.ts DESC LIMIT 1",
+    );
+    assert_eq!(
+        expected_top1,
+        vec![vec![Some("3".into()), Some("third".into())]]
+    );
+
+    let expected_star = simple_query(
+        &mut stream,
+        "SELECT * FROM events ORDER BY events.ts DESC LIMIT 1",
+    );
+    assert_eq!(expected_star, expected_top1);
+
+    let expected_where = simple_query(
+        &mut stream,
+        "SELECT ts, v FROM events WHERE events.ts = 3",
+    );
+    assert_eq!(expected_where, expected_top1);
+
+    // Every `public.` and `trajectdb.public.` form (unquoted, double-quoted, SELECT *, WHERE)
+    // must return the exact same rows as the short name.
+    for sql in [
+        "SELECT ts, v FROM public.events ORDER BY public.events.ts DESC LIMIT 1",
+        "SELECT ts, v FROM trajectdb.public.events ORDER BY trajectdb.public.events.ts DESC LIMIT 1",
+        r#"SELECT ts, v FROM "public"."events" ORDER BY public."events"."ts" DESC LIMIT 1"#,
+        r#"SELECT ts, v FROM "trajectdb"."public"."events" ORDER BY trajectdb."public"."events"."ts" DESC LIMIT 1"#,
+        "SELECT `public`.`events`.`ts`, `public`.`events`.`v` FROM `public`.`events` ORDER BY `public`.`events`.`ts` DESC LIMIT 1",
+        "SELECT `trajectdb`.`public`.`events`.`ts`, `trajectdb`.`public`.`events`.`v` FROM `trajectdb`.`public`.`events` ORDER BY `trajectdb`.`public`.`events`.`ts` DESC LIMIT 1",
+        "SELECT * FROM public.events ORDER BY public.events.ts DESC LIMIT 1",
+        "SELECT * FROM trajectdb.public.events ORDER BY trajectdb.public.events.ts DESC LIMIT 1",
+        r#"SELECT * FROM "public"."events" ORDER BY public."events"."ts" DESC LIMIT 1"#,
+        r#"SELECT * FROM "trajectdb"."public"."events" ORDER BY trajectdb."public"."events"."ts" DESC LIMIT 1"#,
+        "SELECT * FROM `public`.`events` ORDER BY `public`.`events`.`ts` DESC LIMIT 1",
+        "SELECT * FROM `trajectdb`.`public`.`events` ORDER BY `trajectdb`.`public`.`events`.`ts` DESC LIMIT 1",
+        "SELECT ts, v FROM public.events WHERE public.events.ts = 3",
+        "SELECT ts, v FROM trajectdb.public.events WHERE trajectdb.public.events.ts = 3",
+        r#"SELECT * FROM "public"."events" WHERE public."events"."ts" = 3"#,
+        r#"SELECT * FROM "trajectdb"."public"."events" WHERE trajectdb."public"."events"."ts" = 3"#,
+        "SELECT * FROM `public`.`events` WHERE `public`.`events`.`ts` = 3",
+        "SELECT * FROM `trajectdb`.`public`.`events` WHERE `trajectdb`.`public`.`events`.`ts` = 3",
+    ] {
+        let got = simple_query(&mut stream, sql);
+        assert_eq!(
+            got, expected_top1,
+            "PGwire query `{sql}` must return the exact same rows as the short name"
+        );
+    }
+
+    drop(stream);
+    drop(pg);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[cfg(test)]
+#[test]
+fn pg_catalog_access_resolves_ephemeral_roles_and_policies() {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_pg_effective_roles_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut cfg = crate::engine::DbConfig::new(&dir);
+    cfg.wal_sync_mode = crate::storage::wal::SyncMode::Buffered;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // Create two tenant-scoped custom tables (`owner_role = None`, `tenant_scope = Some("acme" | "beta")`)
+    // via `CustomTableStore::create_table` so `PgCatalogAccess::can_see_custom_table` proves
+    // tenant policy scoping from `ephemeral_policies`.
+    for (tbl_name, tenant) in [("acme_tbl", "acme"), ("beta_tbl", "beta")] {
+        let schema = crate::storage::custom_tables::CustomTableSchema::new(
+            tbl_name,
+            vec![
+                crate::storage::custom_tables::CustomColDef::new(
+                    "id",
+                    crate::storage::custom_tables::CustomColType::UInt64,
+                ),
+                crate::storage::custom_tables::CustomColDef::new(
+                    "note",
+                    crate::storage::custom_tables::CustomColType::String,
+                ),
+            ],
+            crate::storage::custom_tables::CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        )
+        .with_tenant_scope(Some(tenant.into()));
+        db.custom_tables().create_table(schema, false).unwrap();
+    }
+
+    // Create stored role without stored policy on the writer before reopening read-only.
+    db.query("CREATE ROLE stored_eph_pol_pg").unwrap();
+    db.query("GRANT SELECT ON * TO stored_eph_pol_pg").unwrap();
+    db.flush().unwrap();
+    db.custom_tables().flush_all().unwrap();
+    drop(db);
+    let mut ro_cfg = crate::engine::DbConfig::new(&dir);
+    ro_cfg.read_only = true;
+    let db = TrajectDb::open(ro_cfg).unwrap();
+
+    // 1. Role and policy live strictly in memory (`ephemeral_roles` + `ephemeral_policies`).
+    let eph_role = crate::security::GrantedRole::from(crate::security::RoleDef {
+        role_name: "eph_pg_reader".into(),
+        is_superuser: false,
+        can_write: false,
+        can_admin: false,
+        allowed_tables: std::collections::HashSet::from(["*".to_string()]),
+        api_key: None,
+        created_ns: 1_700_000_000_003_000_000,
+    });
+    db.register_ephemeral_role(eph_role)
+        .unwrap();
+    {
+        let mut inner = db.inner.write().unwrap();
+        inner.ephemeral_policies.insert(
+            "eph_pg_reader_rls".into(),
+            crate::security::RlsPolicy {
+                policy_name: "eph_pg_reader_rls".into(),
+                table_name: "*".into(),
+                role_name: "eph_pg_reader".into(),
+                filter_column: "project_id".into(),
+                filter_value: "acme".into(),
+                created_ns: 1_700_000_000_003_000_000,
+            },
+        );
+    }
+
+    let access = PgCatalogAccess::resolve(&db, Some("eph_pg_reader"));
+    assert!(!access.deny_all, "ephemeral role must not fall back to deny_all");
+    assert!(access.allows_table("spans"), "ephemeral role must see spans");
+    assert_eq!(
+        access.tenant_values,
+        vec!["acme".to_string()],
+        "ephemeral policy must populate PgCatalogAccess::tenant_values"
+    );
+    let rels = collect_pg_catalog_relations(&db, &access);
+    let rel_names: Vec<&str> = rels.iter().map(|r| r.name.as_str()).collect();
+    assert!(
+        rel_names.contains(&"spans"),
+        "information_schema/pg_catalog must list spans for ephemeral role: {rel_names:?}"
+    );
+    assert!(
+        rel_names.contains(&"acme_tbl"),
+        "ephemeral acme role must see acme_tbl: {rel_names:?}"
+    );
+    assert!(
+        !rel_names.contains(&"beta_tbl"),
+        "ephemeral acme role must NOT see beta_tbl: {rel_names:?}"
+    );
+
+    // 2. Stored role without stored policy + in-memory ephemeral policy still scopes catalog access.
+    {
+        let mut inner = db.inner.write().unwrap();
+        inner.ephemeral_policies.insert(
+            "stored_eph_pol_pg_rls".into(),
+            crate::security::RlsPolicy {
+                policy_name: "stored_eph_pol_pg_rls".into(),
+                table_name: "*".into(),
+                role_name: "stored_eph_pol_pg".into(),
+                filter_column: "project_id".into(),
+                filter_value: "acme".into(),
+                created_ns: 1_700_000_000_004_000_000,
+            },
+        );
+    }
+    let access2 = PgCatalogAccess::resolve(&db, Some("stored_eph_pol_pg"));
+    assert!(!access2.deny_all);
+    assert_eq!(access2.tenant_values, vec!["acme".to_string()]);
+    let rels2 = collect_pg_catalog_relations(&db, &access2);
+    let rel_names2: Vec<&str> = rels2.iter().map(|r| r.name.as_str()).collect();
+    assert!(rel_names2.contains(&"acme_tbl"));
+    assert!(!rel_names2.contains(&"beta_tbl"));
+
+    // 3. Revoking the ephemeral role sets deny_all and hides all tables.
+    db.revoke_ephemeral_role("eph_pg_reader").unwrap();
+    let revoked_access = PgCatalogAccess::resolve(&db, Some("eph_pg_reader"));
+    assert!(revoked_access.deny_all);
+    assert!(collect_pg_catalog_relations(&db, &revoked_access).is_empty());
+
+    let _ = std::fs::remove_dir_all(dir);
 }

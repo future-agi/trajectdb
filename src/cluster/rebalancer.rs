@@ -136,6 +136,11 @@ pub struct ActiveMigration {
     /// migration rebuilt from the catalog, or saved by an earlier release); the roll-forward
     /// then fences at the current catalog epoch and records it.
     pub route_fence_epoch: u64,
+    /// Number of times a source shard backfill or score copy restarted from the start during this
+    /// migration (e.g. concurrent erasures or lost export snapshots).
+    pub source_restarts: u64,
+    /// Reason recorded for the most recent source restart during this migration.
+    pub last_source_restart_reason: Option<String>,
 }
 
 impl ActiveMigration {
@@ -164,6 +169,8 @@ impl ActiveMigration {
             last_error: None,
             register_outcome_unknown: false,
             route_fence_epoch: 0,
+            source_restarts: 0,
+            last_source_restart_reason: None,
         }
     }
 
@@ -219,6 +226,18 @@ impl ActiveMigration {
             "source_traces_pruned".into(),
             JsonValue::Int(self.source_traces_pruned as i64),
         );
+        if self.source_restarts > 0 {
+            m.insert(
+                "source_restarts".into(),
+                JsonValue::Int(self.source_restarts as i64),
+            );
+        }
+        if let Some(ref reason) = self.last_source_restart_reason {
+            m.insert(
+                "last_source_restart_reason".into(),
+                JsonValue::String(reason.clone()),
+            );
+        }
         m.insert(
             "new_shard_count".into(),
             JsonValue::Int(self.target_ring.shard_count() as i64),
@@ -1137,6 +1156,8 @@ impl MigrationRecord {
             last_error: None,
             register_outcome_unknown: false,
             route_fence_epoch: 0,
+            source_restarts: 0,
+            last_source_restart_reason: None,
         }
     }
 
@@ -1734,25 +1755,111 @@ pub trait ShardSplitTransport: Send + Sync {
         target_shard_id: u32,
         page_size: usize,
     ) -> Result<PartitionDigest> {
+        self.compute_migrating_digest_with_attempts(
+            shard_id,
+            endpoints,
+            export_id,
+            target_ring,
+            target_shard_id,
+            page_size,
+            5,
+        )
+    }
+
+    /// Like [`Self::compute_migrating_digest`], bounding total export attempts (for example `1`
+    /// while holding the cutover lock so conflicts fail fast without prolonging the lock hold).
+    #[allow(clippy::too_many_arguments)]
+    fn compute_migrating_digest_with_attempts(
+        &self,
+        shard_id: u32,
+        endpoints: &[String],
+        export_id: &str,
+        target_ring: &ConsistentHashRing,
+        target_shard_id: u32,
+        page_size: usize,
+        max_attempts: u32,
+    ) -> Result<PartitionDigest> {
+        self.compute_migrating_digest_with_options(
+            shard_id,
+            endpoints,
+            export_id,
+            target_ring,
+            target_shard_id,
+            page_size,
+            max_attempts,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_migrating_digest_with_options(
+        &self,
+        shard_id: u32,
+        endpoints: &[String],
+        export_id: &str,
+        target_ring: &ConsistentHashRing,
+        target_shard_id: u32,
+        page_size: usize,
+        max_attempts: u32,
+        redact_pii: bool,
+    ) -> Result<PartitionDigest> {
+        let max_attempts = max_attempts.max(1);
         let limit = page_size.clamp(1, 2_000);
-        let mut offset = 0usize;
-        let mut acc = PartitionDigestAccumulator::default();
+        let mut attempt = 1u32;
         loop {
-            let page = self.export_spans_page(shard_id, endpoints, export_id, offset, limit)?;
-            let count = page.spans.len();
-            for sp in &page.spans {
-                let key = span_routing_key(sp);
-                if target_ring.route(&key).map(|s| s.shard_id) == Some(target_shard_id) {
-                    acc.record_span(sp);
+            let attempt_export_id = if attempt == 1 {
+                export_id.to_string()
+            } else {
+                format!("{export_id}-a{attempt}")
+            };
+            let mut offset = 0usize;
+            let mut acc = PartitionDigestAccumulator::default();
+            let mut restart = false;
+            loop {
+                match self.export_spans_page(
+                    shard_id,
+                    endpoints,
+                    &attempt_export_id,
+                    offset,
+                    limit,
+                ) {
+                    Ok(page) => {
+                        let count = page.spans.len();
+                        for mut sp in page.spans {
+                            let key = span_routing_key(&sp);
+                            if target_ring.route(&key).map(|s| s.shard_id) == Some(target_shard_id) {
+                                if redact_pii {
+                                    crate::model::pii::redact_span_pii(&mut sp);
+                                }
+                                acc.record_span(&sp);
+                            }
+                        }
+                        offset = page.next_offset;
+                        if page.eof || count == 0 {
+                            break;
+                        }
+                    }
+                    Err(DbError::Conflict(msg)) if attempt < max_attempts => {
+                        self.release_export_snapshot(shard_id, endpoints, &attempt_export_id);
+                        eprintln!(
+                            "[trajectdb][rebalancer] digest export from shard {shard_id} (export_id={attempt_export_id}) attempt {attempt}/{max_attempts} conflicted: {msg}; restarting from offset 0"
+                        );
+                        attempt += 1;
+                        restart = true;
+                        break;
+                    }
+                    Err(e) => {
+                        self.release_export_snapshot(shard_id, endpoints, &attempt_export_id);
+                        return Err(e);
+                    }
                 }
             }
-            offset = page.next_offset;
-            if page.eof || count == 0 {
-                break;
+            if restart {
+                continue;
             }
+            self.release_export_snapshot(shard_id, endpoints, &attempt_export_id);
+            return Ok(acc.finish());
         }
-        self.release_export_snapshot(shard_id, endpoints, export_id);
-        Ok(acc.finish())
     }
 }
 
@@ -2637,6 +2744,12 @@ impl ShardSplitTransport for HttpShardSplitTransport {
             "/api/v1/internal/shard/export?offset={offset}&limit={eff_limit}&export_id={export_id}"
         );
         let (code, body) = self.request_any_endpoint(endpoints, "GET", &path, &[], true, true)?;
+        if code == 409 {
+            return Err(DbError::Conflict(format!(
+                "shard {shard_id} export HTTP 409: {}",
+                String::from_utf8_lossy(&body)
+            )));
+        }
         if !(200..300).contains(&code) {
             return Err(DbError::Http(format!(
                 "shard {shard_id} export HTTP {code}: {}",
@@ -3822,6 +3935,7 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
             return Ok(self.build_aborted_report(aborted, None, None, started));
         }
 
+        const REBALANCE_SPAN_EXPORT_ATTEMPTS: u32 = 5;
         for (src_sid, src_eps) in &source_endpoints {
             let ck_completed = rec
                 .checkpoints
@@ -3832,6 +3946,8 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
                 continue;
             }
             let export_id = format!("rebal-e{}-p2-s{src_sid}", rec.rebalance_epoch);
+            let spans_migrated_before_shard = rec.spans_migrated;
+            let mut export_attempt = 1u32;
             let mut offset = rec
                 .checkpoints
                 .get(src_sid)
@@ -3855,6 +3971,31 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
                     page_size,
                 ) {
                     Ok(p) => p,
+                    Err(DbError::Conflict(msg))
+                        if export_attempt < REBALANCE_SPAN_EXPORT_ATTEMPTS =>
+                    {
+                        self.transport
+                            .release_export_snapshot(*src_sid, src_eps, &export_id);
+                        eprintln!(
+                            "[trajectdb][rebalancer] backfill export from source shard {src_sid} attempt {export_attempt}/{REBALANCE_SPAN_EXPORT_ATTEMPTS} conflicted: {msg}; restarting from offset 0"
+                        );
+                        export_attempt += 1;
+                        offset = 0;
+                        migrated_traces.remove(src_sid);
+                        rec.spans_migrated = spans_migrated_before_shard;
+                        rec.checkpoints.insert(
+                            *src_sid,
+                            MigrationCheckpoint {
+                                source_shard_id: *src_sid,
+                                next_offset: 0,
+                                spans_exported: 0,
+                                batches_transferred: 0,
+                                last_batch_blake3_hex: String::new(),
+                                completed: false,
+                            },
+                        );
+                        continue;
+                    }
                     Err(e) => {
                         self.transport
                             .release_export_snapshot(*src_sid, src_eps, &export_id);
@@ -3956,6 +4097,8 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
         for (src_sid, src_eps) in &source_endpoints {
             let delta_export_id = format!("rebal-e{}-delta-s{src_sid}", rec.rebalance_epoch);
             let mut d_offset = 0usize;
+            let mut delta_attempt = 1u32;
+            let mut delta_traces: BTreeSet<String> = BTreeSet::new();
             loop {
                 match self.transport.export_spans_page(
                     *src_sid,
@@ -3971,10 +4114,7 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
                             if rec.target_ring.route(&key).map(|s| s.shard_id)
                                 == Some(rec.new_shard_id)
                             {
-                                migrated_traces
-                                    .entry(*src_sid)
-                                    .or_default()
-                                    .insert(sp.trace_id.to_hex());
+                                delta_traces.insert(sp.trace_id.to_hex());
                                 delta_spans.push(sp);
                             }
                         }
@@ -3998,8 +4138,24 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
                         }
                         d_offset = page.next_offset;
                         if page.eof {
+                            migrated_traces
+                                .entry(*src_sid)
+                                .or_default()
+                                .extend(delta_traces);
                             break;
                         }
+                    }
+                    Err(DbError::Conflict(msg))
+                        if delta_attempt < REBALANCE_SPAN_EXPORT_ATTEMPTS =>
+                    {
+                        self.transport
+                            .release_export_snapshot(*src_sid, src_eps, &delta_export_id);
+                        eprintln!(
+                            "[trajectdb][rebalancer] delta export from shard {src_sid} attempt {delta_attempt}/{REBALANCE_SPAN_EXPORT_ATTEMPTS} conflicted: {msg}; restarting from offset 0"
+                        );
+                        delta_attempt += 1;
+                        d_offset = 0;
+                        delta_traces.clear();
                     }
                     Err(e) => {
                         self.transport
@@ -4046,6 +4202,7 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
             &rec,
             page_size,
             "v",
+            5,
             &mut migrated_traces,
         ) {
             Ok(pair) => pair,
@@ -4144,6 +4301,7 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
                             &rec,
                             page_size,
                             "vq",
+                            1,
                             &mut migrated_traces,
                         ),
                     }
@@ -4475,6 +4633,7 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
         rec: &MigrationRecord,
         page_size: usize,
         tag: &str,
+        max_attempts: u32,
         migrated_traces: &mut BTreeMap<u32, BTreeSet<String>>,
     ) -> std::result::Result<(PartitionDigest, PartitionDigest), Box<PairDigestError>> {
         if let Err(msg) = self.verify_spans_clear_modes_compatible(source_endpoints, rec) {
@@ -4487,14 +4646,27 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
         let mut source_parts = Vec::with_capacity(source_endpoints.len());
         for (src_sid, src_eps) in source_endpoints {
             let vid = format!("rebal-e{}-{tag}src-s{src_sid}", rec.rebalance_epoch);
-            match self.transport.compute_migrating_digest(
-                *src_sid,
-                src_eps,
-                &vid,
-                &rec.target_ring,
-                rec.new_shard_id,
-                page_size,
-            ) {
+            let src_res = if max_attempts == 1 {
+                self.transport.compute_migrating_digest_with_attempts(
+                    *src_sid,
+                    src_eps,
+                    &vid,
+                    &rec.target_ring,
+                    rec.new_shard_id,
+                    page_size,
+                    1,
+                )
+            } else {
+                self.transport.compute_migrating_digest(
+                    *src_sid,
+                    src_eps,
+                    &vid,
+                    &rec.target_ring,
+                    rec.new_shard_id,
+                    page_size,
+                )
+            };
+            match src_res {
                 Ok(d) => {
                     migrated_traces
                         .entry(*src_sid)
@@ -4515,23 +4687,95 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
         }
         let source_digest = PartitionDigest::merge(&source_parts);
         let target_vid = format!("rebal-e{}-{tag}tgt-s{}", rec.rebalance_epoch, rec.new_shard_id);
-        match self.transport.compute_migrating_digest(
+        let tgt_res = if max_attempts == 1 {
+            self.transport.compute_migrating_digest_with_attempts(
+                rec.new_shard_id,
+                &rec.new_endpoints,
+                &target_vid,
+                &rec.target_ring,
+                rec.new_shard_id,
+                page_size,
+                1,
+            )
+        } else {
+            self.transport.compute_migrating_digest(
+                rec.new_shard_id,
+                &rec.new_endpoints,
+                &target_vid,
+                &rec.target_ring,
+                rec.new_shard_id,
+                page_size,
+            )
+        };
+        let target_digest = match tgt_res {
+            Err(e) => {
+                return Err(Box::new(PairDigestError {
+                    message: format!(
+                        "target shard {} verification digest failed: {e}",
+                        rec.new_shard_id
+                    ),
+                    source_digest: Some(source_digest),
+                    target_digest: None,
+                }));
+            }
+            Ok(d) => d,
+        };
+        if source_digest.matches(&target_digest)
+            || source_digest.span_count != target_digest.span_count
+            || source_digest.trace_count != target_digest.trace_count
+        {
+            return Ok((source_digest, target_digest));
+        }
+        // Plain sums differed with identical span/trace counts (for example when moving rows from
+        // an unmasked or pre-masking source onto a target with `--pii-redact`): compute the
+        // redacted sums on both sides before deciding whether verification failed.
+        let attempts = if max_attempts == 1 { 1 } else { 5 };
+        let mut masked_source_parts = Vec::with_capacity(source_endpoints.len());
+        for (src_sid, src_eps) in source_endpoints {
+            let vid = format!("rebal-e{}-{tag}m-src-s{src_sid}", rec.rebalance_epoch);
+            match self.transport.compute_migrating_digest_with_options(
+                *src_sid,
+                src_eps,
+                &vid,
+                &rec.target_ring,
+                rec.new_shard_id,
+                page_size,
+                attempts,
+                true,
+            ) {
+                Ok(d) => masked_source_parts.push(d),
+                Err(e) => {
+                    return Err(Box::new(PairDigestError {
+                        message: format!(
+                            "source shard {src_sid} redacted verification digest failed: {e}"
+                        ),
+                        source_digest: Some(source_digest),
+                        target_digest: Some(target_digest),
+                    }));
+                }
+            }
+        }
+        let masked_source = PartitionDigest::merge(&masked_source_parts);
+        let masked_tgt_vid = format!("rebal-e{}-{tag}m-tgt-s{}", rec.rebalance_epoch, rec.new_shard_id);
+        match self.transport.compute_migrating_digest_with_options(
             rec.new_shard_id,
             &rec.new_endpoints,
-            &target_vid,
+            &masked_tgt_vid,
             &rec.target_ring,
             rec.new_shard_id,
             page_size,
+            attempts,
+            true,
         ) {
+            Ok(masked_target) => Ok((masked_source, masked_target)),
             Err(e) => Err(Box::new(PairDigestError {
                 message: format!(
-                    "target shard {} verification digest failed: {e}",
+                    "target shard {} redacted verification digest failed: {e}",
                     rec.new_shard_id
                 ),
-                source_digest: Some(source_digest),
+                source_digest: Some(masked_source),
                 target_digest: None,
             })),
-            Ok(target_digest) => Ok((source_digest, target_digest)),
         }
     }
 
@@ -5080,6 +5324,593 @@ mod tests {
             );
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rebalancer_backfill_restarts_from_offset_zero_on_export_conflict_and_http_409() {
+        use crate::DbConfig;
+        use std::sync::atomic::{AtomicUsize, Ordering as AOrd};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_rebal_export_conflict_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let src_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("shard0"))).unwrap());
+        let dst_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("shard1"))).unwrap());
+
+        let mut target_ring = ConsistentHashRing::new(128);
+        target_ring.add_shard(0, vec!["http://127.0.0.1:4318".into()]);
+        target_ring.add_shard(1, vec!["http://127.0.0.1:4319".into()]);
+
+        // Insert 180 spans across 36 traces (5 spans each) so backfill requires 4 pages at batch_size=50.
+        let mut expected_dst_spans = BTreeSet::new();
+        let mut keep_src_spans = BTreeSet::new();
+        let mut purge_victim_trace: Option<TraceId> = None;
+        for ti in 0..36usize {
+            let tid = TraceId::new_random();
+            let mut batch = Vec::new();
+            for si in 0..5usize {
+                let sid = SpanId::new_random();
+                let sp = make_sample_span(tid, sid, &format!("t{ti}_s{si}"), 100);
+                batch.push(sp);
+            }
+            let route_shard = target_ring.route(&span_routing_key(&batch[0])).unwrap().shard_id;
+            // Pick a source-staying trace in page 1 as the purge victim so it evicts the export pin
+            // mid-backfill without altering the target shard's expected live span set.
+            if route_shard == 0 && purge_victim_trace.is_none() {
+                purge_victim_trace = Some(tid);
+            } else {
+                for sp in &batch {
+                    if route_shard == 1 {
+                        expected_dst_spans.insert((sp.trace_id, sp.span_id));
+                    } else {
+                        keep_src_spans.insert((sp.trace_id, sp.span_id));
+                    }
+                }
+            }
+            src_db.ingest_spans(batch).unwrap();
+        }
+        src_db.flush().unwrap();
+        let victim_tid = purge_victim_trace.expect("at least one source-staying trace");
+        assert!(
+            !expected_dst_spans.is_empty(),
+            "test requires spans routing to target shard 1"
+        );
+
+        struct EvictingTransport {
+            inner: InProcessTrajectDbTransport,
+            src_db: Arc<TrajectDb>,
+            victim_tid: TraceId,
+            backfill_evict_budget: AtomicUsize,
+            digest_evict_budget: AtomicUsize,
+            conflicts_seen: AtomicUsize,
+        }
+
+        impl ShardSplitTransport for EvictingTransport {
+            fn health_check(&self, shard_id: u32, endpoints: &[String]) -> Result<()> {
+                self.inner.health_check(shard_id, endpoints)
+            }
+            fn ingest_spans(
+                &self,
+                shard_id: u32,
+                endpoints: &[String],
+                spans: Vec<Span>,
+            ) -> Result<usize> {
+                self.inner.ingest_spans(shard_id, endpoints, spans)
+            }
+            fn import_spans_verified(
+                &self,
+                shard_id: u32,
+                endpoints: &[String],
+                spans: Vec<Span>,
+                expected_batch_blake3: &[u8; 32],
+            ) -> Result<usize> {
+                self.inner
+                    .import_spans_verified(shard_id, endpoints, spans, expected_batch_blake3)
+            }
+            fn export_spans_page(
+                &self,
+                shard_id: u32,
+                endpoints: &[String],
+                export_id: &str,
+                offset: usize,
+                limit: usize,
+            ) -> Result<ExportedSpanBatch> {
+                let res = self
+                    .inner
+                    .export_spans_page(shard_id, endpoints, export_id, offset, limit);
+                match res {
+                    Ok(batch) => {
+                        // Right after page 1 of Phase 2 backfill OR digest verification, run a
+                        // real purge on source shard 0 so the next page (`offset > 0`) hits Conflict!
+                        if shard_id == 0 && offset == 0 && !batch.eof {
+                            let budget = if export_id.contains("-p2-") {
+                                Some(&self.backfill_evict_budget)
+                            } else if export_id.contains("src-s0") {
+                                Some(&self.digest_evict_budget)
+                            } else {
+                                None
+                            };
+                            if let Some(b) = budget
+                                && b.try_update(AOrd::AcqRel, AOrd::Acquire, |n| n.checked_sub(1))
+                                    .is_ok()
+                            {
+                                let _ = self.src_db.purge_trace(&self.victim_tid);
+                            }
+                        }
+                        Ok(batch)
+                    }
+                    Err(DbError::Conflict(m)) => {
+                        self.conflicts_seen.fetch_add(1, AOrd::Relaxed);
+                        Err(DbError::Conflict(m))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            fn spans_clear_modes(
+                &self,
+                shard_id: u32,
+                endpoints: &[String],
+            ) -> Result<Option<BTreeMap<String, crate::engine::SpansClearMode>>> {
+                self.inner.spans_clear_modes(shard_id, endpoints)
+            }
+            fn release_export_snapshot(&self, shard_id: u32, endpoints: &[String], export_id: &str) {
+                self.inner
+                    .release_export_snapshot(shard_id, endpoints, export_id)
+            }
+            fn flush_shard(&self, shard_id: u32, endpoints: &[String]) -> Result<()> {
+                self.inner.flush_shard(shard_id, endpoints)
+            }
+            fn prune_traces(
+                &self,
+                shard_id: u32,
+                endpoints: &[String],
+                trace_ids: &[String],
+                prune_scores: bool,
+            ) -> Result<u64> {
+                self.inner
+                    .prune_traces(shard_id, endpoints, trace_ids, prune_scores)
+            }
+            fn query_sql(&self, shard_id: u32, endpoints: &[String], sql: &str) -> Result<QueryResult> {
+                self.inner.query_sql(shard_id, endpoints, sql)
+            }
+            fn get_trace_spans(
+                &self,
+                shard_id: u32,
+                endpoints: &[String],
+                trace_id: &str,
+            ) -> Result<Vec<Span>> {
+                self.inner.get_trace_spans(shard_id, endpoints, trace_id)
+            }
+        }
+
+        let inner = InProcessTrajectDbTransport::new();
+        inner.register_shard(0, src_db.clone()).unwrap();
+        inner.register_shard(1, dst_db.clone()).unwrap();
+        // Inject 1 eviction during backfill AND 1 during digest verification.
+        let transport = Arc::new(EvictingTransport {
+            inner,
+            src_db: src_db.clone(),
+            victim_tid,
+            backfill_evict_budget: AtomicUsize::new(1),
+            digest_evict_budget: AtomicUsize::new(1),
+            conflicts_seen: AtomicUsize::new(0),
+        });
+
+        let mut init_ring = ConsistentHashRing::new(128);
+        init_ring.add_shard(0, vec!["http://127.0.0.1:4318".into()]);
+        let cfg = ShardSplitConfig {
+            batch_size: 50,
+            ..ShardSplitConfig::default()
+        };
+        let ctrl = ShardSplitController::new(init_ring, transport.clone(), cfg, None).unwrap();
+        let rep = ctrl
+            .execute_split(1, vec!["http://127.0.0.1:4319".into()], None)
+            .unwrap();
+        assert_eq!(
+            rep.phase,
+            RebalancePhase::Committed,
+            "rebalance must recover from mid-export Conflict by restarting from offset 0: {rep:?}"
+        );
+        assert!(
+            transport.conflicts_seen.load(AOrd::Relaxed) >= 2,
+            "must have hit and recovered from at least 2 export Conflicts"
+        );
+
+        // Verify target shard holds EVERY expected migrated span with zero drops!
+        let mut actual_dst_spans = BTreeSet::new();
+        let mut off = 0usize;
+        loop {
+            let pg = dst_db
+                .export_hydrated_spans_page_for("verify-dst", off, 200)
+                .unwrap();
+            let n = pg.len();
+            for sp in pg {
+                actual_dst_spans.insert((sp.trace_id, sp.span_id));
+            }
+            if n < 200 {
+                break;
+            }
+            off += n;
+        }
+        assert_eq!(
+            actual_dst_spans, expected_dst_spans,
+            "target shard must match every migrating span after conflict restart"
+        );
+
+        // Part B: Verify HttpShardSplitTransport maps HTTP 409 directly to DbError::Conflict!
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let body = br#"{"error":"Conflict: span export snapshot pin evicted"}"#;
+                let resp = format!(
+                    "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            }
+        });
+        let http_tx = HttpShardSplitTransport::new();
+        let err = http_tx
+            .export_spans_page(0, &[format!("http://{addr}")], "http-409-test", 50, 50)
+            .unwrap_err();
+        srv.join().unwrap();
+        assert!(
+            matches!(err, DbError::Conflict(_)),
+            "HttpShardSplitTransport must map HTTP 409 to DbError::Conflict, got {err:?}"
+        );
+
+        // Part C: Exhausted conflicts on every backfill retry must abort cleanly (never skip spans)!
+        let src_db2 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("shard0_exh"))).unwrap());
+        let dst_db2 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("shard1_exh"))).unwrap());
+        let mut batch2 = Vec::new();
+        for i in 0..120usize {
+            batch2.push(make_sample_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                &format!("exh_{i}"),
+                10,
+            ));
+        }
+        src_db2.ingest_spans(batch2).unwrap();
+        src_db2.flush().unwrap();
+        let inner2 = InProcessTrajectDbTransport::new();
+        inner2.register_shard(0, src_db2.clone()).unwrap();
+        inner2.register_shard(1, dst_db2.clone()).unwrap();
+        let transport2 = Arc::new(EvictingTransport {
+            inner: inner2,
+            src_db: src_db2.clone(),
+            victim_tid: TraceId::new_random(),
+            backfill_evict_budget: AtomicUsize::new(100),
+            digest_evict_budget: AtomicUsize::new(0),
+            conflicts_seen: AtomicUsize::new(0),
+        });
+        let mut init_ring2 = ConsistentHashRing::new(128);
+        init_ring2.add_shard(0, vec!["http://127.0.0.1:4318".into()]);
+        let cfg2 = ShardSplitConfig {
+            batch_size: 50,
+            ..ShardSplitConfig::default()
+        };
+        let ctrl2 = ShardSplitController::new(init_ring2, transport2.clone(), cfg2, None).unwrap();
+        let rep2 = ctrl2
+            .execute_split(1, vec!["http://127.0.0.1:4319".into()], None)
+            .unwrap();
+        assert!(
+            matches!(rep2.phase, RebalancePhase::Aborted(_)),
+            "exhausted export conflicts must abort cleanly rather than skip spans: {rep2:?}"
+        );
+        assert!(transport2.conflicts_seen.load(AOrd::Relaxed) >= 5);
+
+        drop((src_db, dst_db, src_db2, dst_db2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_split_controller_completes_with_pii_redact_and_stored_escape_rows() {
+        use crate::DbConfig;
+        use crate::cluster::apply_level::with_legacy_chat_input;
+        use crate::codec::json::JsonValue;
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_split_pii_escapes_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::create_dir_all(&dir);
+
+        let mk_ring = |shards: &[u32]| {
+            let mut r = ConsistentHashRing::new(16);
+            for &sid in shards {
+                r.add_shard(sid, vec![format!("http://127.0.0.1:{}", 4350 + sid)]);
+            }
+            r
+        };
+        let target_ring = mk_ring(&[0, 1]);
+
+        let open_pii_db = |sub: &str| {
+            let mut cfg = DbConfig::new(dir.join(sub));
+            cfg.enable_pii_redaction = true;
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            Arc::new(TrajectDb::open(cfg).unwrap())
+        };
+        let db_src = open_pii_db("src");
+        let db_dst = open_pii_db("dst");
+
+        // Pick two trace IDs that route to shard 1 under the post-split ring so both migrate.
+        let mut migrating_tids = Vec::new();
+        for n in 1u128..10_000 {
+            let tid = TraceId(n.to_be_bytes());
+            if target_ring.route(&tid.to_hex()).map(|s| s.shard_id) == Some(1) {
+                migrating_tids.push(tid);
+                if migrating_tids.len() == 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(migrating_tids.len(), 2);
+
+        let api_key = "sk-proj-1234567890abcdefghijklmnop";
+        let l2_raw_input = format!(r#"{{"note":"line\n{api_key}"}}"#);
+        let l3_raw_input = r#"{"code":"def f():\n@app.route('/x')\n    return 1"}"#.to_string();
+
+        // Row 1: stored under legacy (level-2) PII rules so `\n<api_key>` remains as stored.
+        let mut sp_l2 = Span {
+            trace_id: migrating_tids[0],
+            span_id: SpanId::new_random(),
+            name: "split-l2-row".into(),
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_100_000_000,
+            ..Span::default()
+        };
+        sp_l2
+            .attributes
+            .insert("input".into(), JsonValue::String(l2_raw_input.clone()));
+        with_legacy_chat_input(true, || {
+            db_src.ingest_spans_dedup(vec![sp_l2]).unwrap();
+        });
+
+        // Row 2: stored under level-3 PII rules with `\n@app.route('/x')`.
+        let mut sp_l3 = Span {
+            trace_id: migrating_tids[1],
+            span_id: SpanId::new_random(),
+            name: "split-l3-row".into(),
+            start_ns: 1_700_000_001_000_000_000,
+            end_ns: 1_700_000_001_100_000_000,
+            ..Span::default()
+        };
+        sp_l3
+            .attributes
+            .insert("input".into(), JsonValue::String(l3_raw_input.clone()));
+        db_src.ingest_spans_dedup(vec![sp_l3]).unwrap();
+
+        let src_hashes: BTreeMap<TraceId, [u8; 32]> = db_src
+            .export_rebalanced_spans_page_for_key("pre_split", 0, 100)
+            .unwrap()
+            .into_iter()
+            .map(|sp| (sp.trace_id, compute_span_canonical_blake3(&sp)))
+            .collect();
+        assert_eq!(src_hashes.len(), 2);
+
+        let transport = Arc::new(InProcessTrajectDbTransport::new());
+        transport.register_shard(0, db_src.clone()).unwrap();
+        transport.register_shard(1, db_dst.clone()).unwrap();
+        let controller = ShardSplitController::new(
+            mk_ring(&[0]),
+            transport,
+            ShardSplitConfig::default(),
+            None,
+        )
+        .unwrap();
+        let report = controller
+            .execute_split(1, vec!["http://127.0.0.1:4351".into()], None)
+            .unwrap();
+        assert!(
+            matches!(report.phase, RebalancePhase::Committed),
+            "split with PII redaction and stored escape rows must commit cleanly, got: {:?}",
+            report.phase
+        );
+        assert_eq!(report.spans_migrated, 2);
+
+        let dst_spans: BTreeMap<TraceId, Span> = db_dst
+            .export_rebalanced_spans_page_for_key("post_split", 0, 100)
+            .unwrap()
+            .into_iter()
+            .map(|sp| (sp.trace_id, sp))
+            .collect();
+        assert_eq!(dst_spans.len(), 2);
+        // Row 1 (old row with key after `\\n`) is masked on target when moved.
+        let dst_r1_inp = dst_spans[&migrating_tids[0]]
+            .attributes
+            .get("input")
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert!(
+            !dst_r1_inp.contains(api_key) && dst_r1_inp.contains("[REDACTED_API_KEY]"),
+            "old row with key after \\\\n must be masked on target: {dst_r1_inp}"
+        );
+        // Row 2 (`\\n@app.route('/x')`) is unchanged on target.
+        assert_eq!(
+            compute_span_canonical_blake3(&dst_spans[&migrating_tids[1]]),
+            src_hashes[&migrating_tids[1]],
+            "target row with \\\\n@app.route('/x') must be unchanged"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_split_unmasked_and_pre_masking_source_masks_on_target_and_commits() {
+        use crate::DbConfig;
+        use crate::codec::json::JsonValue;
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_split_unmasked_to_pii_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mk_ring = |shards: &[u32]| {
+            let mut r = ConsistentHashRing::new(16);
+            for &sid in shards {
+                r.add_shard(sid, vec![format!("http://127.0.0.1:{}", 4360 + sid)]);
+            }
+            r
+        };
+        let target_ring = mk_ring(&[0, 1]);
+
+        let mut migrating_tids = Vec::new();
+        for n in 1u128..10_000 {
+            let tid = TraceId(n.to_be_bytes());
+            if target_ring.route(&tid.to_hex()).map(|s| s.shard_id) == Some(1) {
+                migrating_tids.push(tid);
+                if migrating_tids.len() == 5 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(migrating_tids.len(), 5);
+
+        let api_key = "sk-proj-1234567890abcdefghijklmnop";
+        let email_raw = "reach alice@example.com today";
+        let key_after_nl = format!(r#"{{"note":"line\n{api_key}"}}"#);
+        let decorator_raw = r#"{"code":"def f():\n@app.route('/x')\n    return 1"}"#;
+        let joined_emails_raw = r#"{"msg":"a@firma.com\u548cb@firma.com"}"#;
+
+        // Part A: Source WITHOUT masking -> Target WITH masking.
+        let open_db = |sub: &str, pii: bool| {
+            let mut cfg = DbConfig::new(dir.join(sub));
+            cfg.enable_pii_redaction = pii;
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            Arc::new(TrajectDb::open(cfg).unwrap())
+        };
+        let src_unmasked = open_db("src_unmasked", false);
+        let dst_masked = open_db("dst_masked", true);
+
+        let make_span = |tid: TraceId, name: &str, inp: &str| {
+            let mut sp = Span { trace_id: tid, span_id: SpanId::new_random(), name: name.to_string(), ..Span::default() };
+            sp.start_ns = 1_700_000_000_000_000_000;
+            sp.end_ns = 1_700_000_000_100_000_000;
+            sp.attributes
+                .insert("input".into(), JsonValue::String(inp.to_string()));
+            sp
+        };
+        src_unmasked
+            .ingest_spans_dedup(vec![
+                make_span(migrating_tids[0], "email-row", email_raw),
+                make_span(migrating_tids[1], "key-nl-row", &key_after_nl),
+                make_span(migrating_tids[2], "decorator-row", decorator_raw),
+                make_span(migrating_tids[4], "joined-emails-row", joined_emails_raw),
+            ])
+            .unwrap();
+        let dec_src_hash = compute_span_canonical_blake3(
+            &src_unmasked.get_trace_spans(&migrating_tids[2]).unwrap()[0],
+        );
+
+        let tx_a = Arc::new(InProcessTrajectDbTransport::new());
+        tx_a.register_shard(0, src_unmasked.clone()).unwrap();
+        tx_a.register_shard(1, dst_masked.clone()).unwrap();
+        let ctrl_a = ShardSplitController::new(
+            mk_ring(&[0]),
+            tx_a,
+            ShardSplitConfig::default(),
+            None,
+        )
+        .unwrap();
+        let rep_a = ctrl_a
+            .execute_split(1, vec!["http://127.0.0.1:4361".into()], None)
+            .unwrap();
+        assert!(
+            matches!(rep_a.phase, RebalancePhase::Committed),
+            "split from unmasked source to masked target must commit: {:?}",
+            rep_a.phase
+        );
+        assert_eq!(rep_a.spans_migrated, 4);
+
+        let dst_email = dst_masked.get_trace_spans(&migrating_tids[0]).unwrap();
+        let dst_email_inp = dst_email[0].attributes.get("input").and_then(|v| v.as_str()).unwrap();
+        assert!(
+            !dst_email_inp.contains("alice@example.com") && dst_email_inp.contains("[REDACTED_EMAIL]"),
+            "email must be masked on target: {dst_email_inp}"
+        );
+
+        let dst_key = dst_masked.get_trace_spans(&migrating_tids[1]).unwrap();
+        let dst_key_inp = dst_key[0].attributes.get("input").and_then(|v| v.as_str()).unwrap();
+        assert!(
+            !dst_key_inp.contains(api_key) && dst_key_inp.contains("[REDACTED_API_KEY]"),
+            "key after \\\\n must be masked on target: {dst_key_inp}"
+        );
+
+        let dst_dec = dst_masked.get_trace_spans(&migrating_tids[2]).unwrap();
+        assert_eq!(
+            compute_span_canonical_blake3(&dst_dec[0]),
+            dec_src_hash,
+            "row with \\\\n@app.route('/x') must be unchanged on target"
+        );
+
+        let dst_joined = dst_masked.get_trace_spans(&migrating_tids[4]).unwrap();
+        let dst_joined_inp = dst_joined[0]
+            .attributes
+            .get("input")
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert_eq!(
+            dst_joined_inp, r#"{"msg":"[REDACTED_EMAIL]\u548c[REDACTED_EMAIL]"}"#,
+            "both joined addresses must be masked on target: {dst_joined_inp}"
+        );
+
+        // Part B: Source stored an email BEFORE masking was switched on, then enabled masking.
+        // Moving that row to a masked target must mask the email and commit cleanly.
+        {
+            let pre_db = open_db("src_pre_mask", false);
+            pre_db
+                .ingest_spans_dedup(vec![make_span(
+                    migrating_tids[3],
+                    "pre-mask-email",
+                    "legacy bob@example.com",
+                )])
+                .unwrap();
+            pre_db.flush().unwrap();
+        }
+        let src_reopened_masked = open_db("src_pre_mask", true);
+        let dst_b = open_db("dst_b", true);
+        let tx_b = Arc::new(InProcessTrajectDbTransport::new());
+        tx_b.register_shard(0, src_reopened_masked.clone()).unwrap();
+        tx_b.register_shard(1, dst_b.clone()).unwrap();
+        let ctrl_b = ShardSplitController::new(
+            mk_ring(&[0]),
+            tx_b,
+            ShardSplitConfig::default(),
+            None,
+        )
+        .unwrap();
+        let rep_b = ctrl_b
+            .execute_split(1, vec!["http://127.0.0.1:4361".into()], None)
+            .unwrap();
+        assert!(
+            matches!(rep_b.phase, RebalancePhase::Committed),
+            "split of pre-masking email row must commit: {:?}",
+            rep_b.phase
+        );
+        let dst_bob = dst_b.get_trace_spans(&migrating_tids[3]).unwrap();
+        let dst_bob_inp = dst_bob[0].attributes.get("input").and_then(|v| v.as_str()).unwrap();
+        assert!(
+            !dst_bob_inp.contains("bob@example.com") && dst_bob_inp.contains("[REDACTED_EMAIL]"),
+            "pre-masking email must be masked after move: {dst_bob_inp}"
+        );
+
+        drop((src_unmasked, dst_masked, src_reopened_masked, dst_b));
         let _ = fs::remove_dir_all(&dir);
     }
 }

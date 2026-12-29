@@ -9,6 +9,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::cluster::ddsketch::DdSketch;
@@ -42,12 +43,20 @@ pub const MAX_WHERE_FILTERS: usize = 64;
 pub const MAX_DIM_VALUE_BYTES: usize = 4 * 1024;
 /// Hard decode guardrails against malformed snapshot files.
 pub const MAX_SNAPSHOT_VIEWS: usize = 4_096;
+/// Maximum rollup views allowed per tenant.
+pub const MAX_VIEWS_PER_TENANT: usize = MAX_SNAPSHOT_VIEWS;
+/// Hard decode guardrail on total views across all tenants in one snapshot file.
+const MAX_SNAPSHOT_TOTAL_VIEWS: usize = 262_144;
+/// Default memory byte budget per rollup view for active group state (256 MiB).
+pub const DEFAULT_MAX_GROUP_BYTES_PER_VIEW: usize = 256 * 1024 * 1024;
+/// Aggregate memory byte budget per tenant across all active rollup views (512 MiB).
+pub const MAX_GROUP_BYTES_PER_TENANT: usize = 512 * 1024 * 1024;
 const MAX_SNAPSHOT_BUCKETS_PER_VIEW: usize = 1_000_000;
 const MAX_SNAPSHOT_GROUPS_PER_BUCKET: usize = 2_000_000;
 const MAX_SNAPSHOT_METRICS_PER_VIEW: usize = 128;
 /// Leave headroom for sealed envelope header (16B) + KMS AEAD overhead so saved snapshots always
 /// reload cleanly under `MAX_STREAMING_STATE_FILE_BYTES`.
-const MAX_SNAPSHOT_PAYLOAD_BYTES: usize = MAX_STREAMING_STATE_FILE_BYTES - 1024;
+pub(crate) const MAX_SNAPSHOT_PAYLOAD_BYTES: usize = MAX_STREAMING_STATE_FILE_BYTES - 1024;
 /// Hard decode guardrail on the record runs one view lists in a snapshot.
 const MAX_SNAPSHOT_RECORD_RUNS: usize = 4_096;
 /// Binary magic of a rollup aggregate page (`TIAP01`): part of the buckets of one view whose
@@ -568,6 +577,11 @@ impl RollupViewDef {
                 self.group_by_fields.len()
             )));
         }
+        if crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_ROLLUP_BUDGET_AND_VALIDATION,
+        ) {
+            validate_rollup_group_by_fields(&self.group_by_fields)?;
+        }
         if self.where_filters.len() > MAX_WHERE_FILTERS {
             return Err(DbError::InvalidArgument(format!(
                 "rollup view where_filters count ({}) exceeds cap {MAX_WHERE_FILTERS}",
@@ -621,7 +635,21 @@ impl RollupViewDef {
     }
 
     pub fn from_json(v: &JsonValue) -> Result<Self> {
-        let def = Self {
+        let def = Self::parse_json_unvalidated(v)?;
+        def.validate()?;
+        Ok(def)
+    }
+
+    /// Decode a persisted rollup view definition from a snapshot without rejecting views created
+    /// under pre-level-3 rules (such as repeated `GROUP BY` dimensions from `v1.13.2`).
+    fn from_json_stored(v: &JsonValue) -> Result<Self> {
+        let def = Self::parse_json_unvalidated(v)?;
+        def.validate_base()?;
+        Ok(def)
+    }
+
+    fn parse_json_unvalidated(v: &JsonValue) -> Result<Self> {
+        Ok(Self {
             name: v
                 .get("name")
                 .and_then(|x| x.as_str())
@@ -669,17 +697,73 @@ impl RollupViewDef {
                 .get("created_ns")
                 .and_then(|x| x.as_u64())
                 .unwrap_or_else(now_unix_nanos),
-        };
-        def.validate()?;
-        Ok(def)
+        })
     }
+
+    fn validate_base(&self) -> Result<()> {
+        if self.name.is_empty() || self.name.len() > 128 {
+            return Err(DbError::InvalidArgument(
+                "rollup view name must be 1..=128 characters".into(),
+            ));
+        }
+        if self.time_bucket_ns == 0 {
+            return Err(DbError::InvalidArgument(
+                "rollup view time_bucket_ns must be > 0".into(),
+            ));
+        }
+        if self.group_by_fields.len() > MAX_GROUP_BY_FIELDS {
+            return Err(DbError::InvalidArgument(format!(
+                "rollup view group_by_fields count ({}) exceeds cap {MAX_GROUP_BY_FIELDS}",
+                self.group_by_fields.len()
+            )));
+        }
+        if self.where_filters.len() > MAX_WHERE_FILTERS {
+            return Err(DbError::InvalidArgument(format!(
+                "rollup view where_filters count ({}) exceeds cap {MAX_WHERE_FILTERS}",
+                self.where_filters.len()
+            )));
+        }
+        if self.metrics.is_empty() || self.metrics.len() > 128 {
+            return Err(DbError::InvalidArgument(
+                "rollup view must define 1..=128 metrics".into(),
+            ));
+        }
+        if self.max_groups_per_view == 0 {
+            return Err(DbError::InvalidArgument(
+                "rollup view max_groups_per_view must be >= 1".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Validate that every rollup `GROUP BY` field name is non-empty and compiles to a distinct
+/// dimension extractor (used by `RollupViewDef::validate` at level 3+ and by Multi-Raft leader
+/// pre-checks before proposing a `CREATE ROLLUP VIEW`).
+pub(crate) fn validate_rollup_group_by_fields(group_by_fields: &[String]) -> Result<()> {
+    let mut seen_dims = HashSet::with_capacity(group_by_fields.len());
+    for field in group_by_fields {
+        let trimmed = field.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::InvalidArgument(
+                "rollup view group_by_fields cannot contain an empty field name".into(),
+            ));
+        }
+        let compiled = DimField::compile(trimmed);
+        if !seen_dims.insert(compiled) {
+            return Err(DbError::InvalidArgument(format!(
+                "rollup view group_by_fields contains duplicate field '{trimmed}'"
+            )));
+        }
+    }
+    Ok(())
 }
 
 // ============================================================================
 // Pre-Compiled Zero-Allocation Field Extractors
 // ============================================================================
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum DimField {
     Model,
     Provider,
@@ -789,6 +873,16 @@ impl DimField {
             Self::Attr(k) => attr_to_cow(span, k),
         }
     }
+
+    fn uses_missing_attr(&self, missing: &std::collections::HashSet<String>) -> bool {
+        match self {
+            Self::OrgId => missing.contains("org_id"),
+            Self::ProjectId => missing.contains("project_id"),
+            Self::TenantId => missing.contains("tenant_id") || missing.contains("project_id"),
+            Self::Attr(k) => missing.contains(k),
+            _ => false,
+        }
+    }
 }
 
 #[inline(always)]
@@ -864,6 +958,10 @@ impl NumField {
             Self::Attr(k) => span.attributes.get(k)?.as_f64()?,
         };
         if v.is_finite() { Some(v) } else { None }
+    }
+
+    fn uses_missing_attr(&self, missing: &std::collections::HashSet<String>) -> bool {
+        matches!(self, Self::Attr(k) if missing.contains(k))
     }
 }
 
@@ -980,6 +1078,15 @@ impl CompiledFilter {
             Self::Gte(n, v) => n.extract(span).is_some_and(|x| x >= *v),
             Self::Lt(n, v) => n.extract(span).is_some_and(|x| x < *v),
             Self::Lte(n, v) => n.extract(span).is_some_and(|x| x <= *v),
+        }
+    }
+
+    fn uses_missing_attr(&self, missing: &std::collections::HashSet<String>) -> bool {
+        match self {
+            Self::Eq(d, _) | Self::NotEq(d, _) | Self::In(d, _) => d.uses_missing_attr(missing),
+            Self::Gt(n, _) | Self::Gte(n, _) | Self::Lt(n, _) | Self::Lte(n, _) => {
+                n.uses_missing_attr(missing)
+            }
         }
     }
 }
@@ -1554,6 +1661,71 @@ pub struct AccelerationMatch {
 struct RollupGroupEntry {
     dims: Vec<String>,
     metrics: Vec<MetricState>,
+    approx_bytes: usize,
+}
+
+#[inline]
+fn estimate_group_entry_bytes_from_parts(
+    key_len: usize,
+    dim_count: usize,
+    metric_count: usize,
+    hll_metric_count: usize,
+) -> usize {
+    let dims_str_bytes = key_len.saturating_sub(dim_count.saturating_mul(4));
+    let dims_meta_bytes = dim_count.saturating_mul(std::mem::size_of::<String>());
+    let metrics_bytes = metric_count
+        .saturating_mul(std::mem::size_of::<MetricState>())
+        .saturating_add(hll_metric_count.saturating_mul(2048));
+    // HashMap bucket + RollupGroupEntry struct + shared Arc<[u8]> key + dims + metrics.
+    96usize
+        .saturating_add(key_len)
+        .saturating_add(dims_str_bytes)
+        .saturating_add(dims_meta_bytes)
+        .saturating_add(metrics_bytes)
+}
+
+#[inline]
+fn estimate_group_entry_bytes(key_len: usize, dims: &[String], metrics: &[MetricState]) -> usize {
+    let hll_count = metrics
+        .iter()
+        .filter(|m| matches!(m, MetricState::UniqHll(_)))
+        .count();
+    estimate_group_entry_bytes_from_parts(key_len, dims.len(), metrics.len(), hll_count)
+}
+
+#[inline]
+fn try_reserve_tenant_bytes(counter: &AtomicUsize, add: usize, limit: usize) -> bool {
+    if add == 0 {
+        return true;
+    }
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        let Some(next) = cur.checked_add(add) else {
+            return false;
+        };
+        if next > limit {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+#[inline]
+fn release_tenant_bytes(counter: &AtomicUsize, sub: usize) {
+    if sub == 0 {
+        return;
+    }
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        let next = cur.saturating_sub(sub);
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return,
+            Err(actual) => cur = actual,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1567,7 +1739,7 @@ struct RollupSeenRecord {
     /// / `OmittedLevel2`, persisted in the 18-byte run-record extension; `None` at level 1).
     pricing_hash: Option<u64>,
     bucket_start_ns: u64,
-    group_key: Box<[u8]>,
+    group_key: Arc<[u8]>,
     contribs: Vec<Option<f64>>,
     /// The latest bucket of this version and of every version it replaced. A merge reclaims
     /// the record only once this bucket is before `retained_from`, so a late replay of a
@@ -1586,7 +1758,7 @@ impl RollupSeenRecord {
             cost_provenance: crate::model::span::CostProvenance::Legacy,
             pricing_hash: None,
             bucket_start_ns,
-            group_key: Box::new([]),
+            group_key: Arc::from([] as [u8; 0]),
             contribs: Vec::new(),
             reclaim_bucket_ns: bucket_start_ns,
         }
@@ -1605,10 +1777,18 @@ impl RollupSeenRecord {
             cost_provenance,
             pricing_hash,
             bucket_start_ns,
-            group_key: Box::new([]),
+            group_key: Arc::from([] as [u8; 0]),
             contribs: Vec::new(),
             reclaim_bucket_ns: bucket_start_ns,
         }
+    }
+
+    /// Approximate resident heap size of this record's variable-length fields plus fixed body.
+    #[inline]
+    fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(self.group_key.len())
+            .saturating_add(self.contribs.len().saturating_mul(std::mem::size_of::<Option<f64>>()))
     }
 
     /// Whether this record carries metadata (`pricing_hash` or non-`Legacy` provenance on an
@@ -1644,7 +1824,7 @@ impl RollupSeenRecord {
         let version = read_u64_le(data, pos)?;
         let is_deleted = read_u8(data, pos)? != 0;
         let bucket_start_ns = read_u64_le(data, pos)?;
-        let group_key: Box<[u8]> = read_len_bytes(data, pos)?.into();
+        let group_key: Arc<[u8]> = read_len_bytes(data, pos)?.into();
         let n = read_u32_le(data, pos)? as usize;
         if n > MAX_SNAPSHOT_METRICS_PER_VIEW {
             return Err(DbError::Corruption(format!(
@@ -1720,12 +1900,13 @@ pub const ROLLUP_RECORD_SPILL_THRESHOLD: usize = 65_536;
 /// records do not fit moves them to a run instead.
 const MAX_INLINE_RECORD_BYTES: usize = 16 * 1024 * 1024;
 
+type PrefetchedSeenRecords = (u64, Result<HashMap<Vec<u8>, RollupSeenRecord>>);
+
 fn is_trackable(span: &Span) -> bool {
     span.trace_id != TraceId::ZERO || span.span_id != SpanId::ZERO
 }
 
-fn encode_rollup_lww_key(span: &Span) -> Vec<u8> {
-    let k = span.lww_key();
+fn encode_rollup_lww_key_parts(k: &crate::model::span::SpanLwwKey) -> Vec<u8> {
     let raw_sid = k.raw_span_id.as_deref().unwrap_or("");
     let mut out = Vec::with_capacity(k.tenant_scope.len() + 28 + raw_sid.len());
     out.extend_from_slice(&(k.tenant_scope.len() as u16).to_le_bytes());
@@ -1737,17 +1918,24 @@ fn encode_rollup_lww_key(span: &Span) -> Vec<u8> {
     out
 }
 
+fn encode_rollup_lww_key(span: &Span) -> Vec<u8> {
+    encode_rollup_lww_key_parts(&span.lww_key())
+}
+
 #[derive(Debug, Default)]
 struct ViewMutableState {
     /// Ordered by `bucket_start_ns` for O(log B + matching_buckets) time-range pruning.
-    buckets: BTreeMap<u64, HashMap<Box<[u8]>, RollupGroupEntry>>,
+    buckets: BTreeMap<u64, HashMap<Arc<[u8]>, RollupGroupEntry>>,
     active_groups: usize,
+    active_group_bytes: usize,
     ingested_spans: u64,
     cardinality_overflow_drops: u64,
     /// Per-span LWW records for exact update and tombstone retraction. No record is dropped
     /// to bound memory: a save moves large sets of hot records to on-disk runs, and only
     /// records of buckets before `retained_from_bucket_ns` are reclaimed, during a full merge.
     seen: KeyedRecordStore<RollupSeenRecord>,
+    /// Approximate resident bytes held in `seen`'s hot in-memory map (LWW keys + record payloads).
+    hot_seen_bytes: usize,
     /// Names this view's record runs (`rv<id>.<seq>.rrun`). Assigned at the first spill.
     records_id: Option<u64>,
     /// Set when a record run cannot be read. Reads fail until the view is recreated, because
@@ -1781,6 +1969,166 @@ struct ViewMutableState {
     /// The aggregate pages that hold `buckets` once they did not fit the snapshot. A view
     /// keeps its buckets in pages until it is dropped or rebuilt.
     agg_pages: Option<AggregatePages>,
+    /// Highest main WAL LSN up to which this view has been fed every span row. Persisted in
+    /// the optional `RPOS01` snapshot section so open-time WAL replay feeds only rows above it.
+    fed_lsn: u64,
+    /// Set when live rows reach this view while it is still being filled from stored spans.
+    /// Never persisted; prevents advancing `fed_lsn` until the next open.
+    live_during_fill: bool,
+    /// Set on a filling or rebuilding view when the owning cluster shard is at apply level >=
+    /// `LEVEL_ROLLUP_FILL_REFUSAL`. Never persisted; tracks lost live fill rows that would have
+    /// contributed to a non-retractable metric so `finish_backfill` can mark
+    /// `stale_non_retractable` if the highest affected bucket is still retained.
+    refuse_lost_fill_rows: bool,
+    /// Set on a filling or rebuilding view on local storage when the entry or shard apply level
+    /// is at least `LEVEL_ROLLUP_FILL_KEEPS_LIVE` (or standalone). Never persisted; gives stored
+    /// fill rows without `_version` rank 0 so newer live rows (including rejected live rows
+    /// recorded during the fill) stay ahead of the pinned snapshot.
+    fill_keeps_live: bool,
+    /// Highest bucket start (`bucket_start_ns`) of a lost fill row that passed `WHERE` and gave a
+    /// non-retractable metric a value (and, while `fill_misses_spans` is set, of a live retraction
+    /// of a non-retractable metric). Never persisted; evaluated against the final retained buckets
+    /// and cleared in `finish_backfill`, and retained across `finish_backfill_needing_rebuild`,
+    /// `fail_rebuild`, and cluster-shard `begin_rebuilds`.
+    max_lost_fill_bucket_ns: Option<u64>,
+    /// Set when a new `(time_bucket, group_key)` older than all currently kept buckets is dropped
+    /// without calling oldest-bucket eviction. Never persisted; evaluated with
+    /// `retained_from_bucket_ns` and cleared in `finish_backfill`.
+    dropped_old_bucket: bool,
+}
+
+impl ViewMutableState {
+    fn raise_max_lost_fill_bucket(&mut self, bucket_start_ns: u64) {
+        self.max_lost_fill_bucket_ns = Some(
+            self.max_lost_fill_bucket_ns
+                .map_or(bucket_start_ns, |cur| cur.max(bucket_start_ns)),
+        );
+    }
+    fn insert_seen(&mut self, lk: Vec<u8>, rec: RollupSeenRecord) {
+        let new_bytes = rec.approx_bytes();
+        if let Some(prev) = self.seen.get(&lk) {
+            let old_bytes = prev.approx_bytes();
+            self.hot_seen_bytes = self
+                .hot_seen_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+        } else {
+            self.hot_seen_bytes = self
+                .hot_seen_bytes
+                .saturating_add(lk.len().saturating_add(32))
+                .saturating_add(new_bytes);
+        }
+        self.seen.insert(lk, rec);
+    }
+
+    fn recompute_hot_seen_bytes(&mut self) {
+        self.hot_seen_bytes = self
+            .seen
+            .hot_iter()
+            .map(|(k, v)| k.len().saturating_add(32).saturating_add(v.approx_bytes()))
+            .sum();
+    }
+
+    /// Release large `group_key` and excess `contribs` buffers from hot records belonging to
+    /// buckets before `retained_from_bucket_ns`. Evicted buckets can never be retracted from
+    /// `buckets`, while keeping a compact 1-element contribution marker (carrying the record's
+    /// `cost_provenance` tag) ensures cleared in-memory records stay logically identical to
+    /// uncleared run-file records across `preview_matches_seen`, `stale_non_retractable`, and
+    /// snapshot/run serialization.
+    fn clear_evicted_seen_payloads(&mut self, retained_from_bucket_ns: u64) {
+        let empty_key: Arc<[u8]> = Arc::from([] as [u8; 0]);
+        let mut freed = 0usize;
+        for rec in self.seen.hot_values_mut() {
+            if rec.bucket_start_ns < retained_from_bucket_ns
+                && (!rec.group_key.is_empty()
+                    || rec.contribs.len() > 1
+                    || (rec.contribs.len() == 1 && rec.contribs[0].is_none()))
+            {
+                let before = rec.approx_bytes();
+                let had_contrib = !rec.group_key.is_empty() || !rec.contribs.is_empty();
+                rec.group_key = Arc::clone(&empty_key);
+                if had_contrib {
+                    let marker = rec
+                        .contribs
+                        .iter()
+                        .copied()
+                        .find(Option::is_some)
+                        .unwrap_or(Some(0.0));
+                    rec.contribs = vec![marker];
+                } else {
+                    rec.contribs.clear();
+                    rec.contribs.shrink_to_fit();
+                }
+                freed = freed.saturating_add(before.saturating_sub(rec.approx_bytes()));
+            }
+        }
+        self.hot_seen_bytes = self.hot_seen_bytes.saturating_sub(freed);
+    }
+}
+
+/// Controls which group memory budgets a rollup ingest or backfill pass enforces.
+///
+/// Memory-budget enforcement mode for incremental rollup views:
+/// - `Direct`: standalone single-server mode enforces `max_groups_per_view`, per-view
+///   `max_group_bytes`, and shared per-tenant `limit_bytes` (with fair-share protection).
+/// - `Replicated`: Multi-Raft shard mode (at all apply levels, including WAL replay, backfill,
+///   rebuilds, and snapshot install) enforces `max_groups_per_view` only, matching `v1.13.2` so
+///   replicas never diverge across restarts or upgrades and existing large-view history stays
+///   intact across level-3 adoption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RollupBudgetMode {
+    Direct,
+    Replicated,
+}
+
+impl RollupBudgetMode {
+    #[inline]
+    pub(crate) fn for_current_thread() -> Self {
+        Self::resolve(None)
+    }
+
+    /// Resolve rollup memory-budget mode from snapshot install, the active Raft entry scope, or
+    /// the shard's persisted apply level (`shard_apply_level`). Returns `Direct` only on a
+    /// standalone single-server database where none of those is present.
+    #[inline]
+    pub(crate) fn resolve(shard_apply_level: Option<u32>) -> Self {
+        if crate::engine::in_snapshot_install()
+            || crate::cluster::apply_level::scoped_apply_level().is_some()
+            || shard_apply_level.is_some()
+        {
+            Self::Replicated
+        } else {
+            Self::Direct
+        }
+    }
+
+    #[inline]
+    fn enforce_view_bytes(self) -> bool {
+        matches!(self, Self::Direct)
+    }
+
+    #[inline]
+    fn enforce_tenant_bytes(self) -> bool {
+        matches!(self, Self::Direct)
+    }
+}
+
+/// Shared per-tenant rollup group byte accounting, effective upgrade-safe limit, and active view
+/// count (for per-view fair-share protection under single-server tenant caps).
+struct TenantBudget {
+    used_bytes: AtomicUsize,
+    limit_bytes: AtomicUsize,
+    view_count: AtomicUsize,
+}
+
+impl TenantBudget {
+    fn new() -> Self {
+        Self {
+            used_bytes: AtomicUsize::new(0),
+            limit_bytes: AtomicUsize::new(MAX_GROUP_BYTES_PER_TENANT),
+            view_count: AtomicUsize::new(0),
+        }
+    }
 }
 
 struct CompiledRollupView {
@@ -1788,11 +2136,31 @@ struct CompiledRollupView {
     dim_extractors: Vec<DimField>,
     filters: Vec<CompiledFilter>,
     metrics: Vec<CompiledMetric>,
+    hll_metric_count: usize,
+    /// Per-view active group byte limit: starts at `DEFAULT_MAX_GROUP_BYTES_PER_VIEW` and is
+    /// raised to at least the loaded byte total on snapshot/page load so upgrading a server never
+    /// evicts existing history on its own.
+    max_group_bytes: AtomicUsize,
+    tenant_budget: Arc<TenantBudget>,
     state: RwLock<ViewMutableState>,
 }
 
+impl Drop for CompiledRollupView {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.state.write() {
+            let bytes = std::mem::take(&mut st.active_group_bytes);
+            release_tenant_bytes(&self.tenant_budget.used_bytes, bytes);
+        }
+    }
+}
+
 impl CompiledRollupView {
+    #[cfg(test)]
     fn new(def: RollupViewDef) -> Self {
+        Self::new_with_budget(def, Arc::new(TenantBudget::new()))
+    }
+
+    fn new_with_budget(def: RollupViewDef, tenant_budget: Arc<TenantBudget>) -> Self {
         let dim_extractors = def
             .group_by_fields
             .iter()
@@ -1803,13 +2171,29 @@ impl CompiledRollupView {
             .iter()
             .map(CompiledFilter::compile)
             .collect();
-        let metrics = def.metrics.iter().map(CompiledMetric::compile).collect();
+        let metrics: Vec<CompiledMetric> = def.metrics.iter().map(CompiledMetric::compile).collect();
+        let hll_metric_count = metrics
+            .iter()
+            .filter(|m| matches!(m, CompiledMetric::UniqHll(_)))
+            .count();
         Self {
             def,
             dim_extractors,
             filters,
             metrics,
+            hll_metric_count,
+            max_group_bytes: AtomicUsize::new(DEFAULT_MAX_GROUP_BYTES_PER_VIEW),
+            tenant_budget,
             state: RwLock::new(ViewMutableState::default()),
+        }
+    }
+
+    fn clear_buckets_and_release_budget(&self) {
+        if let Ok(mut st) = self.state.write() {
+            st.buckets.clear();
+            st.active_groups = 0;
+            let bytes = std::mem::take(&mut st.active_group_bytes);
+            release_tenant_bytes(&self.tenant_budget.used_bytes, bytes);
         }
     }
 
@@ -1883,6 +2267,183 @@ impl CompiledRollupView {
                     | CompiledMetric::UniqHll(_)
             )
         })
+    }
+
+    /// Whether any `WHERE` filter or non-retractable metric of this view reads attribute `key`.
+    fn reads_lost_fill_attribute(&self, key: &str) -> bool {
+        let dim = |field: &DimField| match field {
+            DimField::OrgId => key == "org_id",
+            DimField::ProjectId => key == "project_id",
+            DimField::TenantId => key == "tenant_id" || key == "project_id",
+            DimField::Attr(k) => k == key,
+            _ => false,
+        };
+        let num = |field: &NumField| matches!(field, NumField::Attr(k) if k == key);
+        self.filters.iter().any(|filter| match filter {
+            CompiledFilter::Eq(d, _) | CompiledFilter::NotEq(d, _) | CompiledFilter::In(d, _) => {
+                dim(d)
+            }
+            CompiledFilter::Gt(n, _)
+            | CompiledFilter::Gte(n, _)
+            | CompiledFilter::Lt(n, _)
+            | CompiledFilter::Lte(n, _) => num(n),
+        }) || self.metrics.iter().any(|metric| match metric {
+            CompiledMetric::Min(n)
+            | CompiledMetric::Max(n)
+            | CompiledMetric::QuantileDDSketch { field: n, .. } => num(n),
+            CompiledMetric::UniqHll(HllField::Dim(d)) => dim(d),
+            CompiledMetric::Count
+            | CompiledMetric::Sum(_)
+            | CompiledMetric::Avg(_)
+            | CompiledMetric::UniqHll(_) => false,
+        })
+    }
+
+    fn losing_seen_record_locked<'a>(
+        &self,
+        st: &'a ViewMutableState,
+        span: &Span,
+    ) -> Option<&'a RollupSeenRecord> {
+        if span.is_lww_deleted() || !is_trackable(span) {
+            return None;
+        }
+        let lk = encode_rollup_lww_key(span);
+        let prev = st.seen.get(&lk)?;
+        let in_ver = span.lww_version();
+        let allow_equal_ver_replace =
+            crate::cluster::apply_level::equal_version_span_replace_active();
+        let incoming_rank = if st.fill_keeps_live && in_ver == 0 {
+            0
+        } else {
+            usize::from(allow_equal_ver_replace)
+        };
+        (!lww_winner_replaces(
+            prev.version,
+            prev.is_deleted,
+            0,
+            in_ver,
+            false,
+            incoming_rank,
+        ))
+        .then_some(prev)
+    }
+
+    fn loses_to_seen_record_locked(&self, st: &ViewMutableState, span: &Span) -> bool {
+        self.losing_seen_record_locked(st, span).is_some()
+    }
+
+    fn incoming_cost_input_hash(
+        &self,
+        span: &Span,
+        bucket_start_ns: u64,
+        key_scratch: &mut Vec<u8>,
+    ) -> Option<u64> {
+        if matches!(
+            span.cost_provenance,
+            crate::model::span::CostProvenance::AutoEstimated
+                | crate::model::span::CostProvenance::OmittedLevel2
+        ) {
+            let where_reads_cost = self.where_reads_cost_usd();
+            Some(self.omitted_view_input_hash(span, bucket_start_ns, where_reads_cost, key_scratch))
+        } else {
+            None
+        }
+    }
+
+    fn is_unchanged_live_row(
+        &self,
+        st: &ViewMutableState,
+        span: &Span,
+        bucket_start_ns: u64,
+        prev: &RollupSeenRecord,
+        incoming_input_hash: Option<u64>,
+        key_scratch: &mut Vec<u8>,
+    ) -> bool {
+        span.lww_version() == prev.version
+            && !span.is_lww_deleted()
+            && !prev.is_deleted
+            && self.preview_matches_seen(st, span, bucket_start_ns, prev, key_scratch)
+            && (!self.reads_cost_usd()
+                || !crate::model::span::view_cost_provenance_needs_independence_check(
+                    prev.cost_provenance,
+                    prev.pricing_hash,
+                    span.cost_provenance,
+                    incoming_input_hash.unwrap_or(0),
+                ))
+    }
+
+    fn gives_non_retractable_value(
+        &self,
+        span: &Span,
+        missing: Option<&std::collections::HashSet<String>>,
+    ) -> bool {
+        self.metrics.iter().any(|m| match m {
+            CompiledMetric::Min(f)
+            | CompiledMetric::Max(f)
+            | CompiledMetric::QuantileDDSketch { field: f, .. } => {
+                missing.is_some_and(|mk| f.uses_missing_attr(mk)) || f.extract(span).is_some()
+            }
+            CompiledMetric::UniqHll(field) => {
+                let field_missing = match field {
+                    HllField::Dim(d) => missing.is_some_and(|mk| d.uses_missing_attr(mk)),
+                    _ => false,
+                };
+                field_missing || field.hash_span(span).is_some()
+            }
+            CompiledMetric::Count | CompiledMetric::Sum(_) | CompiledMetric::Avg(_) => false,
+        })
+    }
+
+    /// If a stored live fill row loses to the view's record, changed from that record, passes
+    /// `WHERE`, and gives a non-retractable metric a value (or depended on a missing attribute
+    /// blob without another `WHERE` filter rejecting the row), raise `max_lost_fill_bucket_ns` to
+    /// its bucket start so `finish_backfill` can decide against the final retained buckets.
+    fn note_lost_fill_row_locked(
+        &self,
+        st: &mut ViewMutableState,
+        span: &Span,
+        missing: Option<&std::collections::HashSet<String>>,
+        key_scratch: &mut Vec<u8>,
+    ) {
+        if !st.refuse_lost_fill_rows
+            || (st.stale_non_retractable && !st.fill_misses_spans)
+            || !self.has_non_retractable_metric()
+        {
+            return;
+        }
+        let Some(prev) = self.losing_seen_record_locked(st, span) else {
+            return;
+        };
+        let bucket_start_ns =
+            (span.start_ns / self.def.time_bucket_ns) * self.def.time_bucket_ns;
+        if missing.is_none_or(|mk| mk.is_empty())
+            && span.lww_version() == prev.version
+            && !prev.is_deleted
+        {
+            let incoming_input_hash =
+                self.incoming_cost_input_hash(span, bucket_start_ns, key_scratch);
+            if self.is_unchanged_live_row(
+                st,
+                span,
+                bucket_start_ns,
+                prev,
+                incoming_input_hash,
+                key_scratch,
+            ) {
+                return;
+            }
+        }
+        for f in &self.filters {
+            if missing.is_some_and(|mk| f.uses_missing_attr(mk)) {
+                continue;
+            }
+            if !f.matches(span) {
+                return;
+            }
+        }
+        if self.gives_non_retractable_value(span, missing) {
+            st.raise_max_lost_fill_bucket(bucket_start_ns);
+        }
     }
 
     fn reads_cost_usd(&self) -> bool {
@@ -2023,6 +2584,8 @@ impl CompiledRollupView {
         st: &mut ViewMutableState,
         span: &Span,
         key_scratch: &mut Vec<u8>,
+        budget_mode: RollupBudgetMode,
+        from_fill: bool,
     ) {
         let lww_key = is_trackable(span).then(|| encode_rollup_lww_key(span));
         let in_ver = span.lww_version();
@@ -2037,19 +2600,16 @@ impl CompiledRollupView {
         // contribution a second time.
         let mut replaced_bucket: Option<u64> = None;
         let where_reads_cost = self.where_reads_cost_usd();
-        let incoming_input_hash = if matches!(
-            span.cost_provenance,
-            crate::model::span::CostProvenance::AutoEstimated
-                | crate::model::span::CostProvenance::OmittedLevel2
-        ) {
-            Some(self.omitted_view_input_hash(span, bucket_start_ns, where_reads_cost, key_scratch))
-        } else {
-            None
-        };
+        let incoming_input_hash = self.incoming_cost_input_hash(span, bucket_start_ns, key_scratch);
         if let Some(ref lk) = lww_key
             && let Some(prev) = st.seen.get(lk).cloned()
         {
-            let incoming_rank = usize::from(allow_equal_ver_replace || in_del);
+            let fill_v0_loses = from_fill && st.fill_keeps_live && in_ver == 0;
+            let incoming_rank = if fill_v0_loses {
+                0
+            } else {
+                usize::from(allow_equal_ver_replace || in_del)
+            };
             if !lww_winner_replaces(
                 prev.version,
                 prev.is_deleted,
@@ -2058,23 +2618,37 @@ impl CompiledRollupView {
                 in_del,
                 incoming_rank,
             ) {
+                if fill_v0_loses
+                    && budget_mode == RollupBudgetMode::Replicated
+                    && (!st.stale_non_retractable || st.fill_misses_spans)
+                    && self.has_non_retractable_metric()
+                    && !in_del
+                    && !self.is_unchanged_live_row(
+                        st,
+                        span,
+                        bucket_start_ns,
+                        &prev,
+                        incoming_input_hash,
+                        key_scratch,
+                    )
+                    && self.filters.iter().all(|f| f.matches(span))
+                    && self.gives_non_retractable_value(span, None)
+                {
+                    st.raise_max_lost_fill_bucket(bucket_start_ns);
+                }
                 return;
             }
             if in_ver == prev.version && in_del && prev.is_deleted {
                 return;
             }
-            if in_ver == prev.version
-                && !in_del
-                && !prev.is_deleted
-                && self.preview_matches_seen(st, span, bucket_start_ns, &prev, key_scratch)
-                && (!self.reads_cost_usd()
-                    || !crate::model::span::view_cost_provenance_needs_independence_check(
-                        prev.cost_provenance,
-                        prev.pricing_hash,
-                        span.cost_provenance,
-                        incoming_input_hash.unwrap_or(0),
-                    ))
-            {
+            if self.is_unchanged_live_row(
+                st,
+                span,
+                bucket_start_ns,
+                &prev,
+                incoming_input_hash,
+                key_scratch,
+            ) {
                 return;
             }
             replaced_bucket = Some(prev.bucket_start_ns.max(prev.reclaim_bucket_ns));
@@ -2087,6 +2661,14 @@ impl CompiledRollupView {
                     for (acc, &c) in entry.metrics.iter_mut().zip(prev.contribs.iter()) {
                         if !acc.retract_contrib(c) {
                             st.stale_non_retractable = true;
+                            if st.fill_misses_spans {
+                                st.max_lost_fill_bucket_ns = Some(
+                                    st.max_lost_fill_bucket_ns.map_or(
+                                        prev.bucket_start_ns,
+                                        |cur| cur.max(prev.bucket_start_ns),
+                                    ),
+                                );
+                            }
                         }
                     }
                     let all_zero = entry.metrics.iter().all(|m| match m {
@@ -2102,8 +2684,11 @@ impl CompiledRollupView {
                 if remove_group {
                     let mut remove_bucket = false;
                     if let Some(bmap) = st.buckets.get_mut(&prev.bucket_start_ns) {
-                        if bmap.remove(prev.group_key.as_ref()).is_some() {
+                        if let Some(removed) = bmap.remove(prev.group_key.as_ref()) {
                             st.active_groups = st.active_groups.saturating_sub(1);
+                            st.active_group_bytes =
+                                st.active_group_bytes.saturating_sub(removed.approx_bytes);
+                            release_tenant_bytes(&self.tenant_budget.used_bytes, removed.approx_bytes);
                         }
                         if bmap.is_empty() {
                             remove_bucket = true;
@@ -2156,7 +2741,7 @@ impl CompiledRollupView {
 
         if in_del {
             if let Some(lk) = lww_key {
-                st.seen.insert(
+                st.insert_seen(
                     lk,
                     RollupSeenRecord::without_contribution(in_ver, true, marker_bucket),
                 );
@@ -2165,10 +2750,12 @@ impl CompiledRollupView {
         }
 
         let pricing_hash = incoming_input_hash;
+        let record_live_during_fill = !from_fill && st.fill_keeps_live && st.backfilling;
         for f in &self.filters {
             if !f.matches(span) {
                 let record_filtered = replaced_bucket.is_some()
                     || in_ver > 0
+                    || record_live_during_fill
                     || (where_reads_cost
                         && matches!(
                             span.cost_provenance,
@@ -2176,7 +2763,7 @@ impl CompiledRollupView {
                                 | crate::model::span::CostProvenance::OmittedLevel2
                         ));
                 if record_filtered && let Some(lk) = lww_key {
-                    st.seen.insert(
+                    st.insert_seen(
                         lk,
                         RollupSeenRecord::without_contribution_with_cost_meta(
                             in_ver,
@@ -2195,12 +2782,23 @@ impl CompiledRollupView {
         if let Some(rf) = st.retained_from_bucket_ns
             && bucket_start_ns < rf
         {
-            keep_replacement(st, &lww_key, replaced_bucket, in_ver, marker_bucket);
+            keep_replacement(
+                st,
+                &lww_key,
+                replaced_bucket,
+                in_ver,
+                marker_bucket,
+                record_live_during_fill,
+                (span.cost_provenance, pricing_hash),
+            );
             return;
         }
         self.encode_group_key(span, key_scratch);
 
         if let Some(bucket_map) = st.buckets.get_mut(&bucket_start_ns)
+            && let Some(shared_key) = bucket_map
+                .get_key_value(key_scratch.as_slice())
+                .map(|(k, _)| Arc::clone(k))
             && let Some(entry) = bucket_map.get_mut(key_scratch.as_slice())
         {
             let mut contribs = Vec::with_capacity(self.metrics.len());
@@ -2208,7 +2806,7 @@ impl CompiledRollupView {
                 contribs.push(acc.update_returning_contrib(cm, span));
             }
             if let Some(lk) = lww_key {
-                st.seen.insert(
+                st.insert_seen(
                     lk,
                     RollupSeenRecord {
                         version: in_ver,
@@ -2216,7 +2814,7 @@ impl CompiledRollupView {
                         cost_provenance: span.cost_provenance,
                         pricing_hash,
                         bucket_start_ns,
-                        group_key: key_scratch.as_slice().into(),
+                        group_key: shared_key,
                         contribs,
                         reclaim_bucket_ns: marker_bucket,
                     },
@@ -2227,39 +2825,130 @@ impl CompiledRollupView {
             return;
         }
 
+        let new_entry_bytes = estimate_group_entry_bytes_from_parts(
+            key_scratch.len(),
+            self.dim_extractors.len(),
+            self.metrics.len(),
+            self.hll_metric_count,
+        );
+
+        let enforce_view_bytes = budget_mode.enforce_view_bytes();
+        let enforce_tenant_bytes = budget_mode.enforce_tenant_bytes();
+        let view_limit = self.max_group_bytes.load(Ordering::Acquire);
+        let tenant_limit = self.tenant_budget.limit_bytes.load(Ordering::Acquire);
+        let tenant_views = self.tenant_budget.view_count.load(Ordering::Acquire).max(1);
+        let fair_share = tenant_limit / tenant_views;
+
         // New `(time_bucket, group_key)` — enforce bounded rolling retention by evicting
-        // oldest time buckets before counting an overflow drop.
-        while st.active_groups >= self.def.max_groups_per_view && st.buckets.len() > 1 {
+        // oldest time buckets before counting an overflow drop. The tenant-level limit never
+        // evicts from or marks overflow on a view that stays at or below its fair share.
+        let mut evicted_rf: Option<u64> = None;
+        while (st.active_groups >= self.def.max_groups_per_view
+            || (enforce_view_bytes
+                && st.active_group_bytes.saturating_add(new_entry_bytes) > view_limit)
+            || (enforce_tenant_bytes
+                && st.active_group_bytes.saturating_add(new_entry_bytes) > fair_share
+                && self
+                    .tenant_budget
+                    .used_bytes
+                    .load(Ordering::Relaxed)
+                    .saturating_add(new_entry_bytes)
+                    > tenant_limit))
+            && st.buckets.len() > 1
+        {
             let Some((&oldest_ts, _)) = st.buckets.first_key_value() else {
                 break;
             };
             if oldest_ts > bucket_start_ns {
+                if let Some(rf) = evicted_rf
+                    && st.hot_seen_bytes >= 1024 * 1024
+                {
+                    st.clear_evicted_seen_payloads(rf);
+                }
                 // Late key older than all retained buckets -> drop without overflow drop.
-                keep_replacement(st, &lww_key, replaced_bucket, in_ver, marker_bucket);
+                st.dropped_old_bucket = true;
+                keep_replacement(
+                    st,
+                    &lww_key,
+                    replaced_bucket,
+                    in_ver,
+                    marker_bucket,
+                    record_live_during_fill,
+                    (span.cost_provenance, pricing_hash),
+                );
                 return;
             }
             if let Some((_, evicted_map)) = st.buckets.pop_first() {
                 st.agg_generation = st.agg_generation.wrapping_add(1);
                 st.active_groups = st.active_groups.saturating_sub(evicted_map.len());
+                let evicted_bytes: usize = evicted_map.values().map(|e| e.approx_bytes).sum();
+                st.active_group_bytes = st.active_group_bytes.saturating_sub(evicted_bytes);
+                release_tenant_bytes(&self.tenant_budget.used_bytes, evicted_bytes);
                 let new_rf = oldest_ts.saturating_add(self.def.time_bucket_ns);
-                st.retained_from_bucket_ns = Some(
-                    st.retained_from_bucket_ns
-                        .map_or(new_rf, |cur| cur.max(new_rf)),
-                );
-                // Records of the evicted bucket stay until a full run merge reclaims them:
-                // dropping a newer in-memory record here could expose an older run record.
+                let updated_rf = st
+                    .retained_from_bucket_ns
+                    .map_or(new_rf, |cur| cur.max(new_rf));
+                st.retained_from_bucket_ns = Some(updated_rf);
+                evicted_rf = Some(updated_rf);
             }
             if oldest_ts == bucket_start_ns {
+                if let Some(rf) = evicted_rf
+                    && st.hot_seen_bytes >= 1024 * 1024
+                {
+                    st.clear_evicted_seen_payloads(rf);
+                }
                 // Late key targeted the oldest bucket while full with multiple buckets:
                 // oldest bucket was expired cleanly; drop the late key without overflow poison.
-                keep_replacement(st, &lww_key, replaced_bucket, in_ver, marker_bucket);
+                keep_replacement(
+                    st,
+                    &lww_key,
+                    replaced_bucket,
+                    in_ver,
+                    marker_bucket,
+                    record_live_during_fill,
+                    (span.cost_provenance, pricing_hash),
+                );
                 return;
             }
         }
-        if st.active_groups >= self.def.max_groups_per_view {
-            // Single bucket alone exhausted `max_groups_per_view` -> true overflow drop.
+        // Records of evicted buckets keep their LWW version metadata until a full run merge
+        // reclaims them, while clearing their large payloads once after the eviction burst bounds
+        // hot memory in a single pass.
+        if let Some(rf) = evicted_rf
+            && st.hot_seen_bytes >= 1024 * 1024
+        {
+            st.clear_evicted_seen_payloads(rf);
+        }
+        let exceeds_view = st.active_groups >= self.def.max_groups_per_view
+            || (enforce_view_bytes
+                && st.active_group_bytes.saturating_add(new_entry_bytes) > view_limit);
+        let over_fair_share = st.active_group_bytes.saturating_add(new_entry_bytes) > fair_share;
+        let tenant_reserved = if exceeds_view {
+            false
+        } else if enforce_tenant_bytes && over_fair_share {
+            try_reserve_tenant_bytes(
+                &self.tenant_budget.used_bytes,
+                new_entry_bytes,
+                tenant_limit,
+            )
+        } else {
+            self.tenant_budget
+                .used_bytes
+                .fetch_add(new_entry_bytes, Ordering::AcqRel);
+            true
+        };
+        if exceeds_view || !tenant_reserved {
+            // Group count, view byte budget, or per-tenant byte budget reached -> overflow drop.
             st.cardinality_overflow_drops = st.cardinality_overflow_drops.saturating_add(1);
-            keep_replacement(st, &lww_key, replaced_bucket, in_ver, marker_bucket);
+            keep_replacement(
+                st,
+                &lww_key,
+                replaced_bucket,
+                in_ver,
+                marker_bucket,
+                record_live_during_fill,
+                (span.cost_provenance, pricing_hash),
+            );
             return;
         }
 
@@ -2277,13 +2966,17 @@ impl CompiledRollupView {
         for (acc, cm) in metrics.iter_mut().zip(self.metrics.iter()) {
             contribs.push(acc.update_returning_contrib(cm, span));
         }
-        let key_box: Box<[u8]> = key_scratch.as_slice().into();
-        st.buckets
-            .entry(bucket_start_ns)
-            .or_default()
-            .insert(key_box.clone(), RollupGroupEntry { dims, metrics });
+        let key_arc: Arc<[u8]> = Arc::from(key_scratch.as_slice());
+        st.buckets.entry(bucket_start_ns).or_default().insert(
+            Arc::clone(&key_arc),
+            RollupGroupEntry {
+                dims,
+                metrics,
+                approx_bytes: new_entry_bytes,
+            },
+        );
         if let Some(lk) = lww_key {
-            st.seen.insert(
+            st.insert_seen(
                 lk,
                 RollupSeenRecord {
                     version: in_ver,
@@ -2291,7 +2984,7 @@ impl CompiledRollupView {
                     cost_provenance: span.cost_provenance,
                     pricing_hash,
                     bucket_start_ns,
-                    group_key: key_box,
+                    group_key: key_arc,
                     contribs,
                     reclaim_bucket_ns: marker_bucket,
                 },
@@ -2299,6 +2992,7 @@ impl CompiledRollupView {
         }
         st.agg_generation = st.agg_generation.wrapping_add(1);
         st.active_groups = st.active_groups.saturating_add(1);
+        st.active_group_bytes = st.active_group_bytes.saturating_add(new_entry_bytes);
         st.ingested_spans = st.ingested_spans.saturating_add(1);
     }
 
@@ -2326,15 +3020,61 @@ impl CompiledRollupView {
         }
         let keys = spans.filter(|s| is_trackable(s)).map(encode_rollup_lww_key);
         match st.seen.lookup(keys).read::<RollupSeenRecord>(kr) {
-            Ok(found) => st.seen.promote(found),
+            Ok(found) => {
+                st.seen.promote(found);
+                st.recompute_hot_seen_bytes();
+            }
             Err(e) => self.mark_records_unreadable(st, &e),
+        }
+    }
+
+    fn apply_prefetched_records_locked<'a>(
+        &self,
+        st: &mut ViewMutableState,
+        prefetched: Option<PrefetchedSeenRecords>,
+        spans: impl Iterator<Item = &'a Span>,
+        kr: Option<&KeyRing>,
+    ) {
+        match prefetched {
+            Some((epoch, read)) if epoch == st.seen.epoch() => match read {
+                Ok(found) => {
+                    st.seen.promote(found);
+                    st.recompute_hot_seen_bytes();
+                }
+                Err(e) => self.mark_records_unreadable(st, &e),
+            },
+            // No runs were read, or a save moved records between runs and memory while they
+            // were read: resolve against the current runs.
+            _ => self.resolve_records_locked(st, spans, kr),
         }
     }
 
     /// Ingest `spans`, reading the run records they need before taking the state write lock.
     /// Returns whether the view's hot records crossed a multiple of
     /// [`ROLLUP_RECORD_SPILL_THRESHOLD`], so the caller should save early.
-    fn ingest_slice(&self, spans: &[&Span], kr: Option<&KeyRing>) -> Result<bool> {
+    fn ingest_slice(
+        &self,
+        spans: &[&Span],
+        kr: Option<&KeyRing>,
+        fed_through: Option<u64>,
+    ) -> Result<bool> {
+        self.ingest_slice_with_budget(
+            spans,
+            kr,
+            RollupBudgetMode::for_current_thread(),
+            false,
+            fed_through,
+        )
+    }
+
+    fn ingest_slice_with_budget(
+        &self,
+        spans: &[&Span],
+        kr: Option<&KeyRing>,
+        budget_mode: RollupBudgetMode,
+        from_fill: bool,
+        fed_through: Option<u64>,
+    ) -> Result<bool> {
         let mut prefetched = None;
         {
             let st = self
@@ -2357,43 +3097,70 @@ impl CompiledRollupView {
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let hot_before = st.seen.hot_len();
-        match prefetched {
-            Some((epoch, read)) if epoch == st.seen.epoch() => match read {
-                Ok(found) => st.seen.promote(found),
-                Err(e) => self.mark_records_unreadable(&mut st, &e),
-            },
-            // No runs were read, or a save moved records between runs and memory while they
-            // were read: resolve against the current runs.
-            _ => self.resolve_records_locked(&mut st, spans.iter().copied(), kr),
+        let hot_bytes_before = st.hot_seen_bytes;
+        self.apply_prefetched_records_locked(&mut st, prefetched, spans.iter().copied(), kr);
+        if !from_fill && st.backfilling && !spans.is_empty() {
+            st.live_during_fill = true;
+            st.fed_lsn = 0;
         }
         let mut scratch = Vec::with_capacity(64);
+        let check_lost_fill = from_fill && st.refuse_lost_fill_rows;
         for &sp in spans {
-            self.ingest_one_locked(&mut st, sp, &mut scratch);
+            if check_lost_fill {
+                self.note_lost_fill_row_locked(&mut st, sp, None, &mut scratch);
+            }
+            self.ingest_one_locked(&mut st, sp, &mut scratch, budget_mode, from_fill);
+        }
+        if let Some(lsn) = fed_through
+            && !spans.is_empty()
+            && !st.live_during_fill
+        {
+            st.fed_lsn = st.fed_lsn.max(lsn);
         }
         // Ask once per threshold crossed, so a failing save is not retried on every batch.
+        // Trigger spill on both hot record count and hot record bytes (independent of active
+        // group bytes, so rolling small-group views with large keys still spill promptly).
         let hot_after = st.seen.hot_len();
-        Ok(hot_after / ROLLUP_RECORD_SPILL_THRESHOLD > hot_before / ROLLUP_RECORD_SPILL_THRESHOLD)
+        let hot_bytes_after = st.hot_seen_bytes;
+        let count_crossed = hot_after / ROLLUP_RECORD_SPILL_THRESHOLD
+            > hot_before / ROLLUP_RECORD_SPILL_THRESHOLD;
+        let bytes_crossed =
+            hot_bytes_after / MAX_INLINE_RECORD_BYTES > hot_bytes_before / MAX_INLINE_RECORD_BYTES;
+        Ok(count_crossed || bytes_crossed)
     }
 }
 
-/// Keep the version of a span on an exit that adds no contribution — both when it replaced
-/// a previous record (so a replay never retracts the replaced contribution a second time)
-/// and when an explicit LWW version (`version > 0`) arrives before an older version that
-/// would otherwise match the view.
+/// Keep the version of a span on an exit that adds no contribution — when it replaced
+/// a previous record (so a replay never retracts the replaced contribution a second time),
+/// when an explicit LWW version (`version > 0`) arrives before an older version that
+/// would otherwise match the view, or when a new live span arrives during a fill that
+/// keeps live writes ahead of the pinned snapshot.
 fn keep_replacement(
     st: &mut ViewMutableState,
     lww_key: &Option<Vec<u8>>,
     replaced_bucket: Option<u64>,
     version: u64,
     bucket_start_ns: u64,
+    record_live_during_fill: bool,
+    cost_meta: (crate::model::span::CostProvenance, Option<u64>),
 ) {
-    if (replaced_bucket.is_some() || version > 0)
+    let only_live_during_fill =
+        record_live_during_fill && replaced_bucket.is_none() && version == 0;
+    if (replaced_bucket.is_some() || version > 0 || only_live_during_fill)
         && let Some(lk) = lww_key
     {
-        st.seen.insert(
-            lk.clone(),
-            RollupSeenRecord::without_contribution(version, false, bucket_start_ns),
-        );
+        let rec = if only_live_during_fill {
+            RollupSeenRecord::without_contribution_with_cost_meta(
+                version,
+                false,
+                bucket_start_ns,
+                cost_meta.0,
+                cost_meta.1,
+            )
+        } else {
+            RollupSeenRecord::without_contribution(version, false, bucket_start_ns)
+        };
+        st.insert_seen(lk.clone(), rec);
     }
 }
 
@@ -2468,7 +3235,7 @@ fn encode_group_entry(out: &mut Vec<u8>, entry: &RollupGroupEntry) -> Result<()>
 /// A view's buckets in the snapshot's inline layout: the bucket count, then each bucket's
 /// start, entry count and entries. Returns `None` once the encoding passes `room` bytes.
 fn encode_inline_buckets(
-    buckets: &BTreeMap<u64, HashMap<Box<[u8]>, RollupGroupEntry>>,
+    buckets: &BTreeMap<u64, HashMap<Arc<[u8]>, RollupGroupEntry>>,
     room: usize,
 ) -> Result<Option<Vec<u8>>> {
     let mut out = Vec::with_capacity(1024);
@@ -2491,7 +3258,7 @@ fn encode_inline_buckets(
 /// within `page_max` bytes unless a single entry is larger, and a bucket may continue in the
 /// next payload.
 fn encode_aggregate_pages(
-    buckets: &BTreeMap<u64, HashMap<Box<[u8]>, RollupGroupEntry>>,
+    buckets: &BTreeMap<u64, HashMap<Arc<[u8]>, RollupGroupEntry>>,
     page_max: usize,
 ) -> Result<Vec<Vec<u8>>> {
     let mut pages = Vec::new();
@@ -2581,7 +3348,11 @@ fn decode_group_entry(
         }
         metrics.push(ms);
     }
-    Ok(RollupGroupEntry { dims, metrics })
+    Ok(RollupGroupEntry {
+        dims,
+        metrics,
+        approx_bytes: 0,
+    })
 }
 
 /// Merge the buckets of one aggregate page payload of `view` into `buckets`. `groups` counts
@@ -2590,8 +3361,9 @@ fn decode_group_entry(
 fn decode_aggregate_page(
     raw: &[u8],
     view: &CompiledRollupView,
-    buckets: &mut BTreeMap<u64, HashMap<Box<[u8]>, RollupGroupEntry>>,
+    buckets: &mut BTreeMap<u64, HashMap<Arc<[u8]>, RollupGroupEntry>>,
     groups: &mut usize,
+    decoded_bytes: &mut usize,
 ) -> Result<()> {
     let mut pos = 0usize;
     let chunks = read_u32_le(raw, &mut pos)? as usize;
@@ -2611,7 +3383,7 @@ fn decode_aggregate_page(
         }
         let map = buckets.entry(bucket_ts).or_default();
         for _ in 0..entry_count {
-            let entry = decode_group_entry(raw, &mut pos, view)?;
+            let mut entry = decode_group_entry(raw, &mut pos, view)?;
             if *groups >= view.def.max_groups_per_view {
                 return Err(DbError::Corruption(format!(
                     "rollup aggregate pages of view '{}' hold more than max_groups_per_view ({}) groups",
@@ -2619,13 +3391,17 @@ fn decode_aggregate_page(
                 )));
             }
             CompiledRollupView::encode_group_key_from_dims(&entry.dims, &mut key_scratch);
-            if map.insert(key_scratch.as_slice().into(), entry).is_some() {
+            let entry_bytes =
+                estimate_group_entry_bytes(key_scratch.len(), &entry.dims, &entry.metrics);
+            entry.approx_bytes = entry_bytes;
+            if map.insert(Arc::from(key_scratch.as_slice()), entry).is_some() {
                 return Err(DbError::Corruption(format!(
                     "duplicate group in bucket {bucket_ts} of rollup view '{}' aggregate pages",
                     view.def.name
                 )));
             }
             *groups += 1;
+            *decoded_bytes = decoded_bytes.saturating_add(entry_bytes);
         }
     }
     if pos != raw.len() {
@@ -2726,11 +3502,12 @@ fn load_view_aggregate_pages(
     seqs: Vec<u64>,
     keyring: Option<&KeyRing>,
 ) -> Result<()> {
-    let mut buckets: BTreeMap<u64, HashMap<Box<[u8]>, RollupGroupEntry>> = BTreeMap::new();
+    let mut buckets: BTreeMap<u64, HashMap<Arc<[u8]>, RollupGroupEntry>> = BTreeMap::new();
     let mut failed: Option<DbError> = None;
     // Groups decoded so far, so a damaged page set fails at the group cap, not after every
     // page is held in memory.
     let mut decoded_groups = 0usize;
+    let mut decoded_bytes = 0usize;
     for &seq in &seqs {
         let loaded = load_sealed_envelope(
             &dir.join(agg_page_file_name(id, seq)),
@@ -2739,7 +3516,15 @@ fn load_view_aggregate_pages(
             keyring,
             MAX_STREAMING_STATE_FILE_BYTES,
         )
-        .and_then(|raw| decode_aggregate_page(&raw, view, &mut buckets, &mut decoded_groups));
+        .and_then(|raw| {
+            decode_aggregate_page(
+                &raw,
+                view,
+                &mut buckets,
+                &mut decoded_groups,
+                &mut decoded_bytes,
+            )
+        });
         if let Err(e) = loaded {
             failed = Some(e);
             break;
@@ -2756,11 +3541,26 @@ fn load_view_aggregate_pages(
         .state
         .write()
         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    let prev_bytes = std::mem::take(&mut st.active_group_bytes);
+    release_tenant_bytes(&view.tenant_budget.used_bytes, prev_bytes);
+    if failed.is_none() {
+        view.max_group_bytes
+            .fetch_max(decoded_bytes, Ordering::AcqRel);
+        let tenant_total = view
+            .tenant_budget
+            .used_bytes
+            .fetch_add(decoded_bytes, Ordering::AcqRel)
+            .saturating_add(decoded_bytes);
+        view.tenant_budget
+            .limit_bytes
+            .fetch_max(tenant_total, Ordering::AcqRel);
+    }
     match failed {
         None => {
             let generation = st.agg_generation;
             st.buckets = buckets;
             st.active_groups = groups;
+            st.active_group_bytes = decoded_bytes;
             st.agg_pages = Some(AggregatePages {
                 id,
                 seqs,
@@ -2777,6 +3577,7 @@ fn load_view_aggregate_pages(
             );
             st.buckets = BTreeMap::new();
             st.active_groups = 0;
+            st.active_group_bytes = 0;
             st.needs_rebuild = true;
         }
     }
@@ -2816,12 +3617,27 @@ struct ViewRegistry {
     views: BTreeMap<(String, String), Arc<CompiledRollupView>>,
     /// Tenant -> list of views owned by that tenant for O(1) ingest dispatch.
     by_tenant: HashMap<String, Vec<Arc<CompiledRollupView>>>,
+    /// Shared per-tenant byte accounting, upgrade-safe limit, and active view count.
+    tenant_budgets: HashMap<String, Arc<TenantBudget>>,
+}
+
+impl ViewRegistry {
+    fn tenant_budget(&mut self, tenant_id: &str) -> Arc<TenantBudget> {
+        Arc::clone(
+            self.tenant_budgets
+                .entry(tenant_id.to_string())
+                .or_insert_with(|| Arc::new(TenantBudget::new())),
+        )
+    }
 }
 
 /// True O(1) Incremental Rollup Materialized View Engine (`AggregatingMergeTree` / `SummingMergeTree`).
 pub struct IncrementalRollupEngine {
     registry: RwLock<ViewRegistry>,
     /// Serializes saves, so a save never removes a run another save is about to list.
+    /// Erasure rebuilds ([`Self::rebuild_from_spans`]) also write and remove runs without
+    /// taking this lock: they hold the registry write lock (which blocks saves) and run under
+    /// `mv_catalog`'s `io_lock`, which the stateless catalog bundle publisher also takes.
     save_lock: Mutex<()>,
     /// Key ring of the last load or save, used to read encrypted record runs during ingest.
     record_key_ring: RwLock<Option<KeyRing>>,
@@ -2850,6 +3666,25 @@ pub struct IncrementalRollupEngine {
     /// ([`Self::seed_saved_snapshot_hash`]). Cleared when a save starts, so it never names a
     /// file that a later save replaced. Written only under `save_lock`.
     last_saved_hash: Mutex<Option<SavedSnapshotHash>>,
+    /// Persisted Multi-Raft apply level of the owning shard (`u32::MAX` = standalone / none).
+    /// Set at open before WAL replay and updated whenever the shard adopts a higher level so
+    /// open-time replay, rebuilds, erasure rebuilds, and snapshot install match live apply limits.
+    shard_apply_level: std::sync::atomic::AtomicU32,
+    /// Highest per-span hot record count observed in a view during [`Self::rebuild_from_spans`]
+    /// after a scan chunk and before spilling.
+    #[cfg(test)]
+    rebuild_peak_hot_records: AtomicUsize,
+}
+
+/// Snapshot of non-retractable rollup refusal state for Multi-Raft snapshot export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RefusedRollupViews {
+    /// Sorted `(tenant_id, view_name)` pairs of views currently refusing reads with
+    /// `stale_non_retractable` (excluding views whose fill missed detached cold spans).
+    pub(crate) views: Vec<(String, String)>,
+    /// Whether any view with a non-retractable metric is still filling (`backfilling`), so its
+    /// final refusal mark has not been decided yet.
+    pub(crate) filling_non_retractable: bool,
 }
 
 /// A rollup view in the filling state, from [`IncrementalRollupEngine::begin_backfill`] or
@@ -2871,6 +3706,11 @@ impl RollupBackfill {
     /// caller.
     pub(crate) fn reads_attribute(&self, key: &str) -> bool {
         self.view.reads_attribute(key)
+    }
+
+    /// Whether any `WHERE` filter or non-retractable metric of this view reads attribute `key`.
+    pub(crate) fn reads_lost_fill_attribute(&self, key: &str) -> bool {
+        self.view.reads_lost_fill_attribute(key)
     }
 
     /// Per-span records the view holds in memory.
@@ -2906,7 +3746,50 @@ impl IncrementalRollupEngine {
             agg_page_writes: Mutex::new(Vec::new()),
             track_saved_hash: std::sync::atomic::AtomicBool::new(false),
             last_saved_hash: Mutex::new(None),
+            shard_apply_level: std::sync::atomic::AtomicU32::new(u32::MAX),
+            #[cfg(test)]
+            rebuild_peak_hot_records: AtomicUsize::new(0),
         }
+    }
+
+    /// Record the owning Multi-Raft shard's persisted apply level (`None` for standalone).
+    pub(crate) fn set_shard_apply_level(&self, level: Option<u32>) {
+        self.shard_apply_level
+            .store(level.unwrap_or(u32::MAX), Ordering::Release);
+    }
+
+    /// Return the owning Multi-Raft shard's persisted apply level, or `None` for standalone.
+    #[inline]
+    pub(crate) fn shard_apply_level(&self) -> Option<u32> {
+        let v = self.shard_apply_level.load(Ordering::Acquire);
+        (v != u32::MAX).then_some(v)
+    }
+
+    /// Returns `true` if any registered rollup view reads `key` (in `GROUP BY`, `WHERE`, or metrics).
+    pub(crate) fn reads_attribute(&self, key: &str) -> bool {
+        let Ok(reg) = self.registry.read() else {
+            return true;
+        };
+        reg.by_tenant
+            .values()
+            .flat_map(|list| list.iter())
+            .any(|v| v.reads_attribute(key))
+    }
+
+    /// Resolve the active rollup memory-budget mode for this engine.
+    #[inline]
+    pub(crate) fn budget_mode(&self) -> RollupBudgetMode {
+        RollupBudgetMode::resolve(self.shard_apply_level())
+    }
+
+    /// Whether a filling or rebuilding view should refuse reads when a stored live fill row loses
+    /// to a newer view record. Active only on Multi-Raft shards at apply level >=
+    /// `LEVEL_ROLLUP_FILL_REFUSAL`; never active on a single standalone server.
+    #[inline]
+    fn refuse_lost_fill_rows_active(&self) -> bool {
+        crate::cluster::apply_level::scoped_apply_level()
+            .or_else(|| self.shard_apply_level())
+            .is_some_and(|l| l >= crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL)
     }
 
     /// Make every later save hash the snapshot file it writes, for
@@ -2960,9 +3843,19 @@ impl IncrementalRollupEngine {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Return and reset the highest per-span hot record count seen during
+    /// [`Self::rebuild_from_spans`].
+    #[cfg(test)]
+    pub(crate) fn take_rebuild_peak_hot_records(&self) -> usize {
+        self.rebuild_peak_hot_records
+            .swap(0, std::sync::atomic::Ordering::AcqRel)
+    }
+
     /// Run `f` while no snapshot save runs, so `f` reads a snapshot file and the record runs
     /// it lists as one consistent set: a save replaces the file and removes the runs it no
-    /// longer lists.
+    /// longer lists. Erasure rebuilds ([`Self::rebuild_from_spans`]) also write and remove runs
+    /// without taking `save_lock`; callers that walk the runs directory concurrently (such as the
+    /// stateless catalog bundle publisher) also serialize on `mv_catalog`'s `io_lock`.
     pub fn with_saves_paused<T>(&self, f: impl FnOnce() -> T) -> Result<T> {
         let _save = self
             .save_lock
@@ -2984,6 +3877,12 @@ impl IncrementalRollupEngine {
     /// Replace every view whose totals need a rebuild with an empty view in the filling
     /// state, keeping its definition. The caller holds the same exclusion and snapshot as for
     /// [`Self::begin_backfill`].
+    ///
+    /// On a cluster shard (`shard_apply_level()` is set), a rebuild keeps `stale_non_retractable`
+    /// from views whose fill did not miss spans (`!fill_misses_spans`), and carries
+    /// `max_lost_fill_bucket_ns` forward so `finish_backfill` decides against the complete
+    /// rebuild's final retained buckets. On a standalone server (`shard_apply_level()` is `None`),
+    /// rebuilding clears both so the view answers again.
     pub(crate) fn begin_rebuilds(&self) -> Result<Vec<RollupBackfill>> {
         let mut reg = self
             .registry
@@ -2995,9 +3894,30 @@ impl IncrementalRollupEngine {
             .filter(|(_, v)| v.state.read().is_ok_and(|st| st.needs_rebuild))
             .map(|(k, v)| (k.clone(), Arc::clone(v)))
             .collect();
+        let keep_refusal = self.shard_apply_level().is_some();
+        let refuse_lost = self.refuse_lost_fill_rows_active();
         let mut out = Vec::with_capacity(stale.len());
         for (key, old) in stale {
-            let fresh = Arc::new(CompiledRollupView::new(old.def.clone()));
+            let budget = reg.tenant_budget(&key.0);
+            let old_view_limit = old.max_group_bytes.load(Ordering::Acquire);
+            let (old_stale, old_fill_misses_spans, old_max_lost) = if keep_refusal {
+                let st = old
+                    .state
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                (
+                    st.stale_non_retractable,
+                    st.fill_misses_spans,
+                    st.max_lost_fill_bucket_ns,
+                )
+            } else {
+                (false, false, None)
+            };
+            old.clear_buckets_and_release_budget();
+            let fresh = Arc::new(CompiledRollupView::new_with_budget(old.def.clone(), budget));
+            fresh
+                .max_group_bytes
+                .fetch_max(old_view_limit, Ordering::AcqRel);
             {
                 let mut st = fresh
                     .state
@@ -3005,6 +3925,13 @@ impl IncrementalRollupEngine {
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                 st.backfilling = true;
                 st.needs_rebuild = true;
+                st.refuse_lost_fill_rows = refuse_lost;
+                if keep_refusal {
+                    if !old_fill_misses_spans {
+                        st.stale_non_retractable = old_stale;
+                    }
+                    st.max_lost_fill_bucket_ns = old_max_lost;
+                }
             }
             if let Some(list) = reg.by_tenant.get_mut(&key.0) {
                 for v in list.iter_mut() {
@@ -3021,7 +3948,17 @@ impl IncrementalRollupEngine {
 
     /// Feed one batch of stored winning spans to a view being filled. The view's state lock
     /// is held for this batch only, so live ingest and saves keep running during the fill.
+    #[cfg(test)]
     pub(crate) fn backfill_batch(&self, fill: &RollupBackfill, batch: &[Span]) -> Result<()> {
+        self.backfill_batch_with_budget(fill, batch, self.budget_mode())
+    }
+
+    pub(crate) fn backfill_batch_with_budget(
+        &self,
+        fill: &RollupBackfill,
+        batch: &[Span],
+        budget_mode: RollupBudgetMode,
+    ) -> Result<()> {
         let tenant_id = fill.view.def.tenant_id.as_str();
         let spans: Vec<&Span> = batch
             .iter()
@@ -3034,7 +3971,158 @@ impl IncrementalRollupEngine {
             return Ok(());
         }
         let kr = self.record_key_ring();
-        self.note_spill_request(fill.view.ingest_slice(&spans, kr.as_ref())?);
+        self.note_spill_request(fill.view.ingest_slice_with_budget(
+            &spans,
+            kr.as_ref(),
+            budget_mode,
+            true,
+            None,
+        )?);
+        Ok(())
+    }
+
+    /// Whether `fill` needs lost-fill refusal checking for stored live rows hidden by an LWW
+    /// delete mark.
+    pub(crate) fn needs_lost_fill_check(&self, fill: &RollupBackfill) -> bool {
+        fill.view.has_non_retractable_metric()
+            && fill.view.state.read().is_ok_and(|st| {
+                st.refuse_lost_fill_rows && (!st.stale_non_retractable || st.fill_misses_spans)
+            })
+    }
+
+    /// Load per-span records for the tenant-filtered `indices` into `hidden` (reading record runs
+    /// before taking the view's write lock) and return the subset of indices that lose to an
+    /// existing view record.
+    pub(crate) fn lost_hidden_fill_row_indices(
+        &self,
+        fill: &RollupBackfill,
+        hidden: &[Span],
+        indices: &[usize],
+    ) -> Result<Vec<usize>> {
+        if indices.is_empty() || !fill.view.has_non_retractable_metric() {
+            return Ok(Vec::new());
+        }
+        let kr = self.record_key_ring();
+        let prefetched = {
+            let st = fill
+                .view
+                .state
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if !st.refuse_lost_fill_rows || (st.stale_non_retractable && !st.fill_misses_spans) {
+                return Ok(Vec::new());
+            }
+            if st.seen.has_runs() && !st.records_unreadable {
+                let keys = indices
+                    .iter()
+                    .map(|&i| &hidden[i])
+                    .filter(|s| is_trackable(s))
+                    .map(encode_rollup_lww_key);
+                let lookup = st.seen.lookup(keys);
+                let epoch = st.seen.epoch();
+                drop(st);
+                Some((epoch, lookup.read::<RollupSeenRecord>(kr.as_ref())))
+            } else {
+                None
+            }
+        };
+        let mut st = fill
+            .view
+            .state
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if !st.refuse_lost_fill_rows || (st.stale_non_retractable && !st.fill_misses_spans) {
+            return Ok(Vec::new());
+        }
+        fill.view.apply_prefetched_records_locked(
+            &mut st,
+            prefetched,
+            indices.iter().map(|&i| &hidden[i]),
+            kr.as_ref(),
+        );
+        let mut lost = Vec::new();
+        for &i in indices {
+            if fill.view.loses_to_seen_record_locked(&st, &hidden[i]) {
+                lost.push(i);
+            }
+        }
+        Ok(lost)
+    }
+
+    /// Evaluate hydrated hidden live rows that lost to a record in `fill` (reading record runs
+    /// before taking the view's write lock), passing any missing attribute blob keys per row index,
+    /// and raise `max_lost_fill_bucket_ns` for every matching row.
+    pub(crate) fn apply_lost_hidden_fill_rows(
+        &self,
+        fill: &RollupBackfill,
+        hidden: &[Span],
+        indices: &[usize],
+        missing_by_row: &HashMap<usize, std::collections::HashSet<String>>,
+    ) -> Result<()> {
+        if indices.is_empty() || !fill.view.has_non_retractable_metric() {
+            return Ok(());
+        }
+        let kr = self.record_key_ring();
+        let prefetched = {
+            let st = fill
+                .view
+                .state
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if !st.refuse_lost_fill_rows || (st.stale_non_retractable && !st.fill_misses_spans) {
+                return Ok(());
+            }
+            if st.seen.has_runs() && !st.records_unreadable {
+                let keys = indices
+                    .iter()
+                    .map(|&i| &hidden[i])
+                    .filter(|s| is_trackable(s))
+                    .map(encode_rollup_lww_key);
+                let lookup = st.seen.lookup(keys);
+                let epoch = st.seen.epoch();
+                drop(st);
+                Some((epoch, lookup.read::<RollupSeenRecord>(kr.as_ref())))
+            } else {
+                None
+            }
+        };
+        let mut st = fill
+            .view
+            .state
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if !st.refuse_lost_fill_rows || (st.stale_non_retractable && !st.fill_misses_spans) {
+            return Ok(());
+        }
+        fill.view.apply_prefetched_records_locked(
+            &mut st,
+            prefetched,
+            indices.iter().map(|&i| &hidden[i]),
+            kr.as_ref(),
+        );
+        let mut scratch = Vec::with_capacity(64);
+        for &i in indices {
+            fill.view.note_lost_fill_row_locked(
+                &mut st,
+                &hidden[i],
+                missing_by_row.get(&i),
+                &mut scratch,
+            );
+        }
+        Ok(())
+    }
+
+    /// Record the pinned WAL LSN on a view whose local fill just completed, unless live rows
+    /// arrived while the fill was running.
+    pub(crate) fn advance_fill_fed_lsn(&self, fill: &RollupBackfill, lsn: u64) -> Result<()> {
+        let mut st = fill
+            .view
+            .state
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if !st.live_during_fill {
+            st.fed_lsn = st.fed_lsn.max(lsn);
+        }
         Ok(())
     }
 
@@ -3058,9 +4146,22 @@ impl IncrementalRollupEngine {
                 .state
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let trimmed = st.dropped_old_bucket || st.retained_from_bucket_ns.is_some();
+            if let Some(max_bucket_ns) = st.max_lost_fill_bucket_ns.take()
+                && (!trimmed
+                    || st
+                        .buckets
+                        .first_key_value()
+                        .is_none_or(|(&oldest_bucket_ns, _)| max_bucket_ns >= oldest_bucket_ns))
+            {
+                st.stale_non_retractable = true;
+            }
+            st.dropped_old_bucket = false;
             st.backfilling = false;
             st.needs_rebuild = false;
             st.fill_durable = false;
+            st.refuse_lost_fill_rows = false;
+            st.fill_keeps_live = false;
         }
         Ok(())
     }
@@ -3072,6 +4173,19 @@ impl IncrementalRollupEngine {
         self.registry
             .read()
             .is_ok_and(|reg| reg.views.get(&key).is_some_and(|v| Arc::ptr_eq(v, &fill.view)))
+    }
+
+    /// Mark a filling or rebuilding view (local storage only, at apply level >=
+    /// `LEVEL_ROLLUP_FILL_KEEPS_LIVE` or standalone) so newer live spans without `_version`
+    /// keep precedence over older stored rows read from the pinned snapshot.
+    pub(crate) fn mark_fill_keeps_live(&self, fill: &RollupBackfill) -> Result<()> {
+        let mut st = fill
+            .view
+            .state
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        st.fill_keeps_live = true;
+        Ok(())
     }
 
     /// Mark a `CREATE ROLLUP VIEW` fill whose DDL has already committed and runs in the
@@ -3140,6 +4254,8 @@ impl IncrementalRollupEngine {
                 st.backfilling = false;
                 st.needs_rebuild = true;
                 st.fill_durable = false;
+                st.refuse_lost_fill_rows = false;
+                st.fill_keeps_live = false;
             }
             same
         };
@@ -3159,9 +4275,17 @@ impl IncrementalRollupEngine {
             };
             if reg.views.get(&key).is_some_and(|v| Arc::ptr_eq(v, &fill.view)) {
                 reg.views.remove(&key);
-                if let Some(list) = reg.by_tenant.get_mut(&key.0) {
+                let remaining = if let Some(list) = reg.by_tenant.get_mut(&key.0) {
                     list.retain(|v| !Arc::ptr_eq(v, &fill.view));
-                }
+                    list.len()
+                } else {
+                    0
+                };
+                fill.view.clear_buckets_and_release_budget();
+                fill.view
+                    .tenant_budget
+                    .view_count
+                    .store(remaining, Ordering::Release);
                 true
             } else {
                 false
@@ -3180,6 +4304,8 @@ impl IncrementalRollupEngine {
             st.backfilling = false;
             st.needs_rebuild = true;
             st.fill_durable = false;
+            st.refuse_lost_fill_rows = false;
+            st.fill_keeps_live = false;
         }
         if let Ok(mut marks) = self.rebuild_marks.lock() {
             marks.insert(key);
@@ -3207,12 +4333,94 @@ impl IncrementalRollupEngine {
     }
 
     /// Whether any view refuses reads until it is rebuilt.
+    #[cfg(test)]
+    pub(crate) fn mark_all_views_needing_rebuild(&self) -> Result<()> {
+        let reg = self
+            .registry
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        for view in reg.views.values() {
+            let mut st = view
+                .state
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            st.needs_rebuild = true;
+        }
+        Ok(())
+    }
+
     pub(crate) fn has_views_needing_rebuild(&self) -> bool {
         self.registry.read().is_ok_and(|reg| {
             reg.views
                 .values()
                 .any(|v| v.state.read().is_ok_and(|st| st.needs_rebuild))
         })
+    }
+
+    /// Return the `(tenant_id, view_name)` list of non-retractable rollup views currently marked
+    /// `stale_non_retractable`, together with whether any non-retractable view is still filling.
+    ///
+    /// Reads `backfilling`, `stale_non_retractable`, and `fill_misses_spans` under one lock per
+    /// view so a fill that finishes concurrently cannot be observed as neither filling nor
+    /// refused. Views whose fill missed spans (`fill_misses_spans`, waiting for detached cold
+    /// files) are omitted because their refusal mark is not authoritative until rebuilt.
+    pub(crate) fn refused_views(&self) -> Result<RefusedRollupViews> {
+        let reg = self
+            .registry
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut views = Vec::new();
+        let mut filling_non_retractable = false;
+        for ((tenant, name), view) in &reg.views {
+            if !view.has_non_retractable_metric() {
+                continue;
+            }
+            let st = view
+                .state
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if st.backfilling {
+                filling_non_retractable = true;
+            } else if st.stale_non_retractable && !st.fill_misses_spans {
+                views.push((tenant.clone(), name.clone()));
+            }
+        }
+        Ok(RefusedRollupViews {
+            views,
+            filling_non_retractable,
+        })
+    }
+
+    /// Mark existing views in `views` as `stale_non_retractable` when they carry a non-retractable
+    /// metric (`MIN`/`MAX`/`DDSKETCH`/`HLL`). Missing views and retractable-only views are
+    /// ignored, and no existing refusal mark is cleared.
+    ///
+    /// Returns the number of existing non-retractable views matched (including any already marked
+    /// in memory, so a retried snapshot install still saves the state to disk).
+    pub(crate) fn refuse_views(&self, views: &[(String, String)]) -> Result<usize> {
+        if views.is_empty() {
+            return Ok(0);
+        }
+        let reg = self
+            .registry
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut matched = 0usize;
+        for key in views {
+            let Some(view) = reg.views.get(key) else {
+                continue;
+            };
+            if !view.has_non_retractable_metric() {
+                continue;
+            }
+            let mut st = view
+                .state
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            st.stale_non_retractable = true;
+            matched += 1;
+        }
+        Ok(matched)
     }
 
     /// Views that the view index must mark for rebuild.
@@ -3319,44 +4527,245 @@ impl IncrementalRollupEngine {
             .unwrap_or_default()
     }
 
+    /// Spill a rebuilding view's hot per-span records to an on-disk run, merging earlier rebuild
+    /// runs as needed and deleting any replaced run files. Every error, including
+    /// [`DbError::Corruption`], is returned to abort the rebuild without altering the active
+    /// registry.
+    fn spill_rebuild_view(
+        &self,
+        state: &mut ViewMutableState,
+        runs_dir: &Path,
+        kr: Option<&KeyRing>,
+    ) -> Result<()> {
+        let Some(plan) = state.seen.begin_spill(kr, false) else {
+            return Ok(());
+        };
+        let id = match state.records_id {
+            Some(id) => id,
+            None => {
+                let id = self
+                    .next_records_id
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                state.records_id = Some(id);
+                id
+            }
+        };
+        let name = records_store_name(id);
+        match plan.write(runs_dir, &name, kr, None) {
+            Ok(done) => {
+                let obsolete = state.seen.finish_spill(done);
+                state.recompute_hot_seen_bytes();
+                for path in obsolete {
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(DbError::Io(e)),
+                    }
+                }
+                Ok(())
+            }
+            Err(e) => {
+                state.seen.abort_spill();
+                state.recompute_hot_seen_bytes();
+                Err(e)
+            }
+        }
+    }
+
     /// Recompute even non-invertible sketches from surviving rows. Replace the
     /// registry as a unit, preserving the original filters, tenant scope and caps.
     /// `scan` also receives a predicate reporting whether any view reads an attribute.
+    ///
+    /// Runs under `mv_catalog`'s `io_lock` (acquired by `rebuild_span_views`), which the
+    /// stateless catalog bundle publisher also takes, without acquiring `save_lock`.
     pub(crate) fn rebuild_from_spans(
         &self,
-        scan: impl FnOnce(&mut dyn FnMut(&[Span]) -> Result<()>, &dyn Fn(&str) -> bool) -> Result<()>,
+        snapshot_path: &Path,
+        kr: Option<&KeyRing>,
+        keep_deleted_spans: bool,
+        scan: impl FnOnce(
+            &mut dyn FnMut(crate::engine::lww_tombstones::SpanRebuildInput<'_>) -> Result<()>,
+            &dyn Fn(&str) -> bool,
+        ) -> Result<()>,
     ) -> Result<()> {
         let mut reg = self
             .registry
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        #[cfg(test)]
+        self.rebuild_peak_hot_records
+            .store(0, std::sync::atomic::Ordering::Release);
+        let runs_dir = rollup_record_runs_dir(snapshot_path);
+        let mut keep: HashSet<PathBuf> = HashSet::new();
+        if !reg.views.is_empty() {
+            for old in reg.views.values() {
+                let st = old
+                    .state
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                for run in st.seen.runs() {
+                    keep.insert(run.path().to_path_buf());
+                }
+            }
+            // Remove leftover run files from an earlier interrupted rebuild before writing new
+            // ones. After a save that wrote runs and then failed before replacing the snapshot
+            // file, the snapshot on disk can still list a replaced run removed here. That is safe
+            // because the durable span-view rebuild marker is already set before this scan runs,
+            // so nothing serves that snapshot and reopen rebuilds from stored spans.
+            if let Err(e) = remove_unlisted_runs(&runs_dir, &keep) {
+                eprintln!("[trajectdb] rollup record run cleanup before rebuild failed: {e}");
+            }
+        }
         let mut fresh = ViewRegistry::default();
         let mut scratch = Vec::with_capacity(64);
-        let kr = self.record_key_ring();
+        let budget_mode = self.budget_mode();
         for (key, old) in &reg.views {
-            let view = Arc::new(CompiledRollupView::new(old.def.clone()));
+            let budget = fresh.tenant_budget(&key.0);
+            budget
+                .limit_bytes
+                .fetch_max(old.tenant_budget.limit_bytes.load(Ordering::Acquire), Ordering::AcqRel);
+            let view = Arc::new(CompiledRollupView::new_with_budget(old.def.clone(), budget));
+            view.max_group_bytes
+                .fetch_max(old.max_group_bytes.load(Ordering::Acquire), Ordering::AcqRel);
             fresh.views.insert(key.clone(), Arc::clone(&view));
-            fresh.by_tenant.entry(key.0.clone()).or_default().push(view);
+            let list = fresh.by_tenant.entry(key.0.clone()).or_default();
+            list.push(view);
+            let count = list.len();
+            fresh
+                .tenant_budget(&key.0)
+                .view_count
+                .store(count, Ordering::Release);
         }
-        scan(&mut |batch| {
-            for (key, view) in &fresh.views {
+        let rebuild_res: Result<()> = (|| {
+            scan(
+                &mut |input| {
+                    if fresh.views.is_empty() {
+                        return Ok(());
+                    }
+                    match input {
+                        crate::engine::lww_tombstones::SpanRebuildInput::Spans {
+                            spans: batch,
+                            ..
+                        } => {
+                            for chunk in batch.chunks(1_024) {
+                                for (key, view) in &fresh.views {
+                                    let mut state = view
+                                        .state
+                                        .write()
+                                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                                    // Delete marks arrive before the scan, and each surviving LWW
+                                    // winner arrives once from the winner scan. Newer runs shadow
+                                    // earlier spilled runs, so no lookup against earlier spills is
+                                    // needed here.
+                                    for span in chunk {
+                                        if (keep_deleted_spans || !span.is_lww_deleted())
+                                            && (key.0.is_empty()
+                                                || key.0.as_str() == span.routing_tenant().as_ref())
+                                        {
+                                            view.ingest_one_locked(
+                                                &mut state,
+                                                span,
+                                                &mut scratch,
+                                                budget_mode,
+                                                false,
+                                            );
+                                        }
+                                    }
+                                    let hot_len = state.seen.hot_len();
+                                    #[cfg(test)]
+                                    self.rebuild_peak_hot_records
+                                        .fetch_max(hot_len, std::sync::atomic::Ordering::AcqRel);
+                                    if hot_len >= ROLLUP_RECORD_SPILL_THRESHOLD
+                                        || state.hot_seen_bytes >= MAX_INLINE_RECORD_BYTES
+                                    {
+                                        self.spill_rebuild_view(&mut state, &runs_dir, kr)?;
+                                    }
+                                }
+                            }
+                        }
+                        crate::engine::lww_tombstones::SpanRebuildInput::DeleteMarks(marks) => {
+                            for chunk in marks.chunks(1_024) {
+                                let prepared: Vec<(&str, Vec<u8>, u64)> = chunk
+                                    .iter()
+                                    .filter(|(mark_key, _)| {
+                                        crate::engine::lww_tombstones::view_uses_mark(mark_key)
+                                            && (mark_key.trace_id != TraceId::ZERO
+                                                || mark_key.span_id != SpanId::ZERO)
+                                    })
+                                    .map(|(mark_key, version)| {
+                                        (
+                                            crate::engine::lww_tombstones::mark_routing_tenant(
+                                                mark_key,
+                                            ),
+                                            encode_rollup_lww_key_parts(mark_key),
+                                            *version,
+                                        )
+                                    })
+                                    .collect();
+                                if prepared.is_empty() {
+                                    continue;
+                                }
+                                for (key, view) in &fresh.views {
+                                    let mut state = view
+                                        .state
+                                        .write()
+                                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                                    let mut inserted_any = false;
+                                    for (mark_tenant, lk, version) in &prepared {
+                                        if key.0.is_empty() || key.0.as_str() == *mark_tenant {
+                                            state.insert_seen(
+                                                lk.clone(),
+                                                RollupSeenRecord::without_contribution(
+                                                    *version, true, 0,
+                                                ),
+                                            );
+                                            inserted_any = true;
+                                        }
+                                    }
+                                    if !inserted_any {
+                                        continue;
+                                    }
+                                    let hot_len = state.seen.hot_len();
+                                    #[cfg(test)]
+                                    self.rebuild_peak_hot_records
+                                        .fetch_max(hot_len, std::sync::atomic::Ordering::AcqRel);
+                                    if hot_len >= ROLLUP_RECORD_SPILL_THRESHOLD
+                                        || state.hot_seen_bytes >= MAX_INLINE_RECORD_BYTES
+                                    {
+                                        self.spill_rebuild_view(&mut state, &runs_dir, kr)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+                &|key: &str| fresh.views.values().any(|view| view.reads_attribute(key)),
+            )?;
+            for view in fresh.views.values() {
                 let mut state = view
                     .state
                     .write()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                // A fresh view has no runs, so this reads nothing. It keeps every ingest path
-                // resolving records the same way.
-                view.resolve_records_locked(&mut state, batch.iter(), kr.as_ref());
-                for span in batch {
-                    if !span.is_lww_deleted()
-                        && (key.0.is_empty() || key.0.as_str() == span.routing_tenant().as_ref())
-                    {
-                        view.ingest_one_locked(&mut state, span, &mut scratch);
-                    }
+                if state.seen.has_runs() && state.seen.hot_len() > 0 {
+                    self.spill_rebuild_view(&mut state, &runs_dir, kr)?;
                 }
             }
             Ok(())
-        }, &|key: &str| fresh.views.values().any(|view| view.reads_attribute(key)))?;
+        })();
+        if let Err(err) = rebuild_res {
+            if !reg.views.is_empty()
+                && let Err(clean_err) = remove_unlisted_runs(&runs_dir, &keep)
+            {
+                eprintln!(
+                    "[trajectdb] rollup record run cleanup after failed rebuild failed: {clean_err}"
+                );
+            }
+            return Err(err);
+        }
+        if let Ok(mut ring) = self.record_key_ring.write() {
+            *ring = kr.cloned();
+        }
         *reg = fresh;
         Ok(())
     }
@@ -3383,26 +4792,52 @@ impl IncrementalRollupEngine {
                 def.name, def.tenant_id
             )));
         }
-        if reg.views.len() >= MAX_SNAPSHOT_VIEWS {
-            return Err(DbError::PayloadTooLarge(format!(
-                "cannot register rollup view '{}': total views cap ({MAX_SNAPSHOT_VIEWS}) reached",
-                def.name
-            )));
+        if !crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_ROLLUP_BUDGET_AND_VALIDATION,
+        ) {
+            if reg.views.len() >= MAX_SNAPSHOT_VIEWS {
+                return Err(DbError::PayloadTooLarge(format!(
+                    "cannot register rollup view '{}': total views cap ({MAX_SNAPSHOT_VIEWS}) reached",
+                    def.name
+                )));
+            }
+        } else {
+            let tenant_view_count = reg.by_tenant.get(&def.tenant_id).map_or(0, Vec::len);
+            if tenant_view_count >= MAX_VIEWS_PER_TENANT {
+                return Err(DbError::PayloadTooLarge(format!(
+                    "cannot register rollup view '{}': per-tenant views cap ({MAX_VIEWS_PER_TENANT}) reached for tenant '{}'",
+                    def.name, def.tenant_id
+                )));
+            }
+            if reg.views.len() >= MAX_SNAPSHOT_TOTAL_VIEWS {
+                return Err(DbError::PayloadTooLarge(format!(
+                    "cannot register rollup view '{}': total views cap ({MAX_SNAPSHOT_TOTAL_VIEWS}) reached",
+                    def.name
+                )));
+            }
         }
         let tenant = def.tenant_id.clone();
-        let compiled = Arc::new(CompiledRollupView::new(def));
+        let budget = reg.tenant_budget(&tenant);
+        let compiled = Arc::new(CompiledRollupView::new_with_budget(def, budget));
         if backfilling {
-            compiled
+            let refuse_lost = self.refuse_lost_fill_rows_active();
+            let mut st = compiled
                 .state
                 .write()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
-                .backfilling = true;
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            st.backfilling = true;
+            st.refuse_lost_fill_rows = refuse_lost;
         }
         reg.views.insert(key, Arc::clone(&compiled));
-        reg.by_tenant
-            .entry(tenant)
-            .or_default()
-            .push(Arc::clone(&compiled));
+        let count = {
+            let list = reg.by_tenant.entry(tenant.clone()).or_default();
+            list.push(Arc::clone(&compiled));
+            list.len()
+        };
+        compiled
+            .tenant_budget
+            .view_count
+            .store(count, Ordering::Release);
         Ok(compiled)
     }
 
@@ -3412,14 +4847,44 @@ impl IncrementalRollupEngine {
             .registry
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let removed = reg
+        let removed_view = reg
             .views
-            .remove(&(tenant_id.to_string(), view_name.to_string()))
-            .is_some();
-        if removed && let Some(list) = reg.by_tenant.get_mut(tenant_id) {
-            list.retain(|v| v.def.name != view_name);
+            .remove(&(tenant_id.to_string(), view_name.to_string()));
+        let removed = removed_view.is_some();
+        if let Some(view) = removed_view {
+            view.clear_buckets_and_release_budget();
+            let remaining = if let Some(list) = reg.by_tenant.get_mut(tenant_id) {
+                list.retain(|v| v.def.name != view_name);
+                list.len()
+            } else {
+                0
+            };
+            view.tenant_budget
+                .view_count
+                .store(remaining, Ordering::Release);
         }
         Ok(removed)
+    }
+
+    /// Return `true` when `(tenant_id, view_name)` is registered in memory.
+    pub fn has_view(&self, view_name: &str, tenant_id: &str) -> Result<bool> {
+        let reg = self
+            .registry
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(reg
+            .views
+            .contains_key(&(tenant_id.to_string(), view_name.to_string())))
+    }
+
+    /// Fallible sorted listing of `(tenant_id, view_name)` keys directly from the engine registry
+    /// (does not hold counters or fail while a rebuild is pending).
+    pub(crate) fn list_all_view_keys(&self) -> Result<Vec<(String, String)>> {
+        let reg = self
+            .registry
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(reg.views.keys().cloned().collect())
     }
 
     /// List view definitions visible to `tenant_id`.
@@ -3469,7 +4934,7 @@ impl IncrementalRollupEngine {
         };
         let kr = self.record_key_ring();
         for view in &views {
-            self.note_spill_request(view.ingest_slice(&[span], kr.as_ref())?);
+            self.note_spill_request(view.ingest_slice(&[span], kr.as_ref(), None)?);
         }
         Ok(())
     }
@@ -3490,13 +4955,38 @@ impl IncrementalRollupEngine {
     /// Same as [`Self::ingest_batch`], returning the total number of span-view applications
     /// (`0` when no registered rollup view matches any span's tenant).
     pub fn ingest_batch_counted(&self, spans: &[Span]) -> Result<usize> {
+        self.ingest_batch_counted_inner(spans, None)
+    }
+
+    /// Like [`Self::ingest_batch_counted`], advancing each fed view's `fed_lsn` to `fed_through`
+    /// when appropriate (a global view receives `fed_through` here only if the batch has no
+    /// tenant-tagged rows; otherwise [`Self::ingest_batch_global_through`] sets it after feeding
+    /// those rows).
+    pub(crate) fn ingest_batch_counted_through(
+        &self,
+        spans: &[Span],
+        fed_through: Option<u64>,
+    ) -> Result<usize> {
+        self.ingest_batch_counted_inner(spans, fed_through)
+    }
+
+    fn ingest_batch_counted_inner(
+        &self,
+        spans: &[Span],
+        fed_through: Option<u64>,
+    ) -> Result<usize> {
         if spans.is_empty() {
             return Ok(0);
         }
         let mut by_tenant_spans: HashMap<String, Vec<&Span>> = HashMap::new();
+        let mut has_tagged = false;
         for sp in spans {
+            let tenant = sp.routing_tenant();
+            if !tenant.is_empty() {
+                has_tagged = true;
+            }
             by_tenant_spans
-                .entry(sp.routing_tenant().into_owned())
+                .entry(tenant.into_owned())
                 .or_default()
                 .push(sp);
         }
@@ -3519,7 +5009,18 @@ impl IncrementalRollupEngine {
         let kr = self.record_key_ring();
         for (view, sp_list) in matched {
             applied += sp_list.len();
-            self.note_spill_request(view.ingest_slice(&sp_list, kr.as_ref())?);
+            let view_fed_through = if view.def.tenant_id.is_empty() && has_tagged {
+                None
+            } else {
+                fed_through
+            };
+            self.note_spill_request(view.ingest_slice_with_budget(
+                &sp_list,
+                kr.as_ref(),
+                self.budget_mode(),
+                false,
+                view_fed_through,
+            )?);
         }
         Ok(applied)
     }
@@ -3531,6 +5032,24 @@ impl IncrementalRollupEngine {
     /// Note: if the caller also invokes [`Self::ingest_batch`] on the same spans, pass only spans
     /// with `!span.routing_tenant().is_empty()` here so unscoped spans are not counted twice.
     pub fn ingest_batch_global(&self, spans: &[Span]) -> Result<usize> {
+        self.ingest_batch_global_inner(spans, None)
+    }
+
+    /// Like [`Self::ingest_batch_global`], advancing each fed global view's `fed_lsn` to
+    /// `fed_through`.
+    pub(crate) fn ingest_batch_global_through(
+        &self,
+        spans: &[Span],
+        fed_through: Option<u64>,
+    ) -> Result<usize> {
+        self.ingest_batch_global_inner(spans, fed_through)
+    }
+
+    fn ingest_batch_global_inner(
+        &self,
+        spans: &[Span],
+        fed_through: Option<u64>,
+    ) -> Result<usize> {
         if spans.is_empty() {
             return Ok(0);
         }
@@ -3547,9 +5066,156 @@ impl IncrementalRollupEngine {
         let span_refs: Vec<&Span> = spans.iter().collect();
         let kr = self.record_key_ring();
         for view in &global_views {
-            self.note_spill_request(view.ingest_slice(&span_refs, kr.as_ref())?);
+            self.note_spill_request(view.ingest_slice_with_budget(
+                &span_refs,
+                kr.as_ref(),
+                self.budget_mode(),
+                false,
+                fed_through,
+            )?);
         }
         Ok(spans.len())
+    }
+
+    /// Reset any view whose loaded `fed_lsn` exceeds `wal_end_lsn` back to `0` (for example
+    /// when a WAL lost its tail before open) and return the highest reset `fed_lsn` (`0` if none).
+    pub(crate) fn reset_fed_lsn_above(&self, wal_end_lsn: u64) -> Result<u64> {
+        let views: Vec<Arc<CompiledRollupView>> = {
+            let reg = self
+                .registry
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            reg.views.values().cloned().collect()
+        };
+        let mut max_stale = 0u64;
+        for view in views {
+            let mut st = view
+                .state
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if st.fed_lsn > wal_end_lsn {
+                max_stale = max_stale.max(st.fed_lsn);
+                st.fed_lsn = 0;
+            }
+        }
+        Ok(max_stale)
+    }
+
+    /// Advance every registered view's `fed_lsn` to at least `lsn` (unless live rows arrived
+    /// while that view was filling).
+    pub(crate) fn advance_all_fed_lsn(&self, lsn: u64) -> Result<()> {
+        let views: Vec<Arc<CompiledRollupView>> = {
+            let reg = self
+                .registry
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            reg.views.values().cloned().collect()
+        };
+        for view in views {
+            let mut st = view
+                .state
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if !st.live_during_fill {
+                st.fed_lsn = st.fed_lsn.max(lsn);
+            }
+        }
+        Ok(())
+    }
+
+    /// Open-time WAL replay: feed each registered view only the rows whose LSN exceeds that
+    /// view's own `fed_lsn`. Global views receive untagged rows first, then tenant-tagged rows.
+    pub(crate) fn replay_wal_spans(
+        &self,
+        spans: &[(u64, Span)],
+        has_global_views: bool,
+    ) -> Result<usize> {
+        if spans.is_empty() {
+            return Ok(0);
+        }
+        let (tenant_views, global_views): (Vec<Arc<CompiledRollupView>>, Vec<Arc<CompiledRollupView>>) = {
+            let reg = self
+                .registry
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let mut tenant_views = Vec::new();
+            let mut global_views = Vec::new();
+            for (tenant, list) in &reg.by_tenant {
+                if tenant.is_empty() {
+                    global_views.extend(list.iter().cloned());
+                } else {
+                    tenant_views.extend(list.iter().cloned());
+                }
+            }
+            (tenant_views, global_views)
+        };
+        let kr = self.record_key_ring();
+        let budget_mode = self.budget_mode();
+        let mut applied = 0usize;
+        for view in &tenant_views {
+            let view_fed_lsn = view
+                .state
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                .fed_lsn;
+            let sp_list: Vec<&Span> = spans
+                .iter()
+                .filter(|(lsn, sp)| {
+                    *lsn > view_fed_lsn && sp.routing_tenant() == view.def.tenant_id
+                })
+                .map(|(_, sp)| sp)
+                .collect();
+            if !sp_list.is_empty() {
+                applied += sp_list.len();
+                self.note_spill_request(view.ingest_slice_with_budget(
+                    &sp_list,
+                    kr.as_ref(),
+                    budget_mode,
+                    false,
+                    None,
+                )?);
+            }
+        }
+        for view in &global_views {
+            let view_fed_lsn = view
+                .state
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                .fed_lsn;
+            let untagged: Vec<&Span> = spans
+                .iter()
+                .filter(|(lsn, sp)| *lsn > view_fed_lsn && sp.routing_tenant().is_empty())
+                .map(|(_, sp)| sp)
+                .collect();
+            if !untagged.is_empty() {
+                applied += untagged.len();
+                self.note_spill_request(view.ingest_slice_with_budget(
+                    &untagged,
+                    kr.as_ref(),
+                    budget_mode,
+                    false,
+                    None,
+                )?);
+            }
+            if has_global_views {
+                let tagged: Vec<&Span> = spans
+                    .iter()
+                    .filter(|(lsn, sp)| *lsn > view_fed_lsn && !sp.routing_tenant().is_empty())
+                    .map(|(_, sp)| sp)
+                    .collect();
+                if !tagged.is_empty() {
+                    applied += tagged.len();
+                    self.note_spill_request(view.ingest_slice_with_budget(
+                        &tagged,
+                        kr.as_ref(),
+                        budget_mode,
+                        false,
+                        None,
+                    )?);
+                }
+            }
+        }
+        Ok(applied)
     }
 
     fn resolve_view_for_tenant(
@@ -3891,6 +5557,10 @@ impl IncrementalRollupEngine {
     /// cannot be read at load makes the view refuse reads until it is rebuilt. A save that
     /// fails before its snapshot is in place removes the pages it wrote, and each view lists
     /// the pages of the snapshot on disk again.
+    ///
+    /// An optional `RPOS01` section follows `RAGP01` (or `RLWW03` when no view uses aggregate
+    /// pages), storing one `u64` fed WAL LSN per view; it is written only when at least one
+    /// view has a position above 0, and `v1.13.2` does not read it.
     pub fn save_snapshot(&self, path: &Path, keyring: Option<&KeyRing>) -> Result<()> {
         self.save_snapshot_with_caps(
             path,
@@ -3906,11 +5576,11 @@ impl IncrementalRollupEngine {
 
     /// Return indices in `spans` for which every matching rollup view already holds a live
     /// `RollupSeenRecord` at the exact same `span.lww_version()`.
-    pub(crate) fn spans_with_live_seen_in_all_rollups(&self, spans: &[Span]) -> HashSet<usize> {
+    pub(crate) fn spans_with_live_seen_in_all_rollups(&self, spans: &[(u64, Span)]) -> HashSet<usize> {
         let mut eligible: HashSet<usize> = spans
             .iter()
             .enumerate()
-            .filter_map(|(i, sp)| (is_trackable(sp) && !sp.is_lww_deleted()).then_some(i))
+            .filter_map(|(i, (_, sp))| (is_trackable(sp) && !sp.is_lww_deleted()).then_some(i))
             .collect();
         if eligible.is_empty() {
             return eligible;
@@ -3926,7 +5596,7 @@ impl IncrementalRollupEngine {
         }
         let raw_keys: Vec<Option<Vec<u8>>> = spans
             .iter()
-            .map(|sp| is_trackable(sp).then(|| encode_rollup_lww_key(sp)))
+            .map(|(_, sp)| is_trackable(sp).then(|| encode_rollup_lww_key(sp)))
             .collect();
         for view in &views {
             let Ok(st) = view.state.read() else {
@@ -3934,7 +5604,7 @@ impl IncrementalRollupEngine {
             };
             let bucket_ns = view.def.time_bucket_ns;
             eligible.retain(|&idx| {
-                let sp = &spans[idx];
+                let sp = &spans[idx].1;
                 if !view.def.tenant_id.is_empty() && sp.routing_tenant() != view.def.tenant_id {
                     return true;
                 }
@@ -3998,7 +5668,7 @@ impl IncrementalRollupEngine {
                         rec.contribs[slot] = Some(1.0);
                     }
                 }
-                st.seen.insert(lk, rec);
+                st.insert_seen(lk, rec);
                 downgraded += 1;
             }
         }
@@ -4007,7 +5677,7 @@ impl IncrementalRollupEngine {
 
     /// [`Self::save_snapshot`] with the payload cap and the inline record budget as
     /// parameters.
-    fn save_snapshot_with_caps(
+    pub(crate) fn save_snapshot_with_caps(
         &self,
         path: &Path,
         keyring: Option<&KeyRing>,
@@ -4145,6 +5815,8 @@ impl IncrementalRollupEngine {
         let mut pages_section = Vec::new();
         let mut listed_pages: HashSet<PathBuf> = HashSet::new();
         let mut any_paged = false;
+        let mut pos_section = Vec::with_capacity(reg.views.len().saturating_mul(8));
+        let mut any_fed_lsn = false;
 
         for view in reg.views.values() {
             let def_bytes = view.def.to_json().to_canonical_string().into_bytes();
@@ -4238,6 +5910,7 @@ impl IncrementalRollupEngine {
                 if st.seen.has_runs() || st.seen.hot_len() > 0 {
                     st.seen.discard_runs();
                     st.seen.discard_hot();
+                    st.hot_seen_bytes = 0;
                 }
             } else {
                 // Runs in another directory (a save to a new path) are rewritten into this one.
@@ -4248,6 +5921,7 @@ impl IncrementalRollupEngine {
                     .any(|r| r.path().parent() != Some(runs_dir));
                 if moved
                     || st.seen.hot_len() >= ROLLUP_RECORD_SPILL_THRESHOLD
+                    || st.hot_seen_bytes >= MAX_INLINE_RECORD_BYTES
                     || (force_spill && st.seen.hot_len() > 0)
                     || st.seen.needs_reencrypt(keyring)
                 {
@@ -4282,6 +5956,7 @@ impl IncrementalRollupEngine {
             }
             let retained_from = st.retained_from_bucket_ns;
             let records_id = st.records_id;
+            let fed_lsn = st.fed_lsn;
             drop(st);
 
             // Write the run without the view lock; ingest keeps going and reads the frozen
@@ -4300,6 +5975,7 @@ impl IncrementalRollupEngine {
                         // Replaced runs stay on disk until a snapshot that no longer lists
                         // them is in place.
                         let _ = st.seen.finish_spill(done);
+                        st.recompute_hot_seen_bytes();
                     }
                     // A merge input run cannot be read. Only this view loses its records: it
                     // refuses reads until it is recreated, the damaged run is never merged
@@ -4309,11 +5985,13 @@ impl IncrementalRollupEngine {
                         view.mark_records_unreadable(&mut st, &e);
                         st.seen.discard_runs();
                         st.seen.discard_hot();
+                        st.hot_seen_bytes = 0;
                     }
                     // The output run cannot be written, for example on a full disk. Every
                     // record stays in memory and a later save retries.
                     Err(e) => {
                         st.seen.abort_spill();
+                        st.recompute_hot_seen_bytes();
                         return Err(e);
                     }
                 }
@@ -4438,6 +6116,11 @@ impl IncrementalRollupEngine {
             for seq in run_seqs {
                 trailer.extend_from_slice(&seq.to_le_bytes());
             }
+
+            if fed_lsn > 0 {
+                any_fed_lsn = true;
+            }
+            pos_section.extend_from_slice(&fed_lsn.to_le_bytes());
         }
 
         raw.extend_from_slice(b"RLWW02");
@@ -4449,6 +6132,12 @@ impl IncrementalRollupEngine {
         if any_paged {
             raw.extend_from_slice(b"RAGP01");
             raw.extend_from_slice(&pages_section);
+        }
+        // Written only when at least one view holds a nonzero fed WAL LSN. Earlier releases stop
+        // reading before this section.
+        if any_fed_lsn {
+            raw.extend_from_slice(b"RPOS01");
+            raw.extend_from_slice(&pos_section);
         }
         Ok(SnapshotPass {
             raw,
@@ -4488,9 +6177,9 @@ impl IncrementalRollupEngine {
         )?;
         let mut pos = 0usize;
         let view_count = read_u32_le(&raw, &mut pos)? as usize;
-        if view_count > MAX_SNAPSHOT_VIEWS {
+        if view_count > MAX_SNAPSHOT_TOTAL_VIEWS {
             return Err(DbError::Corruption(format!(
-                "MV snapshot view_count {view_count} exceeds cap {MAX_SNAPSHOT_VIEWS}"
+                "MV snapshot view_count {view_count} exceeds cap {MAX_SNAPSHOT_TOTAL_VIEWS}"
             )));
         }
 
@@ -4502,7 +6191,7 @@ impl IncrementalRollupEngine {
             let def_bytes = read_len_bytes(&raw, &mut pos)?;
             let def_str = std::str::from_utf8(def_bytes)
                 .map_err(|e| DbError::Corruption(format!("invalid UTF-8 in MV def: {e}")))?;
-            let def = RollupViewDef::from_json(&json::parse(def_str)?)?;
+            let def = RollupViewDef::from_json_stored(&json::parse(def_str)?)?;
             let ingested_spans = read_u64_le(&raw, &mut pos)?;
             let cardinality_overflow_drops = read_u64_le(&raw, &mut pos)?;
             let bucket_count = read_u32_le(&raw, &mut pos)? as usize;
@@ -4512,7 +6201,15 @@ impl IncrementalRollupEngine {
                 )));
             }
 
-            let compiled = Arc::new(CompiledRollupView::new(def));
+            let tenant_views_so_far = registry.by_tenant.get(&def.tenant_id).map_or(0, Vec::len);
+            if tenant_views_so_far >= MAX_VIEWS_PER_TENANT {
+                return Err(DbError::Corruption(format!(
+                    "MV snapshot per-tenant view count exceeds cap {MAX_VIEWS_PER_TENANT} for tenant '{}'",
+                    def.tenant_id
+                )));
+            }
+            let budget = registry.tenant_budget(&def.tenant_id);
+            let compiled = Arc::new(CompiledRollupView::new_with_budget(def, budget));
             let key = (compiled.def.tenant_id.clone(), compiled.def.name.clone());
             if registry.views.contains_key(&key) {
                 return Err(DbError::Corruption(format!(
@@ -4520,8 +6217,9 @@ impl IncrementalRollupEngine {
                     compiled.def.name, compiled.def.tenant_id
                 )));
             }
-            let mut buckets: BTreeMap<u64, HashMap<Box<[u8]>, RollupGroupEntry>> = BTreeMap::new();
+            let mut buckets: BTreeMap<u64, HashMap<Arc<[u8]>, RollupGroupEntry>> = BTreeMap::new();
             let mut active_groups = 0usize;
+            let mut active_group_bytes = 0usize;
 
             for _ in 0..bucket_count {
                 let bucket_ts = read_u64_le(&raw, &mut pos)?;
@@ -4577,14 +6275,19 @@ impl IncrementalRollupEngine {
                         metrics.push(ms);
                     }
                     CompiledRollupView::encode_group_key_from_dims(&dims, &mut key_scratch);
-                    if map
-                        .insert(
-                            key_scratch.as_slice().into(),
-                            RollupGroupEntry { dims, metrics },
-                        )
-                        .is_none()
-                    {
+                    let entry_bytes =
+                        estimate_group_entry_bytes(key_scratch.len(), &dims, &metrics);
+                    let prev = map.insert(
+                        Arc::from(key_scratch.as_slice()),
+                        RollupGroupEntry {
+                            dims,
+                            metrics,
+                            approx_bytes: entry_bytes,
+                        },
+                    );
+                    if prev.is_none() {
                         active_groups = active_groups.saturating_add(1);
+                        active_group_bytes = active_group_bytes.saturating_add(entry_bytes);
                         if active_groups > compiled.def.max_groups_per_view {
                             return Err(DbError::Corruption(format!(
                                 "MV snapshot active_groups ({active_groups}) exceeds max_groups_per_view ({}) for view '{}'",
@@ -4597,6 +6300,23 @@ impl IncrementalRollupEngine {
             }
 
             let computed_active_groups: usize = buckets.values().map(HashMap::len).sum();
+            let computed_active_bytes: usize = buckets
+                .values()
+                .flat_map(|m| m.values())
+                .map(|e| e.approx_bytes)
+                .sum();
+            compiled
+                .max_group_bytes
+                .fetch_max(computed_active_bytes, Ordering::AcqRel);
+            let tenant_total = compiled
+                .tenant_budget
+                .used_bytes
+                .fetch_add(computed_active_bytes, Ordering::AcqRel)
+                .saturating_add(computed_active_bytes);
+            compiled
+                .tenant_budget
+                .limit_bytes
+                .fetch_max(tenant_total, Ordering::AcqRel);
             {
                 let mut st = compiled
                     .state
@@ -4604,6 +6324,7 @@ impl IncrementalRollupEngine {
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                 st.buckets = buckets;
                 st.active_groups = computed_active_groups;
+                st.active_group_bytes = computed_active_bytes;
                 st.ingested_spans = ingested_spans;
                 st.cardinality_overflow_drops = cardinality_overflow_drops;
             }
@@ -4611,7 +6332,15 @@ impl IncrementalRollupEngine {
             let tenant = compiled.def.tenant_id.clone();
             loaded_views.push(Arc::clone(&compiled));
             registry.views.insert(key, Arc::clone(&compiled));
-            registry.by_tenant.entry(tenant).or_default().push(compiled);
+            let count = {
+                let list = registry.by_tenant.entry(tenant).or_default();
+                list.push(Arc::clone(&compiled));
+                list.len()
+            };
+            compiled
+                .tenant_budget
+                .view_count
+                .store(count, Ordering::Release);
         }
 
         // Decode optional trailing `RLWW01` / `RLWW02` LWW seen-span & retention state.
@@ -4651,7 +6380,7 @@ impl IncrementalRollupEngine {
                     let is_deleted = raw[pos] != 0;
                     pos += 1;
                     let bucket_start_ns = read_u64_le(&raw, &mut pos)?;
-                    let group_key: Box<[u8]> = read_len_bytes(&raw, &mut pos)?.into();
+                    let group_key: Arc<[u8]> = read_len_bytes(&raw, &mut pos)?.into();
                     let c_cnt = read_u32_le(&raw, &mut pos)? as usize;
                     let mut contribs = Vec::with_capacity(c_cnt);
                     let mut cost_provenance = crate::model::span::CostProvenance::Legacy;
@@ -4708,6 +6437,7 @@ impl IncrementalRollupEngine {
                 st.stale_non_retractable = stale_non_retractable;
                 st.retained_from_bucket_ns = retained_from_bucket_ns;
                 st.seen = KeyedRecordStore::from_parts(seen_spans, Vec::new(), 1);
+                st.recompute_hot_seen_bytes();
             }
 
             // Optional `RLWW03` trailer: real flags and the record runs of each view.
@@ -4781,6 +6511,7 @@ impl IncrementalRollupEngine {
                         .map(|(k, v)| (k.clone(), v.clone()))
                         .collect();
                     st.seen = KeyedRecordStore::from_parts(hot, runs, next_seq);
+                    st.recompute_hot_seen_bytes();
                 }
 
                 // Optional `RAGP01` section: the aggregate pages of views whose buckets did
@@ -4805,6 +6536,19 @@ impl IncrementalRollupEngine {
                         }
                         max_records_id = max_records_id.max(id);
                         load_view_aggregate_pages(compiled, &runs_dir, id, next_seq, seqs, keyring)?;
+                    }
+                }
+
+                // Optional `RPOS01` section: per-view WAL LSN up to which each view was fed.
+                if pos + 6 <= raw.len() && &raw[pos..pos + 6] == b"RPOS01" {
+                    pos += 6;
+                    for compiled in &loaded_views {
+                        let fed_lsn = read_u64_le(&raw, &mut pos)?;
+                        let mut st = compiled
+                            .state
+                            .write()
+                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                        st.fed_lsn = fed_lsn;
                     }
                 }
             }
@@ -4832,10 +6576,17 @@ impl IncrementalRollupEngine {
                 "[trajectdb] rollup view '{}' was dropped at open: its CREATE ROLLUP VIEW did not finish",
                 key.1
             );
-            if let Some(view) = registry.views.remove(key)
-                && let Some(list) = registry.by_tenant.get_mut(&key.0)
-            {
-                list.retain(|v| !Arc::ptr_eq(v, &view));
+            if let Some(view) = registry.views.remove(key) {
+                view.clear_buckets_and_release_budget();
+                let remaining = if let Some(list) = registry.by_tenant.get_mut(&key.0) {
+                    list.retain(|v| !Arc::ptr_eq(v, &view));
+                    list.len()
+                } else {
+                    0
+                };
+                view.tenant_budget
+                    .view_count
+                    .store(remaining, Ordering::Release);
             }
         }
         let marks: BTreeSet<(String, String)> = registry
@@ -5158,7 +6909,7 @@ mod record_store_tests {
             let def_bytes = read_len_bytes(&raw, &mut pos)?;
             let def_str = std::str::from_utf8(def_bytes)
                 .map_err(|e| DbError::Corruption(format!("invalid UTF-8 in MV def: {e}")))?;
-            let def = RollupViewDef::from_json(&json::parse(def_str)?)?;
+            let def = RollupViewDef::from_json_stored(&json::parse(def_str)?)?;
             let ingested_spans = read_u64_le(&raw, &mut pos)?;
             let cardinality_overflow_drops = read_u64_le(&raw, &mut pos)?;
             let bucket_count = read_u32_le(&raw, &mut pos)? as usize;
@@ -5176,7 +6927,7 @@ mod record_store_tests {
                     compiled.def.name, compiled.def.tenant_id
                 )));
             }
-            let mut buckets: BTreeMap<u64, HashMap<Box<[u8]>, RollupGroupEntry>> = BTreeMap::new();
+            let mut buckets: BTreeMap<u64, HashMap<Arc<[u8]>, RollupGroupEntry>> = BTreeMap::new();
             let mut active_groups = 0usize;
 
             for _ in 0..bucket_count {
@@ -5233,10 +6984,16 @@ mod record_store_tests {
                         metrics.push(ms);
                     }
                     CompiledRollupView::encode_group_key_from_dims(&dims, &mut key_scratch);
+                    let entry_bytes =
+                        estimate_group_entry_bytes(key_scratch.len(), &dims, &metrics);
                     if map
                         .insert(
-                            key_scratch.as_slice().into(),
-                            RollupGroupEntry { dims, metrics },
+                            Arc::from(key_scratch.as_slice()),
+                            RollupGroupEntry {
+                                dims,
+                                metrics,
+                                approx_bytes: entry_bytes,
+                            },
                         )
                         .is_none()
                     {
@@ -5306,7 +7063,7 @@ mod record_store_tests {
                     let is_deleted = raw[pos] != 0;
                     pos += 1;
                     let bucket_start_ns = read_u64_le(&raw, &mut pos)?;
-                    let group_key: Box<[u8]> = read_len_bytes(&raw, &mut pos)?.into();
+                    let group_key: Arc<[u8]> = read_len_bytes(&raw, &mut pos)?.into();
                     let c_cnt = read_u32_le(&raw, &mut pos)? as usize;
                     let mut contribs = Vec::with_capacity(c_cnt);
                     let mut cost_provenance = crate::model::span::CostProvenance::Legacy;
@@ -5352,6 +7109,7 @@ mod record_store_tests {
                 st.stale_non_retractable = stale_non_retractable;
                 st.retained_from_bucket_ns = retained_from_bucket_ns;
                 st.seen = KeyedRecordStore::from_parts(seen_spans, Vec::new(), 1);
+                st.recompute_hot_seen_bytes();
             }
         }
 
@@ -5940,6 +7698,1584 @@ mod record_store_tests {
         assert_eq!(totals(&eng, "v"), (2, 6.0));
     }
 
+    #[test]
+    fn lost_fill_row_refuses_non_retractable_view_at_level_3() {
+        let max_def = || RollupViewDef {
+            name: "v_max".into(),
+            tenant_id: String::new(),
+            time_bucket_ns: SEC,
+            group_by_fields: vec!["model".into()],
+            where_filters: Vec::new(),
+            metrics: vec![RollupMetricSpec::max("cost_usd")],
+            max_groups_per_view: 100,
+            created_ns: 0,
+        };
+
+        // Case 1: live delete _version 2, then fill row _version 1 -> refuses at shard level 3.
+        {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(3));
+            let fill = eng.begin_backfill(max_def()).unwrap();
+            feed(&eng, &[span(S, 5, "m1", 0.0, 2, true)]);
+            eng.backfill_batch(&fill, &[span(S, 5, "m1", 10.0, 1, false)])
+                .unwrap();
+            eng.finish_backfill(&fill).unwrap();
+            let err = eng
+                .query_rollup("v_max", "", None, &[])
+                .expect_err("level-3 view must refuse after live delete beats fill row");
+            assert!(
+                err.to_string().contains("non-retractable"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // Case 2: live update _version 2, then fill row _version 1 -> refuses at shard level 3.
+        {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(3));
+            let fill = eng.begin_backfill(max_def()).unwrap();
+            feed(&eng, &[span(S, 5, "m1", 20.0, 2, false)]);
+            eng.backfill_batch(&fill, &[span(S, 5, "m1", 10.0, 1, false)])
+                .unwrap();
+            eng.finish_backfill(&fill).unwrap();
+            let err = eng
+                .query_rollup("v_max", "", None, &[])
+                .expect_err("level-3 view must refuse after live update beats fill row");
+            assert!(
+                err.to_string().contains("non-retractable"),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn lost_fill_row_still_answers_for_lower_level_standalone_filtered_empty_hll_and_retractable() {
+        let max_def = |filters: Vec<RollupFilter>| RollupViewDef {
+            name: "v_max".into(),
+            tenant_id: String::new(),
+            time_bucket_ns: SEC,
+            group_by_fields: vec!["model".into()],
+            where_filters: filters,
+            metrics: vec![RollupMetricSpec::max("cost_usd")],
+            max_groups_per_view: 100,
+            created_ns: 0,
+        };
+
+        // Level 2 and standalone (no shard apply level) still answer.
+        for level in [Some(2), None] {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(level);
+            let fill = eng.begin_backfill(max_def(Vec::new())).unwrap();
+            feed(&eng, &[span(S, 5, "m1", 0.0, 2, true)]);
+            eng.backfill_batch(&fill, &[span(S, 5, "m1", 10.0, 1, false)])
+                .unwrap();
+            eng.finish_backfill(&fill).unwrap();
+            assert!(
+                eng.query_rollup("v_max", "", None, &[]).is_ok(),
+                "level={level:?} must still answer"
+            );
+        }
+
+        // Level 3, row outside WHERE still answers.
+        {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(3));
+            let filters = vec![RollupFilter::Eq {
+                field: "model".into(),
+                value: "m1".into(),
+            }];
+            let fill = eng.begin_backfill(max_def(filters)).unwrap();
+            feed(&eng, &[span(S, 5, "m2", 0.0, 2, true)]);
+            eng.backfill_batch(&fill, &[span(S, 5, "m2", 10.0, 1, false)])
+                .unwrap();
+            eng.finish_backfill(&fill).unwrap();
+            assert!(
+                eng.query_rollup("v_max", "", None, &[]).is_ok(),
+                "row outside WHERE must still answer"
+            );
+        }
+
+        // Level 3, HLL(user_id) without user_id still answers.
+        {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(3));
+            let def = RollupViewDef {
+                name: "v_hll".into(),
+                tenant_id: String::new(),
+                time_bucket_ns: SEC,
+                group_by_fields: vec!["model".into()],
+                where_filters: Vec::new(),
+                metrics: vec![RollupMetricSpec::UniqHll {
+                    field: "user_id".into(),
+                    alias: "uniq_user_id".into(),
+                }],
+                max_groups_per_view: 100,
+                created_ns: 0,
+            };
+            let fill = eng.begin_backfill(def).unwrap();
+            feed(&eng, &[span(S, 5, "m1", 0.0, 2, true)]);
+            let mut fill_sp = span(S, 5, "m1", 10.0, 1, false);
+            fill_sp.user_id.clear();
+            eng.backfill_batch(&fill, &[fill_sp]).unwrap();
+            eng.finish_backfill(&fill).unwrap();
+            assert!(
+                eng.query_rollup("v_hll", "", None, &[]).is_ok(),
+                "HLL(user_id) without user_id must still answer"
+            );
+        }
+
+        // Level 3, COUNT and SUM (retractable metrics only) still answer.
+        {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(3));
+            let fill = eng
+                .begin_backfill(view_def("v_sum", &["model"], Vec::new(), 100))
+                .unwrap();
+            feed(&eng, &[span(S, 5, "m1", 0.0, 2, true)]);
+            eng.backfill_batch(&fill, &[span(S, 5, "m1", 10.0, 1, false)])
+                .unwrap();
+            eng.finish_backfill(&fill).unwrap();
+            assert!(
+                eng.query_rollup("v_sum", "", None, &[]).is_ok(),
+                "COUNT and SUM must still answer"
+            );
+        }
+
+        // Level 3, lost fill row in an evicted bucket still answers.
+        {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL));
+            let def = RollupViewDef {
+                name: "v_evict".into(),
+                tenant_id: String::new(),
+                time_bucket_ns: SEC,
+                group_by_fields: vec!["model".into()],
+                where_filters: Vec::new(),
+                metrics: vec![RollupMetricSpec::max("cost_usd")],
+                max_groups_per_view: 2,
+                created_ns: 0,
+            };
+            let fill = eng.begin_backfill(def).unwrap();
+            // Live writes fill the view in buckets 5, 6 and evict bucket 1.
+            feed(
+                &eng,
+                &[
+                    span(1, 1, "m1", 1.0, 1, false),
+                    span(2, 5, "m1", 2.0, 1, false),
+                    span(3, 6, "m1", 3.0, 1, false),
+                    span(S, 1, "m1", 0.0, 2, true),
+                ],
+            );
+            assert!(eng.retained_from_bucket_ns("v_evict", "").unwrap().is_some());
+            eng.backfill_batch(&fill, &[span(S, 1, "m1", 10.0, 1, false)])
+                .unwrap();
+            eng.finish_backfill(&fill).unwrap();
+            assert!(
+                eng.query_rollup("v_evict", "", None, &[]).is_ok(),
+                "lost fill row in evicted bucket must still answer"
+            );
+        }
+    }
+
+    #[test]
+    fn lost_fill_row_stale_decision_waits_for_finish_backfill() {
+        let max_evict_def = |name: &str| RollupViewDef {
+            name: name.into(),
+            tenant_id: String::new(),
+            time_bucket_ns: SEC,
+            group_by_fields: vec!["model".into()],
+            where_filters: Vec::new(),
+            metrics: vec![RollupMetricSpec::max("cost_usd")],
+            max_groups_per_view: 2,
+            created_ns: 0,
+        };
+
+        // Case 1: lost fill row in bucket 1 arrives while nothing is evicted yet, then buckets
+        // 2, 3, and 4 evict bucket 1 before finish_backfill -> must answer.
+        {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL));
+            let fill = eng.begin_backfill(max_evict_def("v_evict_after")).unwrap();
+            feed(&eng, &[span(S, 1, "m1", 0.0, 2, true)]);
+            assert!(eng.retained_from_bucket_ns("v_evict_after", "").unwrap().is_none());
+            eng.backfill_batch(
+                &fill,
+                &[
+                    span(S, 1, "m1", 20.0, 1, false),
+                    span(2, 2, "m1", 5.0, 1, false),
+                    span(3, 3, "m1", 6.0, 1, false),
+                    span(4, 4, "m1", 7.0, 1, false),
+                ],
+            )
+            .unwrap();
+            eng.finish_backfill(&fill).unwrap();
+            assert!(
+                eng.query_rollup("v_evict_after", "", None, &[]).is_ok(),
+                "bucket 1 evicted before finish_backfill must still answer"
+            );
+        }
+
+        // Case 2: two lost fill rows (bucket 1 evicted, bucket 4 retained) in the same batch:
+        // check must not stop at the first row and must raise the highest lost bucket to 4.
+        {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL));
+            let fill = eng.begin_backfill(max_evict_def("v_multi_lost")).unwrap();
+            feed(
+                &eng,
+                &[
+                    span(10, 1, "m1", 0.0, 2, true),
+                    span(11, 4, "m1", 0.0, 2, true),
+                ],
+            );
+            eng.backfill_batch(
+                &fill,
+                &[
+                    span(10, 1, "m1", 20.0, 1, false),
+                    span(11, 4, "m1", 30.0, 1, false),
+                    span(2, 2, "m1", 5.0, 1, false),
+                    span(3, 3, "m1", 6.0, 1, false),
+                    span(4, 4, "m1", 7.0, 1, false),
+                ],
+            )
+            .unwrap();
+            eng.finish_backfill(&fill).unwrap();
+            let err = eng
+                .query_rollup("v_multi_lost", "", None, &[])
+                .expect_err("second lost row in retained bucket 4 must refuse");
+            assert!(err.to_string().contains("non-retractable"), "got: {err}");
+        }
+
+        // Case 3: finish_backfill_needing_rebuild does NOT decide stale_non_retractable because
+        // detached cold spans were missed; it keeps max_lost_fill_bucket_ns, and while
+        // fill_misses_spans is set the live retraction path (2561) also raises it.
+        {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL));
+            let fill = eng.begin_backfill(max_evict_def("v_need_reb_keep")).unwrap();
+            eng.mark_fill_needing_rebuild(&fill).unwrap();
+            // Live retraction in bucket 1 sets stale_non_retractable and raises
+            // max_lost_fill_bucket_ns because fill_misses_spans is set.
+            feed(&eng, &[span(20, 1, "m1", 12.0, 1, false)]);
+            feed(&eng, &[span(20, 1, "m1", 0.0, 2, true)]);
+            {
+                let st = fill.view.state.read().unwrap();
+                assert!(st.stale_non_retractable);
+                assert_eq!(st.max_lost_fill_bucket_ns, Some(BASE_NS + SEC));
+            }
+            // A lost fill row in a higher bucket (bucket 4) still raises max_lost_fill_bucket_ns
+            // while fill_misses_spans is set, even though stale_non_retractable was already set.
+            feed(&eng, &[span(S, 4, "m1", 0.0, 2, true)]);
+            eng.backfill_batch(&fill, &[span(S, 4, "m1", 20.0, 1, false)])
+                .unwrap();
+            eng.finish_backfill_needing_rebuild(&fill).unwrap();
+            {
+                let st = fill.view.state.read().unwrap();
+                assert!(st.fill_misses_spans);
+                assert!(!st.refuse_lost_fill_rows);
+                assert_eq!(st.max_lost_fill_bucket_ns, Some(BASE_NS + 4 * SEC));
+            }
+            // Even after finish_backfill_needing_rebuild, while fill_misses_spans remains set,
+            // a live retraction in bucket 6 raises max_lost_fill_bucket_ns too.
+            feed(&eng, &[span(21, 6, "m1", 15.0, 1, false)]);
+            feed(&eng, &[span(21, 6, "m1", 0.0, 2, true)]);
+            {
+                let st = fill.view.state.read().unwrap();
+                assert_eq!(st.max_lost_fill_bucket_ns, Some(BASE_NS + 6 * SEC));
+            }
+        }
+
+        // Case 4: finish_backfill_needing_rebuild without a live retraction leaves
+        // stale_non_retractable false and preserves max_lost_fill_bucket_ns.
+        {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL));
+            let fill = eng
+                .begin_backfill(max_evict_def("v_need_reb_no_decide"))
+                .unwrap();
+            eng.mark_fill_needing_rebuild(&fill).unwrap();
+            feed(&eng, &[span(S, 4, "m1", 0.0, 2, true)]);
+            eng.backfill_batch(
+                &fill,
+                &[
+                    span(S, 4, "m1", 20.0, 1, false),
+                    span(2, 2, "m1", 5.0, 1, false),
+                    span(3, 3, "m1", 6.0, 1, false),
+                    span(4, 4, "m1", 7.0, 1, false),
+                ],
+            )
+            .unwrap();
+            eng.finish_backfill_needing_rebuild(&fill).unwrap();
+            let st = fill.view.state.read().unwrap();
+            assert!(
+                !st.stale_non_retractable,
+                "finish_backfill_needing_rebuild must not decide stale_non_retractable"
+            );
+            assert_eq!(st.max_lost_fill_bucket_ns, Some(BASE_NS + 4 * SEC));
+            assert!(!st.refuse_lost_fill_rows);
+        }
+
+        // Case 5: hidden-row checks prefetch spilled record runs outside the write lock and
+        // inspect every row without stopping at the first lost row.
+        {
+            let dir = TempDir::new("hidden_prefetch_runs");
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL));
+            let fill = eng
+                .begin_backfill(max_evict_def("v_hidden_prefetch"))
+                .unwrap();
+            feed(
+                &eng,
+                &[
+                    span(10, 1, "m1", 0.0, 2, true),
+                    span(11, 4, "m1", 0.0, 2, true),
+                ],
+            );
+            let spill_runs = || {
+                let runs_dir = rollup_record_runs_dir(&dir.snapshot());
+                std::fs::create_dir_all(&runs_dir).unwrap();
+                let plan = {
+                    let mut st = fill.view.state.write().unwrap();
+                    st.seen.begin_spill(None, false).unwrap()
+                };
+                let done = plan.write(&runs_dir, "rv1", None, None).unwrap();
+                let mut st = fill.view.state.write().unwrap();
+                st.seen.finish_spill(done);
+                st.recompute_hot_seen_bytes();
+                assert!(st.seen.has_runs() && st.seen.hot_len() == 0);
+            };
+            // Spill before both calls so both hidden-row check functions read from on-disk runs
+            // via the lock-free prefetch path.
+            spill_runs();
+            let hidden = vec![
+                span(10, 1, "m1", 20.0, 1, false),
+                span(11, 4, "m1", 30.0, 1, false),
+            ];
+            let lost = eng
+                .lost_hidden_fill_row_indices(&fill, &hidden, &[0, 1])
+                .unwrap();
+            assert_eq!(lost, vec![0, 1]);
+            spill_runs();
+            eng.apply_lost_hidden_fill_rows(&fill, &hidden, &lost, &HashMap::new())
+                .unwrap();
+            assert_eq!(
+                fill.view.state.read().unwrap().max_lost_fill_bucket_ns,
+                Some(BASE_NS + 4 * SEC)
+            );
+            eng.backfill_batch(
+                &fill,
+                &[
+                    span(2, 2, "m1", 5.0, 1, false),
+                    span(3, 3, "m1", 6.0, 1, false),
+                    span(4, 4, "m1", 7.0, 1, false),
+                ],
+            )
+            .unwrap();
+            eng.finish_backfill(&fill).unwrap();
+            let err = eng
+                .query_rollup("v_hidden_prefetch", "", None, &[])
+                .expect_err("second hidden lost row in retained bucket 4 must refuse");
+            assert!(err.to_string().contains("non-retractable"), "got: {err}");
+        }
+
+        // Case 6: after evicting bucket 1 while holding buckets 4 and 5, retained_from_bucket_ns
+        // is bucket 2 while the oldest kept bucket is bucket 4. A lost fill row in bucket 3
+        // (strictly between retained_from_bucket_ns and the oldest kept bucket) must NOT mark
+        // stale_non_retractable.
+        {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL));
+            let fill = eng
+                .begin_backfill(max_evict_def("v_between_rf_and_oldest"))
+                .unwrap();
+            feed(&eng, &[span(S, 3, "m1", 0.0, 2, true)]);
+            eng.backfill_batch(
+                &fill,
+                &[
+                    span(S, 3, "m1", 20.0, 1, false),
+                    span(1, 1, "m1", 4.0, 1, false),
+                    span(4, 4, "m1", 6.0, 1, false),
+                    span(5, 5, "m1", 7.0, 1, false),
+                ],
+            )
+            .unwrap();
+            {
+                let st = fill.view.state.read().unwrap();
+                assert_eq!(st.retained_from_bucket_ns, Some(BASE_NS + 2 * SEC));
+                assert_eq!(
+                    st.buckets.first_key_value().map(|(&b, _)| b),
+                    Some(BASE_NS + 4 * SEC)
+                );
+                assert_eq!(st.max_lost_fill_bucket_ns, Some(BASE_NS + 3 * SEC));
+            }
+            eng.finish_backfill(&fill).unwrap();
+            assert!(!fill.view.state.read().unwrap().stale_non_retractable);
+            assert!(
+                eng.query_rollup("v_between_rf_and_oldest", "", None, &[])
+                    .is_ok(),
+                "lost fill row strictly between retained_from_bucket_ns and oldest kept bucket must answer"
+            );
+        }
+
+        // Case 7: with the same evicted window (retained_from_bucket_ns = 2, oldest kept = 4), a
+        // lost fill row in bucket 4 (equal to the oldest kept bucket) MUST mark
+        // stale_non_retractable.
+        {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL));
+            let fill = eng
+                .begin_backfill(max_evict_def("v_at_oldest_kept"))
+                .unwrap();
+            feed(&eng, &[span(S, 4, "m1", 0.0, 2, true)]);
+            eng.backfill_batch(
+                &fill,
+                &[
+                    span(S, 4, "m1", 20.0, 1, false),
+                    span(1, 1, "m1", 4.0, 1, false),
+                    span(4, 4, "m1", 6.0, 1, false),
+                    span(5, 5, "m1", 7.0, 1, false),
+                ],
+            )
+            .unwrap();
+            {
+                let st = fill.view.state.read().unwrap();
+                assert_eq!(st.retained_from_bucket_ns, Some(BASE_NS + 2 * SEC));
+                assert_eq!(
+                    st.buckets.first_key_value().map(|(&b, _)| b),
+                    Some(BASE_NS + 4 * SEC)
+                );
+                assert_eq!(st.max_lost_fill_bucket_ns, Some(BASE_NS + 4 * SEC));
+            }
+            eng.finish_backfill(&fill).unwrap();
+            assert!(fill.view.state.read().unwrap().stale_non_retractable);
+            let err = eng
+                .query_rollup("v_at_oldest_kept", "", None, &[])
+                .expect_err("lost fill row equal to oldest kept bucket must refuse");
+            assert!(err.to_string().contains("non-retractable"), "got: {err}");
+        }
+
+        // Case 8: buckets 3 and 4 fill the view first, then older bucket 2 is dropped without
+        // calling eviction (sets dropped_old_bucket while retained_from_bucket_ns remains None),
+        // and S in bucket 1 loses -> finish_backfill does not mark and clears dropped_old_bucket.
+        // Without any dropped older bucket or eviction (only buckets 3 and 4 kept), trimmed is
+        // false and finish_backfill marks stale_non_retractable.
+        {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL));
+            let fill = eng
+                .begin_backfill(max_evict_def("v_dropped_old_bucket"))
+                .unwrap();
+            feed(&eng, &[span(S, 1, "m1", 0.0, 2, true)]);
+            eng.backfill_batch(
+                &fill,
+                &[
+                    span(3, 3, "m1", 6.0, 1, false),
+                    span(4, 4, "m1", 7.0, 1, false),
+                    span(2, 2, "m1", 5.0, 1, false),
+                    span(S, 1, "m1", 20.0, 1, false),
+                ],
+            )
+            .unwrap();
+            {
+                let st = fill.view.state.read().unwrap();
+                assert!(st.dropped_old_bucket);
+                assert!(st.retained_from_bucket_ns.is_none());
+                assert_eq!(
+                    st.buckets.first_key_value().map(|(&b, _)| b),
+                    Some(BASE_NS + 3 * SEC)
+                );
+                assert_eq!(st.max_lost_fill_bucket_ns, Some(BASE_NS + SEC));
+            }
+            eng.finish_backfill(&fill).unwrap();
+            {
+                let st = fill.view.state.read().unwrap();
+                assert!(!st.stale_non_retractable);
+                assert!(!st.dropped_old_bucket);
+                assert!(st.max_lost_fill_bucket_ns.is_none());
+            }
+            assert!(
+                eng.query_rollup("v_dropped_old_bucket", "", None, &[])
+                    .is_ok(),
+                "lost fill row below oldest kept bucket after dropped_old_bucket must answer"
+            );
+
+            // Companion untrimmed check: S was the only older span, so neither dropped_old_bucket
+            // nor retained_from_bucket_ns was set -> finish_backfill marks stale.
+            let fill_untrimmed = eng
+                .begin_backfill(max_evict_def("v_untrimmed_one_over"))
+                .unwrap();
+            feed(&eng, &[span(S, 1, "m1", 0.0, 2, true)]);
+            eng.backfill_batch(
+                &fill_untrimmed,
+                &[
+                    span(3, 3, "m1", 6.0, 1, false),
+                    span(4, 4, "m1", 7.0, 1, false),
+                    span(S, 1, "m1", 20.0, 1, false),
+                ],
+            )
+            .unwrap();
+            {
+                let st = fill_untrimmed.view.state.read().unwrap();
+                assert!(!st.dropped_old_bucket);
+                assert!(st.retained_from_bucket_ns.is_none());
+            }
+            eng.finish_backfill(&fill_untrimmed).unwrap();
+            assert!(fill_untrimmed.view.state.read().unwrap().stale_non_retractable);
+            let err = eng
+                .query_rollup("v_untrimmed_one_over", "", None, &[])
+                .expect_err("untrimmed view with lost fill row must refuse");
+            assert!(err.to_string().contains("non-retractable"), "got: {err}");
+        }
+
+        // Case 9: fail_rebuild after a normal fill failure (fill_misses_spans == false) preserves
+        // max_lost_fill_bucket_ns and dropped_old_bucket, and finish_backfill_needing_rebuild also
+        // preserves dropped_old_bucket.
+        {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL));
+            let fill = eng
+                .begin_backfill(max_evict_def("v_fail_normal_keep"))
+                .unwrap();
+            feed(&eng, &[span(S, 1, "m1", 0.0, 2, true)]);
+            eng.backfill_batch(
+                &fill,
+                &[
+                    span(3, 3, "m1", 6.0, 1, false),
+                    span(4, 4, "m1", 7.0, 1, false),
+                    span(2, 2, "m1", 5.0, 1, false),
+                    span(S, 1, "m1", 20.0, 1, false),
+                ],
+            )
+            .unwrap();
+            eng.fail_rebuild(&fill);
+            {
+                let st = fill.view.state.read().unwrap();
+                assert!(!st.fill_misses_spans);
+                assert!(!st.backfilling);
+                assert!(st.needs_rebuild);
+                assert!(!st.refuse_lost_fill_rows);
+                assert_eq!(st.max_lost_fill_bucket_ns, Some(BASE_NS + SEC));
+                assert!(st.dropped_old_bucket);
+            }
+
+            let fill_cold = eng
+                .begin_backfill(max_evict_def("v_need_reb_keep_dropped"))
+                .unwrap();
+            eng.mark_fill_needing_rebuild(&fill_cold).unwrap();
+            feed(&eng, &[span(S, 1, "m1", 0.0, 2, true)]);
+            eng.backfill_batch(
+                &fill_cold,
+                &[
+                    span(3, 3, "m1", 6.0, 1, false),
+                    span(4, 4, "m1", 7.0, 1, false),
+                    span(2, 2, "m1", 5.0, 1, false),
+                    span(S, 1, "m1", 20.0, 1, false),
+                ],
+            )
+            .unwrap();
+            eng.finish_backfill_needing_rebuild(&fill_cold).unwrap();
+            {
+                let st = fill_cold.view.state.read().unwrap();
+                assert!(!st.stale_non_retractable);
+                assert_eq!(st.max_lost_fill_bucket_ns, Some(BASE_NS + SEC));
+                assert!(st.dropped_old_bucket);
+            }
+        }
+    }
+
+    #[test]
+    fn begin_rebuilds_lost_fill_row_matches_apply_level_3_and_2() {
+        let max_def = || RollupViewDef {
+            name: "v_reb_max".into(),
+            tenant_id: String::new(),
+            time_bucket_ns: SEC,
+            group_by_fields: vec!["model".into()],
+            where_filters: Vec::new(),
+            metrics: vec![RollupMetricSpec::max("cost_usd")],
+            max_groups_per_view: 100,
+            created_ns: 0,
+        };
+
+        for (level, live_update) in [
+            (crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL, false),
+            (crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL, true),
+            (2u32, false),
+            (2u32, true),
+        ] {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(level));
+            let initial = eng.begin_backfill(max_def()).unwrap();
+            eng.finish_backfill(&initial).unwrap();
+
+            assert!(eng.mark_needs_rebuild("", "v_reb_max"));
+            let fills = eng.begin_rebuilds().unwrap();
+            assert_eq!(fills.len(), 1);
+            let expect_refuse = level >= crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL;
+            assert_eq!(
+                eng.needs_lost_fill_check(&fills[0]),
+                expect_refuse,
+                "level={level} live_update={live_update}: begin_rebuilds must set refuse_lost_fill_rows according to apply level"
+            );
+
+            let live_v2 = if live_update {
+                span(S, 5, "m1", 20.0, 2, false)
+            } else {
+                span(S, 5, "m1", 0.0, 2, true)
+            };
+            feed(&eng, &[live_v2]);
+            eng.backfill_batch(&fills[0], &[span(S, 5, "m1", 10.0, 1, false)])
+                .unwrap();
+            eng.finish_backfill(&fills[0]).unwrap();
+
+            let res = eng.query_rollup("v_reb_max", "", None, &[]);
+            if expect_refuse {
+                let err = res.expect_err("level 3 rebuild must refuse on lost fill row");
+                assert!(
+                    err.to_string().contains("non-retractable"),
+                    "level={level} live_update={live_update}: unexpected error: {err}"
+                );
+            } else {
+                assert!(
+                    res.is_ok(),
+                    "level 2 rebuild must still answer, got: {res:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fill_keeps_live_version_zero_rejected_where_and_rebuilds_and_runs() {
+        let open_calls_def = || RollupViewDef {
+            name: "open_calls".into(),
+            tenant_id: String::new(),
+            time_bucket_ns: 60 * SEC,
+            group_by_fields: Vec::new(),
+            where_filters: vec![RollupFilter::Eq {
+                field: "status".into(),
+                value: "UNSET".into(),
+            }],
+            metrics: vec![RollupMetricSpec::count()],
+            max_groups_per_view: 100,
+            created_ns: 0,
+        };
+        let status_span = |id: u64, status: crate::model::span::SpanStatus| -> Span {
+            let mut sp = span(id, 5, "m1", 0.0, 0, false);
+            sp.attributes.remove("_version");
+            sp.status = status;
+            sp
+        };
+
+        // Direct begin_backfill + mark_fill_keeps_live: two UNSET stored, one sent live as OK -> 1.
+        for keeps_live in [true, false] {
+            let eng = IncrementalRollupEngine::new();
+            let fill = eng.begin_backfill(open_calls_def()).unwrap();
+            if keeps_live {
+                eng.mark_fill_keeps_live(&fill).unwrap();
+            }
+            feed(&eng, &[status_span(1, crate::model::span::SpanStatus::Ok)]);
+            eng.backfill_batch(
+                &fill,
+                &[
+                    status_span(1, crate::model::span::SpanStatus::Unset),
+                    status_span(2, crate::model::span::SpanStatus::Unset),
+                ],
+            )
+            .unwrap();
+            eng.finish_backfill(&fill).unwrap();
+            let expected = if keeps_live { 1 } else { 2 };
+            assert_eq!(
+                totals(&eng, "open_calls").0,
+                expected,
+                "begin_backfill keeps_live={keeps_live}"
+            );
+        }
+
+        // Through begin_rebuilds + mark_fill_keeps_live -> 1.
+        {
+            let eng = IncrementalRollupEngine::new();
+            let initial = eng.begin_backfill(open_calls_def()).unwrap();
+            eng.finish_backfill(&initial).unwrap();
+            assert!(eng.mark_needs_rebuild("", "open_calls"));
+            let fills = eng.begin_rebuilds().unwrap();
+            assert_eq!(fills.len(), 1);
+            eng.mark_fill_keeps_live(&fills[0]).unwrap();
+            feed(&eng, &[status_span(1, crate::model::span::SpanStatus::Ok)]);
+            eng.backfill_batch(
+                &fills[0],
+                &[
+                    status_span(1, crate::model::span::SpanStatus::Unset),
+                    status_span(2, crate::model::span::SpanStatus::Unset),
+                ],
+            )
+            .unwrap();
+            eng.finish_backfill(&fills[0]).unwrap();
+            assert_eq!(totals(&eng, "open_calls").0, 1, "begin_rebuilds keeps live");
+        }
+
+        // With rejected live record spilled to on-disk .rrun run files before backfill_batch -> 1.
+        {
+            let dir = TempDir::new("fill_keeps_live_runs");
+            let eng = IncrementalRollupEngine::new();
+            let fill = eng.begin_backfill(open_calls_def()).unwrap();
+            eng.mark_fill_keeps_live(&fill).unwrap();
+            feed(&eng, &[status_span(1, crate::model::span::SpanStatus::Ok)]);
+            let runs_dir = rollup_record_runs_dir(&dir.snapshot());
+            std::fs::create_dir_all(&runs_dir).unwrap();
+            let plan = {
+                let mut st = fill.view.state.write().unwrap();
+                st.seen.begin_spill(None, false).unwrap()
+            };
+            let done = plan.write(&runs_dir, "rv1", None, None).unwrap();
+            {
+                let mut st = fill.view.state.write().unwrap();
+                st.seen.finish_spill(done);
+                st.recompute_hot_seen_bytes();
+                assert!(st.seen.has_runs() && st.seen.hot_len() == 0);
+            }
+            eng.backfill_batch(
+                &fill,
+                &[
+                    status_span(1, crate::model::span::SpanStatus::Unset),
+                    status_span(2, crate::model::span::SpanStatus::Unset),
+                ],
+            )
+            .unwrap();
+            eng.finish_backfill(&fill).unwrap();
+            assert_eq!(totals(&eng, "open_calls").0, 1, "run-file record keeps live");
+        }
+    }
+
+    #[test]
+    fn fill_keeps_live_version_zero_sum_and_non_retractable_rules() {
+        let v0_span = |id: u64, bucket: u64, cost: f64, status: crate::model::span::SpanStatus| {
+            let mut sp = span(id, bucket, "m1", cost, 0, false);
+            sp.attributes.remove("_version");
+            sp.status = status;
+            sp
+        };
+
+        // SUM(cost_usd) without WHERE: stored 0, sent 5 live -> 5 (with flag), 0 (without flag).
+        for keeps_live in [true, false] {
+            let eng = IncrementalRollupEngine::new();
+            let fill = eng
+                .begin_backfill(view_def("v_sum", &[], Vec::new(), 100))
+                .unwrap();
+            if keeps_live {
+                eng.mark_fill_keeps_live(&fill).unwrap();
+            }
+            feed(
+                &eng,
+                &[v0_span(S, 5, 5.0, crate::model::span::SpanStatus::Ok)],
+            );
+            eng.backfill_batch(
+                &fill,
+                &[v0_span(S, 5, 0.0, crate::model::span::SpanStatus::Ok)],
+            )
+            .unwrap();
+            eng.finish_backfill(&fill).unwrap();
+            let expected_sum = if keeps_live { 5.0 } else { 0.0 };
+            let (cnt, sum) = totals(&eng, "v_sum");
+            assert_eq!(cnt, 1);
+            assert!(
+                (sum - expected_sum).abs() < 1e-9,
+                "keeps_live={keeps_live}: expected sum {expected_sum}, got {sum}"
+            );
+        }
+
+        // Level-3 cluster MAX(cost_usd): unchanged version-0 row during fill does NOT refuse;
+        // changed version-0 row raises max_lost_fill_bucket_ns and obeys MAX_GROUPS eviction.
+        let max_where_def = |name: &str, max_groups: usize| RollupViewDef {
+            name: name.into(),
+            tenant_id: String::new(),
+            time_bucket_ns: SEC,
+            group_by_fields: Vec::new(),
+            where_filters: vec![RollupFilter::Eq {
+                field: "status".into(),
+                value: "ERROR".into(),
+            }],
+            metrics: vec![RollupMetricSpec::max("cost_usd")],
+            max_groups_per_view: max_groups,
+            created_ns: 0,
+        };
+
+        // Unchanged row: answers at level 3.
+        {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(crate::cluster::apply_level::LEVEL_ROLLUP_FILL_KEEPS_LIVE));
+            let fill = eng.begin_backfill(max_where_def("v_same", 100)).unwrap();
+            eng.mark_fill_keeps_live(&fill).unwrap();
+            let sp = v0_span(S, 5, 5.0, crate::model::span::SpanStatus::Error);
+            feed(&eng, std::slice::from_ref(&sp));
+            eng.backfill_batch(&fill, std::slice::from_ref(&sp)).unwrap();
+            assert!(fill.view.state.read().unwrap().max_lost_fill_bucket_ns.is_none());
+            eng.finish_backfill(&fill).unwrap();
+            assert!(eng.query_rollup("v_same", "", None, &[]).is_ok());
+        }
+
+        // Changed row (status ERROR -> OK) in evicted bucket with MAX_GROUPS 2: waits for
+        // finish_backfill and still answers; in retained bucket: refuses.
+        for (evict, expect_refuse) in [(true, false), (false, true)] {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(crate::cluster::apply_level::LEVEL_ROLLUP_FILL_KEEPS_LIVE));
+            let fill = eng.begin_backfill(max_where_def("v_max_evict", 2)).unwrap();
+            eng.mark_fill_keeps_live(&fill).unwrap();
+            feed(
+                &eng,
+                &[v0_span(S, 1, 5.0, crate::model::span::SpanStatus::Ok)],
+            );
+            let mut batch = vec![v0_span(S, 1, 20.0, crate::model::span::SpanStatus::Error)];
+            if evict {
+                batch.push(v0_span(2, 2, 5.0, crate::model::span::SpanStatus::Error));
+                batch.push(v0_span(3, 3, 6.0, crate::model::span::SpanStatus::Error));
+                batch.push(v0_span(4, 4, 7.0, crate::model::span::SpanStatus::Error));
+            }
+            eng.backfill_batch(&fill, &batch).unwrap();
+            assert!(
+                !fill.view.state.read().unwrap().stale_non_retractable,
+                "evict={evict}: staleness must wait for finish_backfill"
+            );
+            eng.finish_backfill(&fill).unwrap();
+            let res = eng.query_rollup("v_max_evict", "", None, &[]);
+            if expect_refuse {
+                let err = res.expect_err("retained lost fill row must refuse");
+                assert!(err.to_string().contains("non-retractable"), "got: {err}");
+            } else {
+                assert!(res.is_ok(), "evicted lost fill row must answer: {res:?}");
+            }
+        }
+
+        // Standalone (Direct) with fill_keeps_live keeps live value and does not refuse MAX.
+        {
+            let eng = IncrementalRollupEngine::new();
+            let fill = eng.begin_backfill(max_where_def("v_standalone", 100)).unwrap();
+            eng.mark_fill_keeps_live(&fill).unwrap();
+            feed(
+                &eng,
+                &[v0_span(S, 5, 1.0, crate::model::span::SpanStatus::Error)],
+            );
+            eng.backfill_batch(
+                &fill,
+                &[v0_span(S, 5, 5.0, crate::model::span::SpanStatus::Error)],
+            )
+            .unwrap();
+            eng.finish_backfill(&fill).unwrap();
+            assert!(eng.query_rollup("v_standalone", "", None, &[]).is_ok());
+        }
+    }
+
+    #[test]
+    fn fill_keeps_live_dropped_span_preserves_cost_meta_across_all_four_exits() {
+        const MIN: u64 = 60 * SEC;
+        let bucket_of = |minute: u64| ((BASE_NS + minute * MIN) / MIN) * MIN;
+        let make_def = |name: &str, group_by: &[&str]| RollupViewDef {
+            name: name.into(),
+            tenant_id: String::new(),
+            time_bucket_ns: MIN,
+            group_by_fields: group_by.iter().map(|s| s.to_string()).collect(),
+            where_filters: vec![RollupFilter::Gt {
+                field: "cost_usd".into(),
+                value: 0.01,
+            }],
+            metrics: vec![RollupMetricSpec::max("cost_usd")],
+            max_groups_per_view: 2,
+            created_ns: 0,
+        };
+        let explicit_v0 = |id: u64, minute: u64, model: &str, cost: f64| -> Span {
+            let mut sp = span(id, minute * 60, model, cost, 0, false);
+            sp.attributes.remove("_version");
+            sp.cost_provenance = crate::model::span::CostProvenance::ExplicitLevel2;
+            sp
+        };
+
+        // Exit 1: before retained_from (`bucket_start_ns < rf`).
+        {
+            let eng = IncrementalRollupEngine::new();
+            let fill = eng.begin_backfill(make_def("v_before_rf", &[])).unwrap();
+            eng.mark_fill_keeps_live(&fill).unwrap();
+            eng.backfill_batch(
+                &fill,
+                &[
+                    explicit_v0(1, 2, "m1", 0.50),
+                    explicit_v0(2, 3, "m1", 0.60),
+                    explicit_v0(3, 4, "m1", 0.70),
+                ],
+            )
+            .unwrap();
+            {
+                let st = fill.view.state.read().unwrap();
+                assert_eq!(st.retained_from_bucket_ns, Some(bucket_of(3)));
+                assert_eq!(st.buckets.len(), 2);
+            }
+            let live = explicit_v0(10, 1, "m1", 0.02);
+            let mut live_auto = explicit_v0(11, 1, "m1", 0.02);
+            live_auto.cost_provenance = crate::model::span::CostProvenance::AutoEstimated;
+            live_auto.input_tokens = 100;
+            live_auto.output_tokens = 50;
+            feed(&eng, &[live.clone(), live_auto.clone()]);
+            {
+                let st = fill.view.state.read().unwrap();
+                assert!(!st.dropped_old_bucket);
+                assert_eq!(st.cardinality_overflow_drops, 0);
+                let rec = st
+                    .seen
+                    .get(&encode_rollup_lww_key(&live))
+                    .expect("before retained_from live span recorded");
+                assert_eq!(
+                    rec.cost_provenance,
+                    crate::model::span::CostProvenance::ExplicitLevel2
+                );
+                assert!(rec.pricing_hash.is_none());
+                let rec_auto = st
+                    .seen
+                    .get(&encode_rollup_lww_key(&live_auto))
+                    .expect("before retained_from auto span recorded");
+                assert_eq!(
+                    rec_auto.cost_provenance,
+                    crate::model::span::CostProvenance::AutoEstimated
+                );
+                assert!(rec_auto.pricing_hash.is_some());
+            }
+            eng.finish_backfill(&fill).unwrap();
+            feed(&eng, &[explicit_v0(10, 1, "m1", 0.03), live_auto]);
+            assert!(!fill.view.state.read().unwrap().stale_non_retractable);
+            let qr = eng
+                .query_rollup("v_before_rf", "", None, &[])
+                .expect("before retained_from resend must still answer");
+            assert_eq!(qr.rows.len(), 1);
+            assert_eq!(qr.buckets_scanned, 2);
+            assert_eq!(qr.rows[0].max("max_cost_usd"), Some(0.70));
+        }
+
+        // Exit 2: older than kept buckets (`oldest_ts > bucket_start_ns`).
+        {
+            let eng = IncrementalRollupEngine::new();
+            let fill = eng.begin_backfill(make_def("v_older_kept", &[])).unwrap();
+            eng.mark_fill_keeps_live(&fill).unwrap();
+            eng.backfill_batch(
+                &fill,
+                &[
+                    explicit_v0(1, 1, "m1", 0.50),
+                    explicit_v0(2, 3, "m1", 0.60),
+                    explicit_v0(3, 4, "m1", 0.70),
+                ],
+            )
+            .unwrap();
+            {
+                let st = fill.view.state.read().unwrap();
+                assert_eq!(st.retained_from_bucket_ns, Some(bucket_of(2)));
+                assert!(!st.dropped_old_bucket);
+            }
+            let live = explicit_v0(20, 2, "m1", 0.02);
+            feed(&eng, std::slice::from_ref(&live));
+            {
+                let st = fill.view.state.read().unwrap();
+                assert!(st.dropped_old_bucket, "must take older-than-kept exit");
+                assert_eq!(st.cardinality_overflow_drops, 0);
+                let rec = st
+                    .seen
+                    .get(&encode_rollup_lww_key(&live))
+                    .expect("older-than-kept live span recorded");
+                assert_eq!(
+                    rec.cost_provenance,
+                    crate::model::span::CostProvenance::ExplicitLevel2
+                );
+            }
+            eng.finish_backfill(&fill).unwrap();
+            feed(&eng, &[explicit_v0(20, 2, "m1", 0.03)]);
+            assert!(!fill.view.state.read().unwrap().stale_non_retractable);
+            let qr = eng
+                .query_rollup("v_older_kept", "", None, &[])
+                .expect("older-than-kept resend must still answer");
+            assert_eq!(qr.rows.len(), 1);
+            assert_eq!(qr.buckets_scanned, 2);
+            assert_eq!(qr.rows[0].max("max_cost_usd"), Some(0.70));
+        }
+
+        // Exit 3: evicted oldest bucket (`oldest_ts == bucket_start_ns`).
+        {
+            let eng = IncrementalRollupEngine::new();
+            let fill = eng
+                .begin_backfill(make_def("v_evicted_bucket", &["model"]))
+                .unwrap();
+            eng.mark_fill_keeps_live(&fill).unwrap();
+            eng.backfill_batch(
+                &fill,
+                &[
+                    explicit_v0(1, 1, "m0", 0.50),
+                    explicit_v0(2, 3, "m1", 0.60),
+                    explicit_v0(3, 4, "m1", 0.70),
+                ],
+            )
+            .unwrap();
+            {
+                let st = fill.view.state.read().unwrap();
+                assert_eq!(st.retained_from_bucket_ns, Some(bucket_of(2)));
+                assert_eq!(st.buckets.len(), 2);
+            }
+            let live = explicit_v0(30, 3, "m2", 0.02);
+            feed(&eng, std::slice::from_ref(&live));
+            {
+                let st = fill.view.state.read().unwrap();
+                assert_eq!(
+                    st.retained_from_bucket_ns,
+                    Some(bucket_of(4)),
+                    "must take evicted-bucket exit"
+                );
+                assert_eq!(st.buckets.len(), 1);
+                assert!(!st.dropped_old_bucket);
+                assert_eq!(st.cardinality_overflow_drops, 0);
+                let rec = st
+                    .seen
+                    .get(&encode_rollup_lww_key(&live))
+                    .expect("evicted-bucket live span recorded");
+                assert_eq!(
+                    rec.cost_provenance,
+                    crate::model::span::CostProvenance::ExplicitLevel2
+                );
+            }
+            eng.finish_backfill(&fill).unwrap();
+            feed(&eng, &[explicit_v0(30, 3, "m2", 0.03)]);
+            assert!(!fill.view.state.read().unwrap().stale_non_retractable);
+            let qr = eng
+                .query_rollup("v_evicted_bucket", "", None, &[])
+                .expect("evicted-bucket resend must still answer");
+            assert_eq!(qr.rows.len(), 1);
+            assert_eq!(qr.buckets_scanned, 1);
+            assert_eq!(qr.rows[0].max("max_cost_usd"), Some(0.70));
+        }
+
+        // Exit 4: view full / MAX_GROUPS overflow (`exceeds_view`).
+        {
+            let eng = IncrementalRollupEngine::new();
+            let fill = eng
+                .begin_backfill(make_def("v_full_overflow", &["model"]))
+                .unwrap();
+            eng.mark_fill_keeps_live(&fill).unwrap();
+            eng.backfill_batch(
+                &fill,
+                &[
+                    explicit_v0(1, 1, "m0", 0.50),
+                    explicit_v0(2, 4, "m1", 0.60),
+                    explicit_v0(3, 4, "m2", 0.70),
+                ],
+            )
+            .unwrap();
+            {
+                let st = fill.view.state.read().unwrap();
+                assert_eq!(st.retained_from_bucket_ns, Some(bucket_of(2)));
+                assert_eq!(st.buckets.len(), 1);
+                assert_eq!(st.cardinality_overflow_drops, 0);
+            }
+            let live = explicit_v0(40, 4, "m3", 0.02);
+            feed(&eng, std::slice::from_ref(&live));
+            {
+                let st = fill.view.state.read().unwrap();
+                assert_eq!(
+                    st.cardinality_overflow_drops, 1,
+                    "must take MAX_GROUPS overflow exit"
+                );
+                let rec = st
+                    .seen
+                    .get(&encode_rollup_lww_key(&live))
+                    .expect("overflow live span recorded");
+                assert_eq!(
+                    rec.cost_provenance,
+                    crate::model::span::CostProvenance::ExplicitLevel2
+                );
+            }
+            eng.finish_backfill(&fill).unwrap();
+            feed(&eng, &[explicit_v0(40, 4, "m3", 0.03)]);
+            assert!(
+                !fill.view.state.read().unwrap().stale_non_retractable,
+                "overflow resend must not poison stale_non_retractable"
+            );
+            let err = eng
+                .query_rollup("v_full_overflow", "", None, &[])
+                .expect_err("overflow view reports incomplete");
+            assert!(err.to_string().contains("incomplete"), "got: {err}");
+            assert!(!err.to_string().contains("non-retractable"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn begin_rebuilds_preserves_non_retractable_refusal_on_cluster_shards_only() {
+        let dir = TempDir::new("rebuild_preserves_refusal");
+        let make_def = |name: &str, metric: RollupMetricSpec| RollupViewDef {
+            name: name.into(),
+            tenant_id: String::new(),
+            time_bucket_ns: SEC,
+            group_by_fields: vec!["model".into()],
+            where_filters: Vec::new(),
+            metrics: vec![metric],
+            max_groups_per_view: 100,
+            created_ns: 0,
+        };
+
+        let eng = IncrementalRollupEngine::new();
+        eng.create_view(make_def("v_max", RollupMetricSpec::max("cost_usd")))
+            .unwrap();
+        eng.create_view(make_def("v_count", RollupMetricSpec::count()))
+            .unwrap();
+        eng.create_view(make_def("v_sum", RollupMetricSpec::sum("cost_usd")))
+            .unwrap();
+
+        let sp_deleted = span(1, 1, "m1", 10.0, 1, false);
+        let sp_kept = span(2, 1, "m1", 5.0, 1, false);
+        feed(&eng, &[sp_deleted, sp_kept.clone()]);
+        feed(&eng, &[span(1, 1, "m1", 0.0, 2, true)]);
+
+        let err = eng
+            .query_rollup("v_max", "", None, &[])
+            .expect_err("deleted span must mark MAX view non-retractable");
+        assert!(err.to_string().contains("non-retractable"), "got: {err}");
+        assert!(eng.query_rollup("v_count", "", None, &[]).is_ok());
+        assert!(eng.query_rollup("v_sum", "", None, &[]).is_ok());
+
+        for name in ["v_max", "v_count", "v_sum"] {
+            assert!(eng.mark_needs_rebuild("", name));
+        }
+        eng.save_snapshot(&dir.snapshot(), None).unwrap();
+
+        for shard_level in [Some(1u32), Some(2), Some(3), None] {
+            let loaded = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+            loaded.set_shard_apply_level(shard_level);
+            let fills = loaded.begin_rebuilds().unwrap();
+            assert_eq!(fills.len(), 3);
+            for fill in &fills {
+                loaded
+                    .backfill_batch(fill, std::slice::from_ref(&sp_kept))
+                    .unwrap();
+                loaded.finish_backfill(fill).unwrap();
+            }
+
+            assert!(
+                loaded.query_rollup("v_count", "", None, &[]).is_ok(),
+                "shard_level={shard_level:?}: COUNT view must answer after rebuild"
+            );
+            assert!(
+                loaded.query_rollup("v_sum", "", None, &[]).is_ok(),
+                "shard_level={shard_level:?}: SUM view must answer after rebuild"
+            );
+            let max_res = loaded.query_rollup("v_max", "", None, &[]);
+            if shard_level.is_some() {
+                let err = max_res.expect_err("cluster shard rebuild must keep MAX refusal");
+                assert!(
+                    err.to_string().contains("non-retractable"),
+                    "shard_level={shard_level:?}: unexpected error: {err}"
+                );
+            } else {
+                assert!(
+                    max_res.is_ok(),
+                    "standalone rebuild must heal MAX view, got: {max_res:?}"
+                );
+            }
+        }
+
+        // Full rebuild from spans (erasure path) must still clear the mark even on a cluster shard.
+        for shard_level in [Some(2u32), Some(3)] {
+            let erasure_dir = TempDir::new("erasure_clears_refusal");
+            let loaded = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+            loaded.set_shard_apply_level(shard_level);
+            loaded
+                .rebuild_from_spans(&erasure_dir.snapshot(), None, false, |emit, _| {
+                    emit(crate::engine::lww_tombstones::SpanRebuildInput::Spans {
+                        spans: std::slice::from_ref(&sp_kept),
+                        prior_marks: None,
+                    })
+                })
+                .unwrap();
+            assert!(
+                loaded.query_rollup("v_max", "", None, &[]).is_ok(),
+                "shard_level={shard_level:?}: rebuild_from_spans must clear non-retractable mark"
+            );
+        }
+    }
+
+    #[test]
+    fn begin_rebuilds_defers_refusal_for_fill_misses_spans_and_failed_rebuilds() {
+        let max_evict_def = |name: &str| RollupViewDef {
+            name: name.into(),
+            tenant_id: String::new(),
+            time_bucket_ns: SEC,
+            group_by_fields: vec!["model".into()],
+            where_filters: Vec::new(),
+            metrics: vec![RollupMetricSpec::max("cost_usd")],
+            max_groups_per_view: 2,
+            created_ns: 0,
+        };
+
+        // Cases 1 & 2: fill_misses_spans == true with a live retraction that set both
+        // stale_non_retractable and max_lost_fill_bucket_ns (at shard levels 2 and 3).
+        // begin_rebuilds must NOT copy stale_non_retractable; it copies max_lost_fill_bucket_ns
+        // so finish_backfill of the complete rebuild decides against the final retained buckets.
+        for level in [2u32, crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL] {
+            // Case 1: complete rebuild brings newer buckets (3 & 4) that evict bucket 1 -> answers.
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(level));
+            let fill = eng.begin_backfill(max_evict_def("v_evicted")).unwrap();
+            eng.mark_fill_needing_rebuild(&fill).unwrap();
+            feed(
+                &eng,
+                &[
+                    span(S, 1, "m1", 20.0, 1, false),
+                    span(S, 1, "m1", 0.0, 2, true),
+                ],
+            );
+            eng.finish_backfill_needing_rebuild(&fill).unwrap();
+            {
+                let st = fill.view.state.read().unwrap();
+                assert!(st.fill_misses_spans);
+                assert!(st.stale_non_retractable);
+                assert_eq!(st.max_lost_fill_bucket_ns, Some(BASE_NS + SEC));
+            }
+            let fills = eng.begin_rebuilds().unwrap();
+            assert_eq!(fills.len(), 1);
+            {
+                let st = fills[0].view.state.read().unwrap();
+                assert!(!st.fill_misses_spans);
+                assert!(
+                    !st.stale_non_retractable,
+                    "level={level}: begin_rebuilds must not copy stale_non_retractable from fill_misses_spans view"
+                );
+                assert_eq!(st.max_lost_fill_bucket_ns, Some(BASE_NS + SEC));
+            }
+            eng.backfill_batch(
+                &fills[0],
+                &[
+                    span(2, 2, "m1", 5.0, 1, false),
+                    span(3, 3, "m1", 6.0, 1, false),
+                    span(4, 4, "m1", 7.0, 1, false),
+                ],
+            )
+            .unwrap();
+            eng.finish_backfill(&fills[0]).unwrap();
+            assert!(
+                eng.query_rollup("v_evicted", "", None, &[]).is_ok(),
+                "level={level}: complete rebuild that evicts bucket 1 must answer"
+            );
+
+            // Case 2: complete rebuild keeps bucket 1 retained -> refuses.
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(level));
+            let fill = eng.begin_backfill(max_evict_def("v_retained")).unwrap();
+            eng.mark_fill_needing_rebuild(&fill).unwrap();
+            feed(
+                &eng,
+                &[
+                    span(S, 1, "m1", 20.0, 1, false),
+                    span(S, 1, "m1", 0.0, 2, true),
+                ],
+            );
+            eng.finish_backfill_needing_rebuild(&fill).unwrap();
+            let fills = eng.begin_rebuilds().unwrap();
+            assert_eq!(fills.len(), 1);
+            {
+                let st = fills[0].view.state.read().unwrap();
+                assert!(!st.stale_non_retractable);
+                assert_eq!(st.max_lost_fill_bucket_ns, Some(BASE_NS + SEC));
+            }
+            eng.backfill_batch(
+                &fills[0],
+                &[
+                    span(2, 1, "m1", 5.0, 1, false),
+                    span(3, 2, "m1", 6.0, 1, false),
+                ],
+            )
+            .unwrap();
+            eng.finish_backfill(&fills[0]).unwrap();
+            let err = eng
+                .query_rollup("v_retained", "", None, &[])
+                .expect_err("complete rebuild retaining bucket 1 must refuse");
+            assert!(
+                err.to_string().contains("non-retractable"),
+                "level={level}: unexpected error: {err}"
+            );
+        }
+
+        // Case 3: fill_misses_spans == true with a lost fill row only (stale_non_retractable == false)
+        // at level 3: begin_rebuilds copies max_lost_fill_bucket_ns and finish_backfill decides.
+        {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL));
+            let fill = eng.begin_backfill(max_evict_def("v_lost_only")).unwrap();
+            eng.mark_fill_needing_rebuild(&fill).unwrap();
+            feed(&eng, &[span(S, 4, "m1", 0.0, 2, true)]);
+            eng.backfill_batch(&fill, &[span(S, 4, "m1", 25.0, 1, false)])
+                .unwrap();
+            eng.finish_backfill_needing_rebuild(&fill).unwrap();
+            {
+                let st = fill.view.state.read().unwrap();
+                assert!(st.fill_misses_spans);
+                assert!(!st.stale_non_retractable);
+                assert_eq!(st.max_lost_fill_bucket_ns, Some(BASE_NS + 4 * SEC));
+            }
+            let fills = eng.begin_rebuilds().unwrap();
+            assert_eq!(fills.len(), 1);
+            assert_eq!(
+                fills[0].view.state.read().unwrap().max_lost_fill_bucket_ns,
+                Some(BASE_NS + 4 * SEC)
+            );
+            eng.backfill_batch(
+                &fills[0],
+                &[
+                    span(2, 2, "m1", 5.0, 1, false),
+                    span(3, 3, "m1", 6.0, 1, false),
+                    span(4, 4, "m1", 7.0, 1, false),
+                ],
+            )
+            .unwrap();
+            eng.finish_backfill(&fills[0]).unwrap();
+            let err = eng
+                .query_rollup("v_lost_only", "", None, &[])
+                .expect_err("retained lost-fill bucket 4 must refuse after complete rebuild");
+            assert!(err.to_string().contains("non-retractable"), "got: {err}");
+        }
+
+        // Case 4: fail_rebuild after a normal or cold-retry fill leaves fill_misses_spans == false
+        // with max_lost_fill_bucket_ns still set; a subsequent begin_rebuilds carries it forward.
+        {
+            // Subcase 4a: normal fill fails -> retry rebuild retains bucket 4 -> refuses.
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL));
+            let fill = eng
+                .begin_backfill(max_evict_def("v_fail_retry_refuse"))
+                .unwrap();
+            feed(&eng, &[span(S, 4, "m1", 0.0, 2, true)]);
+            eng.backfill_batch(&fill, &[span(S, 4, "m1", 25.0, 1, false)])
+                .unwrap();
+            eng.fail_rebuild(&fill);
+            {
+                let st = fill.view.state.read().unwrap();
+                assert!(!st.fill_misses_spans);
+                assert!(!st.stale_non_retractable);
+                assert_eq!(st.max_lost_fill_bucket_ns, Some(BASE_NS + 4 * SEC));
+            }
+            let fills = eng.begin_rebuilds().unwrap();
+            assert_eq!(fills.len(), 1);
+            assert_eq!(
+                fills[0].view.state.read().unwrap().max_lost_fill_bucket_ns,
+                Some(BASE_NS + 4 * SEC)
+            );
+            eng.backfill_batch(
+                &fills[0],
+                &[
+                    span(3, 3, "m1", 6.0, 1, false),
+                    span(4, 4, "m1", 7.0, 1, false),
+                ],
+            )
+            .unwrap();
+            eng.finish_backfill(&fills[0]).unwrap();
+            let err = eng
+                .query_rollup("v_fail_retry_refuse", "", None, &[])
+                .expect_err("retry rebuild retaining lost bucket 4 must refuse");
+            assert!(err.to_string().contains("non-retractable"), "got: {err}");
+
+            // Subcase 4b: fill_misses_spans -> first begin_rebuilds fails -> second begin_rebuilds
+            // evicts bucket 1 -> answers.
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(2));
+            let fill = eng
+                .begin_backfill(max_evict_def("v_cold_retry_evict"))
+                .unwrap();
+            eng.mark_fill_needing_rebuild(&fill).unwrap();
+            feed(
+                &eng,
+                &[
+                    span(S, 1, "m1", 20.0, 1, false),
+                    span(S, 1, "m1", 0.0, 2, true),
+                ],
+            );
+            eng.finish_backfill_needing_rebuild(&fill).unwrap();
+            let first = eng.begin_rebuilds().unwrap();
+            assert_eq!(first.len(), 1);
+            eng.fail_rebuild(&first[0]);
+            let second = eng.begin_rebuilds().unwrap();
+            assert_eq!(second.len(), 1);
+            {
+                let st = second[0].view.state.read().unwrap();
+                assert!(!st.stale_non_retractable);
+                assert_eq!(st.max_lost_fill_bucket_ns, Some(BASE_NS + SEC));
+            }
+            eng.backfill_batch(
+                &second[0],
+                &[
+                    span(2, 2, "m1", 5.0, 1, false),
+                    span(3, 3, "m1", 6.0, 1, false),
+                    span(4, 4, "m1", 7.0, 1, false),
+                ],
+            )
+            .unwrap();
+            eng.finish_backfill(&second[0]).unwrap();
+            assert!(
+                eng.query_rollup("v_cold_retry_evict", "", None, &[]).is_ok(),
+                "second retry rebuild that evicts bucket 1 must answer"
+            );
+        }
+
+        // Case 5: standalone server (shard_apply_level == None) with fill_misses_spans == true
+        // copies neither stale_non_retractable nor max_lost_fill_bucket_ns, so rebuild heals.
+        {
+            let eng = IncrementalRollupEngine::new();
+            let fill = eng
+                .begin_backfill(max_evict_def("v_standalone_cold"))
+                .unwrap();
+            eng.mark_fill_needing_rebuild(&fill).unwrap();
+            feed(
+                &eng,
+                &[
+                    span(S, 1, "m1", 20.0, 1, false),
+                    span(S, 1, "m1", 0.0, 2, true),
+                ],
+            );
+            eng.finish_backfill_needing_rebuild(&fill).unwrap();
+            let fills = eng.begin_rebuilds().unwrap();
+            assert_eq!(fills.len(), 1);
+            {
+                let st = fills[0].view.state.read().unwrap();
+                assert!(!st.stale_non_retractable);
+                assert!(st.max_lost_fill_bucket_ns.is_none());
+            }
+            eng.backfill_batch(&fills[0], &[span(2, 1, "m1", 5.0, 1, false)])
+                .unwrap();
+            eng.finish_backfill(&fills[0]).unwrap();
+            assert!(
+                eng.query_rollup("v_standalone_cold", "", None, &[]).is_ok(),
+                "standalone rebuild must heal even when fill_misses_spans recorded a lost bucket"
+            );
+        }
+    }
+
+    #[test]
+    fn refused_views_and_refuse_views_cover_filling_cold_skip_and_idempotent_retry() {
+        let mk_def = |tenant: &str, name: &str, metric: RollupMetricSpec| RollupViewDef {
+            name: name.into(),
+            tenant_id: tenant.into(),
+            time_bucket_ns: 60_000_000_000,
+            group_by_fields: vec!["model".into()],
+            metrics: vec![metric],
+            where_filters: Vec::new(),
+            max_groups_per_view: 1_000,
+            created_ns: 0,
+        };
+        let eng = IncrementalRollupEngine::new();
+        eng.set_shard_apply_level(Some(crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL));
+
+        // Filling a COUNT-only view must NOT report filling_non_retractable.
+        let fill_count = eng
+            .begin_backfill(mk_def("", "v_count", RollupMetricSpec::count()))
+            .unwrap();
+        let state = eng.refused_views().unwrap();
+        assert!(!state.filling_non_retractable);
+        assert!(state.views.is_empty());
+        eng.finish_backfill(&fill_count).unwrap();
+
+        // Filling a MAX view MUST report filling_non_retractable until finish_backfill.
+        let fill_max = eng
+            .begin_backfill(mk_def("", "v_max", RollupMetricSpec::max("cost_usd")))
+            .unwrap();
+        let state = eng.refused_views().unwrap();
+        assert!(state.filling_non_retractable);
+        assert!(state.views.is_empty());
+        eng.backfill_batch(&fill_max, &[span(1, 1, "m1", 10.0, 1, false)])
+            .unwrap();
+        eng.finish_backfill(&fill_max).unwrap();
+
+        // A view waiting on detached cold files (fill_misses_spans) is excluded even after a
+        // live retraction sets stale_non_retractable on its partial state.
+        let fill_cold = eng
+            .begin_backfill(mk_def("acme", "v_cold_max", RollupMetricSpec::max("cost_usd")))
+            .unwrap();
+        eng.mark_fill_needing_rebuild(&fill_cold).unwrap();
+        let mut s_acme = span(2, 1, "m1", 15.0, 1, false);
+        s_acme
+            .attributes
+            .insert("tenant_id".into(), crate::codec::json::JsonValue::String("acme".into()));
+        let mut s_acme_del = span(2, 1, "m1", 0.0, 2, true);
+        s_acme_del
+            .attributes
+            .insert("tenant_id".into(), crate::codec::json::JsonValue::String("acme".into()));
+        feed(&eng, &[s_acme, s_acme_del]);
+        eng.finish_backfill_needing_rebuild(&fill_cold).unwrap();
+
+        // Complete non-retractable view marked by delete appears in refused_views().
+        feed(&eng, &[span(1, 1, "m1", 0.0, 2, true)]);
+        let state = eng.refused_views().unwrap();
+        assert!(!state.filling_non_retractable);
+        assert_eq!(state.views, vec![("".to_string(), "v_max".to_string())]);
+
+        // refuse_views() marks existing non-retractable views, ignores missing and COUNT-only
+        // views, clears no existing marks, and still matches on repeated calls (retry safety).
+        let target = IncrementalRollupEngine::new();
+        target
+            .create_view(mk_def("", "v_count", RollupMetricSpec::count()))
+            .unwrap();
+        target
+            .create_view(mk_def("", "v_max", RollupMetricSpec::max("cost_usd")))
+            .unwrap();
+        target
+            .create_view(mk_def(
+                "acme",
+                "v_hll",
+                RollupMetricSpec::UniqHll {
+                    field: "trace_id".into(),
+                    alias: "uniq_trace_id".into(),
+                },
+            ))
+            .unwrap();
+        target
+            .create_view(mk_def("", "v_keep_refused", RollupMetricSpec::min("cost_usd")))
+            .unwrap();
+        assert_eq!(
+            target
+                .refuse_views(&[("".into(), "v_keep_refused".into())])
+                .unwrap(),
+            1
+        );
+
+        let list = vec![
+            ("".into(), "v_count".into()),
+            ("".into(), "v_missing".into()),
+            ("".into(), "v_max".into()),
+            ("acme".into(), "v_hll".into()),
+        ];
+        assert_eq!(target.refuse_views(&list).unwrap(), 2);
+        // Repeating on already-marked views still returns 2 so snapshot install retries persist.
+        assert_eq!(target.refuse_views(&list).unwrap(), 2);
+
+        let target_refused = target.refused_views().unwrap();
+        assert!(!target_refused.filling_non_retractable);
+        assert_eq!(
+            target_refused.views,
+            vec![
+                ("".into(), "v_keep_refused".into()),
+                ("".into(), "v_max".into()),
+                ("acme".into(), "v_hll".into()),
+            ]
+        );
+        assert!(target.query_rollup("v_count", "", None, &[]).is_ok());
+        assert!(
+            target
+                .query_rollup("v_max", "", None, &[])
+                .unwrap_err()
+                .to_string()
+                .contains("non-retractable")
+        );
+        assert!(
+            target
+                .query_rollup("v_hll", "acme", None, &[])
+                .unwrap_err()
+                .to_string()
+                .contains("non-retractable")
+        );
+        assert!(
+            target
+                .query_rollup("v_keep_refused", "", None, &[])
+                .unwrap_err()
+                .to_string()
+                .contains("non-retractable")
+        );
+    }
+
     /// Once its records are in runs, a snapshot holds the aggregates and a short run list:
     /// its size does not grow with the number of tracked spans, and it reloads exactly.
     #[test]
@@ -6034,6 +9370,58 @@ mod record_store_tests {
             .unwrap();
         saver.join().unwrap().unwrap();
         assert_ne!(std::fs::read(dir.snapshot()).unwrap(), before);
+    }
+
+    /// A scan error after spilling during `rebuild_from_spans` leaves the previous registry
+    /// totals intact and leaves no new run files behind.
+    #[test]
+    fn rebuild_from_spans_scan_error_cleans_new_runs_and_keeps_old_totals() {
+        let dir = TempDir::new("rebuild_scan_error");
+        let snap = dir.snapshot();
+        let runs_dir = rollup_record_runs_dir(&snap);
+        let eng = engine_with(view_def("v", &["model"], Vec::new(), 1_000));
+        let initial: Vec<Span> = (0..5u64)
+            .map(|i| span(i, 0, "m1", 2.0, 1, false))
+            .collect();
+        feed(&eng, &initial);
+        eng.save_snapshot(&snap, None).unwrap();
+        assert_eq!(totals(&eng, "v"), (5, 10.0));
+        assert!(run_files(&runs_dir).is_empty());
+
+        let batch: Vec<Span> = (0..70_000u64)
+            .map(|i| span(1_000 + i, 0, "m1", 3.0, 1, false))
+            .collect();
+        let err = eng
+            .rebuild_from_spans(&snap, None, false, |update, _| {
+                update(crate::engine::lww_tombstones::SpanRebuildInput::Spans {
+                    spans: &batch,
+                    prior_marks: None,
+                })?;
+                assert!(
+                    !run_files(&runs_dir).is_empty(),
+                    "scan of 70,000 spans must spill a run before the error"
+                );
+                Err(DbError::Storage("injected scan error".into()))
+            })
+            .expect_err("scan error must fail rebuild_from_spans");
+        assert!(err.to_string().contains("injected scan error"), "{err}");
+        assert_eq!(totals(&eng, "v"), (5, 10.0));
+        assert!(
+            run_files(&runs_dir).is_empty(),
+            "failed rebuild must not leave run files behind: {:?}",
+            run_files(&runs_dir)
+        );
+        let leftover_tmp: Vec<PathBuf> = std::fs::read_dir(&runs_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.to_str().is_some_and(|n| n.ends_with(".rrun.tmp")))
+            .collect();
+        assert!(
+            leftover_tmp.is_empty(),
+            "failed rebuild must not leave temp run files behind: {leftover_tmp:?}"
+        );
     }
 }
 
@@ -6485,8 +9873,16 @@ mod aggregate_page_tests {
         assert!(pages.iter().all(|p| p.len() <= PAGE));
         let mut decoded = BTreeMap::new();
         let mut decoded_groups = 0usize;
+        let mut decoded_bytes = 0usize;
         for page in &pages {
-            decode_aggregate_page(page, &v, &mut decoded, &mut decoded_groups).unwrap();
+            decode_aggregate_page(
+                page,
+                &v,
+                &mut decoded,
+                &mut decoded_groups,
+                &mut decoded_bytes,
+            )
+            .unwrap();
         }
         assert_eq!(decoded.len(), st.buckets.len());
         assert_eq!(decoded_groups, BIG as usize);
@@ -6517,10 +9913,17 @@ mod aggregate_page_tests {
         let capped = CompiledRollupView::new(capped_def);
         let mut decoded = BTreeMap::new();
         let mut decoded_groups = 0usize;
+        let mut decoded_bytes = 0usize;
         let err = pages
             .iter()
             .try_for_each(|page| {
-                decode_aggregate_page(page, &capped, &mut decoded, &mut decoded_groups)
+                decode_aggregate_page(
+                    page,
+                    &capped,
+                    &mut decoded,
+                    &mut decoded_groups,
+                    &mut decoded_bytes,
+                )
             })
             .expect_err("pages holding more groups than MAX_GROUPS are refused")
             .to_string();
@@ -6732,5 +10135,1048 @@ mod aggregate_page_tests {
             loaded.query_rollup("rv_hll", "", None, &[]).is_err(),
             "changed user_id on pre-upgrade HLL span must invalidate stale rollup"
         );
+    }
+
+    /// Frozen copy of the v1.13.2 snapshot decoder through `RLWW02`, `RLWW03`, and optional
+    /// `RAGP01`. Returns `(raw_payload, stop_offset, view_count, saw_ragp01)`.
+    fn frozen_v1132_parse_through_ragp01(path: &Path) -> Result<(Vec<u8>, usize, usize, bool)> {
+        let raw = load_sealed_envelope(
+            path,
+            INCREMENTAL_MV_MAGIC,
+            INCREMENTAL_MV_AAD,
+            None,
+            MAX_STREAMING_STATE_FILE_BYTES,
+        )?;
+        let mut pos = 0usize;
+        let view_count = read_u32_le(&raw, &mut pos)? as usize;
+        for _ in 0..view_count {
+            let _def_bytes = read_len_bytes(&raw, &mut pos)?;
+            let _ingested_spans = read_u64_le(&raw, &mut pos)?;
+            let _overflow = read_u64_le(&raw, &mut pos)?;
+            let bucket_count = read_u32_le(&raw, &mut pos)? as usize;
+            for _ in 0..bucket_count {
+                let _bucket_ts = read_u64_le(&raw, &mut pos)?;
+                let entry_count = read_u32_le(&raw, &mut pos)? as usize;
+                for _ in 0..entry_count {
+                    let dim_count = read_u32_le(&raw, &mut pos)? as usize;
+                    for _ in 0..dim_count {
+                        let _d = read_len_bytes(&raw, &mut pos)?;
+                    }
+                    let met_count = read_u32_le(&raw, &mut pos)? as usize;
+                    for _ in 0..met_count {
+                        let _m = MetricState::decode_bin(&raw, &mut pos)?;
+                    }
+                }
+            }
+        }
+        // `RLWW02` tail
+        assert!(
+            pos + 6 <= raw.len() && &raw[pos..pos + 6] == b"RLWW02",
+            "expected RLWW02 tail at offset {pos}"
+        );
+        pos += 6;
+        for _ in 0..view_count {
+            let _stale = read_u8(&raw, &mut pos)?;
+            if read_u8(&raw, &mut pos)? != 0 {
+                let _rf = read_u64_le(&raw, &mut pos)?;
+            }
+            let rec_count = read_u32_le(&raw, &mut pos)? as usize;
+            for _ in 0..rec_count {
+                let _key = read_len_bytes(&raw, &mut pos)?;
+                let _ver = read_u64_le(&raw, &mut pos)?;
+                let _del = read_u8(&raw, &mut pos)?;
+                let _bstart = read_u64_le(&raw, &mut pos)?;
+                let _gkey = read_len_bytes(&raw, &mut pos)?;
+                let c_len = read_u32_le(&raw, &mut pos)? as usize;
+                for _ in 0..c_len {
+                    if read_u8(&raw, &mut pos)? != 0 {
+                        let _v = read_f64_le(&raw, &mut pos)?;
+                    }
+                }
+            }
+        }
+        // v1.13.2 `RLWW03` trailer
+        let mut saw_ragp01 = false;
+        if pos + 6 <= raw.len() && &raw[pos..pos + 6] == b"RLWW03" {
+            pos += 6;
+            for _ in 0..view_count {
+                let _flags = read_u8(&raw, &mut pos)?;
+                if read_u8(&raw, &mut pos)? != 0 {
+                    let _records_id = read_u64_le(&raw, &mut pos)?;
+                }
+                let _next_seq = read_u64_le(&raw, &mut pos)?;
+                let run_count = read_u32_le(&raw, &mut pos)? as usize;
+                for _ in 0..run_count {
+                    let _seq = read_u64_le(&raw, &mut pos)?;
+                }
+            }
+            // v1.13.2 optional `RAGP01` section
+            if pos + 6 <= raw.len() && &raw[pos..pos + 6] == b"RAGP01" {
+                saw_ragp01 = true;
+                pos += 6;
+                for _ in 0..view_count {
+                    if read_u8(&raw, &mut pos)? == 0 {
+                        continue;
+                    }
+                    let _id = read_u64_le(&raw, &mut pos)?;
+                    let _next_seq = read_u64_le(&raw, &mut pos)?;
+                    let page_count = read_u32_le(&raw, &mut pos)? as usize;
+                    for _ in 0..page_count {
+                        let _seq = read_u64_le(&raw, &mut pos)?;
+                    }
+                }
+            }
+        }
+        Ok((raw, pos, view_count, saw_ragp01))
+    }
+
+    #[test]
+    fn frozen_v1132_rlww03_and_ragp01_reader_stops_at_rpos01_with_and_without_pages() {
+        // 1. Without aggregate pages (`RAGP01` absent): v1.13.2 stops right at `RPOS01`.
+        {
+            let dir = TempDir::new("rpos_no_pages");
+            let eng = engine();
+            eng.ingest_batch_counted_through(&[span(OTHER, 0, "s", 5.0, 1)], Some(42))
+                .unwrap();
+            eng.save_snapshot(&dir.snapshot(), None).unwrap();
+            let (raw, stop, view_count, saw_ragp01) =
+                frozen_v1132_parse_through_ragp01(&dir.snapshot()).unwrap();
+            assert!(!saw_ragp01, "small snapshot should not write RAGP01");
+            assert_eq!(view_count, 2);
+            assert!(
+                stop + 6 <= raw.len() && &raw[stop..stop + 6] == b"RPOS01",
+                "v1.13.2 reader must stop right at RPOS01"
+            );
+            assert_eq!(raw.len(), stop + 6 + view_count * 8);
+            let loaded = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+            assert_eq!(view(&loaded, "big").state.read().unwrap().fed_lsn, 42);
+            assert_eq!(view(&loaded, "small").state.read().unwrap().fed_lsn, 42);
+        }
+
+        // 2. With aggregate pages (`RAGP01` present): v1.13.2 stops after `RAGP01` right at `RPOS01`.
+        {
+            let dir = TempDir::new("rpos_with_pages");
+            let eng = engine();
+            eng.ingest_batch_counted_through(&big_spans(), Some(99))
+                .unwrap();
+            eng.ingest_batch_counted_through(&[span(OTHER, 0, "s", 5.0, 1)], Some(100))
+                .unwrap();
+            save(&eng, &dir);
+            let (raw, stop, view_count, saw_ragp01) =
+                frozen_v1132_parse_through_ragp01(&dir.snapshot()).unwrap();
+            assert!(saw_ragp01, "paged snapshot must write RAGP01");
+            assert_eq!(view_count, 2);
+            assert!(
+                stop + 6 <= raw.len() && &raw[stop..stop + 6] == b"RPOS01",
+                "v1.13.2 reader must stop after RAGP01 right at RPOS01"
+            );
+            assert_eq!(raw.len(), stop + 6 + view_count * 8);
+            let loaded = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+            assert_eq!(count_and_sum(&loaded, "big"), (BIG, BIG as f64));
+            assert_eq!(count_and_sum(&loaded, "small"), (1, 5.0));
+            assert_eq!(view(&loaded, "big").state.read().unwrap().fed_lsn, 100);
+            assert_eq!(view(&loaded, "small").state.read().unwrap().fed_lsn, 100);
+        }
+
+        // 3. When every view has `fed_lsn == 0`, `RPOS01` is omitted completely.
+        {
+            let dir = TempDir::new("rpos_omitted_zero");
+            let eng = engine();
+            eng.ingest_batch(&[span(OTHER, 0, "s", 5.0, 1)]).unwrap();
+            eng.save_snapshot(&dir.snapshot(), None).unwrap();
+            let (raw, stop, _, saw_ragp01) =
+                frozen_v1132_parse_through_ragp01(&dir.snapshot()).unwrap();
+            assert!(!saw_ragp01);
+            assert_eq!(stop, raw.len(), "RPOS01 must be omitted when all fed_lsn are 0");
+        }
+    }
+}
+
+#[cfg(test)]
+mod rollup_quota_and_budget_tests {
+    use super::*;
+
+    fn mk_view_def(tenant: &str, name: &str, group_by: Vec<String>) -> RollupViewDef {
+        RollupViewDef {
+            name: name.into(),
+            tenant_id: tenant.into(),
+            time_bucket_ns: 86_400_000_000_000,
+            group_by_fields: group_by,
+            where_filters: vec![],
+            metrics: vec![RollupMetricSpec::count()],
+            max_groups_per_view: DEFAULT_MAX_GROUPS_PER_VIEW,
+            created_ns: 1,
+        }
+    }
+
+    fn mk_span_with_attrs(tenant: &str, id: u64, attrs: Vec<(String, String)>) -> Span {
+        let mut s = Span::default();
+        let mut tb = [0u8; 16];
+        tb[8..].copy_from_slice(&id.to_le_bytes());
+        let mut sb = [0u8; 8];
+        sb.copy_from_slice(&id.to_le_bytes());
+        s.trace_id = TraceId(tb);
+        s.span_id = SpanId(sb);
+        s.start_ns = 1_700_000_000_000_000_000;
+        s.end_ns = s.start_ns + 1_000_000;
+        s.attributes
+            .insert("tenant_id".into(), JsonValue::String(tenant.into()));
+        for (k, v) in attrs {
+            s.attributes.insert(k, JsonValue::String(v));
+        }
+        s
+    }
+
+    #[test]
+    fn rollup_rejects_duplicate_group_by_fields() {
+        // Positive control: distinct group_by fields validate and register cleanly.
+        let eng = IncrementalRollupEngine::new();
+        let ok_def = mk_view_def(
+            "tenant_ok",
+            "v_distinct",
+            vec!["attributes.k0".into(), "attributes.k1".into()],
+        );
+        eng.create_view(ok_def)
+            .expect("distinct group_by fields must succeed");
+
+        // Repeated identical attribute 32 times must be rejected.
+        let dup_32 = mk_view_def(
+            "tenant_dup",
+            "v_dup32",
+            vec!["attributes.k".into(); MAX_GROUP_BY_FIELDS],
+        );
+        assert!(
+            matches!(dup_32.validate(), Err(DbError::InvalidArgument(_))),
+            "duplicate attributes.k repeated 32 times must fail validation"
+        );
+        assert!(
+            matches!(eng.create_view(dup_32), Err(DbError::InvalidArgument(_))),
+            "create_view must reject duplicate group_by fields"
+        );
+
+        // Case and prefix aliases resolving to the same dimension must also be rejected.
+        let dup_alias = mk_view_def(
+            "tenant_dup",
+            "v_alias",
+            vec!["attributes.k".into(), "k".into()],
+        );
+        assert!(matches!(
+            dup_alias.validate(),
+            Err(DbError::InvalidArgument(_))
+        ));
+        let dup_case = mk_view_def(
+            "tenant_dup",
+            "v_case",
+            vec!["model".into(), "MODEL".into()],
+        );
+        assert!(matches!(
+            dup_case.validate(),
+            Err(DbError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn rollup_enforces_per_view_and_per_tenant_byte_budgets() {
+        let eng = IncrementalRollupEngine::new();
+        // Positive control: small view with compact keys ingests all groups with 0 overflow drops.
+        eng.create_view(mk_view_def(
+            "tenant_small",
+            "v_small",
+            vec!["attributes.k0".into()],
+        ))
+        .unwrap();
+        for i in 1..=20u64 {
+            let sp = mk_span_with_attrs("tenant_small", i, vec![("k0".into(), format!("g{i}"))]);
+            eng.ingest_span(&sp).unwrap();
+        }
+        let st_small = eng.view_stats("v_small", "tenant_small").unwrap();
+        assert_eq!(st_small.active_groups, 20);
+        assert_eq!(st_small.cardinality_overflow_drops, 0);
+
+        // High-width view: 32 distinct 4 KiB attributes (~256 KiB per group).
+        // 1,200 distinct groups would consume ~300 MiB without a byte budget; the 256 MiB
+        // per-view budget must bound active groups well below 1,200 and record overflow drops.
+        let fields_32: Vec<String> = (0..MAX_GROUP_BY_FIELDS)
+            .map(|i| format!("attributes.k{i}"))
+            .collect();
+        eng.create_view(mk_view_def("tenant_heavy", "v_heavy_0", fields_32.clone()))
+            .unwrap();
+        let pad = "a".repeat(MAX_DIM_VALUE_BYTES - 16);
+        for i in 1..=1_200u64 {
+            let attrs: Vec<(String, String)> = (0..MAX_GROUP_BY_FIELDS)
+                .map(|j| (format!("k{j}"), format!("{i:08}_{j:02}_{pad}")))
+                .collect();
+            let sp = mk_span_with_attrs("tenant_heavy", i, attrs);
+            eng.ingest_span(&sp).unwrap();
+        }
+        let st0 = eng.view_stats("v_heavy_0", "tenant_heavy").unwrap();
+        assert!(
+            st0.cardinality_overflow_drops > 0 && st0.active_groups < 1_100,
+            "per-view byte budget must cap large-key groups (got active_groups={}, drops={})",
+            st0.active_groups,
+            st0.cardinality_overflow_drops
+        );
+
+        // Multiple heavy views for the same tenant must share the 512 MiB per-tenant byte budget,
+        // without blocking a separate tenant from creating and populating its own view.
+        for v_idx in 1..=2 {
+            eng.create_view(mk_view_def(
+                "tenant_heavy",
+                &format!("v_heavy_{v_idx}"),
+                fields_32.clone(),
+            ))
+            .unwrap();
+        }
+        for i in 1_201..=2_400u64 {
+            let attrs: Vec<(String, String)> = (0..MAX_GROUP_BY_FIELDS)
+                .map(|j| (format!("k{j}"), format!("{i:08}_{j:02}_{pad}")))
+                .collect();
+            let sp = mk_span_with_attrs("tenant_heavy", i, attrs);
+            eng.ingest_span(&sp).unwrap();
+        }
+        let total_heavy_groups: usize = (0..=2)
+            .map(|v_idx| {
+                eng.view_stats(&format!("v_heavy_{v_idx}"), "tenant_heavy")
+                    .unwrap()
+                    .active_groups
+            })
+            .sum();
+        // With 3 views of 256 MiB each, each additional view is bounded by its fair share
+        // (512 MiB / 3 ~= 171 MiB -> < 750 groups), holding total groups well below 3 * ~1,000.
+        let st1 = eng.view_stats("v_heavy_1", "tenant_heavy").unwrap();
+        let st2 = eng.view_stats("v_heavy_2", "tenant_heavy").unwrap();
+        assert!(
+            st1.active_groups < 750 && st2.active_groups < 750 && total_heavy_groups < 2_500,
+            "per-tenant byte budget must cap heavy views at fair share (st1={}, st2={}, total={total_heavy_groups})",
+            st1.active_groups,
+            st2.active_groups
+        );
+
+        // Separate tenant must not be affected by tenant_heavy hitting its byte budget.
+        eng.create_view(mk_view_def(
+            "tenant_isolated",
+            "v_iso",
+            vec!["attributes.k0".into()],
+        ))
+        .unwrap();
+        for i in 1..=20u64 {
+            let sp = mk_span_with_attrs(
+                "tenant_isolated",
+                i,
+                vec![("k0".into(), format!("iso_{i}"))],
+            );
+            eng.ingest_span(&sp).unwrap();
+        }
+        let st_iso = eng.view_stats("v_iso", "tenant_isolated").unwrap();
+        assert_eq!(st_iso.active_groups, 20);
+        assert_eq!(st_iso.cardinality_overflow_drops, 0);
+    }
+
+    #[test]
+    fn rollup_view_slot_limit_is_per_tenant() {
+        let eng = IncrementalRollupEngine::new();
+        for i in 0..MAX_SNAPSHOT_VIEWS {
+            eng.create_view(mk_view_def(
+                "tenant_a",
+                &format!("v_a_{i}"),
+                vec!["model".into()],
+            ))
+            .unwrap();
+        }
+        // Tenant A cannot exceed its per-tenant view quota.
+        assert!(matches!(
+            eng.create_view(mk_view_def(
+                "tenant_a",
+                "v_a_overflow",
+                vec!["model".into()]
+            )),
+            Err(DbError::PayloadTooLarge(_))
+        ));
+        // Tenant B must still be able to create views and survive snapshot save/reload.
+        eng.create_view(mk_view_def(
+            "tenant_b",
+            "v_b_0",
+            vec!["model".into()],
+        ))
+        .expect("filling tenant_a view quota must not block tenant_b");
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tdb_rollup_quota_slot_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let snap_path = tmp_dir.join("rollups.timv");
+        eng.save_snapshot(&snap_path, None).unwrap();
+        let reloaded = IncrementalRollupEngine::load_snapshot(&snap_path, None).unwrap();
+        let b_views = reloaded.list_views("tenant_b").unwrap();
+        assert_eq!(b_views.len(), 1);
+        assert_eq!(b_views[0].name, "v_b_0");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn rollup_rolling_buckets_bound_hot_seen_bytes_and_trigger_spill() {
+        let eng = IncrementalRollupEngine::new();
+        let mut def = mk_view_def(
+            "tenant_roll",
+            "v_roll",
+            (0..8).map(|i| format!("attributes.k{i}")).collect(),
+        );
+        def.time_bucket_ns = 1_000_000_000; // 1s rolling buckets
+        def.max_groups_per_view = 2; // tiny active group cap, so active_group_bytes stays small
+        eng.create_view(def).unwrap();
+
+        // Ingest 600 spans across 600 distinct 1s buckets, each with 8 * 4 KiB = 32 KiB group keys.
+        // Without clearing evicted group keys, st.seen would accumulate ~19+ MiB in hot memory
+        // despite active_group_bytes staying tiny (~128 KiB).
+        for i in 1..=600u64 {
+            let mut sp = mk_span_with_attrs(
+                "tenant_roll",
+                i,
+                (0..8)
+                    .map(|k| (format!("k{k}"), format!("r{i:06}_{k}_{}", "x".repeat(3800))))
+                    .collect(),
+            );
+            sp.start_ns = 1_700_000_000_000_000_000 + i * 1_000_000_000;
+            sp.end_ns = sp.start_ns + 1_000;
+            eng.ingest_span(&sp).unwrap();
+        }
+        let view = eng
+            .registry
+            .read()
+            .unwrap()
+            .views
+            .get(&("tenant_roll".to_string(), "v_roll".to_string()))
+            .cloned()
+            .unwrap();
+        let st = view.state.read().unwrap();
+        assert!(
+            st.active_groups <= 2,
+            "active_groups must respect max_groups_per_view=2, got {}",
+            st.active_groups
+        );
+        assert!(
+            st.hot_seen_bytes < 2 * 1024 * 1024,
+            "evicted rolling buckets must release large group_key payloads from st.seen (got hot_seen_bytes={})",
+            st.hot_seen_bytes
+        );
+        drop(st);
+
+        // Separately verify that a single non-evicted bucket with large keys triggers an early
+        // spill signal once hot_seen_bytes crosses MAX_INLINE_RECORD_BYTES, even when hot_len is
+        // far below ROLLUP_RECORD_SPILL_THRESHOLD (65,536) and active_group_bytes is small.
+        let mut def_single = mk_view_def(
+            "tenant_spill",
+            "v_spill",
+            (0..8).map(|i| format!("attributes.k{i}")).collect(),
+        );
+        def_single.time_bucket_ns = 86_400_000_000_000;
+        def_single.max_groups_per_view = 16;
+        eng.create_view(def_single).unwrap();
+
+        let shared_attrs: Vec<(String, String)> = (0..8)
+            .map(|k| (format!("k{k}"), format!("same_{k}_{}", "y".repeat(3800))))
+            .collect();
+        let mut spill_requested = false;
+        for i in 1..=600u64 {
+            let sp = mk_span_with_attrs("tenant_spill", i, shared_attrs.clone());
+            eng.ingest_span(&sp).unwrap();
+            if eng.record_spill_wanted() {
+                spill_requested = true;
+                break;
+            }
+        }
+        assert!(
+            spill_requested,
+            "hot st.seen bytes crossing MAX_INLINE_RECORD_BYTES must request early spill independent of active_group_bytes"
+        );
+    }
+
+    #[test]
+    fn evicted_seen_payload_clearing_keeps_hot_and_run_replicas_identical() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_EQUAL_VERSION_SPAN_REPLACE, LEVEL_ROLLUP_BUDGET_AND_VALIDATION,
+        };
+        use crate::model::span::CostProvenance;
+
+        const SEC: u64 = 1_000_000_000;
+        const T0: u64 = 1_700_000_000 * SEC;
+
+        let make_def = || RollupViewDef {
+            name: "v_evict_parity".into(),
+            tenant_id: "t_parity".into(),
+            time_bucket_ns: SEC,
+            group_by_fields: (0..8).map(|i| format!("attributes.k{i}")).collect(),
+            where_filters: vec![RollupFilter::Gt {
+                field: "cost_usd".into(),
+                value: 0.0,
+            }],
+            metrics: vec![
+                RollupMetricSpec::count(),
+                RollupMetricSpec::Min {
+                    field: "cost_usd".into(),
+                    alias: "min_cost".into(),
+                },
+            ],
+            max_groups_per_view: 2,
+            created_ns: 1,
+        };
+
+        let mk_target = |id: u64, cost: f64, prov: CostProvenance, status_msg: &str| {
+            let mut sp = mk_span_with_attrs(
+                "t_parity",
+                id,
+                (0..8)
+                    .map(|k| (format!("k{k}"), format!("target_{id}_{k}_{}", "z".repeat(3800))))
+                    .collect(),
+            );
+            sp.start_ns = T0;
+            sp.end_ns = T0 + 1_000;
+            sp.cost_usd = cost;
+            sp.cost_provenance = prov;
+            sp.model = "gpt-4o".into();
+            sp.input_tokens = 100;
+            sp.output_tokens = 50;
+            sp.status_message = status_msg.into();
+            sp.attributes
+                .insert("_version".into(), JsonValue::Int(1));
+            sp
+        };
+
+        let filler_spans: Vec<Span> = (1..=60u64)
+            .map(|i| {
+                let mut sp = mk_span_with_attrs(
+                    "t_parity",
+                    100 + i,
+                    (0..8)
+                        .map(|k| (format!("k{k}"), format!("fill_{i:04}_{k}_{}", "x".repeat(3800))))
+                        .collect(),
+                );
+                sp.start_ns = T0 + i * SEC;
+                sp.end_ns = sp.start_ns + 1_000;
+                sp.cost_usd = 1.0;
+                sp.cost_provenance = CostProvenance::ExplicitLevel2;
+                sp
+            })
+            .collect();
+
+        for apply_lvl in [
+            LEVEL_EQUAL_VERSION_SPAN_REPLACE,
+            LEVEL_ROLLUP_BUDGET_AND_VALIDATION,
+        ] {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "tdb_evict_parity_l{apply_lvl}_{}_{}",
+                std::process::id(),
+                now_unix_nanos()
+            ));
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+            let snap_b = tmp_dir.join("rep_b.timv");
+            let snap_c = tmp_dir.join("rep_c.timv");
+
+            let target_v1 = mk_target(1, 0.01, CostProvenance::AutoEstimated, "initial");
+            let target_v1_rewrite = mk_target(1, 0.01, CostProvenance::AutoEstimated, "updated");
+            // Filtered-out omitted-cost span control (never contributed to the view).
+            let miss_v1 = mk_target(2, 0.0, CostProvenance::OmittedLevel2, "initial_miss");
+            let miss_v1_rewrite = mk_target(2, 0.0, CostProvenance::OmittedLevel2, "updated_miss");
+
+            let rep_a = IncrementalRollupEngine::new();
+            let rep_b = IncrementalRollupEngine::new();
+            let rep_c_raw = IncrementalRollupEngine::new();
+            rep_a.create_view(make_def()).unwrap();
+            rep_b.create_view(make_def()).unwrap();
+            rep_c_raw.create_view(make_def()).unwrap();
+
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 901, || {
+                let _lvl = ApplyLevelScope::enter(apply_lvl);
+
+                // Ingest target + filtered-out control span into bucket 0 on all three replicas.
+                rep_a.ingest_batch(&[target_v1.clone(), miss_v1.clone()]).unwrap();
+                rep_b.ingest_batch(&[target_v1.clone(), miss_v1.clone()]).unwrap();
+                rep_c_raw.ingest_batch(&[target_v1.clone(), miss_v1.clone()]).unwrap();
+
+                // Replica B saves now so its target record moves to an on-disk run file with its
+                // full group_key + contribs payload before eviction.
+                rep_b.save_snapshot(&snap_b, None).unwrap();
+
+                // Feed 60 large-key rolling buckets so bucket 0 is evicted and hot_seen_bytes
+                // crosses 1 MiB, triggering clear_evicted_seen_payloads on Replica A and C.
+                for sp in &filler_spans {
+                    rep_a.ingest_span(sp).unwrap();
+                    rep_b.ingest_span(sp).unwrap();
+                    rep_c_raw.ingest_span(sp).unwrap();
+                }
+            });
+
+            // Verify Replica A actually cleared the large group_key payload while keeping hot
+            // memory bounded and preserving the compact contribution marker.
+            {
+                let view_a = rep_a
+                    .registry
+                    .read()
+                    .unwrap()
+                    .views
+                    .get(&("t_parity".to_string(), "v_evict_parity".to_string()))
+                    .cloned()
+                    .unwrap();
+                let st_a = view_a.state.read().unwrap();
+                assert!(
+                    st_a.hot_seen_bytes < 2 * 1024 * 1024,
+                    "hot_seen_bytes must remain bounded after clearing evicted keys (got {})",
+                    st_a.hot_seen_bytes
+                );
+                let lk_target = encode_rollup_lww_key(&target_v1);
+                let rec_a = st_a.seen.get(&lk_target).expect("target seen record on A");
+                assert!(
+                    rec_a.group_key.is_empty(),
+                    "evicted target record must clear large group_key on A"
+                );
+                assert_eq!(
+                    rec_a.contribs.len(),
+                    1,
+                    "evicted contributing record must keep a 1-element contribution marker on A"
+                );
+                assert_eq!(rec_a.cost_provenance, CostProvenance::AutoEstimated);
+            }
+
+            // Replica C persists its cleared hot record to disk and reloads from snapshot.
+            rep_c_raw.save_snapshot(&snap_c, None).unwrap();
+            let rep_c = IncrementalRollupEngine::load_snapshot(&snap_c, None).unwrap();
+
+            // First, equal-version rewrite of the filtered-out span (no prior contribution) must
+            // remain a no-op and keep all three replicas readable.
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 902, || {
+                let _lvl = ApplyLevelScope::enter(apply_lvl);
+                rep_a.ingest_span(&miss_v1_rewrite).unwrap();
+                rep_b.ingest_span(&miss_v1_rewrite).unwrap();
+                rep_c.ingest_span(&miss_v1_rewrite).unwrap();
+            });
+            for (label, rep) in [("A", &rep_a), ("B", &rep_b), ("C", &rep_c)] {
+                assert!(
+                    rep.query_rollup("v_evict_parity", "t_parity", None, &[])
+                        .is_ok(),
+                    "level {apply_lvl} replica {label}: filtered-out equal-version rewrite must stay readable"
+                );
+            }
+
+            // Now apply the equal-version non-view-field rewrite of the evicted contributing span.
+            // All three replicas (in-memory cleared A, run-file B, saved+reloaded cleared C) MUST
+            // agree identically and refuse reads alike.
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 903, || {
+                let _lvl = ApplyLevelScope::enter(apply_lvl);
+                rep_a.ingest_span(&target_v1_rewrite).unwrap();
+                rep_b.ingest_span(&target_v1_rewrite).unwrap();
+                rep_c.ingest_span(&target_v1_rewrite).unwrap();
+            });
+            for (label, rep) in [("A", &rep_a), ("B", &rep_b), ("C", &rep_c)] {
+                let view = rep
+                    .registry
+                    .read()
+                    .unwrap()
+                    .views
+                    .get(&("t_parity".to_string(), "v_evict_parity".to_string()))
+                    .cloned()
+                    .unwrap();
+                assert!(
+                    view.state.read().unwrap().stale_non_retractable,
+                    "level {apply_lvl} replica {label}: stale_non_retractable must match across hot, run, and reloaded replicas"
+                );
+                assert!(
+                    rep.query_rollup("v_evict_parity", "t_parity", None, &[])
+                        .is_err(),
+                    "level {apply_lvl} replica {label}: query_view must consistently refuse stale non-retractable view"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+    }
+
+    #[test]
+    fn replicated_apply_and_backfill_isolate_views_from_shared_tenant_byte_counter() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_ROLLUP_BUDGET_AND_VALIDATION};
+
+        let hll_128: Vec<RollupMetricSpec> = (0..128)
+            .map(|m| RollupMetricSpec::UniqHll {
+                field: "user_id".into(),
+                alias: format!("u{m}"),
+            })
+            .collect();
+        let mk_hll_view = |tenant: &str, name: &str| RollupViewDef {
+            name: name.into(),
+            tenant_id: tenant.into(),
+            time_bucket_ns: 1_000_000_000,
+            group_by_fields: vec!["model".into()],
+            where_filters: Vec::new(),
+            metrics: hll_128.clone(),
+            max_groups_per_view: 4_000,
+            created_ns: 1,
+        };
+        let mk_span = |i: u64| {
+            let mut sp = mk_span_with_attrs("tenant_iso_ctr", i, Vec::new());
+            sp.start_ns = (i + 1) * 1_000_000_000;
+            sp.end_ns = sp.start_ns + 10;
+            sp.model = format!("m_{i:05}");
+            sp
+        };
+
+        // 3 views in one tenant => fair share is 512 MiB / 3 ~= 170.6 MiB.
+        // 700 groups * ~265 KiB ~= 185 MiB exceeds fair share, so Direct mode MUST evict when
+        // the shared tenant byte counter is pre-bumped, while Replicated mode keeps all 700
+        // groups identically across replicas regardless of the shared tenant byte counter.
+        let rep_a = IncrementalRollupEngine::new();
+        let rep_b = IncrementalRollupEngine::new();
+        let direct_ctrl = IncrementalRollupEngine::new();
+        for eng in [&rep_a, &rep_b, &direct_ctrl] {
+            eng.create_view(mk_hll_view("tenant_iso_ctr", "v_live")).unwrap();
+            eng.create_view(mk_hll_view("tenant_iso_ctr", "v_bg1")).unwrap();
+            eng.create_view(mk_hll_view("tenant_iso_ctr", "v_bg2")).unwrap();
+        }
+        for eng in [&rep_a, &direct_ctrl] {
+            let reg = eng.registry.read().unwrap();
+            let v_bg = reg
+                .views
+                .get(&("tenant_iso_ctr".to_string(), "v_bg1".to_string()))
+                .unwrap();
+            v_bg.tenant_budget
+                .used_bytes
+                .store(MAX_GROUP_BYTES_PER_TENANT - 1024, Ordering::Release);
+        }
+
+        // Control: standalone Direct mode MUST evict once v_live exceeds its 170.6 MiB fair share.
+        let live_batch: Vec<Span> = (0..700u64).map(mk_span).collect();
+        direct_ctrl.ingest_batch(&live_batch).unwrap();
+        let st_direct = direct_ctrl.view_stats("v_live", "tenant_iso_ctr").unwrap();
+        assert!(
+            st_direct.active_groups < 690 && st_direct.retained_from.is_some(),
+            "Direct control must evict above 170.6 MiB fair share, got active={} retained_from={:?}",
+            st_direct.active_groups,
+            st_direct.retained_from
+        );
+
+        // Replicated mode must keep all 700 groups identically on both replicas.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 910, || {
+            let _l3 = ApplyLevelScope::enter(LEVEL_ROLLUP_BUDGET_AND_VALIDATION);
+            rep_a.ingest_batch(&live_batch).unwrap();
+            rep_b.ingest_batch(&live_batch).unwrap();
+        });
+        let st_a = rep_a.view_stats("v_live", "tenant_iso_ctr").unwrap();
+        let st_b = rep_b.view_stats("v_live", "tenant_iso_ctr").unwrap();
+        assert_eq!(st_a.active_groups, 700);
+        assert_eq!(st_b.active_groups, 700);
+        assert_eq!(st_a.cardinality_overflow_drops, 0);
+        assert_eq!(st_b.cardinality_overflow_drops, 0);
+
+        // Background backfill in Replicated mode also ignores the shared tenant byte counter.
+        let fill = rep_a
+            .begin_backfill(mk_hll_view("tenant_iso_ctr", "v_bg_fill"))
+            .unwrap();
+        let fill_batch: Vec<Span> = (1_000..1_700u64).map(mk_span).collect();
+        rep_a
+            .backfill_batch_with_budget(&fill, &fill_batch, RollupBudgetMode::Replicated)
+            .unwrap();
+        rep_a.finish_backfill(&fill).unwrap();
+        let st_fill = rep_a.view_stats("v_bg_fill", "tenant_iso_ctr").unwrap();
+        assert_eq!(st_fill.active_groups, 700);
+        assert_eq!(st_fill.cardinality_overflow_drops, 0);
+
+        // Abandoning an unfinished backfill must decrement tenant_budget.view_count behind fair share.
+        let before_count = rep_a
+            .registry
+            .read()
+            .unwrap()
+            .views
+            .get(&("tenant_iso_ctr".to_string(), "v_live".to_string()))
+            .unwrap()
+            .tenant_budget
+            .view_count
+            .load(Ordering::Acquire);
+        let abandoned = rep_a
+            .begin_backfill(mk_hll_view("tenant_iso_ctr", "v_abandoned"))
+            .unwrap();
+        assert_eq!(
+            abandoned.view.tenant_budget.view_count.load(Ordering::Acquire),
+            before_count + 1
+        );
+        rep_a.abandon_backfill(&abandoned);
+        assert_eq!(
+            abandoned.view.tenant_budget.view_count.load(Ordering::Acquire),
+            before_count,
+            "abandon_backfill must lower tenant_budget.view_count"
+        );
+    }
+
+    #[test]
+    fn rollup_validation_quota_and_byte_budget_gated_on_level_3() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_ROLLUP_BUDGET_AND_VALIDATION};
+
+        // 1. Duplicate and empty GROUP BY fields succeed below level 3 (matching v1.13.2) and
+        // survive snapshot save/reload, while failing at level 3.
+        for legacy_lvl in [1u32, LEVEL_ROLLUP_BUDGET_AND_VALIDATION - 1] {
+            let eng = IncrementalRollupEngine::new();
+            let dup_def = mk_view_def(
+                "t_l2",
+                "v_dup",
+                vec!["model".into(), "model".into(), "".into()],
+            );
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 920 + legacy_lvl as u64, || {
+                let _lvl = ApplyLevelScope::enter(legacy_lvl);
+                dup_def
+                    .validate()
+                    .expect("duplicate/empty GROUP BY must remain valid below level 3");
+                eng.create_view(dup_def.clone())
+                    .expect("create_view must accept v1.13.2 duplicate GROUP BY below level 3");
+            });
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "tdb_rollup_l{legacy_lvl}_dup_{}_{}",
+                std::process::id(),
+                now_unix_nanos()
+            ));
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+            let snap = tmp_dir.join("rollups.timv");
+            eng.save_snapshot(&snap, None).unwrap();
+            let reloaded = IncrementalRollupEngine::load_snapshot(&snap, None)
+                .expect("stored pre-level-3 duplicate GROUP BY view must reload cleanly");
+            assert_eq!(reloaded.list_views("t_l2").unwrap().len(), 1);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 925, || {
+            let _l3 = ApplyLevelScope::enter(LEVEL_ROLLUP_BUDGET_AND_VALIDATION);
+            let dup_def = mk_view_def("t_l3", "v_dup", vec!["model".into(), "model".into()]);
+            assert!(matches!(dup_def.validate(), Err(DbError::InvalidArgument(_))));
+            let eng = IncrementalRollupEngine::new();
+            assert!(matches!(
+                eng.create_view(dup_def),
+                Err(DbError::InvalidArgument(_))
+            ));
+        });
+
+        // 2. Global view cap (MAX_SNAPSHOT_VIEWS) applies below level 3; per-tenant cap applies at
+        // level 3.
+        let eng_cap = IncrementalRollupEngine::new();
+        for i in 0..MAX_SNAPSHOT_VIEWS {
+            eng_cap
+                .create_view(mk_view_def(
+                    "tenant_cap_a",
+                    &format!("va_{i}"),
+                    vec!["model".into()],
+                ))
+                .unwrap();
+        }
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 926, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_ROLLUP_BUDGET_AND_VALIDATION - 1);
+            let err = eng_cap
+                .create_view(mk_view_def(
+                    "tenant_cap_b",
+                    "vb_l2",
+                    vec!["model".into()],
+                ))
+                .expect_err("below level 3 must keep v1.13.2 global MAX_SNAPSHOT_VIEWS cap");
+            assert!(
+                matches!(err, DbError::PayloadTooLarge(ref msg) if msg.contains("total views cap")),
+                "expected legacy global cap error, got {err:?}"
+            );
+        });
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 927, || {
+            let _l3 = ApplyLevelScope::enter(LEVEL_ROLLUP_BUDGET_AND_VALIDATION);
+            eng_cap
+                .create_view(mk_view_def(
+                    "tenant_cap_b",
+                    "vb_l3",
+                    vec!["model".into()],
+                ))
+                .expect("at level 3 tenant_cap_b must have its own per-tenant view quota");
+        });
+
+        // 3. Replicated shards enforce only max_groups_per_view (no byte eviction at any apply
+        // level, matching v1.13.2), while standalone Direct mode enforces the per-view byte cap.
+        let fields_32: Vec<String> = (0..MAX_GROUP_BY_FIELDS)
+            .map(|i| format!("attributes.k{i}"))
+            .collect();
+        let pad = "b".repeat(MAX_DIM_VALUE_BYTES - 16);
+        let spans_1150: Vec<Span> = (1..=1_150u64)
+            .map(|i| {
+                let attrs: Vec<(String, String)> = (0..MAX_GROUP_BY_FIELDS)
+                    .map(|j| (format!("k{j}"), format!("{i:08}_{j:02}_{pad}")))
+                    .collect();
+                mk_span_with_attrs("t_bytes", i, attrs)
+            })
+            .collect();
+
+        let eng_l2 = IncrementalRollupEngine::new();
+        let eng_l3 = IncrementalRollupEngine::new();
+        let eng_direct = IncrementalRollupEngine::new();
+        for eng in [&eng_l2, &eng_l3, &eng_direct] {
+            eng.create_view(mk_view_def("t_bytes", "v_bytes", fields_32.clone()))
+                .unwrap();
+        }
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 928, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_ROLLUP_BUDGET_AND_VALIDATION - 1);
+            eng_l2.ingest_batch(&spans_1150).unwrap();
+        });
+        let st_l2 = eng_l2.view_stats("v_bytes", "t_bytes").unwrap();
+        assert_eq!(st_l2.active_groups, 1_150);
+        assert_eq!(st_l2.cardinality_overflow_drops, 0);
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 929, || {
+            let _l3 = ApplyLevelScope::enter(LEVEL_ROLLUP_BUDGET_AND_VALIDATION);
+            eng_l3.ingest_batch(&spans_1150).unwrap();
+        });
+        let st_l3 = eng_l3.view_stats("v_bytes", "t_bytes").unwrap();
+        assert_eq!(
+            st_l3.active_groups, 1_150,
+            "replicated shard at level 3 must not evict/drop on byte budget"
+        );
+        assert_eq!(st_l3.cardinality_overflow_drops, 0);
+
+        // Snapshot save + reload of the >256 MiB replicated view must succeed cleanly.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tdb_rollup_l2_bytes_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let snap = tmp_dir.join("rollups.timv");
+        eng_l2.save_snapshot(&snap, None).unwrap();
+        let reloaded_l2 = IncrementalRollupEngine::load_snapshot(&snap, None)
+            .expect("snapshot saved from large replicated view must reload cleanly");
+        assert_eq!(
+            reloaded_l2.view_stats("v_bytes", "t_bytes").unwrap().active_groups,
+            1_150
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // Standalone Direct mode enforces the 256 MiB per-view byte cap.
+        eng_direct.ingest_batch(&spans_1150).unwrap();
+        let st_direct = eng_direct.view_stats("v_bytes", "t_bytes").unwrap();
+        assert!(
+            st_direct.cardinality_overflow_drops > 0 && st_direct.active_groups < 1_100,
+            "standalone Direct mode must bound active groups by byte cap (got active={}, drops={})",
+            st_direct.active_groups,
+            st_direct.cardinality_overflow_drops
+        );
+    }
+    #[test]
+    fn clear_evicted_seen_payloads_preserves_cost_provenance_for_all_none_contribs_across_reload() {
+        use crate::model::span::CostProvenance;
+
+        const SEC: u64 = 1_000_000_000;
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_rollup_evict_none_prov_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let snap = dir.join("rollups.bin");
+
+        let def = RollupViewDef {
+            name: "v_hll_none_prov".into(),
+            tenant_id: "t_none_prov".into(),
+            time_bucket_ns: SEC,
+            group_by_fields: (0..8).map(|i| format!("attributes.k{i}")).collect(),
+            where_filters: vec![RollupFilter::Gt {
+                field: "cost_usd".into(),
+                value: 0.0,
+            }],
+            metrics: vec![RollupMetricSpec::UniqHll {
+                field: "user_id".into(),
+                alias: "uniq_users".into(),
+            }],
+            max_groups_per_view: 2,
+            created_ns: 1,
+        };
+
+        let eng = IncrementalRollupEngine::new();
+        eng.create_view(def).unwrap();
+
+        let target_tid = TraceId::new_random();
+        let target_sid = SpanId::new_random();
+        let mut target = mk_span_with_attrs(
+            "t_none_prov",
+            1,
+            (0..8)
+                .map(|k| (format!("k{k}"), format!("none_prov_{k}_{}", "q".repeat(3800))))
+                .collect(),
+        );
+        target.trace_id = target_tid;
+        target.span_id = target_sid;
+        target.start_ns = SEC;
+        target.end_ns = SEC + 10;
+        target.attributes.insert("_version".into(), JsonValue::Int(3));
+        target.cost_usd = 0.05;
+        target.cost_provenance = CostProvenance::AutoEstimated;
+        target.user_id = String::new();
+        let lk_target = encode_rollup_lww_key(&target);
+
+        eng.ingest_batch(&[target]).unwrap();
+
+        for b in 2u64..=45 {
+            let mut sp = mk_span_with_attrs(
+                "t_none_prov",
+                100 + b,
+                (0..8)
+                    .map(|k| (format!("k{k}"), format!("evict_{b}_{k}_{}", "r".repeat(3800))))
+                    .collect(),
+            );
+            sp.start_ns = b * SEC;
+            sp.end_ns = b * SEC + 10;
+            sp.cost_usd = 0.05;
+            sp.user_id = String::new();
+            eng.ingest_batch(&[sp]).unwrap();
+        }
+
+        {
+            let v = eng
+                .registry
+                .read()
+                .unwrap()
+                .views
+                .get(&("t_none_prov".into(), "v_hll_none_prov".into()))
+                .cloned()
+                .unwrap();
+            let st = v.state.read().unwrap();
+            let rec = st.seen.get(&lk_target).expect("evicted target seen record");
+            assert!(rec.group_key.is_empty(), "evicted group_key must be cleared");
+            assert_eq!(rec.contribs.len(), 1);
+            assert!(
+                rec.contribs[0].is_some(),
+                "cleared contributing record must carry a Some marker so encode_body writes cost_provenance"
+            );
+            assert_eq!(rec.cost_provenance, CostProvenance::AutoEstimated);
+        }
+
+        eng.save_snapshot(&snap, None).unwrap();
+        let reloaded = IncrementalRollupEngine::load_snapshot(&snap, None).unwrap();
+        {
+            let v = reloaded
+                .registry
+                .read()
+                .unwrap()
+                .views
+                .get(&("t_none_prov".into(), "v_hll_none_prov".into()))
+                .cloned()
+                .unwrap();
+            let st = v.state.read().unwrap();
+            let rec = st
+                .seen
+                .get(&lk_target)
+                .cloned()
+                .or_else(|| {
+                    st.seen
+                        .lookup([lk_target.clone()])
+                        .read::<RollupSeenRecord>(None)
+                        .unwrap()
+                        .remove(&lk_target)
+                })
+                .expect("reloaded evicted target seen record");
+            assert_eq!(
+                rec.cost_provenance,
+                CostProvenance::AutoEstimated,
+                "cost_provenance must survive snapshot save+reload even for all-None metric contribs"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

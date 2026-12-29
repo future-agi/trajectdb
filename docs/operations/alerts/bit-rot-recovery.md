@@ -8,7 +8,7 @@ Identify the object, storage tier, affected shard and first failed scan. Confirm
 
 ## Respond
 
-Isolate affected storage. Preserve the original object and logs. Use a verified replica or an [isolated restore](../backup-restore-pitr.md) to recover the data.
+Isolate affected storage. Preserve the original object and logs. Use a verified replica or an [isolated restore](../backup-restore-pitr.md) to recover the data. Never start a member of a Multi-Raft shard on a backup; see [one cluster server with a lost or damaged file](../troubleshooting.md#one-member-lost-file).
 
 ## Verify recovery
 

@@ -29,6 +29,14 @@ with TrajectClient(os.environ["TRAJECTDB_URL"], api_key=os.environ["TRAJECTDB_AP
 | `ingest_span` | POST /api/v1/spans | Write on spans |
 | `ingest_spans` | POST /api/v1/spans/batch | Write on spans |
 
+**Span context manager.** `client.span(...)` copies `input_messages` when the
+`with` block starts (in both sync and batch modes), so messages appended to the
+caller's list inside or after the block are not recorded on that span. Store the
+model answer in `sp["output_text"]`, and assign `sp["input_messages"] = ...`
+inside the block to replace the prompt. A generator decorated with `trace_agent`
+or `trace_tool` sends its span when it ends or is closed; one that never starts
+sends none.
+
 **Training datasets.** The package also installs the
 [`trajectdb_dlpack`](https://github.com/future-agi/trajectdb/blob/main/sdk/python/trajectdb_dlpack.py)
 module. It provides `TrajectDbRlvrIterableDataset` for PyTorch,
@@ -36,7 +44,14 @@ module. It provides `TrajectDbRlvrIterableDataset` for PyTorch,
 Importing it needs no third-party package. Without PyTorch,
 `TrajectDbRlvrIterableDataset` uses a plain Python base class. Install the
 `torch` extra (`python3 -m pip install './sdk/python[torch]'`) to pass it to a
-PyTorch `DataLoader`.
+PyTorch `DataLoader`. With `ring_scope="global"` or `shard_by_rank=True`, ranks
+can end after different numbers of batches; use PyTorch DDP's `join()` context
+manager. For `TorchTrajectoryDataset`, list `TorchTrajectoryDataset` first when
+combining it with PyTorch's `IterableDataset` in multiple inheritance
+(`class X(TorchTrajectoryDataset, IterableDataset):`), since the reverse order
+raises `TypeError` at class definition time. `TorchTrajectoryDataset` itself
+shards rows across `DataLoader` workers; if you set `sql` in `worker_init_fn`,
+subclass it (`class MySpans(TorchTrajectoryDataset): pass`).
 
 <!-- illustrative -->
 ```python

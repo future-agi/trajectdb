@@ -393,6 +393,21 @@ impl GrantedRole {
             && (self.allowed_tables.contains("*") || self.allowed_tables.contains(name))
     }
 
+    /// True when the role holds an explicit per-table `GRANT WRITE ON <table>`
+    /// rather than inheriting write permission from a role-wide write flag plus `GRANT SELECT`.
+    pub fn has_explicit_table_write(&self, table: &str) -> bool {
+        let lower;
+        let name = if table.bytes().any(|b| b.is_ascii_uppercase()) {
+            lower = table.to_ascii_lowercase();
+            lower.as_str()
+        } else {
+            table
+        };
+        !self.write_exceptions.contains(name)
+            && self.write_tables.contains(name)
+            && (self.allowed_tables.contains("*") || self.allowed_tables.contains(name))
+    }
+
     /// Ingest accepts several names for one physical table. A wildcard exception must
     /// not be defeated by trying another alias of the same target.
     pub(crate) fn allows_write_aliases(&self, names: &[&str]) -> bool {
@@ -700,7 +715,7 @@ impl RoleDef {
 
 /// Postgres-style Row-Level Security (RLS) policy binding a role to a mandatory row predicate
 /// (e.g. `CREATE POLICY tenant_iso ON spans FOR tenant_a USING user_id = 'alice'`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RlsPolicy {
     pub policy_name: String,
     pub table_name: String,
@@ -979,11 +994,14 @@ pub fn bind_prepared_params(template: &str, params: &[String]) -> Result<String>
             };
             // A `-` before the placeholder must not merge with a negative literal into a `--`
             // line comment (`end_ns-$1` with `-1` binds as `end_ns- -1`). A literal never starts
-            // with `*`, so no `/*` can form. A statement applied from a replicated log binds as
-            // older binaries did, so a committed entry applies the same way on every replica.
+            // with `*`, so no `/*` can form. Multi-Raft entries below level 3 keep the earlier
+            // unspaced binding so mixed-version replicas run the same SQL text; direct statements,
+            // standalone migrations, and level-3 entries insert the space.
             if out.ends_with('-')
                 && safe_lit.starts_with('-')
-                && !crate::engine::in_replicated_apply()
+                && crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_PREPARED_NEGATIVE_PARAM,
+                )
             {
                 push_bounded_sql(&mut out, " ")?;
             }
@@ -1033,13 +1051,24 @@ pub fn validate_copy_path(path: &Path, allowed_dir: &Path) -> Result<std::path::
             canon_allowed.display()
         )));
     }
-    let canon_parent = fs::canonicalize(parent)?;
+    let canon_parent = fs::canonicalize(parent).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::InvalidFilename {
+            DbError::InvalidArgument("file name is too long".into())
+        } else {
+            e.into()
+        }
+    })?;
     if !canon_parent.starts_with(&canon_allowed) {
         return Err(DbError::InvalidArgument(format!(
             "COPY path '{}' is outside allowed export directory '{}'",
             resolved.display(),
             canon_allowed.display()
         )));
+    }
+    if canon_parent != canon_allowed && !fs::metadata(&canon_parent)?.is_dir() {
+        return Err(DbError::InvalidArgument(
+            "the parent of this path is not a directory".into(),
+        ));
     }
     let fname = resolved
         .file_name()
@@ -1055,6 +1084,9 @@ pub fn validate_copy_path(path: &Path, allowed_dir: &Path) -> Result<std::path::
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidFilename => {
+            return Err(DbError::InvalidArgument("file name is too long".into()));
+        }
         Err(e) => return Err(e.into()),
     }
     Ok(final_path)
@@ -1986,6 +2018,117 @@ mod tests {
             assert!(injected.is_empty(), "{neg}: payload escaped its literal: {injected:?}");
         }
         drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepared_bind_negative_param_follows_apply_level_3() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_PREPARED_NEGATIVE_PARAM};
+        use crate::engine::ReplicatedApplyGuard;
+
+        assert_eq!(LEVEL_PREPARED_NEGATIVE_PARAM, 3);
+
+        // Standalone migrations enter ReplicatedApplyGuard without an ApplyLevelScope and
+        // must separate `-` from a negative numeric parameter immediately.
+        {
+            let _rep = ReplicatedApplyGuard::enter(0);
+            assert_eq!(
+                bind_prepared_params("SELECT 1-$1", &["-5".into()]).unwrap(),
+                "SELECT 1- -5",
+                "ReplicatedApplyGuard without ApplyLevelScope must insert space"
+            );
+            {
+                let _l1 = ApplyLevelScope::enter(1);
+                assert_eq!(
+                    bind_prepared_params("SELECT 1-$1", &["-5".into()]).unwrap(),
+                    "SELECT 1--5",
+                    "apply level 1 under ReplicatedApplyGuard must preserve unspaced binding"
+                );
+            }
+            {
+                let _l2 = ApplyLevelScope::enter(2);
+                assert_eq!(
+                    bind_prepared_params("SELECT 1-$1", &["-5".into()]).unwrap(),
+                    "SELECT 1--5",
+                    "apply level 2 under ReplicatedApplyGuard must preserve unspaced binding"
+                );
+            }
+            {
+                let _l3 = ApplyLevelScope::enter(LEVEL_PREPARED_NEGATIVE_PARAM);
+                assert_eq!(
+                    bind_prepared_params("SELECT 1-$1", &["-5".into()]).unwrap(),
+                    "SELECT 1- -5",
+                    "apply level 3 under ReplicatedApplyGuard must insert space"
+                );
+            }
+        }
+
+        // Leader pre-checks enter ApplyLevelScope without ReplicatedApplyGuard.
+        {
+            let _l2 = ApplyLevelScope::enter(2);
+            assert_eq!(
+                bind_prepared_params("SELECT 1-$1", &["-5".into()]).unwrap(),
+                "SELECT 1--5",
+                "ApplyLevelScope(2) alone must preserve unspaced binding"
+            );
+        }
+        {
+            let _l3 = ApplyLevelScope::enter(LEVEL_PREPARED_NEGATIVE_PARAM);
+            assert_eq!(
+                bind_prepared_params("SELECT 1-$1", &["-5".into()]).unwrap(),
+                "SELECT 1- -5",
+                "ApplyLevelScope(3) alone must insert space"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_copy_path_rejects_overlong_filename_as_invalid_argument() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_validate_copy_path_len_{}",
+            crate::SpanId::new_random().to_hex()
+        ));
+        let allowed_dir = dir.join("exports");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+
+        let overlong = "a".repeat(300);
+        let err = validate_copy_path(Path::new(&overlong), &allowed_dir)
+            .expect_err("300-char filename must be rejected");
+        match err {
+            DbError::InvalidArgument(msg) => assert_eq!(msg, "file name is too long"),
+            other => panic!("expected InvalidArgument for overlong filename, got {other:?}"),
+        }
+
+        let max_valid = "a".repeat(255);
+        let accepted = validate_copy_path(Path::new(&max_valid), &allowed_dir)
+            .expect("255-char filename must be accepted");
+        assert_eq!(
+            accepted.file_name().and_then(|n| n.to_str()),
+            Some(max_valid.as_str())
+        );
+        assert!(accepted.starts_with(std::fs::canonicalize(&allowed_dir).unwrap()));
+
+        // Other I/O errors must stay DbError::Io rather than being reclassified.
+        let blocker = dir.join("not_a_dir");
+        std::fs::write(&blocker, b"file").unwrap();
+        let io_err = validate_copy_path(Path::new("out.csv"), &blocker)
+            .expect_err("regular file allowed_dir must fail with I/O error");
+        assert!(
+            matches!(io_err, DbError::Io(_)),
+            "expected DbError::Io for non-directory allowed_dir, got {io_err:?}"
+        );
+
+        let file_parent = allowed_dir.join("regular_parent");
+        std::fs::write(&file_parent, b"file").unwrap();
+        let notdir_err = validate_copy_path(Path::new("regular_parent/child"), &allowed_dir)
+            .expect_err("regular file parent must be rejected");
+        match notdir_err {
+            DbError::InvalidArgument(msg) => {
+                assert_eq!(msg, "the parent of this path is not a directory");
+            }
+            other => panic!("expected InvalidArgument for non-directory parent, got {other:?}"),
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

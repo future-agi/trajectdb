@@ -4,7 +4,7 @@
 //! Keeps immutable columnar `.tseg` trace segments untouched while supporting high-throughput
 //! upserts, LWW versioning, tombstones, sorted `.tsst` SSTables, Bloom filters, and leveled compaction.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -38,7 +38,15 @@ use crate::storage::relations::{
 use crate::streaming::TriggerDef;
 
 const TSST_MAGIC: &[u8; 4] = b"TSST";
-const MAX_SST_META_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_SST_META_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum uncompressed SST data block payload accepted by `lz4::decompress` (`256 MiB`).
+const MAX_SST_BLOCK_RAW_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum stored SST data block byte length (`256 MiB` raw + 5-byte LZ4 frame header + AEAD envelope overhead).
+const MAX_SST_BLOCK_BYTES: u32 =
+    (MAX_SST_BLOCK_RAW_BYTES + 5 + crate::crypto::aead::TAE_MAX_ENVELOPE_OVERHEAD) as u32;
+/// Maximum stored SST block budget for a newly ingested memory record (`64 MiB` minus AEAD overhead).
+pub(crate) const MAX_NEW_MEMORY_BLOCK_BYTES: usize =
+    (64 * 1024 * 1024) - crate::crypto::aead::TAE_MAX_ENVELOPE_OVERHEAD;
 pub(crate) const SCORE_NS_PREFIX: &str = "1:";
 pub(crate) const DATASET_NS_PREFIX: &str = "2:";
 const TRACK_NS_PREFIX: &str = "20:";
@@ -445,7 +453,19 @@ impl SstScoreRollup {
 type TopByCreatedEntry =
     std::cmp::Reverse<(u64, std::cmp::Reverse<String>, std::cmp::Reverse<String>)>;
 
-/// Bounded result set of [`EvalLsmStore::query_scores_top_by_created_desc`]: the best `limit`
+#[inline]
+fn check_score_deadline(deadline: Option<std::time::Instant>) -> Result<()> {
+    if let Some(dl) = deadline
+        && std::time::Instant::now() >= dl
+    {
+        return Err(DbError::Timeout(
+            "query exceeded max_query_ms deadline during execution".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Bounded result set of [`EvalLsmStore::query_scores_top_by_created_desc_until`]: the best `limit`
 /// winners by `created_ns DESC, score_id ASC`, then score key ascending so that ties resolve
 /// the same way whatever order the sources are read in, plus the score keys already resolved.
 struct TopByCreatedDesc {
@@ -515,7 +535,7 @@ impl TopByCreatedDesc {
     }
 }
 
-/// One source read by [`EvalLsmStore::query_scores_top_by_created_desc`].
+/// One source read by [`EvalLsmStore::query_scores_top_by_created_desc_until`].
 #[derive(Clone, Copy)]
 enum TopCandidateSource<'a> {
     Memtable,
@@ -1927,7 +1947,7 @@ impl EvalLsmLinkedSnapshot {
             .collect())
     }
 
-    fn scan_media_chunk_rows(&self, track_id: &str) -> Result<Vec<(String, Vec<u8>)>> {
+    pub(crate) fn scan_media_chunk_rows(&self, track_id: &str) -> Result<Vec<(String, Vec<u8>)>> {
         let prefix = format!("{track_id}:");
         let mut rows = self.scan_prefix(LsmNamespace::MediaChunk, &prefix)?;
         rows.retain(|(k, _)| {
@@ -2106,6 +2126,232 @@ struct CachedUserTable {
     dirty: bool,
 }
 
+static POLICY_DECODE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Total calls to `RlsPolicy::decode_bin` performed by `EvalLsmStore` policy scans.
+#[cfg(test)]
+pub(crate) fn eval_lsm_policy_decode_count() -> u64 {
+    POLICY_DECODE_COUNT.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    static SST_BLOCK_READ_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ROLE_DECODE_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[inline]
+fn inc_sst_block_read_count() {
+    SST_BLOCK_READ_COUNT.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+#[cfg(test)]
+#[inline]
+fn inc_role_decode_count() {
+    ROLE_DECODE_COUNT.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+/// Total `.tsst` block decodes performed on the current thread by `EvalLsmStore`.
+#[cfg(test)]
+pub(crate) fn eval_lsm_sst_block_read_count() -> u64 {
+    SST_BLOCK_READ_COUNT.with(|c| c.get())
+}
+
+/// Total calls to `RoleDef::decode_bin_with_origin` performed on the current thread by `EvalLsmStore`.
+#[cfg(test)]
+pub(crate) fn eval_lsm_role_decode_count() -> u64 {
+    ROLE_DECODE_COUNT.with(|c| c.get())
+}
+
+#[derive(Default)]
+struct PolicyRoleIndex {
+    /// Lowercase policy name -> `(version_ns, Option<RlsPolicy>)`.
+    /// Tombstones are retained as `None` with their `version_ns` so an older out-of-order
+    /// write arriving after a newer delete never resurrects a deleted policy in memory.
+    by_name: HashMap<String, (u64, Option<RlsPolicy>)>,
+    /// Lowercase role name -> lowercase policy names owned by that role.
+    by_role: HashMap<String, Vec<String>>,
+    /// Number of live (non-tombstone) policies currently indexed.
+    live_count: usize,
+}
+
+impl PolicyRoleIndex {
+    fn upsert(&mut self, key_low: String, version_ns: u64, policy: RlsPolicy) {
+        if let Some((old_ver, old_pol_opt)) = self.by_name.get(&key_low) {
+            if version_ns < *old_ver {
+                return;
+            }
+            let new_role = policy.role_name.to_ascii_lowercase();
+            match old_pol_opt {
+                Some(old_pol) => {
+                    let old_role = old_pol.role_name.to_ascii_lowercase();
+                    if old_role != new_role {
+                        if let Some(list) = self.by_role.get_mut(&old_role) {
+                            list.retain(|k| k != &key_low);
+                            if list.is_empty() {
+                                self.by_role.remove(&old_role);
+                            }
+                        }
+                        self.by_role.entry(new_role).or_default().push(key_low.clone());
+                    }
+                }
+                None => {
+                    self.by_role.entry(new_role).or_default().push(key_low.clone());
+                    self.live_count += 1;
+                }
+            }
+            self.by_name.insert(key_low, (version_ns, Some(policy)));
+        } else {
+            let role_low = policy.role_name.to_ascii_lowercase();
+            self.by_role
+                .entry(role_low)
+                .or_default()
+                .push(key_low.clone());
+            self.by_name.insert(key_low, (version_ns, Some(policy)));
+            self.live_count += 1;
+        }
+    }
+
+    fn remove(&mut self, key_low: &str, version_ns: u64) {
+        if let Some((old_ver, old_pol_opt)) = self.by_name.get(key_low) {
+            if version_ns < *old_ver {
+                return;
+            }
+            if let Some(old_pol) = old_pol_opt {
+                let role_low = old_pol.role_name.to_ascii_lowercase();
+                if let Some(list) = self.by_role.get_mut(&role_low) {
+                    list.retain(|k| k != key_low);
+                    if list.is_empty() {
+                        self.by_role.remove(&role_low);
+                    }
+                }
+                self.live_count = self.live_count.saturating_sub(1);
+            }
+            self.by_name.insert(key_low.to_string(), (version_ns, None));
+        } else {
+            self.by_name.insert(key_low.to_string(), (version_ns, None));
+        }
+    }
+
+    fn policies_for_role(&self, role_low: &str) -> Vec<RlsPolicy> {
+        let Some(names) = self.by_role.get(role_low) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            if let Some((_, Some(pol))) = self.by_name.get(name) {
+                out.push(pol.clone());
+            }
+        }
+        out
+    }
+}
+
+#[derive(Default)]
+struct RoleIndex {
+    /// Lowercase role name -> `(version_ns, Option<(GrantedRole, RoleOrigin)>)`.
+    /// Tombstones are retained as `None` with their `version_ns` so an older out-of-order
+    /// write arriving after a newer delete never resurrects a deleted role in memory.
+    by_name: HashMap<String, (u64, Option<(GrantedRole, crate::security::RoleOrigin)>)>,
+}
+
+impl RoleIndex {
+    fn upsert(
+        &mut self,
+        key_low: String,
+        version_ns: u64,
+        role: GrantedRole,
+        origin: crate::security::RoleOrigin,
+    ) {
+        if let Some((old_ver, _)) = self.by_name.get(&key_low)
+            && version_ns < *old_ver
+        {
+            return;
+        }
+        self.by_name.insert(key_low, (version_ns, Some((role, origin))));
+    }
+
+    fn remove(&mut self, key_low: &str, version_ns: u64) {
+        if let Some((old_ver, _)) = self.by_name.get(key_low)
+            && version_ns < *old_ver
+        {
+            return;
+        }
+        self.by_name.insert(key_low.to_string(), (version_ns, None));
+    }
+
+    fn get(&self, key_low: &str) -> Option<(GrantedRole, crate::security::RoleOrigin)> {
+        match self.by_name.get(key_low) {
+            Some((_, Some(entry))) => Some(entry.clone()),
+            _ => None,
+        }
+    }
+
+    fn revision_ns(&self, key_low: &str) -> Option<u64> {
+        self.by_name.get(key_low).map(|(ver, _)| *ver)
+    }
+
+    fn all_with_origin(&self) -> Vec<(GrantedRole, crate::security::RoleOrigin)> {
+        let mut items: Vec<(&str, &(GrantedRole, crate::security::RoleOrigin))> = self
+            .by_name
+            .iter()
+            .filter_map(|(k, (_, entry))| entry.as_ref().map(|e| (k.as_str(), e)))
+            .collect();
+        items.sort_unstable_by_key(|(a, _)| *a);
+        items.into_iter().map(|(_, e)| e.clone()).collect()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct LiveRecordCheck {
+    pub found_ids: HashSet<SpanId>,
+    pub has_spanless_record: bool,
+    pub read_failed: bool,
+    pub timed_out: bool,
+}
+
+#[derive(Default)]
+struct MediaTrackTraceIndex {
+    by_track: HashMap<String, (u64, TraceId)>,
+    by_trace: HashMap<TraceId, BTreeSet<String>>,
+}
+
+impl MediaTrackTraceIndex {
+    fn insert(&mut self, track_id: String, version_ns: u64, trace_id: TraceId) {
+        if let Some((prev_ver, prev_tid)) = self.by_track.get_mut(&track_id) {
+            if version_ns < *prev_ver {
+                return;
+            }
+            if *prev_tid == trace_id {
+                *prev_ver = version_ns;
+                return;
+            }
+            let old_tid = *prev_tid;
+            *prev_ver = version_ns;
+            *prev_tid = trace_id;
+            if let Some(set) = self.by_trace.get_mut(&old_tid) {
+                set.remove(&track_id);
+                if set.is_empty() {
+                    self.by_trace.remove(&old_tid);
+                }
+            }
+            self.by_trace.entry(trace_id).or_default().insert(track_id);
+        } else {
+            self.by_track
+                .insert(track_id.clone(), (version_ns, trace_id));
+            self.by_trace.entry(trace_id).or_default().insert(track_id);
+        }
+    }
+
+    fn tracks_for(&self, trace_id: TraceId) -> Vec<String> {
+        self.by_trace
+            .get(&trace_id)
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
 pub struct EvalLsmStore {
     dir: PathBuf,
     /// Set on stores that back a Multi-Raft group. A lagging peer can still hold a deleted key
@@ -2142,9 +2388,29 @@ pub struct EvalLsmStore {
     pending_remote_deletes: Vec<String>,
     /// Lazily-populated bounded hot score index shared across concurrent readers via `Arc`.
     hot_score_cache: RwLock<Option<Arc<ScoreHotIndex>>>,
+    /// Lazily-populated per-role RBAC index for O(1) zero-disk-I/O role lookup per query.
+    role_index: RwLock<Option<RoleIndex>>,
+    /// Lazily-populated per-role RLS policy index for O(1) policy lookup per tenant query.
+    policy_index: RwLock<Option<PolicyRoleIndex>>,
+    /// Lazily-populated O(1) secondary index mapping `session_id -> { "{trace_hex}:{session_id}" }`
+    /// so voice session authorization avoids full-namespace scans and record decoding.
+    voice_session_index: RwLock<Option<HashMap<String, BTreeSet<String>>>>,
+    /// Lazily-populated index of live `MediaTrack` records (`track_id -> (version_ns, trace_id)`
+    /// and `trace_id -> BTreeSet<track_id>`) so vector/hybrid liveness checks resolve a trace's
+    /// tracks without scanning all tracks on every query. Invalidated on track delete, corrupt
+    /// decode, and `mount_remote_ssts` (not on `invalidate_inventory_cache`, which compaction calls).
+    media_track_trace_index: RwLock<Option<MediaTrackTraceIndex>>,
+    #[cfg(test)]
+    pub(crate) media_track_index_scans: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(crate) live_record_ids_calls: std::sync::atomic::AtomicUsize,
     /// Generation-guarded exact entity inventory counts across all namespaces.
     inventory_cache: Arc<RwLock<Option<(u64, EvalInventoryCounts)>>>,
     inventory_gen: Arc<AtomicU64>,
+    /// Fixed table of 256 per-dataset generation counters hashed by dataset name, incremented on
+    /// dataset puts, deletes, and remote SST mounts (never on compaction or unrelated datasets),
+    /// enabling O(1) lock-held staleness checks with zero SST reads.
+    dataset_mutation_gens: Arc<[AtomicU64; 256]>,
     /// Multi-Raft shard ownership metadata for shared databases.
     shard_ownership: ShardKeyOwnership,
 }
@@ -2273,8 +2539,17 @@ impl EvalLsmStore {
             held_remote_deletes,
             pending_remote_deletes,
             hot_score_cache: RwLock::new(None),
+            role_index: RwLock::new(None),
+            policy_index: RwLock::new(None),
+            voice_session_index: RwLock::new(None),
+            media_track_trace_index: RwLock::new(None),
+            #[cfg(test)]
+            media_track_index_scans: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            live_record_ids_calls: std::sync::atomic::AtomicUsize::new(0),
             inventory_cache: Arc::new(RwLock::new(initial_inventory)),
             inventory_gen: Arc::new(AtomicU64::new(0)),
+            dataset_mutation_gens: Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
             shard_ownership: ShardKeyOwnership {
                 configured_shared: shared_raft_store,
                 ..ShardKeyOwnership::default()
@@ -2386,10 +2661,85 @@ impl EvalLsmStore {
     }
 
     #[inline]
-    fn invalidate_inventory_cache(&mut self) {
+    fn invalidate_role_index(&mut self) {
+        if let Ok(slot) = self.role_index.get_mut() {
+            *slot = None;
+        }
+    }
+
+    #[inline]
+    fn invalidate_policy_index(&mut self) {
+        if let Ok(slot) = self.policy_index.get_mut() {
+            *slot = None;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn invalidate_inventory_cache(&mut self) {
+        self.invalidate_role_index();
+        self.invalidate_policy_index();
         self.inventory_gen.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut slot) = self.inventory_cache.write() {
             *slot = None;
+        }
+        if let Ok(slot) = self.voice_session_index.get_mut() {
+            *slot = None;
+        }
+    }
+
+    #[inline]
+    fn dataset_gen_bucket(name: &str) -> usize {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in name.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        (h & 0xff) as usize
+    }
+
+    #[inline]
+    fn dataset_name_from_raw_key(raw_key: &str) -> &str {
+        raw_key.rsplit_once(":v").map_or(raw_key, |(name, _)| name)
+    }
+
+    #[inline]
+    fn bump_dataset_gen(&self, raw_key: &str) {
+        let name = Self::dataset_name_from_raw_key(raw_key);
+        self.dataset_mutation_gens[Self::dataset_gen_bucket(name)]
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn bump_all_dataset_gens(&self) {
+        for slot in self.dataset_mutation_gens.iter() {
+            slot.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Per-dataset hashed generation counter incremented on puts, deletes, and remote SST mounts
+    /// (never on SST merges or writes to unrelated datasets). Performs zero SST or disk I/O.
+    #[inline]
+    pub(crate) fn dataset_mutation_gen(&self, name: &str) -> u64 {
+        self.dataset_mutation_gens[Self::dataset_gen_bucket(name)].load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn voice_session_id_from_raw_key(raw_key: &str) -> Option<&str> {
+        raw_key
+            .split_once(':')
+            .map(|(_, sid)| sid)
+            .filter(|sid| !sid.is_empty())
+    }
+
+    #[inline]
+    fn update_voice_session_index_on_put(&mut self, raw_key: &str) {
+        let Some(sid) = Self::voice_session_id_from_raw_key(raw_key) else {
+            return;
+        };
+        if let Ok(Some(map)) = self.voice_session_index.get_mut().map(Option::as_mut) {
+            map.entry(sid.to_string())
+                .or_default()
+                .insert(raw_key.to_string());
         }
     }
 
@@ -2840,6 +3190,10 @@ impl EvalLsmStore {
         self.next_sst_id = max_next_sst_id;
         self.invalidate_score_cache();
         self.invalidate_inventory_cache();
+        self.bump_all_dataset_gens();
+        if let Ok(slot) = self.media_track_trace_index.get_mut() {
+            *slot = None;
+        }
         Ok(newly_mounted)
     }
 
@@ -2854,6 +3208,13 @@ impl EvalLsmStore {
         let mut uploaded = Vec::new();
         for sst in &self.ssts {
             if sst.remote_key.is_some() || !sst.path.exists() {
+                continue;
+            }
+            if let Some(meta_len) = sst_file_meta_len_over_remote_cap(&sst.path) {
+                eprintln!(
+                    "[trajectdb][eval-lsm] skipping object-store upload of {:?}: SST index size {} exceeds remote cap {} (keeping local)",
+                    sst.path, meta_len, MAX_SST_META_BYTES
+                );
                 continue;
             }
             let raw = fs::read(&sst.path)?;
@@ -2951,6 +3312,51 @@ impl EvalLsmStore {
         if should_insert {
             if ns == LsmNamespace::Score {
                 self.invalidate_score_cache();
+            } else if ns == LsmNamespace::VoiceSession {
+                self.update_voice_session_index_on_put(key);
+            } else if ns == LsmNamespace::Dataset {
+                self.bump_dataset_gen(key);
+            } else if ns == LsmNamespace::MediaTrack
+                && let Ok(slot) = self.media_track_trace_index.get_mut()
+                && let Some(idx) = slot.as_mut()
+            {
+                match MediaTrack::decode_bin(&payload) {
+                    Ok(t) => {
+                        idx.insert(key.to_string(), version_ns, t.trace_id);
+                    }
+                    Err(_) => {
+                        *slot = None;
+                    }
+                }
+            }
+            if ns == LsmNamespace::Role
+                && let Ok(slot) = self.role_index.get_mut()
+                && let Some(idx) = slot.as_mut()
+            {
+                match RoleDef::decode_bin_with_origin(&payload) {
+                    Ok((role, origin)) => {
+                        #[cfg(test)]
+                        inc_role_decode_count();
+                        idx.upsert(key.to_ascii_lowercase(), version_ns, role, origin);
+                    }
+                    Err(_) => {
+                        *slot = None;
+                    }
+                }
+            }
+            if ns == LsmNamespace::RlsPolicy
+                && let Ok(slot) = self.policy_index.get_mut()
+                && let Some(idx) = slot.as_mut()
+            {
+                match RlsPolicy::decode_bin(&payload) {
+                    Ok(pol) => {
+                        POLICY_DECODE_COUNT.fetch_add(1, Ordering::Relaxed);
+                        idx.upsert(key.to_ascii_lowercase(), version_ns, pol);
+                    }
+                    Err(_) => {
+                        *slot = None;
+                    }
+                }
             }
             self.update_inventory_on_write(ns, &ck, false);
             self.memtable_bytes += ck.len() + payload.len() + 16;
@@ -2999,14 +3405,37 @@ impl EvalLsmStore {
             if ck.starts_with(SCORE_NS_PREFIX) {
                 self.invalidate_score_cache();
             }
-            if let Some(ns) = ck
-                .split_once(':')
-                .and_then(|(p, _)| p.parse::<u8>().ok())
-                .and_then(LsmNamespace::from_u8)
+            if let Some((p, raw_key)) = ck.split_once(':')
+                && let Some(ns) = p.parse::<u8>().ok().and_then(LsmNamespace::from_u8)
             {
+                if ns == LsmNamespace::Role
+                    && let Ok(slot) = self.role_index.get_mut()
+                    && let Some(idx) = slot.as_mut()
+                {
+                    idx.remove(&raw_key.to_ascii_lowercase(), version_ns);
+                }
+                if ns == LsmNamespace::RlsPolicy
+                    && let Ok(slot) = self.policy_index.get_mut()
+                    && let Some(idx) = slot.as_mut()
+                {
+                    idx.remove(&raw_key.to_ascii_lowercase(), version_ns);
+                }
+                if ns == LsmNamespace::VoiceSession {
+                    if let Ok(slot) = self.voice_session_index.get_mut() {
+                        *slot = None;
+                    }
+                } else if ns == LsmNamespace::Dataset {
+                    self.bump_dataset_gen(raw_key);
+                }
+                if ns == LsmNamespace::MediaTrack
+                    && let Ok(slot) = self.media_track_trace_index.get_mut()
+                {
+                    *slot = None;
+                }
                 self.update_inventory_on_write(ns, &ck, true);
             } else {
                 self.invalidate_inventory_cache();
+                self.bump_all_dataset_gens();
             }
             self.memtable_bytes += ck.len() + 16;
             self.memtable.insert(
@@ -3187,6 +3616,8 @@ impl EvalLsmStore {
 
         const MAX_L1_ENTRIES: usize = 65_536;
         const MAX_L1_BYTES: usize = 32 * 1024 * 1024;
+        const LONG_KEY_BYTES: usize = 64 * 1024;
+        const MAX_L1_LONG_KEY_INDEX_BYTES: usize = 32 * 1024 * 1024;
 
         struct SstCursor {
             next_block: usize,
@@ -3275,6 +3706,7 @@ impl EvalLsmStore {
         let mut next_id = first_id;
         let mut out_batch: BTreeMap<String, LsmEntry> = BTreeMap::new();
         let mut out_bytes = 0usize;
+        let mut out_long_key_bytes = 0usize;
         let mut last_emitted_key: Option<String> = None;
         let score_prefix = EvalLsmStore::composite_key(LsmNamespace::Score, "");
         let checkpoint_prefix = EvalLsmStore::composite_key(LsmNamespace::Checkpoint, "");
@@ -3323,6 +3755,24 @@ impl EvalLsmStore {
                 {
                     continue; // Purge non-score/non-checkpoint tombstones when no older layers exist
                 }
+                if k.len() > LONG_KEY_BYTES
+                    && !out_batch.is_empty()
+                    && out_long_key_bytes
+                        .saturating_add(k.len())
+                        .saturating_mul(4)
+                        > MAX_L1_LONG_KEY_INDEX_BYTES
+                {
+                    let id = next_id;
+                    next_id += 1;
+                    let meta = write_sst(out_dir, id, 1, &out_batch, kr_ref)?;
+                    new_local_ssts.push(meta);
+                    out_batch.clear();
+                    out_bytes = 0;
+                    out_long_key_bytes = 0;
+                }
+                if k.len() > LONG_KEY_BYTES {
+                    out_long_key_bytes = out_long_key_bytes.saturating_add(k.len());
+                }
                 out_bytes += k.len() + entry.payload.len() + 16;
                 out_batch.insert(k, entry);
                 if out_batch.len() >= MAX_L1_ENTRIES || out_bytes >= MAX_L1_BYTES {
@@ -3332,6 +3782,7 @@ impl EvalLsmStore {
                     new_local_ssts.push(meta);
                     out_batch.clear();
                     out_bytes = 0;
+                    out_long_key_bytes = 0;
                 }
             }
             if !out_batch.is_empty() {
@@ -3355,15 +3806,34 @@ impl EvalLsmStore {
 
     /// Preserve the physical keys and winning versions for erasure, including snapshot imports
     /// and media whose stored version need not equal a timestamp in the decoded payload.
+    /// When `deadline` is given and reached before an SST that must be read, returns `Ok(None)`
+    /// without returning partial entries (a later file could still carry a newer delete marker).
     fn merged_prefix(
         &self,
         full_prefix: String,
         score_filter: Option<&EvalScoreFilter>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Option<BTreeMap<String, LsmEntry>>> {
+        match self.merged_prefix_until(full_prefix, score_filter, deadline) {
+            Ok(merged) => Ok(Some(merged)),
+            Err(DbError::Timeout(_)) if deadline.is_some() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn merged_prefix_until(
+        &self,
+        full_prefix: String,
+        score_filter: Option<&EvalScoreFilter>,
+        deadline: Option<std::time::Instant>,
     ) -> Result<BTreeMap<String, LsmEntry>> {
+        check_score_deadline(deadline)?;
         let mut merged: BTreeMap<String, LsmEntry> = BTreeMap::new();
+        let mut visited = 0usize;
 
         // Read SSTables (oldest to newest; version_ns resolves LWW accurately)
         for sst in &self.ssts {
+            check_score_deadline(deadline)?;
             if !sst.max_key.is_empty() && sst.max_key < full_prefix {
                 continue;
             }
@@ -3378,20 +3848,49 @@ impl EvalLsmStore {
             {
                 continue;
             }
-            for (k, entry) in read_sst_prefix(sst, &full_prefix, self.key_ring.as_ref())? {
-                if k.starts_with(&full_prefix) {
-                    match merged.get(&k) {
-                        Some(curr) if curr.version_ns > entry.version_ns => {}
-                        _ => {
-                            merged.insert(k, entry);
+            if deadline.is_some() {
+                check_score_deadline(deadline)?;
+                visit_sst_prefix_streaming(
+                    sst,
+                    &full_prefix,
+                    self.key_ring.as_ref(),
+                    |k, entry| {
+                        visited += 1;
+                        if visited.is_multiple_of(1024) {
+                            check_score_deadline(deadline)?;
+                        }
+                        if !k.starts_with(&full_prefix) {
+                            return Ok(k.as_str() < full_prefix.as_str());
+                        }
+                        match merged.get(&k) {
+                            Some(curr) if curr.version_ns > entry.version_ns => {}
+                            _ => {
+                                merged.insert(k, entry);
+                            }
+                        }
+                        Ok(true)
+                    },
+                )?;
+            } else {
+                for (k, entry) in read_sst_prefix(sst, &full_prefix, self.key_ring.as_ref())? {
+                    if k.starts_with(&full_prefix) {
+                        match merged.get(&k) {
+                            Some(curr) if curr.version_ns > entry.version_ns => {}
+                            _ => {
+                                merged.insert(k, entry);
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Overlay active memtable
+        // Overlay active memtable (in-memory only, no clock check)
         for (k, entry) in self.memtable.range(full_prefix.clone()..) {
+            visited += 1;
+            if visited.is_multiple_of(1024) {
+                check_score_deadline(deadline)?;
+            }
             if !k.starts_with(&full_prefix) {
                 break;
             }
@@ -3616,25 +4115,55 @@ impl EvalLsmStore {
         Ok((page, more))
     }
 
+    #[allow(clippy::type_complexity)]
+    fn scan_prefix_until(
+        &self,
+        ns: LsmNamespace,
+        key_prefix: &str,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Option<Vec<(String, Vec<u8>)>>> {
+        let Some(merged) =
+            self.merged_prefix(Self::composite_key(ns, key_prefix), None, deadline)?
+        else {
+            return Ok(None);
+        };
+        let ns_strip = format!("{}:", ns as u8);
+        Ok(Some(
+            merged
+                .into_iter()
+                .filter(|(_, e)| !e.deleted)
+                .map(|(k, e)| (k.strip_prefix(&ns_strip).unwrap_or(&k).to_string(), e.payload))
+                .collect(),
+        ))
+    }
+
     /// Scan all live (non-tombstoned, latest-version) entries in a namespace with optional prefix,
     /// using per-SST block indexes to skip non-overlapping blocks without decompressing the entire SST!
-    fn scan_prefix(&self, ns: LsmNamespace, key_prefix: &str) -> Result<Vec<(String, Vec<u8>)>> {
-        let merged = self.merged_prefix(Self::composite_key(ns, key_prefix), None)?;
-        let ns_strip = format!("{}:", ns as u8);
-        Ok(merged
-            .into_iter()
-            .filter(|(_, e)| !e.deleted)
-            .map(|(k, e)| (k.strip_prefix(&ns_strip).unwrap_or(&k).to_string(), e.payload))
-            .collect())
+    pub(crate) fn scan_prefix(
+        &self,
+        ns: LsmNamespace,
+        key_prefix: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>> {
+        Ok(self
+            .scan_prefix_until(ns, key_prefix, None)?
+            .unwrap_or_default())
     }
 
     // Snapshot imports can assign an LSM version different from event time.
     // Preserve both in the existing purge scan, without point-reading each SST.
-    pub(crate) fn media_assets_for_purge(&self) -> Result<Vec<(MediaAsset, u64)>> {
-        self.merged_prefix(Self::composite_key(LsmNamespace::MediaAsset, ""), None)?
-            .into_values()
-            .filter(|e| !e.deleted)
-            .map(|e| Ok((MediaAsset::decode_bin(&e.payload)?, e.version_ns)))
+    pub(crate) fn media_assets_for_purge(&self) -> Result<Vec<(String, MediaAsset, u64)>> {
+        self.merged_prefix(Self::composite_key(LsmNamespace::MediaAsset, ""), None, None)?
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, e)| !e.deleted)
+            .map(|(ck, e)| {
+                let mut asset = MediaAsset::decode_bin(&e.payload)?;
+                let prefix = format!("10:{}:{:08}:", asset.trace_id.to_hex(), asset.step_index);
+                if let Some(stored_id) = ck.strip_prefix(&prefix) {
+                    asset.asset_id = stored_id.to_owned();
+                }
+                Ok((ck, asset, e.version_ns))
+            })
             .collect()
     }
 
@@ -3664,7 +4193,7 @@ impl EvalLsmStore {
         Ok(best)
     }
 
-    fn get_exact(&self, ns: LsmNamespace, key: &str) -> Result<Option<Vec<u8>>> {
+    pub(crate) fn get_exact(&self, ns: LsmNamespace, key: &str) -> Result<Option<Vec<u8>>> {
         Ok(self.get_exact_entry(ns, key)?.map(|e| e.payload))
     }
 
@@ -3702,7 +4231,7 @@ impl EvalLsmStore {
             ..Default::default()
         };
         let prefix = format!("{SCORE_NS_PREFIX}{}:", tid.to_hex());
-        for (key, entry) in self.merged_prefix(prefix, Some(&filter))? {
+        for (key, entry) in self.merged_prefix(prefix, Some(&filter), None)?.unwrap_or_default() {
             if !entry.deleted {
                 let ver = version.for_entry(&key, &entry, self.memtable.get(&key));
                 keys.push((key, ver));
@@ -3735,14 +4264,15 @@ impl EvalLsmStore {
             LsmNamespace::PlanGraph,
         ] {
             if self
-                .merged_prefix(Self::composite_key(ns, ""), None)?
+                .merged_prefix(Self::composite_key(ns, ""), None, None)?
+                .unwrap_or_default()
                 .values()
                 .any(|e| !e.deleted)
             {
                 return Ok(true);
             }
         }
-        for (_, entry) in self.merged_prefix(DATASET_NS_PREFIX.to_owned(), None)? {
+        for (_, entry) in self.merged_prefix(DATASET_NS_PREFIX.to_owned(), None, None)?.unwrap_or_default() {
             if entry.deleted {
                 continue;
             }
@@ -3763,7 +4293,7 @@ impl EvalLsmStore {
             LsmNamespace::VoiceTurn,
             LsmNamespace::MediaTrack,
         ] {
-            for (_, entry) in self.merged_prefix(Self::composite_key(ns, ""), None)? {
+            for (_, entry) in self.merged_prefix(Self::composite_key(ns, ""), None, None)?.unwrap_or_default() {
                 if entry.deleted {
                     continue;
                 }
@@ -3843,7 +4373,7 @@ impl EvalLsmStore {
             ]
         };
         for &ns in namespaces {
-            for (key, entry) in self.merged_prefix(Self::composite_key(ns, ""), None)? {
+            for (key, entry) in self.merged_prefix(Self::composite_key(ns, ""), None, None)?.unwrap_or_default() {
                 if entry.deleted {
                     continue;
                 }
@@ -3906,7 +4436,7 @@ impl EvalLsmStore {
         version: PurgeVersion<'_>,
         rewrites: &mut Vec<DatasetSnapshotRewrite>,
     ) -> Result<()> {
-        for (key, entry) in self.merged_prefix(DATASET_NS_PREFIX.to_owned(), None)? {
+        for (key, entry) in self.merged_prefix(DATASET_NS_PREFIX.to_owned(), None, None)?.unwrap_or_default() {
             if entry.deleted {
                 continue;
             }
@@ -4024,6 +4554,347 @@ impl EvalLsmStore {
             }
         }
         Ok(out)
+    }
+
+    /// Check which of `wanted_ids` belong to live multimodal records of `trace_id` without
+    /// scanning the entire store. Stops as soon as all wanted IDs are found (or, while
+    /// `synth_ids_current` is false and `own_only` is false, as soon as any record without
+    /// `span_id` is seen). When `own_only` is true (tenant-scoped search), records naming a
+    /// `span_id` are ignored, `has_spanless_record` is not set, and only own synthetic IDs of
+    /// span-less records count. Only time spent inside this call is charged against `budget`.
+    pub(crate) fn live_record_ids(
+        &self,
+        trace_id: TraceId,
+        wanted_ids: &HashSet<SpanId>,
+        synth_ids_current: bool,
+        own_only: bool,
+        budget: &mut std::time::Duration,
+    ) -> LiveRecordCheck {
+        #[cfg(test)]
+        self.live_record_ids_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        let mut out = LiveRecordCheck::default();
+        if wanted_ids.is_empty() {
+            return out;
+        }
+        if budget.is_zero() {
+            out.timed_out = true;
+            return out;
+        }
+        let start = std::time::Instant::now();
+        let deadline = start + *budget;
+
+        let done = |o: &LiveRecordCheck| {
+            o.found_ids.len() == wanted_ids.len()
+                || (!synth_ids_current && o.has_spanless_record)
+        };
+
+        let prefix = format!("{}:", trace_id.to_hex());
+
+        // 1. Voice turns, media assets, and computer actions via trace-prefix reads.
+        type RecordDecoder = fn(&[u8]) -> Result<(TraceId, Option<SpanId>, String)>;
+        let scan_namespace = |ns: LsmNamespace,
+                              kind: &'static str,
+                              decode: RecordDecoder,
+                              out: &mut LiveRecordCheck| {
+            match self.scan_prefix_until(ns, &prefix, Some(deadline)) {
+                Ok(Some(rows)) => {
+                    for (_, b) in rows {
+                        match decode(&b) {
+                            Ok((rec_tid, rec_span_id, rec_id)) if rec_tid == trace_id => {
+                                if own_only {
+                                    if rec_span_id.is_none() {
+                                        let synth = crate::engine::synthetic_multimodal_span_id(
+                                            kind, &rec_id,
+                                        );
+                                        if wanted_ids.contains(&synth) {
+                                            out.found_ids.insert(synth);
+                                        }
+                                    }
+                                } else {
+                                    if let Some(sid) = rec_span_id {
+                                        if wanted_ids.contains(&sid) {
+                                            out.found_ids.insert(sid);
+                                        }
+                                    } else {
+                                        out.has_spanless_record = true;
+                                    }
+                                    let synth = crate::engine::synthetic_multimodal_span_id(
+                                        kind, &rec_id,
+                                    );
+                                    if wanted_ids.contains(&synth) {
+                                        out.found_ids.insert(synth);
+                                    }
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(_) => {
+                                out.read_failed = true;
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {
+                    out.timed_out = true;
+                }
+                Err(_) => {
+                    out.read_failed = true;
+                }
+            }
+        };
+
+        for (ns, kind, decode) in [
+            (
+                LsmNamespace::VoiceTurn,
+                "voice",
+                (|b: &[u8]| VoiceTurn::decode_bin(b).map(|v| (v.trace_id, v.span_id, v.turn_id)))
+                    as RecordDecoder,
+            ),
+            (
+                LsmNamespace::MediaAsset,
+                "media",
+                (|b: &[u8]| MediaAsset::decode_bin(b).map(|a| (a.trace_id, a.span_id, a.asset_id)))
+                    as RecordDecoder,
+            ),
+            (
+                LsmNamespace::ComputerAction,
+                "action",
+                (|b: &[u8]| {
+                    ComputerAction::decode_bin(b).map(|a| (a.trace_id, a.span_id, a.action_id))
+                }) as RecordDecoder,
+            ),
+        ] {
+            scan_namespace(ns, kind, decode, &mut out);
+            if out.timed_out || done(&out) {
+                *budget = budget.saturating_sub(start.elapsed());
+                return out;
+            }
+        }
+
+        // 2. Chunks via lazy in-memory track index (`track_id -> (version_ns, trace_id)` and
+        // `trace_id -> BTreeSet<track_id>`). Release read guard before building or taking write().
+        let cached_tracks: Option<Vec<String>> = self
+            .media_track_trace_index
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|idx| idx.tracks_for(trace_id)));
+
+        let tracks = match cached_tracks {
+            Some(tracks) => tracks,
+            None => {
+                #[cfg(test)]
+                self.media_track_index_scans
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let full_prefix = Self::composite_key(LsmNamespace::MediaTrack, "");
+                let mut merged: HashMap<String, (u64, Option<TraceId>)> = HashMap::new();
+                let mut build_failed = false;
+
+                for sst in &self.ssts {
+                    if !sst.max_key.is_empty() && sst.max_key.as_str() < full_prefix.as_str() {
+                        continue;
+                    }
+                    if !sst.min_key.is_empty()
+                        && !sst.min_key.starts_with(&full_prefix)
+                        && sst.min_key.as_str() > full_prefix.as_str()
+                    {
+                        continue;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        out.timed_out = true;
+                        build_failed = true;
+                        break;
+                    }
+                    match read_sst_prefix(sst, &full_prefix, self.key_ring.as_ref()) {
+                        Ok(entries) => {
+                            for (k, entry) in entries {
+                                let Some(track_id) = k.strip_prefix(&full_prefix) else {
+                                    continue;
+                                };
+                                if merged
+                                    .get(track_id)
+                                    .is_some_and(|&(prev_v, _)| prev_v > entry.version_ns)
+                                {
+                                    continue;
+                                }
+                                if entry.deleted {
+                                    merged.insert(track_id.to_string(), (entry.version_ns, None));
+                                } else {
+                                    match MediaTrack::decode_bin(&entry.payload) {
+                                        Ok(t) => {
+                                            merged.insert(
+                                                track_id.to_string(),
+                                                (entry.version_ns, Some(t.trace_id)),
+                                            );
+                                        }
+                                        Err(_) => {
+                                            out.read_failed = true;
+                                            build_failed = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if build_failed {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            out.read_failed = true;
+                            build_failed = true;
+                            break;
+                        }
+                    }
+                }
+
+                if !build_failed {
+                    for (k, entry) in self.memtable.range(full_prefix.clone()..) {
+                        if !k.starts_with(&full_prefix) {
+                            break;
+                        }
+                        let track_id = &k[full_prefix.len()..];
+                        if merged
+                            .get(track_id)
+                            .is_some_and(|&(prev_v, _)| prev_v > entry.version_ns)
+                        {
+                            continue;
+                        }
+                        if entry.deleted {
+                            merged.insert(track_id.to_string(), (entry.version_ns, None));
+                        } else {
+                            match MediaTrack::decode_bin(&entry.payload) {
+                                Ok(t) => {
+                                    merged.insert(
+                                        track_id.to_string(),
+                                        (entry.version_ns, Some(t.trace_id)),
+                                    );
+                                }
+                                Err(_) => {
+                                    out.read_failed = true;
+                                    build_failed = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if build_failed {
+                    *budget = budget.saturating_sub(start.elapsed());
+                    return out;
+                }
+
+                let mut index = MediaTrackTraceIndex::default();
+                for (track_id, (ver, tid_opt)) in merged {
+                    if let Some(tid) = tid_opt {
+                        index.insert(track_id, ver, tid);
+                    }
+                }
+                let matched = index.tracks_for(trace_id);
+                if let Ok(mut wg) = self.media_track_trace_index.write() {
+                    *wg = Some(index);
+                }
+                matched
+            }
+        };
+
+        if tracks.is_empty() {
+            *budget = budget.saturating_sub(start.elapsed());
+            return out;
+        }
+
+        if !synth_ids_current && !out.has_spanless_record {
+            for track_id in &tracks {
+                if std::time::Instant::now() >= deadline {
+                    out.timed_out = true;
+                    *budget = budget.saturating_sub(start.elapsed());
+                    return out;
+                }
+                match self.get_exact_entry(
+                    LsmNamespace::MediaChunk,
+                    &format!("{track_id}:{:010}", 0u32),
+                ) {
+                    Ok(Some(_)) => {
+                        out.has_spanless_record = true;
+                        *budget = budget.saturating_sub(start.elapsed());
+                        return out;
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        out.read_failed = true;
+                    }
+                }
+            }
+        }
+
+        // Step through tracks in turn in blocks of 1,000 chunk numbers, probing existence at the
+        // next boundary (`end_n`) after each block and point-checking any matched chunk ID.
+        let mut active: Vec<(String, u32)> = tracks.into_iter().map(|t| (t, 0u32)).collect();
+        while !active.is_empty() && out.found_ids.len() < wanted_ids.len() {
+            let mut next_active = Vec::with_capacity(active.len());
+            for (track_id, start_n) in active {
+                if std::time::Instant::now() >= deadline {
+                    out.timed_out = true;
+                    break;
+                }
+                let end_n = start_n.saturating_add(1_000);
+                for n in start_n..end_n {
+                    let sid = crate::engine::synthetic_multimodal_span_id(
+                        "chunk",
+                        &format!("{track_id}:{n}"),
+                    );
+                    if wanted_ids.contains(&sid) && !out.found_ids.contains(&sid) {
+                        if std::time::Instant::now() >= deadline {
+                            out.timed_out = true;
+                            break;
+                        }
+                        match self.get_exact_entry(
+                            LsmNamespace::MediaChunk,
+                            &format!("{track_id}:{n:010}"),
+                        ) {
+                            Ok(Some(_)) => {
+                                out.found_ids.insert(sid);
+                                if out.found_ids.len() == wanted_ids.len() {
+                                    break;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(_) => {
+                                out.read_failed = true;
+                            }
+                        }
+                    }
+                }
+                if out.timed_out || out.found_ids.len() == wanted_ids.len() {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    out.timed_out = true;
+                    break;
+                }
+                if end_n > start_n {
+                    match self.get_exact_entry(
+                        LsmNamespace::MediaChunk,
+                        &format!("{track_id}:{end_n:010}"),
+                    ) {
+                        Ok(Some(_)) => {
+                            next_active.push((track_id, end_n));
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            out.read_failed = true;
+                        }
+                    }
+                }
+            }
+            if out.timed_out || out.found_ids.len() == wanted_ids.len() {
+                break;
+            }
+            active = next_active;
+        }
+
+        *budget = budget.saturating_sub(start.elapsed());
+        out
     }
 
     /// Return surviving `MediaAsset`, `ComputerAction`, `VoiceTurn`, and
@@ -4213,7 +5084,7 @@ impl EvalLsmStore {
         version: PurgeVersion<'_>,
         keys: &mut Vec<(String, u64)>,
     ) -> Result<()> {
-        for (key, entry) in self.merged_prefix(TRACK_NS_PREFIX.to_owned(), None)? {
+        for (key, entry) in self.merged_prefix(TRACK_NS_PREFIX.to_owned(), None, None)?.unwrap_or_default() {
             if entry.deleted {
                 continue;
             }
@@ -4224,7 +5095,7 @@ impl EvalLsmStore {
             let mut prefix = Self::composite_key(LsmNamespace::MediaChunk, &track.track_id);
             prefix.push(':');
             let prefix_len = prefix.len();
-            for (chunk, child) in self.merged_prefix(prefix, None)? {
+            for (chunk, child) in self.merged_prefix(prefix, None, None)?.unwrap_or_default() {
                 // Track IDs may themselves contain colons. Only delete direct children.
                 if !child.deleted && !chunk[prefix_len..].contains(':') {
                     let ver = version.for_entry(&chunk, &child, self.memtable.get(&chunk));
@@ -4319,15 +5190,16 @@ impl EvalLsmStore {
         self.query_scores_filtered_until(filter, None)
     }
 
-    /// [`Self::query_scores_filtered`] with a query deadline. The bounded-memory disk fallback
-    /// stops with `DbError::Timeout` once `deadline` passes: between SSTs, on every winner point
-    /// lookup and every 1,024 streamed entries. The fast paths and the warm hot-cache paths do
-    /// not read SSTs and are unchanged.
+    /// [`Self::query_scores_filtered`] with a query deadline. Cold `trace_id` seeks, cold
+    /// `ORDER BY created_ns DESC LIMIT` scans, hot-cache builds, and the bounded-memory disk
+    /// fallback all stop with `DbError::Timeout` once `deadline` passes: at entry, before each
+    /// SST, on every candidate winner point lookup, and every 1,024 streamed or decoded entries.
     pub fn query_scores_filtered_until(
         &self,
         filter: &EvalScoreFilter,
         deadline: Option<std::time::Instant>,
     ) -> Result<Vec<EvalScore>> {
+        check_score_deadline(deadline)?;
         if filter.limit == Some(0) || filter.is_statically_empty() {
             return Ok(Vec::new());
         }
@@ -4344,7 +5216,7 @@ impl EvalLsmStore {
             if let Some(hot) = cached {
                 return Ok(hot.query(filter));
             }
-            return self.query_scores_by_trace_cold(filter);
+            return self.query_scores_by_trace_cold_until(filter, deadline);
         }
 
         // Fast Path B: Check if all SSTs + memtable are statically pruned before touching disk!
@@ -4366,7 +5238,7 @@ impl EvalLsmStore {
             if let Some(hot) = cached {
                 return Ok(hot.query(filter));
             }
-            return self.query_scores_top_by_created_desc(filter, limit);
+            return self.query_scores_top_by_created_desc_until(filter, limit, deadline);
         }
 
         // For sparse lookups (experiment-scoped scores or human annotations), use the hot cache
@@ -4381,7 +5253,7 @@ impl EvalLsmStore {
             if let Some(hot) = cached {
                 return Ok(hot.query(filter));
             }
-        } else if let Some(hot) = self.get_or_build_hot_score_index()? {
+        } else if let Some(hot) = self.get_or_build_hot_score_index_until(deadline)? {
             return Ok(hot.query(filter));
         }
 
@@ -4420,17 +5292,28 @@ impl EvalLsmStore {
     /// [`Self::read_top_candidates`]); deleted winners never count, and winners are ranked by
     /// their own `created_ns`. The read stops before the first SST whose highest `created_ns` is
     /// below the `limit`-th result held so far.
+    #[cfg(test)]
     fn query_scores_top_by_created_desc(
         &self,
         filter: &EvalScoreFilter,
         limit: usize,
     ) -> Result<Vec<EvalScore>> {
+        self.query_scores_top_by_created_desc_until(filter, limit, None)
+    }
+
+    fn query_scores_top_by_created_desc_until(
+        &self,
+        filter: &EvalScoreFilter,
+        limit: usize,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Vec<EvalScore>> {
+        check_score_deadline(deadline)?;
         if limit == 0 {
             return Ok(Vec::new());
         }
         let mut top = TopByCreatedDesc::new(limit);
 
-        self.read_top_candidates(&mut top, filter, TopCandidateSource::Memtable)?;
+        self.read_top_candidates(&mut top, filter, TopCandidateSource::Memtable, deadline)?;
 
         let mut order: Vec<(u64, usize)> = Vec::new();
         for (idx, sst) in self.ssts.iter().enumerate() {
@@ -4447,27 +5330,40 @@ impl EvalLsmStore {
         order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
 
         for (newest, idx) in order {
+            check_score_deadline(deadline)?;
             // Ties at the boundary break on `score_id`, so stop only when strictly below it.
             if top.below_floor(newest) {
                 break;
             }
-            self.read_top_candidates(&mut top, filter, TopCandidateSource::Sst(&self.ssts[idx]))?;
+            self.read_top_candidates(
+                &mut top,
+                filter,
+                TopCandidateSource::Sst(&self.ssts[idx]),
+                deadline,
+            )?;
         }
 
         note_score_entries_buffered(top.resolved.len() as u64);
         Ok(top.into_sorted())
     }
 
-    /// Visit the score entries of one source of [`Self::query_scores_top_by_created_desc`] in
+    /// Visit the score entries of one source of [`Self::query_scores_top_by_created_desc_until`] in
     /// key order.
     fn visit_top_candidate_source(
         &self,
         source: TopCandidateSource<'_>,
+        deadline: Option<std::time::Instant>,
         mut on_entry: impl FnMut(&str, &LsmEntry) -> Result<()>,
     ) -> Result<()> {
+        check_score_deadline(deadline)?;
+        let mut visited = 0usize;
         match source {
             TopCandidateSource::Memtable => {
                 for (k, entry) in self.memtable.range(SCORE_NS_PREFIX.to_string()..) {
+                    visited += 1;
+                    if visited.is_multiple_of(1024) {
+                        check_score_deadline(deadline)?;
+                    }
                     if !k.starts_with(SCORE_NS_PREFIX) {
                         break;
                     }
@@ -4480,6 +5376,10 @@ impl EvalLsmStore {
                 SCORE_NS_PREFIX,
                 self.key_ring.as_ref(),
                 |k, entry| {
+                    visited += 1;
+                    if visited.is_multiple_of(1024) {
+                        check_score_deadline(deadline)?;
+                    }
                     if !k.starts_with(SCORE_NS_PREFIX) {
                         // Keys before the prefix are skipped; the first key after it ends the read.
                         return Ok(k.as_str() < SCORE_NS_PREFIX);
@@ -4491,7 +5391,7 @@ impl EvalLsmStore {
         }
     }
 
-    /// Read one source for [`Self::query_scores_top_by_created_desc`] and resolve the keys of
+    /// Read one source for [`Self::query_scores_top_by_created_desc_until`] and resolve the keys of
     /// its entries that can still enter the result.
     ///
     /// The first pass keeps the `limit` best live entries of the source, ranked by their own
@@ -4511,14 +5411,16 @@ impl EvalLsmStore {
         top: &mut TopByCreatedDesc,
         filter: &EvalScoreFilter,
         source: TopCandidateSource<'_>,
+        deadline: Option<std::time::Instant>,
     ) -> Result<()> {
+        check_score_deadline(deadline)?;
         let limit = top.limit;
         // Min-heap on `(created_ns, key)`: its top is the weakest kept entry.
         let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(u64, String)>> =
             std::collections::BinaryHeap::with_capacity(limit.min(1024) + 1);
         // Highest `created_ns` among the entries dropped from the heap.
         let mut best_dropped: Option<u64> = None;
-        self.visit_top_candidate_source(source, |key, entry| {
+        self.visit_top_candidate_source(source, deadline, |key, entry| {
             if entry.deleted
                 || top.resolved.contains(key)
                 || !raw_score_payload_may_match_filter(&entry.payload, filter)
@@ -4527,7 +5429,7 @@ impl EvalLsmStore {
             }
             let Some(created_ns) = extract_score_meta_from_bin(&entry.payload).map(|m| m.created_ns)
             else {
-                return self.resolve_top_candidate(top, filter, key);
+                return self.resolve_top_candidate(top, filter, key, deadline);
             };
             if top.below_floor(created_ns) {
                 return Ok(());
@@ -4554,10 +5456,11 @@ impl EvalLsmStore {
             .last()
             .map(|std::cmp::Reverse((ns, key))| (*ns, key.clone()));
         for std::cmp::Reverse((created_ns, key)) in kept {
+            check_score_deadline(deadline)?;
             if top.below_floor(created_ns) {
                 break;
             }
-            self.resolve_top_candidate(top, filter, &key)?;
+            self.resolve_top_candidate(top, filter, &key, deadline)?;
         }
         let (Some(dropped_ns), Some((cutoff_ns, cutoff_key))) = (best_dropped, cutoff) else {
             return Ok(());
@@ -4565,7 +5468,7 @@ impl EvalLsmStore {
         if top.below_floor(dropped_ns) {
             return Ok(());
         }
-        self.visit_top_candidate_source(source, |key, entry| {
+        self.visit_top_candidate_source(source, deadline, |key, entry| {
             if entry.deleted
                 || top.resolved.contains(key)
                 || !raw_score_payload_may_match_filter(&entry.payload, filter)
@@ -4578,18 +5481,20 @@ impl EvalLsmStore {
             {
                 return Ok(());
             }
-            self.resolve_top_candidate(top, filter, key)
+            self.resolve_top_candidate(top, filter, key, deadline)
         })
     }
 
-    /// Resolve `key` for [`Self::query_scores_top_by_created_desc`] once: look up its LWW winner
+    /// Resolve `key` for [`Self::query_scores_top_by_created_desc_until`] once: look up its LWW winner
     /// and offer the winner if it is live and matches `filter`.
     fn resolve_top_candidate(
         &self,
         top: &mut TopByCreatedDesc,
         filter: &EvalScoreFilter,
         key: &str,
+        deadline: Option<std::time::Instant>,
     ) -> Result<()> {
+        check_score_deadline(deadline)?;
         if !top.resolved.insert(key.to_string()) {
             return Ok(());
         }
@@ -4619,10 +5524,25 @@ impl EvalLsmStore {
     /// Zero-clone streaming visitor over all live `EvalScore` entries matching `filter`.
     /// Avoids allocating/cloning a `Vec<EvalScore>` when callers compute custom aggregations
     /// or projections (e.g. `GROUP BY name`, `GROUP BY toStartOfHour(created_at)`).
-    pub fn for_each_score_filtered<F>(&self, filter: &EvalScoreFilter, mut f: F) -> Result<()>
+    pub fn for_each_score_filtered<F>(&self, filter: &EvalScoreFilter, f: F) -> Result<()>
     where
         F: FnMut(&EvalScore),
     {
+        self.for_each_score_filtered_until(filter, None, f)
+    }
+
+    /// [`Self::for_each_score_filtered`] with a query deadline enforced across cold trace seeks,
+    /// hot-cache construction, and disk streaming.
+    pub fn for_each_score_filtered_until<F>(
+        &self,
+        filter: &EvalScoreFilter,
+        deadline: Option<std::time::Instant>,
+        mut f: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&EvalScore),
+    {
+        check_score_deadline(deadline)?;
         if filter.limit == Some(0) || filter.is_statically_empty() {
             return Ok(());
         }
@@ -4637,7 +5557,7 @@ impl EvalLsmStore {
                 hot.for_each(filter, f);
                 return Ok(());
             }
-            let scores = self.query_scores_by_trace_cold(filter)?;
+            let scores = self.query_scores_by_trace_cold_until(filter, deadline)?;
             for sc in &scores {
                 f(sc);
             }
@@ -4648,12 +5568,12 @@ impl EvalLsmStore {
             return Ok(());
         }
 
-        if let Some(hot) = self.get_or_build_hot_score_index()? {
+        if let Some(hot) = self.get_or_build_hot_score_index_until(deadline)? {
             hot.for_each(filter, f);
             return Ok(());
         }
 
-        self.for_each_score_filtered_disk(filter, f)
+        self.for_each_score_filtered_disk_until(filter, deadline, f)
     }
 
     /// Streams experiment-scoped scores for a target `metric` with metric pushdown and
@@ -5140,6 +6060,18 @@ impl EvalLsmStore {
         filter: &EvalScoreFilter,
         group_by: EvalScoreGroupBy,
     ) -> Result<Vec<EvalScoreGroupAgg>> {
+        self.aggregate_scores_filtered_until(filter, group_by, None)
+    }
+
+    /// [`Self::aggregate_scores_filtered`] with a query deadline enforced across cold trace
+    /// seeks, hot-cache builds, disjoint SST streaming, and disk streaming.
+    pub fn aggregate_scores_filtered_until(
+        &self,
+        filter: &EvalScoreFilter,
+        group_by: EvalScoreGroupBy,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Vec<EvalScoreGroupAgg>> {
+        check_score_deadline(deadline)?;
         if filter.is_statically_empty() || self.all_sources_pruned_by_zonemap(filter) {
             return Ok(empty_score_agg_result(group_by));
         }
@@ -5164,17 +6096,17 @@ impl EvalLsmStore {
             scan_filter.limit = None;
             scan_filter.desc_created_at = false;
             if self.is_disjoint_compacted_scores() {
-                self.aggregate_scores_disjoint_streaming(&scan_filter, &mut acc)?;
+                self.aggregate_scores_disjoint_streaming(&scan_filter, &mut acc, deadline)?;
                 return Ok(acc.finalize());
             }
-            let scores = self.query_scores_by_trace_cold(&scan_filter)?;
+            let scores = self.query_scores_by_trace_cold_until(&scan_filter, deadline)?;
             for sc in &scores {
                 acc.add_score(sc);
             }
             return Ok(acc.finalize());
         }
 
-        if let Some(hot) = self.get_or_build_hot_score_index()? {
+        if let Some(hot) = self.get_or_build_hot_score_index_until(deadline)? {
             return Ok(hot.aggregate(filter, group_by));
         }
 
@@ -5183,10 +6115,10 @@ impl EvalLsmStore {
         scan_filter.limit = None;
         scan_filter.desc_created_at = false;
         if self.is_disjoint_compacted_scores() {
-            self.aggregate_scores_disjoint_streaming(&scan_filter, &mut acc)?;
+            self.aggregate_scores_disjoint_streaming(&scan_filter, &mut acc, deadline)?;
             return Ok(acc.finalize());
         }
-        self.for_each_score_filtered_disk(&scan_filter, |sc| {
+        self.for_each_score_filtered_disk_until(&scan_filter, deadline, |sc| {
             acc.add_score(sc);
         })?;
         Ok(acc.finalize())
@@ -5205,12 +6137,16 @@ impl EvalLsmStore {
         &self,
         filter: &EvalScoreFilter,
         acc: &mut ScoreAggAccumulator,
+        deadline: Option<std::time::Instant>,
     ) -> Result<()> {
+        check_score_deadline(deadline)?;
         let full_prefix = match filter.trace_id {
             Some(tid) => format!("{SCORE_NS_PREFIX}{}:", tid.to_hex()),
             None => SCORE_NS_PREFIX.to_string(),
         };
+        let mut visited = 0usize;
         for sst in &self.ssts {
+            check_score_deadline(deadline)?;
             if !sst_key_range_overlaps_prefix(sst, &full_prefix) {
                 continue;
             }
@@ -5235,6 +6171,10 @@ impl EvalLsmStore {
                 &full_prefix,
                 self.key_ring.as_ref(),
                 |k, deleted, payload| {
+                    visited += 1;
+                    if visited.is_multiple_of(1024) {
+                        check_score_deadline(deadline)?;
+                    }
                     if deleted || !k.starts_with(&full_prefix) {
                         return Ok(true);
                     }
@@ -5534,6 +6474,14 @@ impl EvalLsmStore {
     }
 
     fn get_or_build_hot_score_index(&self) -> Result<Option<Arc<ScoreHotIndex>>> {
+        self.get_or_build_hot_score_index_until(None)
+    }
+
+    fn get_or_build_hot_score_index_until(
+        &self,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Option<Arc<ScoreHotIndex>>> {
+        check_score_deadline(deadline)?;
         if let Ok(guard) = self.hot_score_cache.read()
             && let Some(ref hot) = *guard
         {
@@ -5551,7 +6499,7 @@ impl EvalLsmStore {
         }
         let mut live_scores = Vec::with_capacity(self.estimated_score_count().min(65_536));
         let empty_filter = EvalScoreFilter::default();
-        self.for_each_score_filtered_disk(&empty_filter, |sc| {
+        self.for_each_score_filtered_disk_until(&empty_filter, deadline, |sc| {
             live_scores.push(sc.clone());
         })?;
         if live_scores.len() > MAX_HOT_SCORE_CACHE_ENTRIES {
@@ -5566,14 +6514,27 @@ impl EvalLsmStore {
     /// prunes SSTs via key range + `trace_id_bloom`, opens each surviving SST ONCE,
     /// binary searches `sst.blocks` for `1:{tid_hex}:`, and resolves LWW over only
     /// that single trace's entries!
+    #[cfg(test)]
     fn query_scores_by_trace_cold(&self, filter: &EvalScoreFilter) -> Result<Vec<EvalScore>> {
+        self.query_scores_by_trace_cold_until(filter, None)
+    }
+
+    fn query_scores_by_trace_cold_until(
+        &self,
+        filter: &EvalScoreFilter,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Vec<EvalScore>> {
+        check_score_deadline(deadline)?;
         let Some(tid) = filter.trace_id else {
             return Ok(Vec::new());
         };
         let full_prefix = format!("{SCORE_NS_PREFIX}{}:", tid.to_hex());
-        let merged = self.merged_prefix(full_prefix, Some(filter))?;
+        let merged = self.merged_prefix_until(full_prefix, Some(filter), deadline)?;
         let mut out = Vec::new();
-        for (_, entry) in merged {
+        for (idx, (_, entry)) in merged.into_iter().enumerate() {
+            if idx.is_multiple_of(1024) {
+                check_score_deadline(deadline)?;
+            }
             if entry.deleted {
                 continue;
             }
@@ -5607,6 +6568,7 @@ impl EvalLsmStore {
 
     /// Disk-streaming filtered score visitor with zone-map pruning, single-file-handle
     /// sequential block I/O, and zero-`BTreeMap` streaming on disjoint compacted L1 runs.
+    #[cfg(test)]
     fn for_each_score_filtered_disk<F>(&self, filter: &EvalScoreFilter, f: F) -> Result<()>
     where
         F: FnMut(&EvalScore),
@@ -5614,7 +6576,7 @@ impl EvalLsmStore {
         self.for_each_score_filtered_disk_until(filter, None, f)
     }
 
-    /// [`Self::for_each_score_filtered_disk`] with a query deadline: once `deadline` passes it
+    /// [`Self::for_each_score_filtered_disk_until`] with a query deadline: once `deadline` passes it
     /// returns `DbError::Timeout`, checked before each SST, on every candidate winner point
     /// lookup and every 1,024 streamed SST entries, memtable entries or merged entries.
     fn for_each_score_filtered_disk_until<F>(
@@ -6013,13 +6975,13 @@ impl EvalLsmStore {
     pub(crate) fn put_sensor_frame_with_marker(
         &mut self,
         frame: &SensorFrame,
-        nan_positional: bool,
+        mode: crate::robotics::SensorFrameCodecMode,
     ) -> Result<()> {
         self.put_raw(
             LsmNamespace::SensorFrame,
             &frame.lsm_key(),
             frame.timestamp_ns,
-            frame.encode_bin_with_marker(nan_positional),
+            frame.encode_bin_with_marker(mode),
         )
     }
 
@@ -6126,6 +7088,24 @@ impl EvalLsmStore {
             Some(b) => Ok(Some(MaterializedView::decode_bin(&b)?)),
             None => Ok(None),
         }
+    }
+
+    /// Check whether a live view or snapshot materialized view exists and, when `need_owner` is
+    /// true, extract its `owner_role` from the header without deserializing materialized rows.
+    /// Returns `Ok(None)` if the view does not exist, or `Ok(Some(owner_role))` if it exists.
+    pub(crate) fn materialized_view_header_if_exists(
+        &self,
+        name: &str,
+        need_owner: bool,
+    ) -> Result<Option<Option<String>>> {
+        let Some(bytes) = self.get_exact(LsmNamespace::MaterializedView, &name.to_ascii_lowercase())?
+        else {
+            return Ok(None);
+        };
+        if !need_owner {
+            return Ok(Some(None));
+        }
+        Ok(Some(MaterializedView::decode_owner_role_header(&bytes)?))
     }
 
     pub fn all_materialized_views(&self) -> Result<Vec<MaterializedView>> {
@@ -6395,12 +7375,27 @@ impl EvalLsmStore {
 
     /// Apply a single O(1) relational-table delta directly to the live in-memory overlay without
     /// serializing the whole table; whole-table snapshots are written to SSTs on flush/checkpoint.
+    #[cfg(test)]
     pub(crate) fn apply_user_table_delta(
         &mut self,
         op: &UserTableDeltaOp,
         updated_ns: u64,
         wal_lsn: u64,
         respect_lsn_gate: bool,
+    ) -> Result<bool> {
+        self.apply_user_table_delta_with_raft(op, updated_ns, wal_lsn, respect_lsn_gate, None)
+    }
+
+    /// Apply a relational-table delta with an optional Multi-Raft apply step watermark
+    /// `(shard_id, raft_index, step_ordinal)`. Entries at or below the table's recorded watermark
+    /// for that shard are skipped idempotently.
+    pub(crate) fn apply_user_table_delta_with_raft(
+        &mut self,
+        op: &UserTableDeltaOp,
+        updated_ns: u64,
+        wal_lsn: u64,
+        respect_lsn_gate: bool,
+        raft_step: Option<(u32, u64, u32)>,
     ) -> Result<bool> {
         match op {
             UserTableDeltaOp::CreateTable {
@@ -6410,12 +7405,16 @@ impl EvalLsmStore {
             } => {
                 let low = table.to_ascii_lowercase();
                 self.load_user_table_into_cache(&low)?;
-                if respect_lsn_gate
-                    && let Some(existing) = self.user_tables.get(&low)
-                {
+                if let Some(existing) = self.user_tables.get(&low) {
                     match &existing.state {
                         LiveUserTableState::Live(live) => {
-                            if wal_lsn > 0
+                            if let Some(step) = raft_step
+                                && live.table.raft_step_already_applied(step)
+                            {
+                                return Ok(false);
+                            }
+                            if respect_lsn_gate
+                                && wal_lsn > 0
                                 && live.table.last_wal_lsn > 0
                                 && wal_lsn <= live.table.last_wal_lsn
                             {
@@ -6423,11 +7422,15 @@ impl EvalLsmStore {
                             }
                         }
                         LiveUserTableState::Deleted(del_ver) => {
-                            if updated_ns <= *del_ver {
+                            if respect_lsn_gate && updated_ns <= *del_ver {
                                 return Ok(false);
                             }
                         }
                     }
+                }
+                let mut raft_watermarks = BTreeMap::new();
+                if let Some((sid, ridx, ord)) = raft_step {
+                    raft_watermarks.insert(sid, (ridx, ord));
                 }
                 let tbl = UserTable {
                     name: low.clone(),
@@ -6437,6 +7440,7 @@ impl EvalLsmStore {
                     created_ns: *created_ns,
                     updated_ns,
                     last_wal_lsn: wal_lsn,
+                    raft_watermarks,
                 };
                 self.user_tables.insert(
                     low,
@@ -6450,6 +7454,16 @@ impl EvalLsmStore {
                 Ok(true)
             }
             UserTableDeltaOp::DropTable { table } => {
+                if let Some(step) = raft_step {
+                    let low = table.to_ascii_lowercase();
+                    self.load_user_table_into_cache(&low)?;
+                    if let Some(existing) = self.user_tables.get(&low)
+                        && let LiveUserTableState::Live(live) = &existing.state
+                        && live.table.raft_step_already_applied(step)
+                    {
+                        return Ok(false);
+                    }
+                }
                 self.delete_user_table_at_lsn(table, updated_ns, wal_lsn, respect_lsn_gate)?;
                 Ok(true)
             }
@@ -6462,6 +7476,11 @@ impl EvalLsmStore {
                 let LiveUserTableState::Live(live) = &mut entry.state else {
                     return Ok(false);
                 };
+                if let Some(step) = raft_step
+                    && live.table.raft_step_already_applied(step)
+                {
+                    return Ok(false);
+                }
                 if respect_lsn_gate
                     && wal_lsn > 0
                     && live.table.last_wal_lsn > 0
@@ -6470,6 +7489,9 @@ impl EvalLsmStore {
                     return Ok(false);
                 }
                 live.apply_alter_add_column(column.clone(), updated_ns, wal_lsn);
+                if let Some(step) = raft_step {
+                    live.table.record_raft_step(step);
+                }
                 entry.dirty = true;
                 Ok(true)
             }
@@ -6482,6 +7504,11 @@ impl EvalLsmStore {
                 let LiveUserTableState::Live(live) = &mut entry.state else {
                     return Ok(false);
                 };
+                if let Some(step) = raft_step
+                    && live.table.raft_step_already_applied(step)
+                {
+                    return Ok(false);
+                }
                 if respect_lsn_gate
                     && wal_lsn > 0
                     && live.table.last_wal_lsn > 0
@@ -6490,6 +7517,9 @@ impl EvalLsmStore {
                     return Ok(false);
                 }
                 live.apply_truncate(updated_ns, wal_lsn);
+                if let Some(step) = raft_step {
+                    live.table.record_raft_step(step);
+                }
                 entry.dirty = true;
                 Ok(true)
             }
@@ -6506,6 +7536,11 @@ impl EvalLsmStore {
                 let LiveUserTableState::Live(live) = &mut entry.state else {
                     return Ok(false);
                 };
+                if let Some(step) = raft_step
+                    && live.table.raft_step_already_applied(step)
+                {
+                    return Ok(false);
+                }
                 if respect_lsn_gate
                     && wal_lsn > 0
                     && live.table.last_wal_lsn > 0
@@ -6514,6 +7549,9 @@ impl EvalLsmStore {
                     return Ok(false);
                 }
                 live.apply_insert_rows(rows.clone(), *next_rowid, updated_ns, wal_lsn);
+                if let Some(step) = raft_step {
+                    live.table.record_raft_step(step);
+                }
                 entry.dirty = true;
                 Ok(true)
             }
@@ -6530,6 +7568,11 @@ impl EvalLsmStore {
                 let LiveUserTableState::Live(live) = &mut entry.state else {
                     return Ok(false);
                 };
+                if let Some(step) = raft_step
+                    && live.table.raft_step_already_applied(step)
+                {
+                    return Ok(false);
+                }
                 if respect_lsn_gate
                     && wal_lsn > 0
                     && live.table.last_wal_lsn > 0
@@ -6538,6 +7581,9 @@ impl EvalLsmStore {
                     return Ok(false);
                 }
                 live.apply_update_rows(rows.clone(), positions.as_deref(), updated_ns, wal_lsn);
+                if let Some(step) = raft_step {
+                    live.table.record_raft_step(step);
+                }
                 entry.dirty = true;
                 Ok(true)
             }
@@ -6554,6 +7600,11 @@ impl EvalLsmStore {
                 let LiveUserTableState::Live(live) = &mut entry.state else {
                     return Ok(false);
                 };
+                if let Some(step) = raft_step
+                    && live.table.raft_step_already_applied(step)
+                {
+                    return Ok(false);
+                }
                 if respect_lsn_gate
                     && wal_lsn > 0
                     && live.table.last_wal_lsn > 0
@@ -6562,6 +7613,9 @@ impl EvalLsmStore {
                     return Ok(false);
                 }
                 live.apply_delete_rows(rowids, positions.as_deref(), updated_ns, wal_lsn);
+                if let Some(step) = raft_step {
+                    live.table.record_raft_step(step);
+                }
                 entry.dirty = true;
                 Ok(true)
             }
@@ -6664,6 +7718,44 @@ impl EvalLsmStore {
         Ok(by_name.into_iter().collect())
     }
 
+    /// Return `(max_step, existing_tables)` for exactly `(shard_id, raft_index)` across all live
+    /// relational user tables: `max_step` is the highest saved step ordinal recorded for this
+    /// exact entry (or `0` when no table carries progress for it), and `existing_tables` holds the
+    /// lowercased names of all currently live relational user tables.
+    pub(crate) fn raft_entry_progress(
+        &self,
+        shard_id: u32,
+        raft_index: u64,
+    ) -> Result<(u32, HashSet<String>)> {
+        let mut max_step = 0u32;
+        let mut tables = HashSet::new();
+        let rows = self.scan_prefix(LsmNamespace::UserTable, "")?;
+        for (k, b) in rows {
+            let low = k.to_ascii_lowercase();
+            if self.user_tables.contains_key(&low) {
+                continue;
+            }
+            let table = UserTable::decode_bin(&b)?;
+            if let Some(&(idx, step)) = table.raft_watermarks.get(&shard_id)
+                && idx == raft_index
+            {
+                max_step = max_step.max(step);
+            }
+            tables.insert(low);
+        }
+        for (low, cached) in &self.user_tables {
+            if let LiveUserTableState::Live(live) = &cached.state {
+                if let Some(&(idx, step)) = live.table.raft_watermarks.get(&shard_id)
+                    && idx == raft_index
+                {
+                    max_step = max_step.max(step);
+                }
+                tables.insert(low.clone());
+            }
+        }
+        Ok((max_step, tables))
+    }
+
     pub fn put_secondary_index(&mut self, idx: &SecondaryIndexDef) -> Result<()> {
         self.put_raw(
             LsmNamespace::SecondaryIndex,
@@ -6708,7 +7800,8 @@ impl EvalLsmStore {
         let deleted = drops.iter().map(|name| (name.as_str(), None));
         let updated = puts.iter().map(|role| (role.role_name.as_str(), Some(role)));
         for (name, role) in deleted.chain(updated) {
-            let key = Self::composite_key(LsmNamespace::Role, &name.to_ascii_lowercase());
+            let low = name.to_ascii_lowercase();
+            let key = Self::composite_key(LsmNamespace::Role, &low);
             if self
                 .memtable
                 .get(&key)
@@ -6719,6 +7812,19 @@ impl EvalLsmStore {
             let payload = role
                 .map(|r| r.encode_bin_with_origin(crate::security::RoleOrigin::CliManaged))
                 .unwrap_or_default();
+            if let Ok(slot) = self.role_index.get_mut()
+                && let Some(idx) = slot.as_mut()
+            {
+                match role {
+                    Some(r) => idx.upsert(
+                        low,
+                        version_ns,
+                        r.clone(),
+                        crate::security::RoleOrigin::CliManaged,
+                    ),
+                    None => idx.remove(&low, version_ns),
+                }
+            }
             self.memtable_bytes += key.len() + payload.len() + 16;
             self.memtable.insert(
                 key,
@@ -6764,6 +7870,33 @@ impl EvalLsmStore {
         )
     }
 
+    fn with_role_index<T>(&self, f: impl FnOnce(&RoleIndex) -> T) -> Result<T> {
+        if let Ok(guard) = self.role_index.read()
+            && let Some(idx) = guard.as_ref()
+        {
+            return Ok(f(idx));
+        }
+        let merged = self.merged_prefix(Self::composite_key(LsmNamespace::Role, ""), None, None)?.unwrap_or_default();
+        let ns_strip = format!("{}:", LsmNamespace::Role as u8);
+        let mut idx = RoleIndex::default();
+        for (ck, entry) in merged {
+            let key_low = ck.strip_prefix(&ns_strip).unwrap_or(&ck).to_ascii_lowercase();
+            if entry.deleted {
+                idx.remove(&key_low, entry.version_ns);
+                continue;
+            }
+            let (role, origin) = RoleDef::decode_bin_with_origin(&entry.payload)?;
+            #[cfg(test)]
+            inc_role_decode_count();
+            idx.upsert(key_low, entry.version_ns, role, origin);
+        }
+        let out = f(&idx);
+        if let Ok(mut guard) = self.role_index.write() {
+            *guard = Some(idx);
+        }
+        Ok(out)
+    }
+
     /// Read a complete role. Pass the returned record, not just its `definition`,
     /// to [`Self::put_role`] to preserve write grants and revocations.
     pub fn get_role(&self, name: &str) -> Result<Option<GrantedRole>> {
@@ -6774,10 +7907,8 @@ impl EvalLsmStore {
         &self,
         name: &str,
     ) -> Result<Option<(GrantedRole, crate::security::RoleOrigin)>> {
-        match self.get_exact(LsmNamespace::Role, &name.to_ascii_lowercase())? {
-            Some(b) => Ok(Some(RoleDef::decode_bin_with_origin(&b)?)),
-            None => Ok(None),
-        }
+        let low = name.to_ascii_lowercase();
+        self.with_role_index(|idx| idx.get(&low))
     }
 
     pub fn all_roles(&self) -> Result<Vec<GrantedRole>> {
@@ -6789,10 +7920,7 @@ impl EvalLsmStore {
     }
 
     pub fn all_roles_with_origin(&self) -> Result<Vec<(GrantedRole, crate::security::RoleOrigin)>> {
-        let rows = self.scan_prefix(LsmNamespace::Role, "")?;
-        rows.into_iter()
-            .map(|(_, b)| RoleDef::decode_bin_with_origin(&b))
-            .collect()
+        self.with_role_index(RoleIndex::all_with_origin)
     }
 
     pub fn delete_role(&mut self, name: &str, version_ns: u64) -> Result<()> {
@@ -6806,6 +7934,28 @@ impl EvalLsmStore {
             pol.created_ns,
             pol.encode_bin(),
         )
+    }
+
+    /// Exact stored revision version of an RLS policy key, including delete markers.
+    pub(crate) fn policy_exact_revision_ns(&self, policy_name: &str) -> Result<Option<u64>> {
+        Ok(self
+            .get_exact_revision(LsmNamespace::RlsPolicy, &policy_name.to_ascii_lowercase())?
+            .map(|e| e.version_ns))
+    }
+
+    /// Exact stored revision version of an RBAC role key, including delete markers,
+    /// served from the in-memory [`RoleIndex`] without reading SST blocks once warm.
+    pub(crate) fn role_exact_revision_ns(&self, role_name: &str) -> Result<Option<u64>> {
+        let low = role_name.to_ascii_lowercase();
+        self.with_role_index(|idx| idx.revision_ns(&low))
+    }
+
+    /// Confirm that a written role record is the current live revision (not beaten by a newer
+    /// revision or delete marker).
+    pub(crate) fn role_is_current(&self, role: &RoleDef) -> Result<bool> {
+        let role_entry =
+            self.get_exact_entry(LsmNamespace::Role, &role.role_name.to_ascii_lowercase())?;
+        Ok(role_entry.is_some_and(|e| e.version_ns == role.created_ns))
     }
 
     /// A put can lose to a newer revision, including a tombstone. Use two
@@ -6825,10 +7975,56 @@ impl EvalLsmStore {
             && policy_entry.is_some_and(|e| e.version_ns == policy.created_ns))
     }
 
+    fn with_policy_index<T>(&self, f: impl FnOnce(&PolicyRoleIndex) -> T) -> Result<T> {
+        if let Ok(guard) = self.policy_index.read()
+            && let Some(idx) = guard.as_ref()
+        {
+            return Ok(f(idx));
+        }
+        let merged = self.merged_prefix(Self::composite_key(LsmNamespace::RlsPolicy, ""), None, None)?.unwrap_or_default();
+        let ns_strip = format!("{}:", LsmNamespace::RlsPolicy as u8);
+        let mut idx = PolicyRoleIndex::default();
+        for (ck, entry) in merged {
+            let key_low = ck.strip_prefix(&ns_strip).unwrap_or(&ck).to_ascii_lowercase();
+            if entry.deleted {
+                idx.remove(&key_low, entry.version_ns);
+                continue;
+            }
+            let pol = RlsPolicy::decode_bin(&entry.payload)?;
+            POLICY_DECODE_COUNT.fetch_add(1, Ordering::Relaxed);
+            idx.upsert(key_low, entry.version_ns, pol);
+        }
+        let out = f(&idx);
+        if let Ok(mut guard) = self.policy_index.write() {
+            *guard = Some(idx);
+        }
+        Ok(out)
+    }
+
+    /// O(1) lookup of durable RLS policies belonging to `role_name` (case-insensitive).
+    pub fn policies_for_role(&self, role_name: &str) -> Result<Vec<RlsPolicy>> {
+        let low = role_name.to_ascii_lowercase();
+        self.with_policy_index(|idx| idx.policies_for_role(&low))
+    }
+
+    /// O(1) check whether any durable RLS policy belongs to `role_name` (case-insensitive).
+    pub fn has_policy_for_role(&self, role_name: &str) -> Result<bool> {
+        let low = role_name.to_ascii_lowercase();
+        self.with_policy_index(|idx| idx.by_role.get(&low).is_some_and(|v| !v.is_empty()))
+    }
+
+    /// O(1) check whether any durable RLS policy exists in the store.
+    pub fn has_any_policy(&self) -> Result<bool> {
+        self.with_policy_index(|idx| idx.live_count > 0)
+    }
+
     pub fn all_policies(&self) -> Result<Vec<RlsPolicy>> {
         let rows = self.scan_prefix(LsmNamespace::RlsPolicy, "")?;
         rows.into_iter()
-            .map(|(_, b)| RlsPolicy::decode_bin(&b))
+            .map(|(_, b)| {
+                POLICY_DECODE_COUNT.fetch_add(1, Ordering::Relaxed);
+                RlsPolicy::decode_bin(&b)
+            })
             .collect()
     }
 
@@ -6865,11 +8061,17 @@ impl EvalLsmStore {
     }
 
     pub fn put_voice_session(&mut self, sess: &VoiceSession) -> Result<()> {
+        self.put_voice_session_raw(sess, sess.encode_bin())
+    }
+
+    /// Store pre-encoded `VoiceSession` bytes unchanged (used by WAL replay so crash recovery
+    /// preserves the exact level-1/2/3 payload written at commit time).
+    pub fn put_voice_session_raw(&mut self, sess: &VoiceSession, raw_bytes: Vec<u8>) -> Result<()> {
         self.put_raw(
             LsmNamespace::VoiceSession,
             &sess.lsm_key(),
             sess.end_ns.max(sess.start_ns),
-            sess.encode_bin(),
+            raw_bytes,
         )
     }
 
@@ -6880,16 +8082,70 @@ impl EvalLsmStore {
             .collect()
     }
 
+    /// O(1) indexed lookup of all live `VoiceSession` records matching `session_id`.
+    /// Builds the `session_id -> lsm_keys` key-only map once lazily (without decoding payloads)
+    /// and maintains it incrementally on `VoiceSession` puts (invalidating on deletes so stale tombstones cannot hide newer live SSTable records).
+    pub fn get_voice_sessions_by_id(&self, session_id: &str) -> Result<Vec<VoiceSession>> {
+        if session_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        let matching_keys: Vec<String> = {
+            let cached = self
+                .voice_session_index
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().map(|m| m.get(session_id).cloned()));
+            if let Some(opt_keys) = cached {
+                opt_keys.map(|s| s.into_iter().collect()).unwrap_or_default()
+            } else {
+                // Cold path (runs at most once after open or bulk SST replacement):
+                // index live VoiceSession keys without decoding any VoiceSession payload.
+                let rows = self.scan_prefix(LsmNamespace::VoiceSession, "")?;
+                let mut built: HashMap<String, BTreeSet<String>> =
+                    HashMap::with_capacity(rows.len());
+                for (raw_key, _) in rows {
+                    if let Some(sid) = Self::voice_session_id_from_raw_key(&raw_key) {
+                        built
+                            .entry(sid.to_string())
+                            .or_default()
+                            .insert(raw_key);
+                    }
+                }
+                let matched = built
+                    .get(session_id)
+                    .map(|s| s.iter().cloned().collect())
+                    .unwrap_or_default();
+                if let Ok(mut wg) = self.voice_session_index.write() {
+                    *wg = Some(built);
+                }
+                matched
+            }
+        };
+        let mut out = Vec::with_capacity(matching_keys.len());
+        for lsm_key in matching_keys {
+            if let Some(bytes) = self.get_exact(LsmNamespace::VoiceSession, &lsm_key)? {
+                out.push(VoiceSession::decode_bin(&bytes)?);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn delete_voice_session(&mut self, lsm_key: &str, version_ns: u64) -> Result<()> {
         self.delete_raw(LsmNamespace::VoiceSession, lsm_key, version_ns)
     }
 
     pub fn put_voice_turn(&mut self, turn: &VoiceTurn) -> Result<()> {
+        self.put_voice_turn_raw(turn, turn.encode_bin())
+    }
+
+    /// Store pre-encoded `VoiceTurn` bytes unchanged (used by WAL replay so crash recovery
+    /// preserves the exact level-1/2/3 payload written at commit time).
+    pub fn put_voice_turn_raw(&mut self, turn: &VoiceTurn, raw_bytes: Vec<u8>) -> Result<()> {
         self.put_raw(
             LsmNamespace::VoiceTurn,
             &turn.lsm_key(),
             turn.speech_end_ns.max(turn.speech_start_ns),
-            turn.encode_bin(),
+            raw_bytes,
         )
     }
 
@@ -7008,6 +8264,14 @@ impl EvalLsmStore {
         (track, chunk)
     }
 
+    /// O(1) point lookup of a single `VoiceTurn` by its LSM key.
+    pub fn get_voice_turn(&self, lsm_key: &str) -> Result<Option<VoiceTurn>> {
+        match self.get_exact(LsmNamespace::VoiceTurn, lsm_key)? {
+            Some(b) => Ok(Some(VoiceTurn::decode_bin(&b)?)),
+            None => Ok(None),
+        }
+    }
+
     /// O(1) point lookup of `MediaTrack` metadata without loading all tracks or all chunks.
     pub fn get_media_track_meta(&self, track_id: &str) -> Result<Option<MediaTrack>> {
         match self.get_exact(LsmNamespace::MediaTrack, track_id)? {
@@ -7020,7 +8284,7 @@ impl EvalLsmStore {
     /// `<track_id>:` prefix scan would also return the rows of a longer id such as
     /// `<track_id>:agent`. Keep only keys whose remainder after the prefix is exactly ten ASCII
     /// digits; this is unambiguous for keys already on disk.
-    fn scan_media_chunk_rows(&self, track_id: &str) -> Result<Vec<(String, Vec<u8>)>> {
+    pub(crate) fn scan_media_chunk_rows(&self, track_id: &str) -> Result<Vec<(String, Vec<u8>)>> {
         let prefix = format!("{track_id}:");
         let mut rows = self.scan_prefix(LsmNamespace::MediaChunk, &prefix)?;
         rows.retain(|(k, _)| {
@@ -7410,7 +8674,8 @@ impl EvalLsmStore {
             return Ok(out);
         }
         Ok(self
-            .merged_prefix(prefix.clone(), None)?
+            .merged_prefix(prefix.clone(), None, None)?
+            .unwrap_or_default()
             .into_iter()
             .filter(|(_, e)| !(e.deleted && ns == LsmNamespace::Score))
             .map(|(k, e)| KeyedSnapshotRow {
@@ -8544,6 +9809,129 @@ const SST_BLOCK_ENTRIES: usize = 64;
 /// occupy their own blocks for O(1) point seeks and O(N) paged snapshot scans.
 const SST_BLOCK_MAX_RAW_BYTES: usize = 256 * 1024;
 
+fn encode_entries_raw<'a>(
+    entries: impl ExactSizeIterator<Item = (&'a str, &'a LsmEntry)>,
+) -> Vec<u8> {
+    let mut raw_blk = Vec::new();
+    varint::encode_u64(entries.len() as u64, &mut raw_blk);
+    for (k, e) in entries {
+        varint::encode_u64(k.len() as u64, &mut raw_blk);
+        raw_blk.extend_from_slice(k.as_bytes());
+        raw_blk.extend_from_slice(&e.version_ns.to_le_bytes());
+        raw_blk.push(if e.deleted { 1 } else { 0 });
+        varint::encode_u64(e.payload.len() as u64, &mut raw_blk);
+        raw_blk.extend_from_slice(&e.payload);
+    }
+    raw_blk
+}
+
+fn memory_raw_block(mem: &MemoryRecord) -> (usize, Vec<u8>) {
+    let key = EvalLsmStore::composite_key(LsmNamespace::Memory, &mem.memory_id);
+    let entry = LsmEntry {
+        version_ns: mem.recorded_ns,
+        deleted: false,
+        payload: mem.encode_bin(),
+    };
+    let raw_blk = encode_entries_raw(std::iter::once((key.as_str(), &entry)));
+    (key.len(), raw_blk)
+}
+
+/// Returns the uncompressed SST single-entry block size for `mem`.
+pub(crate) fn memory_raw_block_len(mem: &MemoryRecord) -> usize {
+    memory_raw_block(mem).1.len()
+}
+
+/// Computes `(json_raw_bytes, json_lz4_bytes)` for a memory content blob encoded as a JSON string.
+pub(crate) fn memory_content_json_sizes(text: &str) -> (usize, usize) {
+    let mut json_str = String::with_capacity(text.len().saturating_add(2));
+    crate::codec::json::write_escaped_str(text, &mut json_str);
+    let raw = json_str.len();
+    let lz4_len = lz4::compress(json_str.as_bytes()).len();
+    (raw, lz4_len)
+}
+
+/// Checks whether a newly ingested memory record fits within the Eval LSM SST block and index caps.
+///
+/// When `content` is `Some((content_raw, content_lz4))`, `mem` carries an empty `content` string
+/// and `content` holds the precomputed JSON-string raw and LZ4 sizes of its deferred content blob.
+pub(crate) fn check_new_memory_fits(
+    mem: &MemoryRecord,
+    content: Option<(usize, usize)>,
+) -> Result<()> {
+    let limit = MAX_NEW_MEMORY_BLOCK_BYTES;
+    let (key_len, raw_blk) = memory_raw_block(mem);
+    if key_len.saturating_mul(4).saturating_add(64 * 1024) > limit {
+        return Err(DbError::PayloadTooLarge(format!(
+            "memory_id length ({key_len} bytes) exceeds maximum SST index budget ({limit} bytes)"
+        )));
+    }
+    let raw_size = match content {
+        Some((content_raw, _)) => raw_blk.len().saturating_add(content_raw),
+        None => raw_blk.len(),
+    };
+    if raw_size > MAX_SST_BLOCK_RAW_BYTES {
+        return Err(DbError::PayloadTooLarge(format!(
+            "memory record raw size ({raw_size} bytes) exceeds maximum SST block size ({MAX_SST_BLOCK_RAW_BYTES} bytes)"
+        )));
+    }
+    if raw_size.saturating_add(5) > limit {
+        let lz4_size = match content {
+            Some((_, content_lz4)) => lz4::compress(&raw_blk).len().saturating_add(content_lz4),
+            None => lz4::compress(&raw_blk).len(),
+        };
+        if lz4_size > limit {
+            return Err(DbError::PayloadTooLarge(format!(
+                "memory record compressed size ({lz4_size} bytes) exceeds maximum SST block limit ({limit} bytes)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Applies superseding metadata updates to `old` in place and validates its resulting size only
+/// when `check_size` is true and `old` already fitted before superseding.
+pub(crate) fn check_superseded_memory_fits(
+    old: &mut MemoryRecord,
+    new_valid_until_ns: u64,
+    new_memory_id: &str,
+    new_recorded_ns: u64,
+    check_size: bool,
+) -> Result<()> {
+    let prev_valid_until = old.valid_until_ns;
+    let prev_superseded_by = old.superseded_by.replace(new_memory_id.to_string());
+    let prev_recorded_ns = old.recorded_ns;
+    old.valid_until_ns = Some(new_valid_until_ns);
+    old.recorded_ns = new_recorded_ns;
+    if check_size && let Err(err) = check_new_memory_fits(old, None) {
+        let next_valid_until = old.valid_until_ns;
+        let next_superseded_by = std::mem::replace(&mut old.superseded_by, prev_superseded_by);
+        let next_recorded_ns = old.recorded_ns;
+        old.valid_until_ns = prev_valid_until;
+        old.recorded_ns = prev_recorded_ns;
+        let fitted_before = check_new_memory_fits(old, None).is_ok();
+        old.valid_until_ns = next_valid_until;
+        old.superseded_by = next_superseded_by;
+        old.recorded_ns = next_recorded_ns;
+        if fitted_before {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+/// Returns `Some(meta_len)` if the `.tsst` file header at `path` declares an index larger than
+/// `MAX_SST_META_BYTES` (so remote object-store range readers would refuse it).
+pub(crate) fn sst_file_meta_len_over_remote_cap(path: &Path) -> Option<u64> {
+    let mut f = File::open(path).ok()?;
+    let mut head = [0u8; 8];
+    f.read_exact(&mut head).ok()?;
+    if &head[0..4] != TSST_MAGIC {
+        return None;
+    }
+    let meta_len = u32::from_le_bytes(head[4..8].try_into().unwrap()) as u64;
+    (meta_len > MAX_SST_META_BYTES).then_some(meta_len)
+}
+
 fn decode_entries_raw(raw: &[u8]) -> Result<Vec<(String, LsmEntry)>> {
     let mut pos = 0;
     let n = varint::decode_u64(raw, &mut pos)? as usize;
@@ -8630,16 +10018,7 @@ fn write_sst(
         let blk_idx = blocks.len();
         let b_min = chunk.first().unwrap().0.clone();
         let b_max = chunk.last().unwrap().0.clone();
-        let mut raw_blk = Vec::new();
-        varint::encode_u64(chunk.len() as u64, &mut raw_blk);
-        for (k, e) in chunk {
-            varint::encode_u64(k.len() as u64, &mut raw_blk);
-            raw_blk.extend_from_slice(k.as_bytes());
-            raw_blk.extend_from_slice(&e.version_ns.to_le_bytes());
-            raw_blk.push(if e.deleted { 1 } else { 0 });
-            varint::encode_u64(e.payload.len() as u64, &mut raw_blk);
-            raw_blk.extend_from_slice(&e.payload);
-        }
+        let raw_blk = encode_entries_raw(chunk.iter().map(|(k, e)| (k.as_str(), *e)));
         let comp = lz4::compress(&raw_blk);
         let stored = if let Some(kr) = active_kr {
             let aad = format!("tsst:{id}:blk:{blk_idx}");
@@ -8852,7 +10231,6 @@ fn parse_sst_meta_slice(
     let bloom = BloomFilter::decode(&m[pos..bloom_end])?;
     pos = bloom_end;
 
-    const MAX_SST_BLOCK_BYTES: u32 = 64 * 1024 * 1024;
     let max_data_end = file_size_bytes.saturating_sub(4);
     let mut blocks = Vec::new();
     if pos < m.len() && m[pos] == 0xB2 {
@@ -9021,16 +10399,19 @@ fn read_sst_meta(
         return Err(DbError::Corruption(format!("CRC32C mismatch in {:?}", path)));
     }
     let meta_len_u64 = u32::from_le_bytes(data[4..8].try_into().unwrap()) as u64;
-    if meta_len_u64 > MAX_SST_META_BYTES {
+    let meta_end_u64 = 8u64.saturating_add(meta_len_u64);
+    let meta_past_end = meta_end_u64.saturating_add(4) > data.len() as u64;
+    if meta_len_u64 > MAX_SST_META_BYTES && meta_past_end {
         return Err(DbError::Corruption(format!(
             "invalid .tsst meta_len {meta_len_u64} exceeds MAX_SST_META_BYTES ({MAX_SST_META_BYTES})"
         )));
     }
-    let meta_len = meta_len_u64 as usize;
+    let meta_len = usize::try_from(meta_len_u64)
+        .map_err(|_| DbError::Corruption("meta_len overflow in .tsst".into()))?;
     let meta_end = 8usize
         .checked_add(meta_len)
         .ok_or_else(|| DbError::Corruption("meta_len overflow in .tsst".into()))?;
-    if meta_end.checked_add(4).is_none_or(|e| e > data.len()) {
+    if meta_past_end {
         return Err(DbError::Corruption("truncated meta in .tsst".into()));
     }
     let mut meta = parse_sst_meta_slice(
@@ -9134,7 +10515,10 @@ fn decode_sst_block_buf(
     };
     let raw = lz4::decompress(comp)?;
     #[cfg(test)]
-    add_snapshot_scan_bytes_read(raw.len());
+    {
+        add_snapshot_scan_bytes_read(raw.len());
+        inc_sst_block_read_count();
+    }
     decode_entries_raw(&raw)
 }
 
@@ -9778,7 +11162,10 @@ fn decode_legacy_sst(sst: &SstMeta, data: &[u8]) -> Result<Vec<(String, LsmEntry
     }
     let raw = lz4::decompress(&data[body_len_off + 4..body_end])?;
     #[cfg(test)]
-    add_snapshot_scan_bytes_read(raw.len());
+    {
+        add_snapshot_scan_bytes_read(raw.len());
+        inc_sst_block_read_count();
+    }
     decode_entries_raw(&raw)
 }
 
@@ -13453,6 +14840,74 @@ mod tests {
     }
 
     #[test]
+    fn get_voice_turn_respects_tombstones_and_decode_errors() {
+        let dir = std::env::temp_dir()
+            .join(format!("voice-turn-point-get-{}", SpanId::new_random().to_hex()));
+        let mut lsm = EvalLsmStore::open(&dir, 64 * 1024).unwrap();
+        let tid = TraceId::new_random();
+        let turn = VoiceTurn {
+            turn_id: "vt_point_1".into(),
+            trace_id: tid,
+            span_id: None,
+            user_id: "alice".into(),
+            turn_index: 0,
+            speech_start_ns: 1_000,
+            speech_end_ns: 2_000,
+            spoken_text: "hello world".into(),
+            ..VoiceTurn::default()
+        };
+        let key = turn.lsm_key();
+
+        assert_eq!(lsm.get_voice_turn(&key).unwrap(), None);
+
+        let summary = |t: VoiceTurn| (t.turn_id, t.trace_id, t.user_id, t.spoken_text, t.speech_end_ns);
+
+        // Visible from memtable and after flush from SST.
+        lsm.put_voice_turn(&turn).unwrap();
+        assert_eq!(
+            lsm.get_voice_turn(&key).unwrap().map(summary),
+            Some(("vt_point_1".into(), tid, "alice".into(), "hello world".into(), 2_000))
+        );
+        lsm.flush().unwrap();
+        assert_eq!(
+            lsm.get_voice_turn(&key).unwrap().map(summary),
+            Some(("vt_point_1".into(), tid, "alice".into(), "hello world".into(), 2_000))
+        );
+
+        // Hidden by a newer tombstone, including after flushing the tombstone and replaying the
+        // older turn into the memtable.
+        lsm.delete_voice_turn(&key, 5_000).unwrap();
+        assert_eq!(lsm.get_voice_turn(&key).unwrap(), None);
+        lsm.flush().unwrap();
+        assert_eq!(lsm.get_voice_turn(&key).unwrap(), None);
+        lsm.put_voice_turn_raw(&turn, turn.encode_bin()).unwrap();
+        assert_eq!(
+            lsm.get_voice_turn(&key).unwrap(),
+            None,
+            "an older replayed voice turn must remain hidden behind a newer flushed tombstone"
+        );
+
+        // A strictly newer revision becomes visible again.
+        let mut newer = turn.clone();
+        newer.speech_end_ns = 9_000;
+        newer.spoken_text = "updated turn".into();
+        lsm.put_voice_turn(&newer).unwrap();
+        assert_eq!(
+            lsm.get_voice_turn(&key).unwrap().map(summary),
+            Some(("vt_point_1".into(), tid, "alice".into(), "updated turn".into(), 9_000))
+        );
+
+        // Corrupted payload bytes surface as an error rather than silently returning None.
+        let bad_key = format!("{}:000001:vt_corrupt", tid.to_hex());
+        lsm.put_raw(LsmNamespace::VoiceTurn, &bad_key, 10_000, vec![0xFF, 0x00, 0x01])
+            .unwrap();
+        assert!(lsm.get_voice_turn(&bad_key).is_err());
+
+        drop(lsm);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn tra285_pending_value_cannot_outlive_newer_delete_during_eval_merge() {
         let dir =
             std::env::temp_dir().join(format!("tra285-eval-{}", SpanId::new_random().to_hex()));
@@ -15870,7 +17325,7 @@ mod tests {
             lsm.ssts[0].min_key
         );
 
-        let expected = lsm.merged_prefix(prefix.clone(), None).unwrap();
+        let expected = lsm.merged_prefix(prefix.clone(), None, None).unwrap().unwrap();
         assert_eq!(
             expected.get(&format!("{prefix}ut_k")).unwrap().payload,
             b"fresh_k"
@@ -15951,6 +17406,301 @@ mod tests {
         );
 
         drop(lsm);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn seeded_base64_random(mut state: u64, len: usize) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let mut x = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            for _ in 0..10 {
+                if out.len() == len {
+                    break;
+                }
+                out.push(ALPHABET[(x & 63) as usize]);
+                x >>= 6;
+            }
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    fn make_test_memory(memory_id: String, content: String, ts: u64) -> MemoryRecord {
+        MemoryRecord {
+            memory_id,
+            tier: crate::memory::MemoryTier::Semantic,
+            agent_name: "agent".into(),
+            user_id: "u1".into(),
+            conversation_id: "c1".into(),
+            content,
+            edges: Vec::new(),
+            confidence: 0.9,
+            salience: 0.8,
+            valid_from_ns: ts,
+            valid_until_ns: None,
+            recorded_ns: ts,
+            superseded_by: None,
+            source_trace_id: None,
+            source_span_id: None,
+            tags: Vec::new(),
+            attributes: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn oversized_memory_block_reopens() {
+        let big_content = seeded_base64_random(0x9E37_79B9_7F4A_7C15, 70 * 1024 * 1024);
+
+        // 1. Plaintext 70 MiB incompressible memory block flushes and reopens cleanly.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_oversized_mem_plain_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let mem = make_test_memory("mem_big_plain".into(), big_content.clone(), 1_000);
+            let mut lsm = EvalLsmStore::open(&dir, 4 * 1024 * 1024).unwrap();
+            lsm.put_memory(&mem).unwrap();
+            lsm.flush().unwrap();
+            drop(lsm);
+
+            let reopened = EvalLsmStore::open(&dir, 4 * 1024 * 1024).unwrap();
+            let got = reopened
+                .get_memory("mem_big_plain")
+                .unwrap()
+                .expect("plain oversized memory must reopen");
+            assert_eq!(got.content.len(), big_content.len());
+            assert_eq!(got.content, big_content);
+            drop(reopened);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 2. Encrypted (KeyRing) 70 MiB incompressible memory block flushes and reopens cleanly.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_oversized_mem_tde_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let kr = KeyRing::new(1, [0x42; 32]);
+            let mem = make_test_memory("mem_big_tde".into(), big_content.clone(), 2_000);
+            let mut lsm = EvalLsmStore::open_with_keyring(&dir, 4 * 1024 * 1024, Some(kr.clone()))
+                .unwrap();
+            lsm.put_memory(&mem).unwrap();
+            lsm.flush().unwrap();
+            drop(lsm);
+
+            let reopened =
+                EvalLsmStore::open_with_keyring(&dir, 4 * 1024 * 1024, Some(kr)).unwrap();
+            let got = reopened
+                .get_memory("mem_big_tde")
+                .unwrap()
+                .expect("encrypted oversized memory must reopen");
+            assert_eq!(got.content.len(), big_content.len());
+            assert_eq!(got.content, big_content);
+            drop(reopened);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 3. 17 MiB memory_id produces an SST index > 64 MiB: local reopen succeeds and
+        //    object-store upload skips it so it stays local.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_oversized_mem_id_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let long_id = "k".repeat(17 * 1024 * 1024);
+            let mem = make_test_memory(long_id.clone(), "small content".into(), 3_000);
+            let mut lsm = EvalLsmStore::open(&dir, 4 * 1024 * 1024).unwrap();
+            lsm.put_memory(&mem).unwrap();
+            lsm.flush().unwrap();
+
+            let sst_paths: Vec<PathBuf> = fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("tsst"))
+                .collect();
+            assert!(!sst_paths.is_empty());
+            assert!(
+                sst_paths
+                    .iter()
+                    .any(|p| sst_file_meta_len_over_remote_cap(p).is_some()),
+                "17 MiB memory_id SST index should exceed 64 MiB remote cap"
+            );
+            let store: Arc<dyn ObjectStore> =
+                Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+            let uploaded = lsm.upload_local_ssts_to_object_store(&store, "pref").unwrap();
+            assert!(
+                uploaded.is_empty(),
+                "SST with index > 64 MiB must be skipped during object-store upload"
+            );
+            drop(lsm);
+
+            let reopened = EvalLsmStore::open(&dir, 4 * 1024 * 1024).unwrap();
+            let got = reopened
+                .get_memory(&long_id)
+                .unwrap()
+                .expect("17 MiB id memory must reopen locally");
+            assert_eq!(got.memory_id.len(), long_id.len());
+            assert_eq!(got.content, "small content");
+            drop(reopened);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn compaction_splits_long_ids() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_compact_long_ids_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut lsm = EvalLsmStore::open(&dir, 64 * 1024 * 1024).unwrap();
+        let mut ids = Vec::new();
+        for i in 0..4usize {
+            let mut id = format!("id_{i}_");
+            id.push_str(&"x".repeat(15 * 1024 * 1024 - id.len()));
+            let mem = make_test_memory(id.clone(), format!("payload_{i}"), 10_000 + i as u64);
+            lsm.put_memory(&mem).unwrap();
+            lsm.flush().unwrap();
+            ids.push(id);
+        }
+        lsm.compact_all().unwrap();
+
+        let sst_paths: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("tsst"))
+            .collect();
+        assert!(
+            sst_paths.len() >= 4,
+            "compaction must split 4 x 15 MiB keys across separate SSTs, got {}",
+            sst_paths.len()
+        );
+        for p in &sst_paths {
+            assert!(
+                sst_file_meta_len_over_remote_cap(p).is_none(),
+                "compacted SST {:?} index must stay below 64 MiB",
+                p
+            );
+        }
+        drop(lsm);
+
+        let reopened = EvalLsmStore::open(&dir, 64 * 1024 * 1024).unwrap();
+        for (i, id) in ids.iter().enumerate() {
+            let got = reopened
+                .get_memory(id)
+                .unwrap()
+                .unwrap_or_else(|| panic!("missing compacted memory {i}"));
+            assert_eq!(got.content, format!("payload_{i}"));
+        }
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_new_memory_fits_accounts_for_lz4_frame_header() {
+        let limit = MAX_NEW_MEMORY_BLOCK_BYTES;
+        let base = make_test_memory("mem_hdr_edge".into(), String::new(), 1_000);
+        let empty_raw_len = memory_raw_block_len(&base);
+        // Aim for raw_size == limit - 2 (in (limit - 5, limit]): incompressible payload + 5-byte
+        // LZ4 frame header exceeds `limit`, so `check_new_memory_fits` must refuse it.
+        let target_content_len = limit.saturating_sub(empty_raw_len).saturating_sub(4);
+        let mut mem = make_test_memory(
+            "mem_hdr_edge".into(),
+            seeded_base64_random(0x55AA_33CC_77EE_1199, target_content_len),
+            1_000,
+        );
+        let actual_raw = memory_raw_block_len(&mem);
+        // Fine-tune content length so actual_raw lands squarely in (limit - 5, limit].
+        if actual_raw > limit {
+            mem.content.truncate(mem.content.len() - (actual_raw - (limit - 2)));
+        } else if actual_raw <= limit - 5 {
+            let extra = (limit - 2) - actual_raw;
+            mem.content
+                .push_str(&seeded_base64_random(0x1357_9BDF_2468_ACE0, extra));
+        }
+        let tuned_raw = memory_raw_block_len(&mem);
+        assert!(
+            tuned_raw > limit - 5 && tuned_raw <= limit,
+            "expected tuned_raw in (limit - 5, limit], got {tuned_raw} vs limit {limit}"
+        );
+        let err = check_new_memory_fits(&mem, None)
+            .expect_err("incompressible memory in (limit - 5, limit] must fail due to 5-byte LZ4 frame header");
+        assert!(matches!(err, DbError::PayloadTooLarge(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn voice_session_index_keeps_newer_session_after_stale_delete() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_voice_idx_stale_del_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut lsm = EvalLsmStore::open(&dir, 64 * 1024).unwrap();
+        let tid = TraceId([0x11; 16]);
+        let lsm_key = format!("{}:call-1", tid.to_hex());
+        let sess = VoiceSession {
+            session_id: "call-1".into(),
+            trace_id: tid,
+            start_ns: 1000,
+            end_ns: 2000,
+            user_id: "tenant_a".into(),
+            ..Default::default()
+        };
+        lsm.put_voice_session(&sess).unwrap();
+        lsm.flush().unwrap();
+
+        // Warm the in-memory `voice_session_index` from the flushed SSTable.
+        let before = lsm.get_voice_sessions_by_id("call-1").unwrap();
+        assert_eq!(before.len(), 1, "initial lookup must see flushed live session");
+
+        // Apply a stale tombstone (version 1500 < live version 2000).
+        lsm.delete_voice_session(&lsm_key, 1500).unwrap();
+
+        // Running store and reopened store must agree: the newer SSTable record is still live.
+        let running_after_stale = lsm.get_voice_sessions_by_id("call-1").unwrap();
+        assert_eq!(
+            running_after_stale.len(),
+            1,
+            "running store must retain live session after stale delete"
+        );
+        lsm.flush().unwrap();
+        drop(lsm);
+
+        let mut reopened = EvalLsmStore::open(&dir, 64 * 1024).unwrap();
+        let reopened_after_stale = reopened.get_voice_sessions_by_id("call-1").unwrap();
+        assert_eq!(
+            reopened_after_stale.len(),
+            1,
+            "reopened store must match running store after stale delete"
+        );
+
+        // Apply a newer tombstone (version 3000 > live version 2000).
+        reopened.delete_voice_session(&lsm_key, 3000).unwrap();
+        assert!(
+            reopened.get_voice_sessions_by_id("call-1").unwrap().is_empty(),
+            "running store must hide session after newer delete"
+        );
+        reopened.flush().unwrap();
+        drop(reopened);
+
+        let reopened2 = EvalLsmStore::open(&dir, 64 * 1024).unwrap();
+        assert!(
+            reopened2.get_voice_sessions_by_id("call-1").unwrap().is_empty(),
+            "reopened store must hide session after newer delete"
+        );
+
+        drop(reopened2);
         let _ = fs::remove_dir_all(&dir);
     }
 }
