@@ -26,9 +26,9 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"os"
-	"regexp"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -189,20 +189,20 @@ type ClientConfig struct {
 	BackoffBase    time.Duration
 	// BackoffMax caps both exponential backoff and server Retry-After delays.
 	// Zero defaults to DefaultBackoffMax (10s).
-	BackoffMax         time.Duration
-	CACertPath             string
-	ClientCertPath         string
-	ClientKeyPath          string
-	InsecureSkip           bool
+	BackoffMax     time.Duration
+	CACertPath     string
+	ClientCertPath string
+	ClientKeyPath  string
+	InsecureSkip   bool
 	// TrustedRedirectOrigins lists additional normalized origins (scheme://host[:port])
 	// allowed for 307/308 credentialed redirects beyond the exact request origin.
 	// HTTPS-to-HTTP downgrades and userinfo are always refused.
 	TrustedRedirectOrigins []string
 	BatchExport            bool
-	BatchSize          int
-	BatchFlushInterval time.Duration
-	MaxQueueSize       int
-	MaxBatchAge        time.Duration
+	BatchSize              int
+	BatchFlushInterval     time.Duration
+	MaxQueueSize           int
+	MaxBatchAge            time.Duration
 	// OnDrop is invoked when a span is dropped because the queue is full or
 	// closed. Spans that were encoded before dropping arrive in their JSON form
 	// (numbers as json.Number).

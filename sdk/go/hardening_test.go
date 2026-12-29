@@ -1966,7 +1966,9 @@ func TestSplittableRejectionStatuses(t *testing.T) {
 			t.Fatalf("HTTP %d server-reported ambiguity must not split", status)
 		}
 	}
-	if isSplittableRejection(&HTTPError{Status: 409}) { t.Fatal("plain 409 must not split") }
+	if isSplittableRejection(&HTTPError{Status: 409}) {
+		t.Fatal("plain 409 must not split")
+	}
 }
 
 func TestServerReportedAmbiguousWriteReturnsAmbiguousWriteError(t *testing.T) {
@@ -2180,7 +2182,6 @@ func TestQuerySQLReadOnlyClassificationAndAmbiguity(t *testing.T) {
 		}
 	}
 }
-
 
 func TestSdkHardening(t *testing.T) {
 	t.Run("B1_IngestSpanNilRejectedLocally", func(t *testing.T) {
