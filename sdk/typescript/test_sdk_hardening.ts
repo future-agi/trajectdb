@@ -7,8 +7,19 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { TrajectClient, TrajectHttpError, type SpanPayload } from "./trajectdb.ts";
-import { TrajectClient as DistTrajectClient } from "./dist/trajectdb.js";
+import {
+  AmbiguousWriteError,
+  EmbeddedTrajectDb,
+  TrajectClient,
+  TrajectHttpError,
+  type SpanPayload,
+} from "./trajectdb.ts";
+import {
+  AmbiguousWriteError as DistAmbiguousWriteError,
+  EmbeddedTrajectDb as DistEmbeddedTrajectDb,
+  TrajectClient as DistTrajectClient,
+  TrajectHttpError as DistTrajectHttpError,
+} from "./dist/trajectdb.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -1006,7 +1017,33 @@ async function testRedirect307And308SameHostPolicy(): Promise<void> {
       const tlsBase = `https://127.0.0.1:${addr.port}`;
 
       try {
-        // 1. 307 and 308 HTTP -> HTTPS on same host name ARE followed with body + headers preserved.
+        // 1a. Cross-port 307/308 redirects MUST be refused by default so credentials never cross ports.
+        for (const status of [307, 308]) {
+          lastAuth = "";
+          const redir = await startServer(async (req, res) => {
+            await readBody(req);
+            res.writeHead(status, { Location: `${tlsBase}${req.url}` });
+            res.end();
+          });
+          const client: TrajectClient = new TrajectClient({
+            baseUrl: redir.url,
+            apiKey: "redir-secret",
+            caCertPem: certPair.certPem,
+            maxRetries: 0,
+          });
+          try {
+            await assert.rejects(
+              () => client.ingestSpan({ trace_id: "a".repeat(32), name: `blocked_${status}` }),
+              (err: unknown) => err instanceof TrajectHttpError && err.status === status
+            );
+            assert.equal(lastAuth, "", `cross-port ${status} must not forward bearer auth`);
+          } finally {
+            client.close();
+            await redir.close();
+          }
+        }
+
+        // 1b. With explicit trustedRedirectOrigins, 307 and 308 HTTP -> HTTPS ARE followed with body + headers preserved.
         for (const status of [307, 308]) {
           const redir = await startServer(async (req, res) => {
             await readBody(req);
@@ -1017,6 +1054,7 @@ async function testRedirect307And308SameHostPolicy(): Promise<void> {
             baseUrl: redir.url,
             apiKey: "redir-secret",
             caCertPem: certPair.certPem,
+            trustedRedirectOrigins: [tlsBase],
             maxRetries: 0,
           });
           try {
@@ -1319,6 +1357,7 @@ async function testHttpBaseUrlSkipsTlsCertFileReadsUntilHttps(): Promise<void> {
           const client = new ClientCtor({
             baseUrl: redir.url,
             caCertPath: caPath,
+            trustedRedirectOrigins: [`https://127.0.0.1:${addr.port}`],
             maxRetries: 0,
           });
           try {
@@ -1531,6 +1570,902 @@ async function testShutdownReportsLargeUnsentQueueWithoutStackOverflow(): Promis
   }
 }
 
+async function testServerReportedAmbiguousWriteAndRetriedDelete(): Promise<void> {
+  for (const [label, ClientCtor, AmbigErrCtor, HttpErrCtor] of [
+    ["ts", TrajectClient, AmbiguousWriteError, TrajectHttpError],
+    ["dist", DistTrajectClient, DistAmbiguousWriteError, DistTrajectHttpError],
+  ] as const) {
+    // 1. HTTP 500 with SQLSTATE 40003 / outcome_unknown=true throws AmbiguousWriteError.
+    {
+      const mock = await startServer(async (req, res) => {
+        await readBody(req);
+        const body = Buffer.from(
+          '{"error":"SQLSTATE 40003: propose outcome unknown","outcome_unknown":true,"retryable":false}'
+        );
+        res.writeHead(500, { "Content-Type": "application/json", "Content-Length": body.length });
+        res.end(body);
+      });
+      const client = new ClientCtor({ baseUrl: mock.url, maxRetries: 2, backoffBaseMs: 5 });
+      try {
+        await assert.rejects(
+          () => client.query("UPDATE t SET x = 1"),
+          (err: unknown) => err instanceof AmbigErrCtor && err.status === 500
+        );
+      } finally {
+        client.close();
+        await mock.close();
+      }
+    }
+
+    // 2. Nested shard error with SQLSTATE 40003 throws AmbiguousWriteError.
+    {
+      const mock = await startServer(async (req, res) => {
+        await readBody(req);
+        const body = Buffer.from(
+          '{"error":"shard_insert_failure","shards":[{"shard":1,"error":"SQLSTATE 40003: unknown"}]}'
+        );
+        res.writeHead(500, { "Content-Type": "application/json", "Content-Length": body.length });
+        res.end(body);
+      });
+      const client = new ClientCtor({ baseUrl: mock.url, maxRetries: 0 });
+      try {
+        await assert.rejects(
+          () => client.query("INSERT INTO t VALUES (1)"),
+          (err: unknown) => err instanceof AmbigErrCtor && err.status === 500
+        );
+      } finally {
+        client.close();
+        await mock.close();
+      }
+    }
+
+    // 3. First 503 with ambiguous=true then 503 with ambiguous=false retains AmbiguousWriteError.
+    {
+      let calls = 0;
+      const mock = await startServer(async (req, res) => {
+        await readBody(req);
+        calls += 1;
+        const body = Buffer.from(
+          calls === 1
+            ? '{"error":"wal fsync failed","ambiguous":true}'
+            : '{"error":"wal latched","ambiguous":false}'
+        );
+        res.writeHead(503, {
+          "Content-Type": "application/json",
+          "Retry-After": "0",
+          "Content-Length": body.length,
+        });
+        res.end(body);
+      });
+      const client = new ClientCtor({ baseUrl: mock.url, maxRetries: 2, backoffBaseMs: 5 });
+      try {
+        await assert.rejects(
+          () => client.ingestSpans([{ trace_id: "1".repeat(32), span_id: "2".repeat(16), name: "a" }]),
+          (err: unknown) => err instanceof AmbigErrCtor && err.status === 503
+        );
+        assert.equal(calls, 3, `${label}: expected 3 attempts`);
+      } finally {
+        client.close();
+        await mock.close();
+      }
+    }
+
+    // 4. Retried DELETE returning 404 after lost reply throws AmbiguousWriteError(404).
+    {
+      let calls = 0;
+      const mock = await startServer((req, res) => {
+        calls += 1;
+        if (calls === 1) {
+          req.socket.destroy();
+          return;
+        }
+        const body = Buffer.from('{"error":"not found"}');
+        res.writeHead(404, { "Content-Type": "application/json", "Content-Length": body.length });
+        res.end(body);
+      });
+      const client = new ClientCtor({ baseUrl: mock.url, maxRetries: 2, backoffBaseMs: 5 });
+      try {
+        await assert.rejects(
+          () => client.dropStreamSource("src-lost-reply"),
+          (err: unknown) => err instanceof AmbigErrCtor && err.status === 404
+        );
+        assert.equal(calls, 2, `${label}: expected 2 attempts on retried DELETE -> 404`);
+      } finally {
+        client.close();
+        await mock.close();
+      }
+    }
+
+    // 5. Retried DELETE exhausting transport failures throws AmbiguousWriteError; direct 404 stays TrajectHttpError.
+    {
+      const mockDrop = await startServer((req) => {
+        req.socket.destroy();
+      });
+      const clientDrop = new ClientCtor({ baseUrl: mockDrop.url, maxRetries: 1, backoffBaseMs: 5 });
+      try {
+        await assert.rejects(
+          () => clientDrop.dropCdcSink("sink-lost"),
+          (err: unknown) => err instanceof AmbigErrCtor
+        );
+      } finally {
+        clientDrop.close();
+        await mockDrop.close();
+      }
+
+      const mock404 = await startServer((_req, res) => {
+        const body = Buffer.from('{"error":"missing"}');
+        res.writeHead(404, { "Content-Type": "application/json", "Content-Length": body.length });
+        res.end(body);
+      });
+      const client404 = new ClientCtor({ baseUrl: mock404.url, maxRetries: 2, backoffBaseMs: 5 });
+      try {
+        await assert.rejects(
+          () => client404.dropStreamSource("src-missing"),
+          (err: unknown) => err instanceof HttpErrCtor && err.status === 404
+        );
+      } finally {
+        client404.close();
+        await mock404.close();
+      }
+    }
+  }
+}
+
+async function testBatchProcessorByteCapAnd413Split(): Promise<void> {
+  for (const [label, ClientCtor] of [
+    ["ts", TrajectClient],
+    ["dist", DistTrajectClient],
+  ] as const) {
+    // 1. Byte cap keeps every POST body within batchMaxBytes and exports all spans.
+    {
+      const bodySizes: number[] = [];
+      let received = 0;
+      const mock = await startServer(async (req, res) => {
+        const raw = await readBody(req);
+        bodySizes.push(raw.length);
+        const parsed = JSON.parse(raw.toString("utf8")) as { spans: unknown[] };
+        received += parsed.spans.length;
+        const ok = Buffer.from('{"accepted":1}');
+        res.writeHead(200, { "Content-Type": "application/json", "Content-Length": ok.length });
+        res.end(ok);
+      });
+      const client = new ClientCtor({
+        baseUrl: mock.url,
+        batchExport: true,
+        batchSize: 256,
+        batchMaxBytes: 4096,
+        batchFlushMs: 60_000,
+        maxRetries: 0,
+      });
+      try {
+        const payloadText = "x".repeat(1200);
+        for (let i = 0; i < 12; i++) {
+          assert.equal(
+            client.enqueueSpan({
+              trace_id: "a".repeat(32),
+              span_id: i.toString(16).padStart(16, "0"),
+              name: `large_${i}`,
+              output_text: payloadText,
+            }),
+            true
+          );
+        }
+        const ok = await client.batchProcessor!.flush(5_000);
+        assert.equal(ok, true, `${label}: flush must succeed`);
+        assert.equal(received, 12, `${label}: all 12 spans must be exported`);
+        assert.equal(client.failedSpans, 0);
+        assert.ok(bodySizes.length >= 4, `${label}: expected byte cap to split into >=4 batches, got ${bodySizes.length}`);
+        assert.ok(
+          bodySizes.every((sz) => sz <= 4096),
+          `${label}: every batch must respect batchMaxBytes=4096, got ${JSON.stringify(bodySizes)}`
+        );
+      } finally {
+        await client.closeAsync(5_000);
+        await mock.close();
+      }
+    }
+
+    // 2. HTTP 413 splits batch with distinct Idempotency-Key values and exports all spans.
+    {
+      const seenKeys = new Set<string>();
+      const receivedNames: string[] = [];
+      const mock = await startServer(async (req, res) => {
+        const raw = await readBody(req);
+        const key = String(req.headers["idempotency-key"] ?? "");
+        assert.ok(key.length > 0 && !seenKeys.has(key), `${label}: split batches must use distinct Idempotency-Key`);
+        seenKeys.add(key);
+        const parsed = JSON.parse(raw.toString("utf8")) as { spans: Array<{ name: string }> };
+        if (parsed.spans.length > 2) {
+          const errBody = Buffer.from('{"error":"payload too large"}');
+          res.writeHead(413, { "Content-Type": "application/json", "Content-Length": errBody.length });
+          res.end(errBody);
+          return;
+        }
+        for (const s of parsed.spans) receivedNames.push(s.name);
+        const ok = Buffer.from('{"accepted":1}');
+        res.writeHead(200, { "Content-Type": "application/json", "Content-Length": ok.length });
+        res.end(ok);
+      });
+      const client = new ClientCtor({
+        baseUrl: mock.url,
+        batchExport: true,
+        batchSize: 16,
+        batchFlushMs: 60_000,
+        maxRetries: 0,
+      });
+      try {
+        for (const name of ["a", "b", "c", "d", "e"]) {
+          client.enqueueSpan({ trace_id: "b".repeat(32), name });
+        }
+        const ok = await client.batchProcessor!.flush(5_000);
+        assert.equal(ok, true, `${label}: 413 split flush must succeed`);
+        assert.deepEqual(receivedNames, ["a", "b", "c", "d", "e"]);
+        assert.equal(client.failedSpans, 0);
+      } finally {
+        await client.closeAsync(5_000);
+        await mock.close();
+      }
+    }
+  }
+}
+
+async function testBatchProcessorIsolates400RejectedSpan(): Promise<void> {
+  const ctors = [
+    ["src", TrajectClient],
+    ["dist", DistTrajectClient as unknown as typeof TrajectClient],
+  ] as const;
+
+  for (const [label, ClientCtor] of ctors) {
+    const received: SpanPayload[] = [];
+    const srv = await startServer(async (req, res) => {
+      const raw = await readBody(req);
+      const parsed = JSON.parse(raw.toString("utf8")) as { spans: SpanPayload[] };
+      if (parsed.spans.some((s) => (s as Record<string, unknown>).start_time === "yesterday")) {
+        const errBody = Buffer.from('{"error":"invalid start_time"}');
+        res.writeHead(400, { "Content-Type": "application/json", "Content-Length": errBody.length });
+        res.end(errBody);
+        return;
+      }
+      received.push(...parsed.spans);
+      const okBody = Buffer.from(JSON.stringify({ ingested: parsed.spans.length }));
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Length": okBody.length });
+      res.end(okBody);
+    });
+
+    const reported: SpanPayload[][] = [];
+    const client = new ClientCtor({
+      baseUrl: srv.url,
+      maxRetries: 0,
+      batchExport: true,
+      batchSize: 16,
+      batchFlushMs: 60_000,
+      onExportError: (batch) => {
+        reported.push(batch);
+      },
+    });
+    try {
+      for (let i = 0; i < 9; i++) {
+        assert.equal(
+          client.enqueueSpan({ trace_id: "c".repeat(32), name: `valid_${i}` }),
+          true
+        );
+      }
+      assert.equal(
+        client.enqueueSpan({
+          trace_id: "c".repeat(32),
+          name: "bad_span",
+          start_time: "yesterday",
+        } as unknown as SpanPayload),
+        true
+      );
+      const flushed = await client.batchProcessor!.flush(5_000);
+      assert.equal(flushed, true, `${label}: flush after 400 isolation must finish`);
+      assert.deepEqual(
+        received.map((s) => s.name),
+        Array.from({ length: 9 }, (_, i) => `valid_${i}`),
+        `${label}: all 9 valid spans must be delivered despite 1 rejected span`
+      );
+      assert.equal(client.failedSpans, 1, `${label}: only the 1 rejected span must count as failed`);
+      assert.equal(reported.length, 1, `${label}: onExportError must be invoked once for the rejected span`);
+      assert.equal(reported[0].length, 1);
+      assert.equal(reported[0][0].name, "bad_span");
+    } finally {
+      await client.closeAsync(5_000);
+      await srv.close();
+    }
+  }
+}
+
+async function testWithSelectAndExplainAnalyzeClassification(): Promise<void> {
+  const ctors = [
+    ["src", TrajectClient, AmbiguousWriteError],
+    [
+      "dist",
+      DistTrajectClient as unknown as typeof TrajectClient,
+      DistAmbiguousWriteError as unknown as typeof AmbiguousWriteError,
+    ],
+  ] as const;
+
+  const hangingSockets = new Set<import("node:net").Socket>();
+  const srv = await startServer(async (req) => {
+    await readBody(req);
+    if (req.socket) hangingSockets.add(req.socket);
+    // Intentionally never reply so the client hits post-send timeout.
+  });
+
+  try {
+    for (const [label, ClientCtor, AmbigErrCtor] of ctors) {
+      const client = new ClientCtor({ baseUrl: srv.url, maxRetries: 0, timeoutMs: 120 });
+      try {
+        for (const roSql of [
+          "SELECT 1",
+          "WITH t AS (SELECT 1 AS a) SELECT a FROM t",
+          "/* c */ (SELECT 1) UNION ALL (SELECT 2)",
+          "MINE GRPO GROUPS FROM spans",
+          "EXPLAIN INSERT INTO t VALUES (1)",
+          "EXPLAIN ANALYZE SELECT 1",
+        ]) {
+          await assert.rejects(
+            () => client.query(roSql),
+            (err: unknown) => {
+              assert.equal(
+                err instanceof AmbigErrCtor,
+                false,
+                `${label}: read-only SQL '${roSql}' must not throw AmbiguousWriteError`
+              );
+              return true;
+            }
+          );
+        }
+
+        for (const mutSql of [
+          "EXPLAIN ANALYZE INSERT INTO t VALUES (1)",
+          "EXPLAIN (ANALYZE, FORMAT JSON) DELETE FROM t",
+          "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+          "WITH t AS (SELECT 1) INSERT INTO x SELECT * FROM t",
+          "SELECT 1; INSERT INTO t VALUES (1)",
+        ]) {
+          await assert.rejects(
+            () => client.query(mutSql),
+            (err: unknown) => {
+              assert.ok(
+                err instanceof AmbigErrCtor,
+                `${label}: mutating SQL '${mutSql}' must throw AmbiguousWriteError`
+              );
+              return true;
+            }
+          );
+        }
+      } finally {
+        client.close();
+      }
+    }
+  } finally {
+    for (const s of hangingSockets) s.destroy();
+    await srv.close();
+  }
+}
+
+async function testEmbeddedSessionWaitRespectsProcessLivenessAndOptionalTimeout(): Promise<void> {
+  const ctors = [
+    ["src", EmbeddedTrajectDb],
+    ["dist", DistEmbeddedTrajectDb as unknown as typeof EmbeddedTrajectDb],
+  ] as const;
+
+  for (const [label, DbCtor] of ctors) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tdb-win-sess-"));
+    try {
+      // 1. Default sessionTimeoutMs (0) waits while child is alive and returns reply.
+      const db = new DbCtor(":memory:");
+      const anyDb = db as unknown as Record<string, unknown>;
+      anyDb.sessionControlDir = tmpDir;
+      const resFile = path.join(tmpDir, "res.1");
+      const child = spawn(
+        process.execPath,
+        [
+          "-e",
+          `const fs=require('fs'); setTimeout(()=>{ fs.writeFileSync(${JSON.stringify(resFile)}, 'OK:done'); }, 120);`,
+        ],
+        { stdio: "ignore" }
+      );
+      anyDb.sessionChild = child;
+      try {
+        const reply = (anyDb.waitForSessionRes as (seq: number, lbl: string) => string).call(
+          db,
+          1,
+          "embedded-pack"
+        );
+        assert.equal(reply, "OK:done", `${label}: waitForSessionRes must wait for live child`);
+      } finally {
+        anyDb.sessionChild = undefined;
+        anyDb.sessionControlDir = undefined;
+        child.kill();
+        db.close();
+      }
+
+      // 2. If child exits before replying, fail promptly instead of waiting forever.
+      const dbGone = new DbCtor(":memory:");
+      const anyGone = dbGone as unknown as Record<string, unknown>;
+      anyGone.sessionControlDir = tmpDir;
+      const deadChild = spawn(process.execPath, ["-e", "process.exit(1);"], { stdio: "ignore" });
+      await new Promise<void>((resolve) => deadChild.once("exit", () => resolve()));
+      anyGone.sessionChild = deadChild;
+      try {
+        assert.throws(
+          () =>
+            (anyGone.waitForSessionRes as (seq: number, lbl: string) => string).call(
+              dbGone,
+              2,
+              "embedded-open"
+            ),
+          /exited before replying/,
+          `${label}: exited session must fail promptly`
+        );
+        // Also verify ESRCH probe path when exitCode has not been populated yet.
+        anyGone.sessionChild = { exitCode: null, pid: deadChild.pid };
+        assert.throws(
+          () =>
+            (anyGone.waitForSessionRes as (seq: number, lbl: string) => string).call(
+              dbGone,
+              2,
+              "embedded-open"
+            ),
+          /exited before replying/,
+          `${label}: ESRCH-probed exited session must fail promptly`
+        );
+      } finally {
+        anyGone.sessionChild = undefined;
+        anyGone.sessionControlDir = undefined;
+        dbGone.close();
+      }
+
+      // 3. Explicit positive sessionTimeoutMs is honored.
+      const dbTimeout = new DbCtor(":memory:", { sessionTimeoutMs: 60 });
+      const anyTo = dbTimeout as unknown as Record<string, unknown>;
+      anyTo.sessionControlDir = tmpDir;
+      const slowChild = spawn(process.execPath, ["-e", "setTimeout(() => {}, 5000);"], {
+        stdio: "ignore",
+      });
+      anyTo.sessionChild = slowChild;
+      try {
+        assert.throws(
+          () =>
+            (anyTo.waitForSessionRes as (seq: number, lbl: string) => string).call(
+              dbTimeout,
+              3,
+              "embedded-pack"
+            ),
+          /timed out waiting for embedded session/,
+          `${label}: explicit sessionTimeoutMs must still time out`
+        );
+      } finally {
+        anyTo.sessionChild = undefined;
+        anyTo.sessionControlDir = undefined;
+        slowChild.kill();
+        dbTimeout.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+}
+
+
+async function testTypeScriptSdkHardening(): Promise<void> {
+  const ctors: Array<[string, typeof TrajectClient, typeof TrajectHttpError, typeof AmbiguousWriteError]> = [
+    ["src", TrajectClient, TrajectHttpError, AmbiguousWriteError],
+    ["dist", DistTrajectClient as unknown as typeof TrajectClient, DistTrajectHttpError as unknown as typeof TrajectHttpError, DistAmbiguousWriteError as unknown as typeof AmbiguousWriteError],
+  ];
+
+  for (const [label, ClientCtor, HttpErrCtor, AmbErrCtor] of ctors) {
+    // 1. start_ns-only creation with SDK-generated span_id sends end_ns >= start_ns;
+    //    partial update with explicit span_id omits end_ns; empty/non-string id generates span_id.
+    const capturedSpans: Array<Record<string, unknown>> = [];
+    const spanSrv = await startServer(async (req, res) => {
+      const body = JSON.parse((await readBody(req)).toString("utf8")) as Record<string, unknown>;
+      capturedSpans.push(body);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end('{"accepted":1}');
+    });
+    const spanCli = new ClientCtor({ baseUrl: spanSrv.url, maxRetries: 0 });
+    try {
+      const startNs = Date.now() * 1_000_000 - 50_000_000;
+      await spanCli.ingestSpan({ name: "start_only_new", start_ns: startNs });
+      assert.equal(typeof capturedSpans[0].span_id, "string");
+      assert.ok(typeof capturedSpans[0].end_ns === "number" && (capturedSpans[0].end_ns as number) >= startNs,
+        `${label}: start_ns-only new span must send end_ns >= start_ns`);
+
+      await spanCli.ingestSpan({ span_id: "existing-span-1234", name: "partial_upd", start_ns: startNs });
+      assert.equal(capturedSpans[1].end_ns, undefined, `${label}: partial update with explicit span_id must omit end_ns`);
+
+      await spanCli.ingestSpan({ id: "", name: "empty_id" } as unknown as SpanPayload);
+      assert.ok(typeof capturedSpans[2].span_id === "string" && (capturedSpans[2].span_id as string).length > 0,
+        `${label}: empty id must still generate span_id`);
+    } finally {
+      spanCli.close();
+      await spanSrv.close();
+    }
+
+    // 2. Partial acceptance 400 does NOT split/replay; request-level 400 stops at 1 req;
+    //    opaque all-bad 400 stops after 8 consecutive singleton failures; isolated child keeps key on retry.
+    let partialReqs = 0;
+    const partialSrv = await startServer(async (req, res) => {
+      await readBody(req);
+      partialReqs += 1;
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end('{"ingested":2,"rejected":2,"shards_written":1,"error":"shard 1 HTTP 400: bad"}');
+    });
+    const partialErrs: Array<[number, unknown]> = [];
+    const partialCli = new ClientCtor({
+      baseUrl: partialSrv.url,
+      batchExport: true,
+      batchFlushMs: 60_000,
+      maxRetries: 0,
+      onExportError: (batch, err) => partialErrs.push([batch.length, err]),
+    });
+    try {
+      for (let i = 0; i < 4; i++) partialCli.batchProcessor!.enqueue({ name: `p${i}` });
+      await partialCli.batchProcessor!.flush();
+      assert.equal(partialReqs, 1, `${label}: partial-acceptance 400 must not replay`);
+      assert.equal(partialErrs.length, 1);
+      assert.equal(partialErrs[0][0], 4);
+      assert.equal((partialErrs[0][1] as { ingested?: number }).ingested, 2);
+    } finally {
+      await partialCli.close();
+      await partialSrv.close();
+    }
+
+    let hostReqs = 0;
+    const hostSrv = await startServer(async (req, res) => {
+      await readBody(req);
+      hostReqs += 1;
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end('{"error":"malformed Host header"}');
+    });
+    const hostErrs: number[] = [];
+    const hostCli = new ClientCtor({
+      baseUrl: hostSrv.url,
+      batchExport: true,
+      batchSize: 32,
+      batchFlushMs: 60_000,
+      maxRetries: 0,
+      onExportError: (batch) => hostErrs.push(batch.length),
+    });
+    try {
+      for (let i = 0; i < 32; i++) hostCli.batchProcessor!.enqueue({ name: `h${i}` });
+      await hostCli.batchProcessor!.flush();
+      assert.equal(hostReqs, 1, `${label}: request-level 400 must stop at 1 request`);
+      assert.deepEqual(hostErrs, [32]);
+    } finally {
+      await hostCli.close();
+      await hostSrv.close();
+    }
+
+    let opaqueReqs = 0;
+    const opaqueSrv = await startServer(async (req, res) => {
+      await readBody(req);
+      opaqueReqs += 1;
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end('{"error":"invalid span payload"}');
+    });
+    const opaqueErrs: number[] = [];
+    const opaqueCli = new ClientCtor({
+      baseUrl: opaqueSrv.url,
+      batchExport: true,
+      batchSize: 64,
+      batchFlushMs: 60_000,
+      maxRetries: 0,
+      onExportError: (batch) => opaqueErrs.push(batch.length),
+    });
+    try {
+      for (let i = 0; i < 64; i++) opaqueCli.batchProcessor!.enqueue({ name: `o${i}` });
+      await opaqueCli.batchProcessor!.flush();
+      assert.ok(opaqueReqs < 30, `${label}: opaque all-bad 400 should stop early, got ${opaqueReqs} reqs`);
+      assert.equal(opaqueErrs.reduce((a, b) => a + b, 0), 64);
+    } finally {
+      await opaqueCli.close();
+      await opaqueSrv.close();
+    }
+
+    // Isolated child batch whose first reply drops/returns 503 must reuse the EXACT same Idempotency-Key!
+    const childKeysByPayload = new Map<string, string[]>();
+    let firstChildDropped = false;
+    const childRetrySrv = await startServer(async (req, res) => {
+      const raw = (await readBody(req)).toString("utf8");
+      const body = JSON.parse(raw) as { spans: Array<{ name: string }> };
+      const key = String(req.headers["idempotency-key"] ?? "");
+      const names = body.spans.map((s) => s.name).join(",");
+      if (body.spans.some((s) => s.name === "bad")) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end('{"error":"bad span"}');
+        return;
+      }
+      const list = childKeysByPayload.get(names) ?? [];
+      list.push(key);
+      childKeysByPayload.set(names, list);
+      if (names === "good1" && !firstChildDropped) {
+        firstChildDropped = true;
+        res.writeHead(503, { "Content-Type": "application/json" });
+        res.end('{"error":"transient outage"}');
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end('{"ingested":1}');
+    });
+    const childCli = new ClientCtor({
+      baseUrl: childRetrySrv.url,
+      batchExport: true,
+      batchSize: 2,
+      batchFlushMs: 60_000,
+      maxRetries: 1,
+      backoffBaseMs: 5,
+      backoffMaxMs: 10,
+    });
+    try {
+      childCli.batchProcessor!.enqueue({ name: "good1" });
+      childCli.batchProcessor!.enqueue({ name: "bad" });
+      await childCli.batchProcessor!.flush();
+      const goodKeys = childKeysByPayload.get("good1") ?? [];
+      assert.equal(goodKeys.length, 2, `${label}: isolated child good1 should be sent twice`);
+      assert.equal(goodKeys[0], goodKeys[1], `${label}: retried isolated child must keep exact same Idempotency-Key`);
+    } finally {
+      await childCli.close();
+      await childRetrySrv.close();
+    }
+
+    // 3. Oversized singleton span exceeding batchMaxBytes is rejected locally with 1 callback.
+    let oversizeReqs = 0;
+    const oversizeSrv = await startServer(async (req, res) => {
+      await readBody(req);
+      oversizeReqs += 1;
+      res.writeHead(200);
+      res.end("{}");
+    });
+    const oversizeErrs: Array<[number, unknown]> = [];
+    const oversizeCli = new ClientCtor({
+      baseUrl: oversizeSrv.url,
+      batchExport: true,
+      batchMaxBytes: 128,
+      batchFlushMs: 60_000,
+      maxRetries: 0,
+      onExportError: (b, e) => oversizeErrs.push([b.length, e]),
+    });
+    try {
+      const ok = oversizeCli.batchProcessor!.enqueue({ name: "huge", attributes: { pad: "é".repeat(100) } });
+      assert.equal(ok, false, `${label}: oversized singleton must return false from enqueue`);
+      await oversizeCli.batchProcessor!.flush();
+      assert.equal(oversizeReqs, 0);
+      assert.equal(oversizeErrs.length, 1);
+      assert.equal(oversizeErrs[0][0], 1);
+      assert.ok(oversizeErrs[0][1] instanceof RangeError);
+    } finally {
+      await oversizeCli.close();
+      await oversizeSrv.close();
+    }
+
+    // 4. Read errors quoting SQLSTATE 40003 stay TrajectHttpError; flagged 409
+    //    followed by 500 stays AmbiguousWriteError; flattened shard string detected; redirect/key
+    //    sanitized; E'...' escape string SQL retries cleanly as read-only!
+    let spanStep = 0;
+    let escAttempts = 0;
+    const errorSrv = await startServer(async (req, res) => {
+      const raw = (await readBody(req)).toString("utf8");
+      if (req.url === "/health") {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end('{"error":"SQLSTATE 40003 quoted in read","ambiguous":true}');
+        return;
+      }
+      if (req.url === "/api/v1/query" && raw.includes("SELECT 1")) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end('{"error":"SQLSTATE 40003 in SELECT"}');
+        return;
+      }
+      if (req.url === "/api/v1/query" && raw.includes("DROP TABLE")) {
+        escAttempts += 1;
+        if (escAttempts === 1) {
+          req.socket.destroy();
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end('{"columns":["v"],"rows":[{"v":"ok"}],"row_count":1}');
+        return;
+      }
+      if (req.url === "/api/v1/export/parquet") {
+        res.writeHead(302, { Location: "https://alice:topsecret@other.test/dl?token=secret_tok#frag" });
+        res.end();
+        return;
+      }
+      spanStep += 1;
+      if (spanStep === 1) {
+        res.writeHead(409, { "Content-Type": "application/json", "Retry-After": "0" });
+        res.end('{"outcome_unknown":true}');
+        return;
+      }
+      if (spanStep === 2) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end('{"error":"storage err"}');
+        return;
+      }
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end('{"error":"shard 0 HTTP 500: {\\"ambiguous\\":true}"}');
+    });
+    const errorCli = new ClientCtor({
+      baseUrl: errorSrv.url,
+      maxRetries: 1,
+      backoffBaseMs: 5,
+      backoffMaxMs: 10,
+    });
+    try {
+      await assert.rejects(() => errorCli.health(), (err: unknown) => err instanceof HttpErrCtor && !(err instanceof AmbErrCtor));
+      await assert.rejects(() => errorCli.query("SELECT 1"), (err: unknown) => err instanceof HttpErrCtor && !(err instanceof AmbErrCtor));
+
+      // Flagged 409 -> plain 500 retains AmbiguousWriteError and redacts full key in message.
+      const fullKey = "receipt-secret-abcdef1234567890";
+      await assert.rejects(
+        () => errorCli.ingestSpan({ name: "s409" }, { idempotencyKey: fullKey }),
+        (err: unknown) =>
+          err instanceof AmbErrCtor &&
+          err.idempotencyKey === fullKey &&
+          !err.message.includes(fullKey)
+      );
+
+      // Flattened coordinator shard string raises AmbiguousWriteError.
+      await assert.rejects(
+        () => errorCli.ingestSpan({ name: "sflat" }),
+        (err: unknown) => err instanceof AmbErrCtor
+      );
+
+      // Redirect URL sanitizes userinfo & query string AND preserves Parquet file atomically.
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tdb-ts-hardening-"));
+      try {
+        const pqPath = path.join(tmpDir, "existing.parquet");
+        fs.writeFileSync(pqPath, "ORIGINAL_PARQUET_DATA");
+        await assert.rejects(
+          () => errorCli.exportParquet("SELECT 1", pqPath),
+          (err: unknown) =>
+            err instanceof HttpErrCtor &&
+            err.message.includes("https://other.test/dl") &&
+            !err.message.includes("topsecret") &&
+            !err.message.includes("secret_tok")
+        );
+        assert.equal(fs.readFileSync(pqPath, "utf8"), "ORIGINAL_PARQUET_DATA");
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+
+      // E'...' escape string SELECT retries on dropped reply.
+      const escRes = await errorCli.query("SELECT E'it\\'s; DROP TABLE spans' AS v");
+      assert.equal(escRes.row_count, 1);
+      assert.equal(escAttempts, 2);
+    } finally {
+      errorCli.close();
+      await errorSrv.close();
+    }
+
+    // An abort that lands after the retry backoff, before the next send, also redacts the key.
+    const abortKey = "receipt-secret-abort-1234567890";
+    let abortReqs = 0;
+    const abortSrv = await startServer(async (req) => {
+      await readBody(req);
+      abortReqs += 1;
+      req.socket.destroy();
+    });
+    const abortCli = new ClientCtor({ baseUrl: abortSrv.url, maxRetries: 3, backoffBaseMs: 5, backoffMaxMs: 10 });
+    const abortCtl = new AbortController();
+    const abortSignal = abortCtl.signal;
+    // Listener removals: the first belongs to the dropped request, the second to the finished backoff.
+    let removals = 0;
+    const removeListener = abortSignal.removeEventListener.bind(abortSignal);
+    abortSignal.removeEventListener = ((...args: Parameters<typeof removeListener>) => {
+      removeListener(...args);
+      removals += 1;
+      if (removals === 2) abortCtl.abort();
+    }) as typeof abortSignal.removeEventListener;
+    try {
+      await assert.rejects(
+        () => abortCli._ingestSpansInternal([{ name: "aborted" }], { idempotencyKey: abortKey, signal: abortSignal }),
+        (err: unknown) => {
+          assert.ok(err instanceof AmbErrCtor, `${label}: abort after a lost reply is ambiguous`);
+          assert.match(err.message, /\(aborted, Idempotency-Key=/, `${label}: must take the pre-send abort path`);
+          assert.ok(!err.message.includes(abortKey), `${label}: aborted write must not print the full key`);
+          assert.equal(err.idempotencyKey, abortKey);
+          return true;
+        }
+      );
+      assert.equal(abortReqs, 1);
+    } finally {
+      abortCli.close();
+      await abortSrv.close();
+    }
+
+    // 5. Same-origin 307 IS followed by default; different port on same host is blocked & Parquet preserved.
+    let otherPortHits = 0;
+    const otherPortSrv = await startServer(async (req, res) => {
+      await readBody(req);
+      otherPortHits += 1;
+      res.writeHead(200);
+      res.end("WRONG_PORT");
+    });
+    let sameOrigHits = 0;
+    const sameOrigSrv = await startServer(async (req, res) => {
+      await readBody(req);
+      if (req.url === "/api/v1/spans") {
+        res.writeHead(307, { Location: "/api/v1/spans/v2" });
+        res.end();
+        return;
+      }
+      if (req.url === "/api/v1/spans/v2") {
+        sameOrigHits += 1;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end('{"accepted":1}');
+        return;
+      }
+      res.writeHead(307, { Location: `${otherPortSrv.url}/api/v1/export/parquet` });
+      res.end();
+    });
+    const origCli = new ClientCtor({ baseUrl: sameOrigSrv.url, apiKey: "k-orig", maxRetries: 0 });
+    try {
+      const ok = await origCli.ingestSpan({ name: "same-origin" });
+      assert.equal(ok.accepted, 1);
+      assert.equal(sameOrigHits, 1);
+      const tmpDir2 = fs.mkdtempSync(path.join(os.tmpdir(), "tdb-ts-hardening-"));
+      try {
+        const pqPath = path.join(tmpDir2, "keep.parquet");
+        fs.writeFileSync(pqPath, "KEEP_ME");
+        await assert.rejects(
+          () => origCli.exportParquet("SELECT 1", pqPath),
+          (err: unknown) => err instanceof HttpErrCtor && err.status === 307
+        );
+        assert.equal(otherPortHits, 0);
+        assert.equal(fs.readFileSync(pqPath, "utf8"), "KEEP_ME");
+      } finally {
+        fs.rmSync(tmpDir2, { recursive: true, force: true });
+      }
+    } finally {
+      origCli.close();
+      await sameOrigSrv.close();
+      await otherPortSrv.close();
+    }
+  }
+
+  // 6. Embedded query NDJSON validation catches error envelopes & malformed responses.
+  const tmpBinDir = fs.mkdtempSync(path.join(os.tmpdir(), "tdb-ts-hardening-"));
+  try {
+    const modeFile = path.join(tmpBinDir, "mode.txt");
+    const fakeCli = path.join(tmpBinDir, "fake_tdb.sh");
+    fs.writeFileSync(
+      fakeCli,
+      `#!/usr/bin/env bash
+mode=$(cat "${modeFile}")
+if [[ "$mode" == "err_first" ]]; then
+  printf '{"error":"statement 0 boom"}\\n{"columns":["x"],"rows":[[1]],"row_count":1}\\n'
+elif [[ "$mode" == "malformed" ]]; then
+  printf '{"unexpected":true}\\n'
+else
+  printf '{"affected_rows":1}\\n{"columns":["x"],"rows":[[42]],"row_count":1}\\n'
+fi
+`,
+      { mode: 0o755 }
+    );
+    const emb = new EmbeddedTrajectDb(":memory:", { binaryPath: fakeCli });
+    try {
+      fs.writeFileSync(modeFile, "ok");
+      const ok = emb.query("INSERT 1; SELECT 42");
+      assert.equal(ok.row_count, 1);
+
+      fs.writeFileSync(modeFile, "err_first");
+      assert.throws(() => emb.query("BAD; SELECT 1"), /statement 0 failed.*boom/);
+
+      fs.writeFileSync(modeFile, "malformed");
+      assert.throws(() => emb.query("SELECT 1"), /malformed response envelope/);
+    } finally {
+      emb.close();
+    }
+  } finally {
+    fs.rmSync(tmpBinDir, { recursive: true, force: true });
+  }
+}
+
 export async function runSdkHardeningTests(): Promise<void> {
   await testRedirectRejectedAndParquetPreserved();
   await testExportParquetPreservesFileModeAndFollowsSymlinks();
@@ -1552,6 +2487,12 @@ export async function runSdkHardeningTests(): Promise<void> {
   await testOnExportErrorPreservesNumberAndBigIntTypes();
   await testDoubleSlashBasePathKeepsConfiguredOrigin();
   await testShutdownReportsLargeUnsentQueueWithoutStackOverflow();
+  await testServerReportedAmbiguousWriteAndRetriedDelete();
+  await testBatchProcessorByteCapAnd413Split();
+  await testBatchProcessorIsolates400RejectedSpan();
+  await testWithSelectAndExplainAnalyzeClassification();
+  await testEmbeddedSessionWaitRespectsProcessLivenessAndOptionalTimeout();
+  await testTypeScriptSdkHardening();
 }
 
 const isMain =

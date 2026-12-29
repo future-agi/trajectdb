@@ -125,6 +125,272 @@ const PRESEND_ERROR_CODES = new Set([
     "EHOSTUNREACH",
     "ENETUNREACH",
 ]);
+const READ_ONLY_SQL_START_WORDS = new Set([
+    "SELECT",
+    "SHOW",
+    "DESCRIBE",
+    "DESC",
+    "STATS",
+    "MINE",
+    "RECALL",
+    "HYBRID",
+    "VERIFY",
+    "PROVE",
+    "DIFF",
+    "CLUSTER",
+    "DETECT",
+    "SCAN",
+    "SEARCH",
+    "DISCOVER",
+    "SIMULATE",
+    "SYNC",
+    "SLICE",
+    "REHYDRATE",
+    "CHECK",
+]);
+const READ_ONLY_ANALYZE_TARGETS = new Set([
+    "CACHE",
+    "VOICE",
+    "KV",
+    "COHORT",
+    "DRIFT",
+    "CORRELATION",
+    "COMPACTION",
+]);
+function tokenizeSql(sql) {
+    const tokens = [];
+    let i = 0;
+    const n = sql.length;
+    while (i < n) {
+        const ch = sql[i];
+        if (/\s/.test(ch)) {
+            i += 1;
+            continue;
+        }
+        if (ch === "-" && i + 1 < n && sql[i + 1] === "-") {
+            const nl = sql.indexOf("\n", i + 2);
+            i = nl < 0 ? n : nl + 1;
+            continue;
+        }
+        if (ch === "/" && i + 1 < n && sql[i + 1] === "*") {
+            const end = sql.indexOf("*/", i + 2);
+            if (end < 0)
+                return null;
+            i = end + 2;
+            continue;
+        }
+        if ((ch === "E" || ch === "e") && i + 1 < n && sql[i + 1] === "'") {
+            // PostgreSQL E'...' / e'...' escape string literal (matches src/query/lexer.rs).
+            i += 2;
+            let closed = false;
+            while (i < n) {
+                if (sql[i] === "\\" && i + 1 < n) {
+                    i += 2;
+                    continue;
+                }
+                if (sql[i] === "'") {
+                    if (i + 1 < n && sql[i + 1] === "'") {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if (!closed)
+                return null;
+            tokens.push({ kind: "OTHER", value: "'" });
+            continue;
+        }
+        if (ch === "'" || ch === '"' || ch === "`") {
+            const quote = ch;
+            i += 1;
+            let closed = false;
+            while (i < n) {
+                if (sql[i] === quote) {
+                    if (i + 1 < n && sql[i + 1] === quote) {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if (!closed)
+                return null;
+            tokens.push({ kind: "OTHER", value: quote });
+            continue;
+        }
+        if (ch === "$") {
+            let j = i + 1;
+            while (j < n && /[A-Za-z0-9_]/.test(sql[j]))
+                j += 1;
+            if (j < n && sql[j] === "$") {
+                const tag = sql.slice(i, j + 1);
+                const end = sql.indexOf(tag, j + 1);
+                if (end < 0)
+                    return null;
+                i = end + tag.length;
+                tokens.push({ kind: "OTHER", value: "$" });
+                continue;
+            }
+            i += 1;
+            tokens.push({ kind: "OTHER", value: "$" });
+            continue;
+        }
+        if (ch === "(") {
+            tokens.push({ kind: "LPAREN", value: "(" });
+            i += 1;
+            continue;
+        }
+        if (ch === ")") {
+            tokens.push({ kind: "RPAREN", value: ")" });
+            i += 1;
+            continue;
+        }
+        if (ch === ";") {
+            tokens.push({ kind: "SEMI", value: ";" });
+            i += 1;
+            continue;
+        }
+        if (ch === ",") {
+            tokens.push({ kind: "COMMA", value: "," });
+            i += 1;
+            continue;
+        }
+        if (/[A-Za-z_]/.test(ch)) {
+            let j = i + 1;
+            while (j < n && /[A-Za-z0-9_]/.test(sql[j]))
+                j += 1;
+            tokens.push({ kind: "WORD", value: sql.slice(i, j).toUpperCase() });
+            i = j;
+            continue;
+        }
+        let j = i + 1;
+        while (j < n && !/\s/.test(sql[j]) && !"();,'\"`$-/".includes(sql[j]))
+            j += 1;
+        tokens.push({ kind: "OTHER", value: sql.slice(i, j) });
+        i = j;
+    }
+    return tokens;
+}
+function findMatchingSqlRParen(tokens, openIdx) {
+    let depth = 0;
+    for (let idx = openIdx; idx < tokens.length; idx++) {
+        if (tokens[idx].kind === "LPAREN") {
+            depth += 1;
+        }
+        else if (tokens[idx].kind === "RPAREN") {
+            depth -= 1;
+            if (depth === 0)
+                return idx;
+        }
+    }
+    return -1;
+}
+function isReadOnlySqlStmtTokens(tokens, depth = 0) {
+    if (tokens.length === 0 || depth > 16)
+        return false;
+    const first = tokens[0];
+    if (first.kind === "LPAREN") {
+        const closeIdx = findMatchingSqlRParen(tokens, 0);
+        if (closeIdx < 0)
+            return false;
+        if (!isReadOnlySqlStmtTokens(tokens.slice(1, closeIdx), depth + 1))
+            return false;
+        const rest = tokens.slice(closeIdx + 1);
+        if (rest.length === 0)
+            return true;
+        if (rest[0].kind === "WORD" &&
+            (rest[0].value === "UNION" || rest[0].value === "INTERSECT" || rest[0].value === "EXCEPT")) {
+            let j = 1;
+            if (j < rest.length && rest[j].kind === "WORD" && (rest[j].value === "ALL" || rest[j].value === "DISTINCT")) {
+                j += 1;
+            }
+            return isReadOnlySqlStmtTokens(rest.slice(j), depth + 1);
+        }
+        return (rest[0].kind === "WORD" &&
+            (rest[0].value === "ORDER" ||
+                rest[0].value === "LIMIT" ||
+                rest[0].value === "OFFSET" ||
+                rest[0].value === "FETCH"));
+    }
+    if (first.kind !== "WORD")
+        return false;
+    if (READ_ONLY_SQL_START_WORDS.has(first.value))
+        return true;
+    if (first.value === "ANALYZE") {
+        return tokens.length >= 2 && tokens[1].kind === "WORD" && READ_ONLY_ANALYZE_TARGETS.has(tokens[1].value);
+    }
+    if (first.value === "EXPLAIN") {
+        if (tokens.length < 2)
+            return false;
+        const next = tokens[1];
+        if (next.kind === "LPAREN") {
+            const closeIdx = findMatchingSqlRParen(tokens, 1);
+            if (closeIdx < 0)
+                return false;
+            const hasAnalyze = tokens
+                .slice(2, closeIdx)
+                .some((t) => t.kind === "WORD" && t.value === "ANALYZE");
+            const rest = tokens.slice(closeIdx + 1);
+            if (rest.length === 0)
+                return false;
+            return hasAnalyze ? isReadOnlySqlStmtTokens(rest, depth + 1) : true;
+        }
+        if (next.kind === "WORD" && next.value === "ANALYZE") {
+            return isReadOnlySqlStmtTokens(tokens.slice(2), depth + 1);
+        }
+        return true;
+    }
+    if (first.value === "WITH") {
+        let i = 1;
+        const n = tokens.length;
+        if (i < n && tokens[i].kind === "WORD" && tokens[i].value === "RECURSIVE")
+            i += 1;
+        let sawCte = false;
+        while (i < n) {
+            if (tokens[i].kind !== "WORD" && tokens[i].kind !== "OTHER")
+                return false;
+            i += 1;
+            if (i < n && tokens[i].kind === "LPAREN") {
+                const colEnd = findMatchingSqlRParen(tokens, i);
+                if (colEnd < 0)
+                    return false;
+                i = colEnd + 1;
+            }
+            if (i >= n || tokens[i].kind !== "WORD" || tokens[i].value !== "AS")
+                return false;
+            i += 1;
+            if (i < n && tokens[i].kind === "WORD" && tokens[i].value === "NOT")
+                i += 1;
+            if (i < n && tokens[i].kind === "WORD" && tokens[i].value === "MATERIALIZED")
+                i += 1;
+            if (i >= n || tokens[i].kind !== "LPAREN")
+                return false;
+            const bodyEnd = findMatchingSqlRParen(tokens, i);
+            if (bodyEnd < 0)
+                return false;
+            if (!isReadOnlySqlStmtTokens(tokens.slice(i + 1, bodyEnd), depth + 1))
+                return false;
+            sawCte = true;
+            i = bodyEnd + 1;
+            if (i < n && tokens[i].kind === "COMMA") {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        if (!sawCte || i >= n)
+            return false;
+        return isReadOnlySqlStmtTokens(tokens.slice(i), depth + 1);
+    }
+    return false;
+}
 function isReadOnlySqlBody(body) {
     let sql;
     if (typeof body === "string") {
@@ -136,19 +402,36 @@ function isReadOnlySqlBody(body) {
     }
     if (typeof sql !== "string")
         return false;
-    let s = sql.trimStart();
-    while (s.startsWith("--") || s.startsWith("/*")) {
-        if (s.startsWith("--")) {
-            const nl = s.indexOf("\n");
-            s = nl < 0 ? "" : s.slice(nl + 1).trimStart();
+    const tokens = tokenizeSql(sql);
+    if (!tokens || tokens.length === 0)
+        return false;
+    const stmts = [];
+    let cur = [];
+    let parenDepth = 0;
+    for (const tok of tokens) {
+        if (tok.kind === "LPAREN") {
+            parenDepth += 1;
+            cur.push(tok);
+        }
+        else if (tok.kind === "RPAREN") {
+            parenDepth = Math.max(0, parenDepth - 1);
+            cur.push(tok);
+        }
+        else if (tok.kind === "SEMI" && parenDepth === 0) {
+            if (cur.length > 0) {
+                stmts.push(cur);
+                cur = [];
+            }
         }
         else {
-            const end = s.indexOf("*/");
-            s = end < 0 ? "" : s.slice(end + 2).trimStart();
+            cur.push(tok);
         }
     }
-    const first = (s.split(/\s+/, 1)[0] ?? "").toUpperCase();
-    return first === "SELECT" || first === "SHOW" || first === "DESCRIBE" || first === "DESC" || first === "EXPLAIN";
+    if (cur.length > 0)
+        stmts.push(cur);
+    if (stmts.length === 0)
+        return false;
+    return stmts.every((stmt) => isReadOnlySqlStmtTokens(stmt));
 }
 function classifyPostRoute(reqPath, body) {
     const noQuery = reqPath.split("?", 1)[0];
@@ -553,12 +836,53 @@ export function newTraceId() {
 export function newSpanId() {
     return crypto.randomBytes(8).toString("hex");
 }
+const CTRL_CHAR_RE = /[\x00-\x1f\x7f]+/g;
+const FLATTENED_AMBIGUOUS_RE = /"(?:ambiguous|outcome_unknown)"\s*:\s*true\b/;
+function sanitizeErrorText(text, maxLen = 256) {
+    if (!text)
+        return "";
+    const cleaned = text.replace(CTRL_CHAR_RE, " ").trim();
+    if (cleaned.length > maxLen) {
+        return `${cleaned.slice(0, maxLen)}... [truncated]`;
+    }
+    return cleaned;
+}
+function sanitizeUrlForError(rawUrl) {
+    const cleaned = (rawUrl || "").replace(CTRL_CHAR_RE, "").trim();
+    if (!cleaned)
+        return "";
+    try {
+        if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(cleaned)) {
+            const u = new URL(cleaned);
+            const host = u.hostname.includes(":") && !u.hostname.startsWith("[") ? `[${u.hostname}]` : u.hostname;
+            const portPart = u.port ? `:${u.port}` : "";
+            return sanitizeErrorText(`${u.protocol}//${host}${portPart}${u.pathname}`, 256);
+        }
+    }
+    catch {
+        // Fall through to strip query/fragment.
+    }
+    const stripped = cleaned.split("?")[0].split("#")[0];
+    return sanitizeErrorText(stripped, 256);
+}
+function redactIdempotencyKeyForError(key) {
+    if (!key)
+        return "";
+    const clean = key.replace(CTRL_CHAR_RE, "");
+    if (clean.length <= 8) {
+        return `<${clean.length} chars>`;
+    }
+    return `${clean.slice(0, 4)}...${clean.slice(-4)}`;
+}
 export class TrajectHttpError extends Error {
     status;
     body;
     path;
+    ingested;
+    shardsWritten;
+    idempotencyKey;
     constructor(status, body, path) {
-        super(`TrajectDB HTTP ${status} on ${path}: ${body}`);
+        super(`TrajectDB HTTP ${status} on ${sanitizeUrlForError(path)}: ${sanitizeErrorText(body)}`);
         this.status = status;
         this.body = body;
         this.path = path;
@@ -584,6 +908,55 @@ export class AmbiguousWriteError extends Error {
     }
 }
 const DEFAULT_MAX_BATCH_AGE_MS = 15 * 60_000;
+const DEFAULT_MAX_BATCH_BYTES = 64 * 1024 * 1024;
+const BATCH_ENVELOPE_OVERHEAD = 12;
+function strIndicatesAmbiguousWrite(text) {
+    return text.includes("SQLSTATE 40003") || FLATTENED_AMBIGUOUS_RE.test(text);
+}
+function jsonIndicatesAmbiguousWrite(val, depth = 0) {
+    if (depth > 6 || val === null || val === undefined) {
+        return false;
+    }
+    if (typeof val === "string") {
+        return strIndicatesAmbiguousWrite(val);
+    }
+    if (Array.isArray(val)) {
+        for (const item of val) {
+            if (jsonIndicatesAmbiguousWrite(item, depth + 1)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (typeof val === "object") {
+        const rec = val;
+        if (rec.ambiguous === true || rec.outcome_unknown === true) {
+            return true;
+        }
+        for (const v of Object.values(rec)) {
+            if (jsonIndicatesAmbiguousWrite(v, depth + 1)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+function responseIndicatesAmbiguousWrite(data) {
+    if (!data || data.length === 0) {
+        return false;
+    }
+    const text = data.toString("utf8");
+    if (strIndicatesAmbiguousWrite(text)) {
+        return true;
+    }
+    try {
+        const parsed = JSON.parse(text);
+        return jsonIndicatesAmbiguousWrite(parsed);
+    }
+    catch {
+        return false;
+    }
+}
 const RETRYABLE_OUTAGE_ERROR_CODES = new Set([
     "EAI_AGAIN",
     "ECONNREFUSED",
@@ -637,7 +1010,20 @@ function normalizeHostnameForCompare(host) {
     const clean = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
     return clean.toLowerCase();
 }
-function resolveAllowedRedirect(currentUrl, status, locationHeader) {
+function normalizedOriginKey(u) {
+    const proto = u.protocol.toLowerCase();
+    if (proto !== "http:" && proto !== "https:") {
+        return undefined;
+    }
+    const host = normalizeHostnameForCompare(u.hostname);
+    if (host.length === 0) {
+        return undefined;
+    }
+    const port = u.port || (proto === "https:" ? "443" : "80");
+    const fmtHost = host.includes(":") ? `[${host}]` : host;
+    return `${proto}//${fmtHost}:${port}`;
+}
+function resolveAllowedRedirect(currentUrl, status, locationHeader, trustedOrigins) {
     if (status !== 307 && status !== 308) {
         return undefined;
     }
@@ -659,18 +1045,21 @@ function resolveAllowedRedirect(currentUrl, status, locationHeader) {
     if (nextUrl.username || nextUrl.password) {
         return undefined;
     }
-    if (nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") {
+    const curOrigin = normalizedOriginKey(currentUrl);
+    const nextOrigin = normalizedOriginKey(nextUrl);
+    if (!curOrigin || !nextOrigin) {
         return undefined;
     }
     if (currentUrl.protocol === "https:" && nextUrl.protocol !== "https:") {
         return undefined;
     }
-    const curHost = normalizeHostnameForCompare(currentUrl.hostname);
-    const nextHost = normalizeHostnameForCompare(nextUrl.hostname);
-    if (curHost.length === 0 || curHost !== nextHost) {
-        return undefined;
+    if (curOrigin === nextOrigin) {
+        return nextUrl;
     }
-    return nextUrl;
+    if (trustedOrigins && trustedOrigins.has(nextOrigin)) {
+        return nextUrl;
+    }
+    return undefined;
 }
 function resolveParquetTargetPath(outPath) {
     try {
@@ -825,16 +1214,18 @@ function writeParquetAtomic(outPath, data) {
 export class BatchSpanProcessor {
     client;
     maxBatchSize;
+    maxBatchBytes;
     flushIntervalMs;
     maxQueueSize;
     maxBatchAgeMs;
     onDrop;
     onExportError;
     queue = [];
+    queuedBytes = 0;
     enqueuedCount = 0;
     finishedCount = 0;
     flushWaiters = [];
-    pendingBatch;
+    pendingBatches = [];
     outageAttempt = 0;
     outageUntilMs = 0;
     timer;
@@ -848,6 +1239,7 @@ export class BatchSpanProcessor {
     constructor(client, opts = {}) {
         this.client = client;
         this.maxBatchSize = Math.max(1, opts.maxBatchSize ?? 256);
+        this.maxBatchBytes = Math.max(1, opts.maxBatchBytes ?? DEFAULT_MAX_BATCH_BYTES);
         this.flushIntervalMs = Math.max(50, opts.flushIntervalMs ?? 2_000);
         this.maxQueueSize = Math.max(1, opts.maxQueueSize ?? 10_000);
         this.maxBatchAgeMs =
@@ -858,7 +1250,7 @@ export class BatchSpanProcessor {
         this.onExportError = opts.onExportError;
         this.timer = setInterval(() => {
             this.expirePendingBatchIfAgedOut();
-            if (this.pendingBatch && Date.now() < this.outageUntilMs) {
+            if (this.pendingBatches.length > 0 && Date.now() < this.outageUntilMs) {
                 return;
             }
             void this.triggerDrain();
@@ -887,19 +1279,34 @@ export class BatchSpanProcessor {
         }
     }
     expirePendingBatchIfAgedOut(nowMs = Date.now()) {
-        if (!this.pendingBatch) {
+        if (this.pendingBatches.length === 0) {
             return false;
         }
-        if (nowMs - this.pendingBatch.retainedAtMs < this.maxBatchAgeMs) {
+        let expiredAny = false;
+        const kept = [];
+        const expired = [];
+        for (const pb of this.pendingBatches) {
+            if (nowMs - pb.retainedAtMs >= this.maxBatchAgeMs) {
+                expired.push(pb);
+                expiredAny = true;
+            }
+            else {
+                kept.push(pb);
+            }
+        }
+        if (!expiredAny) {
             return false;
         }
-        const pb = this.pendingBatch;
-        this.pendingBatch = undefined;
-        this.outageAttempt = 0;
-        this.outageUntilMs = 0;
-        this.failedSpans += pb.items.length;
-        this.markFinished(pb.items.length);
-        this.notifyExportErrorRaw(pb.items, pb.lastErr ?? new Error("TrajectDB pending batch exceeded maximum retention age"));
+        this.pendingBatches = kept;
+        if (this.pendingBatches.length === 0) {
+            this.outageAttempt = 0;
+            this.outageUntilMs = 0;
+        }
+        for (const pb of expired) {
+            this.failedSpans += pb.items.length;
+            this.markFinished(pb.items.length);
+            this.notifyExportErrorRaw(pb.items, pb.lastErr ?? new Error("TrajectDB pending batch exceeded maximum retention age"));
+        }
         return true;
     }
     get exported_spans() {
@@ -966,13 +1373,47 @@ export class BatchSpanProcessor {
             this.notifyExportError([span], err);
             return false;
         }
-        this.queue.push({ json: frozenJson, hasBigInt });
+        const byteLength = Buffer.byteLength(frozenJson, "utf8");
+        if (BATCH_ENVELOPE_OVERHEAD + byteLength > this.maxBatchBytes) {
+            this.failedSpans += 1;
+            this.notifyExportError([span], new RangeError(`TrajectDB span payload (${BATCH_ENVELOPE_OVERHEAD + byteLength} bytes) exceeds maxBatchBytes (${this.maxBatchBytes})`));
+            return false;
+        }
+        this.queue.push({ json: frozenJson, byteLength, hasBigInt });
+        this.queuedBytes += byteLength;
         this.enqueuedCount += 1;
         this.expirePendingBatchIfAgedOut();
-        if (this.queue.length >= this.maxBatchSize && (!this.pendingBatch || Date.now() >= this.outageUntilMs)) {
+        if ((this.queue.length >= this.maxBatchSize ||
+            BATCH_ENVELOPE_OVERHEAD + this.queuedBytes >= this.maxBatchBytes) &&
+            (this.pendingBatches.length === 0 || Date.now() >= this.outageUntilMs)) {
             void this.triggerDrain();
         }
         return true;
+    }
+    drainQueueBatch() {
+        if (this.queue.length === 0) {
+            return [];
+        }
+        const limit = Math.min(this.maxBatchSize, this.queue.length);
+        let count = 0;
+        let totalBytes = BATCH_ENVELOPE_OVERHEAD;
+        while (count < limit) {
+            const nextBytes = this.queue[count].byteLength;
+            const projected = count === 0 ? totalBytes + nextBytes : totalBytes + 1 + nextBytes;
+            if (count > 0 && projected > this.maxBatchBytes) {
+                break;
+            }
+            totalBytes = projected;
+            count += 1;
+            if (totalBytes >= this.maxBatchBytes) {
+                break;
+            }
+        }
+        const items = this.queue.splice(0, Math.max(1, count));
+        for (const item of items) {
+            this.queuedBytes = Math.max(0, this.queuedBytes - item.byteLength);
+        }
+        return items;
     }
     triggerDrain(deadlineMs, allowRequeue = true, enforceRequestTimeout = false) {
         if (this.activeDrain) {
@@ -981,7 +1422,7 @@ export class BatchSpanProcessor {
         const run = (async () => {
             while (!this.aborted) {
                 this.expirePendingBatchIfAgedOut();
-                if (this.pendingBatch === undefined && this.queue.length === 0) {
+                if (this.pendingBatches.length === 0 && this.queue.length === 0) {
                     break;
                 }
                 if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
@@ -990,14 +1431,14 @@ export class BatchSpanProcessor {
                 let items;
                 let idempotencyKey;
                 let retainedAtMs;
-                if (this.pendingBatch !== undefined) {
-                    items = this.pendingBatch.items;
-                    idempotencyKey = this.pendingBatch.idempotencyKey;
-                    retainedAtMs = this.pendingBatch.retainedAtMs;
-                    this.pendingBatch = undefined;
+                if (this.pendingBatches.length > 0) {
+                    const nextPending = this.pendingBatches.shift();
+                    items = nextPending.items;
+                    idempotencyKey = nextPending.idempotencyKey;
+                    retainedAtMs = nextPending.retainedAtMs;
                 }
                 else {
-                    items = this.queue.splice(0, this.maxBatchSize);
+                    items = this.drainQueueBatch();
                     idempotencyKey = crypto.randomUUID();
                 }
                 const controller = new AbortController();
@@ -1013,13 +1454,64 @@ export class BatchSpanProcessor {
                         timeoutMs: remainingMs,
                     });
                     this.exportedSpans += items.length;
-                    this.outageAttempt = 0;
-                    this.outageUntilMs = 0;
+                    if (this.pendingBatches.length === 0) {
+                        this.outageAttempt = 0;
+                        this.outageUntilMs = 0;
+                    }
                     this.markFinished(items.length);
                 }
                 catch (err) {
                     const nowMs = Date.now();
                     const batchRetainedAtMs = retainedAtMs ?? nowMs;
+                    if (err instanceof TrajectHttpError &&
+                        (err.status === 400 || err.status === 413 || err.status === 422)) {
+                        const outcome = BatchSpanProcessor.classifyBatch4xx(err.body, err.status);
+                        if (outcome.ingested > 0 || outcome.shardsWritten > 0) {
+                            err.ingested = outcome.ingested;
+                            err.shardsWritten = outcome.shardsWritten;
+                            err.idempotencyKey = idempotencyKey;
+                            this.failedSpans += items.length;
+                            this.markFinished(items.length);
+                            this.notifyExportErrorRaw(items, err);
+                            continue;
+                        }
+                        if (outcome.isRequestLevel) {
+                            this.failedSpans += items.length;
+                            this.markFinished(items.length);
+                            this.notifyExportErrorRaw(items, err);
+                            continue;
+                        }
+                        if (err.status === 413 &&
+                            items.length > 1 &&
+                            !this.aborted &&
+                            !controller.signal.aborted) {
+                            const mid = Math.floor(items.length / 2);
+                            const left = items.slice(0, mid);
+                            const right = items.slice(mid);
+                            this.pendingBatches.unshift({
+                                items: left,
+                                idempotencyKey: crypto.randomUUID(),
+                                retainedAtMs: batchRetainedAtMs,
+                                lastErr: err,
+                            }, {
+                                items: right,
+                                idempotencyKey: crypto.randomUUID(),
+                                retainedAtMs: batchRetainedAtMs,
+                                lastErr: err,
+                            });
+                            continue;
+                        }
+                        if ((err.status === 400 || err.status === 422) &&
+                            items.length > 1 &&
+                            !this.aborted &&
+                            !controller.signal.aborted) {
+                            const isolatedOutage = await this.isolateRejectedBatch(items, err, controller.signal, deadlineMs, allowRequeue, enforceRequestTimeout, batchRetainedAtMs);
+                            if (isolatedOutage || controller.signal.aborted || this.aborted) {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
                     if (allowRequeue &&
                         this.client._maxRetries > 0 &&
                         !this.closed &&
@@ -1027,18 +1519,18 @@ export class BatchSpanProcessor {
                         !controller.signal.aborted &&
                         isRetryableOutageError(err) &&
                         nowMs - batchRetainedAtMs < this.maxBatchAgeMs) {
-                        this.pendingBatch = {
+                        this.pendingBatches.unshift({
                             items,
                             idempotencyKey,
                             retainedAtMs: batchRetainedAtMs,
                             lastErr: err,
-                        };
+                        });
                         const backoffMs = Math.min(this.client._backoffMaxMs, this.client._backoffBaseMs * 2 ** Math.min(this.outageAttempt, 10));
                         this.outageAttempt += 1;
                         this.outageUntilMs = nowMs + backoffMs;
                         break;
                     }
-                    if (retainedAtMs !== undefined) {
+                    if (this.pendingBatches.length === 0) {
                         this.outageAttempt = 0;
                         this.outageUntilMs = 0;
                     }
@@ -1064,6 +1556,208 @@ export class BatchSpanProcessor {
         this.activeDrain = tracked;
         return tracked;
     }
+    static classifyBatch4xx(body, status) {
+        let ingested = 0;
+        let shardsWritten = 0;
+        let parsedObj;
+        if (body) {
+            try {
+                const parsed = JSON.parse(body);
+                if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                    parsedObj = parsed;
+                    if (typeof parsedObj.ingested === "number" && Number.isInteger(parsedObj.ingested) && parsedObj.ingested > 0) {
+                        ingested = parsedObj.ingested;
+                    }
+                    if (typeof parsedObj.shards_written === "number" &&
+                        Number.isInteger(parsedObj.shards_written) &&
+                        parsedObj.shards_written > 0) {
+                        shardsWritten = parsedObj.shards_written;
+                    }
+                }
+            }
+            catch {
+                // Non-JSON error body.
+            }
+        }
+        if (status === 413) {
+            return { ingested, shardsWritten, isRequestLevel: false };
+        }
+        let errText = "";
+        if (parsedObj) {
+            const raw = parsedObj.error ?? parsedObj.message ?? "";
+            if (typeof raw === "string")
+                errText = raw.toLowerCase();
+        }
+        else {
+            errText = (body || "").toLowerCase();
+        }
+        const markers = [
+            "malformed host",
+            "host header",
+            "invalid host",
+            "missing host",
+            "malformed request",
+            "invalid request line",
+            "unsupported media type",
+            "invalid content-type",
+            "missing content-type",
+            "invalid authorization",
+            "unauthorized",
+            "forbidden",
+            "unknown route",
+            "method not allowed",
+        ];
+        const isRequestLevel = markers.some((m) => errText.includes(m));
+        return { ingested, shardsWritten, isRequestLevel };
+    }
+    async isolateRejectedBatch(items, initialErr, signal, deadlineMs, allowRequeue, enforceRequestTimeout, batchRetainedAtMs) {
+        const makeChunk = (chunkItems) => ({
+            items: chunkItems,
+            rawBody: `{"spans":[${chunkItems.map((item) => item.json).join(",")}]}`,
+            idempotencyKey: crypto.randomUUID(),
+            retainedAtMs: batchRetainedAtMs,
+        });
+        const mid = Math.floor(items.length / 2);
+        const stack = [makeChunk(items.slice(mid)), makeChunk(items.slice(0, mid))];
+        const isolatedFailed = [];
+        let lastErr = initialErr;
+        let outagePaused = false;
+        let acceptedSpans = 0;
+        let consecutiveSingleRejects = 0;
+        let requestsSent = 0;
+        const maxConsecutiveSingleRejects = 8;
+        const maxSplitRequests = Math.max(64, items.length * 2);
+        while (stack.length > 0) {
+            const chunk = stack.pop();
+            if (chunk.items.length === 0)
+                continue;
+            if (this.aborted || signal.aborted || (deadlineMs !== undefined && Date.now() >= deadlineMs)) {
+                const remaining = [chunk];
+                while (stack.length > 0) {
+                    remaining.push(stack.pop());
+                }
+                if (allowRequeue && !this.closed && !this.aborted && !signal.aborted) {
+                    const requeued = remaining.map((rChunk) => ({
+                        items: rChunk.items,
+                        idempotencyKey: rChunk.idempotencyKey,
+                        retainedAtMs: rChunk.retainedAtMs,
+                        lastErr,
+                    }));
+                    this.pendingBatches.unshift(...requeued);
+                }
+                else {
+                    for (const rChunk of remaining) {
+                        isolatedFailed.push(...rChunk.items);
+                    }
+                }
+                outagePaused = true;
+                break;
+            }
+            const remainingMs = enforceRequestTimeout && deadlineMs !== undefined
+                ? Math.max(20, deadlineMs - Date.now())
+                : undefined;
+            requestsSent += 1;
+            try {
+                await this.client._ingestSpansRawInternal(chunk.rawBody, {
+                    idempotencyKey: chunk.idempotencyKey,
+                    signal,
+                    timeoutMs: remainingMs,
+                });
+                this.exportedSpans += chunk.items.length;
+                acceptedSpans += chunk.items.length;
+                consecutiveSingleRejects = 0;
+                this.markFinished(chunk.items.length);
+            }
+            catch (subErr) {
+                if (subErr instanceof TrajectHttpError &&
+                    (subErr.status === 400 || subErr.status === 422 || subErr.status === 413)) {
+                    lastErr = subErr;
+                    const outcome = BatchSpanProcessor.classifyBatch4xx(subErr.body, subErr.status);
+                    if (outcome.ingested > 0 || outcome.shardsWritten > 0) {
+                        subErr.ingested = outcome.ingested;
+                        subErr.shardsWritten = outcome.shardsWritten;
+                        subErr.idempotencyKey = chunk.idempotencyKey;
+                        isolatedFailed.push(...chunk.items);
+                        continue;
+                    }
+                    if (outcome.isRequestLevel) {
+                        isolatedFailed.push(...chunk.items);
+                        while (stack.length > 0) {
+                            isolatedFailed.push(...stack.pop().items);
+                        }
+                        break;
+                    }
+                    if (chunk.items.length === 1) {
+                        consecutiveSingleRejects += 1;
+                        isolatedFailed.push(...chunk.items);
+                        if ((acceptedSpans === 0 && consecutiveSingleRejects >= maxConsecutiveSingleRejects) ||
+                            requestsSent >= maxSplitRequests) {
+                            while (stack.length > 0) {
+                                isolatedFailed.push(...stack.pop().items);
+                            }
+                            break;
+                        }
+                        continue;
+                    }
+                    if (requestsSent >= maxSplitRequests) {
+                        isolatedFailed.push(...chunk.items);
+                        while (stack.length > 0) {
+                            isolatedFailed.push(...stack.pop().items);
+                        }
+                        break;
+                    }
+                    if (!this.aborted && !signal.aborted) {
+                        const subMid = Math.floor(chunk.items.length / 2);
+                        stack.push(makeChunk(chunk.items.slice(subMid)), makeChunk(chunk.items.slice(0, subMid)));
+                    }
+                    else {
+                        isolatedFailed.push(...chunk.items);
+                    }
+                    continue;
+                }
+                const nowMs = Date.now();
+                if (allowRequeue &&
+                    this.client._maxRetries > 0 &&
+                    !this.closed &&
+                    !this.aborted &&
+                    !signal.aborted &&
+                    isRetryableOutageError(subErr) &&
+                    nowMs - chunk.retainedAtMs < this.maxBatchAgeMs) {
+                    const remaining = [chunk];
+                    while (stack.length > 0) {
+                        remaining.push(stack.pop());
+                    }
+                    // Preserve each child chunk's exact idempotencyKey and retainedAtMs across retries.
+                    const requeued = remaining.map((rChunk) => ({
+                        items: rChunk.items,
+                        idempotencyKey: rChunk.idempotencyKey,
+                        retainedAtMs: rChunk.retainedAtMs,
+                        lastErr: subErr,
+                    }));
+                    this.pendingBatches.unshift(...requeued);
+                    const backoffMs = Math.min(this.client._backoffMaxMs, this.client._backoffBaseMs * 2 ** Math.min(this.outageAttempt, 10));
+                    this.outageAttempt += 1;
+                    this.outageUntilMs = nowMs + backoffMs;
+                    outagePaused = true;
+                    break;
+                }
+                lastErr = subErr;
+                isolatedFailed.push(...chunk.items);
+                if (signal.aborted || this.aborted) {
+                    while (stack.length > 0) {
+                        isolatedFailed.push(...stack.pop().items);
+                    }
+                    break;
+                }
+            }
+        }
+        if (isolatedFailed.length > 0) {
+            this.failedSpans += isolatedFailed.length;
+            this.markFinished(isolatedFailed.length);
+            this.notifyExportErrorRaw(isolatedFailed, lastErr);
+        }
+        return outagePaused;
+    }
     async flush(timeoutMs = 10_000) {
         const target = this.enqueuedCount;
         this.expirePendingBatchIfAgedOut();
@@ -1086,11 +1780,11 @@ export class BatchSpanProcessor {
                 break;
             }
             const hadActive = Boolean(this.activeDrain);
-            if (!hadActive && this.queue.length === 0 && !this.pendingBatch) {
+            if (!hadActive && this.queue.length === 0 && this.pendingBatches.length === 0) {
                 return this.finishedCount >= target;
             }
-            if (!hadActive && attemptedOwnDrain && this.pendingBatch) {
-                // Outage retained pendingBatch on our own drain; avoid spinning until deadline.
+            if (!hadActive && attemptedOwnDrain && this.pendingBatches.length > 0) {
+                // Outage retained pendingBatches on our own drain; avoid spinning until deadline.
                 return false;
             }
             const drain = hadActive ? this.activeDrain : this.triggerDrain(deadlineMs);
@@ -1160,7 +1854,7 @@ export class BatchSpanProcessor {
                     break;
                 }
                 const hadActive = Boolean(this.activeDrain);
-                if (!hadActive && this.queue.length === 0 && !this.pendingBatch) {
+                if (!hadActive && this.queue.length === 0 && this.pendingBatches.length === 0) {
                     break;
                 }
                 const drain = hadActive ? this.activeDrain : this.triggerDrain(deadlineMs, false, true);
@@ -1187,12 +1881,15 @@ export class BatchSpanProcessor {
             }
         }
         let leftover = [];
-        if (this.pendingBatch) {
-            leftover = leftover.concat(this.pendingBatch.items);
-            this.pendingBatch = undefined;
+        if (this.pendingBatches.length > 0) {
+            for (const pb of this.pendingBatches) {
+                leftover = leftover.concat(pb.items);
+            }
+            this.pendingBatches = [];
         }
         if (this.queue.length > 0) {
             leftover = leftover.concat(this.queue.splice(0, this.queue.length));
+            this.queuedBytes = 0;
         }
         if (leftover.length > 0) {
             const err = new Error("TrajectDB BatchSpanProcessor closed with unsent spans");
@@ -1209,6 +1906,7 @@ export class TrajectClient {
     maxRetries;
     backoffBaseMs;
     backoffMaxMs;
+    trustedRedirectOrigins;
     tlsConfig;
     httpAgent;
     httpsAgent;
@@ -1220,6 +1918,19 @@ export class TrajectClient {
         this.maxRetries = Math.max(0, opts.maxRetries ?? 3);
         this.backoffBaseMs = Math.max(1, opts.backoffBaseMs ?? 200);
         this.backoffMaxMs = Math.max(this.backoffBaseMs, opts.backoffMaxMs ?? 10_000);
+        this.trustedRedirectOrigins = new Set();
+        if (Array.isArray(opts.trustedRedirectOrigins)) {
+            for (const raw of opts.trustedRedirectOrigins) {
+                try {
+                    const key = normalizedOriginKey(new URL(String(raw).trim()));
+                    if (key)
+                        this.trustedRedirectOrigins.add(key);
+                }
+                catch {
+                    // Ignore malformed entries.
+                }
+            }
+        }
         this.tlsConfig = {
             caCertPem: opts.caCertPem,
             caCertPath: opts.caCertPath,
@@ -1238,6 +1949,7 @@ export class TrajectClient {
         if (opts.batchExport) {
             this.batchProcessor = new BatchSpanProcessor(this, {
                 maxBatchSize: opts.batchSize,
+                maxBatchBytes: opts.batchMaxBytes,
                 flushIntervalMs: opts.batchFlushMs,
                 maxQueueSize: opts.maxQueueSize,
                 maxBatchAgeMs: opts.maxBatchAgeMs,
@@ -1360,13 +2072,16 @@ export class TrajectClient {
         const signal = extraOpts?.signal;
         const effTimeoutMs = extraOpts?.timeoutMs !== undefined ? Math.min(this.timeoutMs, extraOpts.timeoutMs) : this.timeoutMs;
         let outcomeAmbiguous = false;
+        let serverReportedAmbiguous = false;
+        let deleteSentAmbiguous = false;
         let lastErr;
         const MAX_REDIRECTS = 10;
         for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
             if (signal?.aborted) {
                 const abortErr = new Error("TrajectDB request aborted");
-                if (outcomeAmbiguous && idempotencyKey) {
-                    throw new AmbiguousWriteError(`TrajectDB write outcome unknown on ${reqPath} (aborted, Idempotency-Key=${idempotencyKey})`, { idempotencyKey, path: reqPath, cause: abortErr });
+                if (outcomeAmbiguous &&
+                    (Boolean(idempotencyKey) || serverReportedAmbiguous || deleteSentAmbiguous)) {
+                    throw new AmbiguousWriteError(`TrajectDB write outcome unknown on ${sanitizeUrlForError(reqPath)} (aborted, Idempotency-Key=${redactIdempotencyKeyForError(idempotencyKey)})`, { idempotencyKey: idempotencyKey ?? "", path: reqPath, cause: abortErr });
                 }
                 throw abortErr;
             }
@@ -1434,6 +2149,7 @@ export class TrajectClient {
                             }));
                             resp.on("error", doneReject);
                         });
+                        req.on("error", doneReject);
                         const onAbort = () => {
                             req.destroy(new Error("TrajectDB request aborted"));
                         };
@@ -1460,13 +2176,12 @@ export class TrajectClient {
                             timeoutErr.code = "ETIMEDOUT";
                             req.destroy(timeoutErr);
                         });
-                        req.on("error", doneReject);
                         if (payload)
                             req.write(payload);
                         req.end();
                     });
                     if ((res.status === 307 || res.status === 308) && redirects < MAX_REDIRECTS) {
-                        const nextUrl = resolveAllowedRedirect(currentUrl, res.status, res.headers["location"]);
+                        const nextUrl = resolveAllowedRedirect(currentUrl, res.status, res.headers["location"], this.trustedRedirectOrigins);
                         if (nextUrl) {
                             currentUrl = nextUrl;
                             continue;
@@ -1481,6 +2196,9 @@ export class TrajectClient {
                 const isInflight409 = !retryOnlyExplicitRetryAfter && res.status === 409 && Boolean(idempotencyKey) && hasRetryAfter;
                 if (isInflight409) {
                     outcomeAmbiguous = true;
+                    if (mutating && responseIndicatesAmbiguousWrite(res.data)) {
+                        serverReportedAmbiguous = true;
+                    }
                     if (attempt < this.maxRetries) {
                         const parsedDelay = parseRetryAfterMs(retryAfterRaw, this.backoffMaxMs);
                         const delayMs = parsedDelay !== undefined
@@ -1492,13 +2210,17 @@ export class TrajectClient {
                             continue;
                     }
                     const bodyStr = res.data.toString("utf8");
-                    throw new AmbiguousWriteError(`TrajectDB write outcome unknown after ${attempt + 1} attempts on ${reqPath} ` +
-                        `(HTTP 409 in-flight conflict, Idempotency-Key=${idempotencyKey}): ${bodyStr}`, { idempotencyKey: idempotencyKey, path: reqPath, status: 409, body: bodyStr });
+                    throw new AmbiguousWriteError(`TrajectDB write outcome unknown after ${attempt + 1} attempts on ${sanitizeUrlForError(reqPath)} ` +
+                        `(HTTP 409 in-flight conflict, Idempotency-Key=${redactIdempotencyKeyForError(idempotencyKey)}): ${sanitizeErrorText(bodyStr)}`, { idempotencyKey: idempotencyKey, path: reqPath, status: 409, body: bodyStr });
                 }
                 const retryableStatusAfterSend = retryOnlyExplicitRetryAfter
                     ? EXPLICIT_RETRY_AFTER_STATUS.has(res.status) && hasRetryAfter
                     : RETRYABLE_STATUS.has(res.status) && canRetryAfterSend;
                 if (retryableStatusAfterSend && attempt < this.maxRetries) {
+                    if (mutating && responseIndicatesAmbiguousWrite(res.data)) {
+                        outcomeAmbiguous = true;
+                        serverReportedAmbiguous = true;
+                    }
                     const parsedDelay = parseRetryAfterMs(retryAfterRaw, this.backoffMaxMs);
                     const delayMs = parsedDelay !== undefined
                         ? parsedDelay
@@ -1510,17 +2232,29 @@ export class TrajectClient {
                 }
                 if (res.status < 200 || res.status >= 300) {
                     let bodyStr = res.data.toString("utf8");
+                    if (mutating && responseIndicatesAmbiguousWrite(res.data)) {
+                        outcomeAmbiguous = true;
+                        serverReportedAmbiguous = true;
+                    }
                     if (res.status >= 300 && res.status < 400) {
                         const locRaw = res.headers["location"];
                         const loc = Array.isArray(locRaw) ? locRaw[0] : locRaw;
                         if (loc) {
-                            const prefix = `Unexpected HTTP ${res.status} redirect to ${loc}`;
+                            const prefix = `Unexpected HTTP ${res.status} redirect to ${sanitizeUrlForError(loc)}`;
                             bodyStr = bodyStr ? `${prefix}: ${bodyStr}` : prefix;
                         }
                     }
-                    if (RETRYABLE_STATUS.has(res.status) && outcomeAmbiguous && idempotencyKey) {
-                        throw new AmbiguousWriteError(`TrajectDB write outcome unknown after ${attempt + 1} attempts on ${reqPath} ` +
-                            `(HTTP ${res.status}, Idempotency-Key=${idempotencyKey}): ${bodyStr}`, { idempotencyKey, path: reqPath, status: res.status, body: bodyStr });
+                    if (upperMethod === "DELETE" && res.status === 404 && deleteSentAmbiguous) {
+                        throw new AmbiguousWriteError(`TrajectDB DELETE outcome unknown after ${attempt + 1} attempts on ${sanitizeUrlForError(reqPath)} ` +
+                            `(HTTP 404 after a prior sent attempt lost its reply; the drop may have committed): ${sanitizeErrorText(bodyStr)}`, { idempotencyKey: idempotencyKey ?? "", path: reqPath, status: res.status, body: bodyStr });
+                    }
+                    if (mutating &&
+                        (serverReportedAmbiguous ||
+                            (RETRYABLE_STATUS.has(res.status) &&
+                                outcomeAmbiguous &&
+                                (Boolean(idempotencyKey) || deleteSentAmbiguous)))) {
+                        throw new AmbiguousWriteError(`TrajectDB write outcome unknown after ${attempt + 1} attempts on ${sanitizeUrlForError(reqPath)} ` +
+                            `(HTTP ${res.status}, Idempotency-Key=${redactIdempotencyKeyForError(idempotencyKey)}): ${sanitizeErrorText(bodyStr)}`, { idempotencyKey: idempotencyKey ?? "", path: reqPath, status: res.status, body: bodyStr });
                     }
                     throw new TrajectHttpError(res.status, bodyStr, reqPath);
                 }
@@ -1535,8 +2269,14 @@ export class TrajectClient {
                 const definitelyPreSend = !requestSent ||
                     (typeof errCode === "string" && PRESEND_ERROR_CODES.has(errCode)) ||
                     isDnsLookupError(err);
-                if (!definitelyPreSend && mutating && idempotencyKey) {
-                    outcomeAmbiguous = true;
+                if (!definitelyPreSend && mutating) {
+                    if (idempotencyKey) {
+                        outcomeAmbiguous = true;
+                    }
+                    else if (upperMethod === "DELETE" && !retryOnlyExplicitRetryAfter) {
+                        outcomeAmbiguous = true;
+                        deleteSentAmbiguous = true;
+                    }
                 }
                 const retryableTransport = isRetryableOutageError(err) || isDnsLookupError(err);
                 const mayRetry = (definitelyPreSend || canRetryAfterSend) && retryableTransport;
@@ -1547,15 +2287,19 @@ export class TrajectClient {
                     if (keptGoing)
                         continue;
                 }
-                if (outcomeAmbiguous && idempotencyKey) {
-                    throw new AmbiguousWriteError(`TrajectDB write outcome unknown after ${attempt + 1} attempts on ${reqPath} ` +
-                        `(transport error: ${err instanceof Error ? err.message : String(err)}, Idempotency-Key=${idempotencyKey})`, { idempotencyKey, path: reqPath, cause: err });
+                if (mutating &&
+                    outcomeAmbiguous &&
+                    (Boolean(idempotencyKey) || serverReportedAmbiguous || deleteSentAmbiguous)) {
+                    throw new AmbiguousWriteError(`TrajectDB write outcome unknown after ${attempt + 1} attempts on ${sanitizeUrlForError(reqPath)} ` +
+                        `(transport error: ${sanitizeErrorText(err instanceof Error ? err.name : String(err), 64)}, Idempotency-Key=${redactIdempotencyKeyForError(idempotencyKey)})`, { idempotencyKey: idempotencyKey ?? "", path: reqPath, cause: err });
                 }
                 throw err;
             }
         }
-        if (outcomeAmbiguous && idempotencyKey) {
-            throw new AmbiguousWriteError(`TrajectDB write outcome unknown on ${reqPath} (Idempotency-Key=${idempotencyKey})`, { idempotencyKey, path: reqPath, cause: lastErr });
+        if (mutating &&
+            outcomeAmbiguous &&
+            (Boolean(idempotencyKey) || serverReportedAmbiguous || deleteSentAmbiguous)) {
+            throw new AmbiguousWriteError(`TrajectDB write outcome unknown on ${sanitizeUrlForError(reqPath)} (Idempotency-Key=${redactIdempotencyKeyForError(idempotencyKey)})`, { idempotencyKey: idempotencyKey ?? "", path: reqPath, cause: lastErr });
         }
         throw lastErr instanceof Error ? lastErr : new Error("TrajectDB request retries exhausted");
     }
@@ -1564,14 +2308,31 @@ export class TrajectClient {
         return parseJsonLossless(r.data.toString("utf8"));
     }
     async ingestSpan(span, opts) {
-        const nowNs = BigInt(Date.now()) * 1000000n;
-        const enriched = normalizeSpanPayload({
-            span_id: newSpanId(),
-            start_ns: nowNs,
-            end_ns: nowNs,
-            status: "OK",
-            ...span,
-        });
+        // Distinguish newly created spans (SDK-generated span_id) from partial updates of an
+        // existing span ID: preserve end_ns = now when only start_ns is provided on creation.
+        const enriched = normalizeSpanPayload(span);
+        const hasValidSpanId = typeof enriched.span_id === "string" && enriched.span_id.trim().length > 0;
+        const hasValidId = typeof enriched.id === "string" && enriched.id.trim().length > 0;
+        let generatedSpanId = false;
+        if (!hasValidSpanId && !hasValidId) {
+            enriched.span_id = newSpanId();
+            generatedSpanId = true;
+        }
+        if (generatedSpanId &&
+            enriched.start_ns != null &&
+            enriched.end_ns == null &&
+            enriched.duration_ms == null) {
+            const nowNs = BigInt(Date.now()) * 1000000n;
+            const startBig = typeof enriched.start_ns === "bigint"
+                ? enriched.start_ns
+                : typeof enriched.start_ns === "number" && Number.isFinite(enriched.start_ns)
+                    ? BigInt(Math.trunc(enriched.start_ns))
+                    : typeof enriched.start_ns === "string" && /^[+-]?\d+$/.test(enriched.start_ns.trim())
+                        ? BigInt(enriched.start_ns.trim())
+                        : undefined;
+            const endBig = startBig !== undefined && startBig > nowNs ? startBig : nowNs;
+            enriched.end_ns = typeof enriched.start_ns === "bigint" ? endBig : Number(endBig);
+        }
         const r = await this.requestRaw("POST", "/api/v1/spans", enriched, undefined, opts?.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : undefined);
         return parseJsonLossless(r.data.toString("utf8"));
     }
@@ -2514,12 +3275,66 @@ function canonicalizeBundleTarget(targetPath) {
  * A bundle can contain up to 16 GiB uncompressed, including paths and entry headers.
  * Failed packing keeps this handle open and reports the retained working directory.
  */
+function validateEmbeddedStatementEnvelope(parsed, index) {
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error(`Embedded query statement ${index} returned non-object JSON envelope`);
+    }
+    const obj = parsed;
+    if (obj.error !== undefined && obj.error !== null && obj.error !== "") {
+        const detail = typeof obj.error === "string" ? obj.error : JSON.stringify(obj.error);
+        throw new Error(`Embedded query statement ${index} failed: ${sanitizeErrorText(detail, 256)}`);
+    }
+    if (obj.ok === false) {
+        const detail = typeof obj.message === "string" ? obj.message : "statement reported ok=false";
+        throw new Error(`Embedded query statement ${index} failed: ${sanitizeErrorText(detail, 256)}`);
+    }
+    return obj;
+}
+function validateEmbeddedQueryResponse(obj) {
+    const hasTabularShape = Array.isArray(obj.columns) && Array.isArray(obj.rows);
+    const hasCommandShape = typeof obj.affected_rows === "number" ||
+        typeof obj.affected_rows === "bigint" ||
+        typeof obj.row_count === "number" ||
+        typeof obj.row_count === "bigint" ||
+        typeof obj.status === "string" ||
+        typeof obj.text === "string" ||
+        obj.ok === true;
+    if (!hasTabularShape && !hasCommandShape) {
+        throw new Error("Embedded query returned malformed response envelope missing columns/rows");
+    }
+    return obj;
+}
+function parseEmbeddedQueryOutput(out) {
+    const trimmed = out.trim();
+    try {
+        const single = validateEmbeddedStatementEnvelope(parseJsonLossless(trimmed), 0);
+        return validateEmbeddedQueryResponse(single);
+    }
+    catch (singleErr) {
+        if (!(singleErr instanceof SyntaxError)) {
+            throw singleErr;
+        }
+        const lines = trimmed
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter((line) => line.length > 0);
+        if (lines.length <= 1) {
+            throw singleErr;
+        }
+        let lastObj;
+        for (let idx = 0; idx < lines.length; idx += 1) {
+            lastObj = validateEmbeddedStatementEnvelope(parseJsonLossless(lines[idx]), idx);
+        }
+        return validateEmbeddedQueryResponse(lastObj);
+    }
+}
 export class EmbeddedTrajectDb {
     targetPath;
     isMemory;
     isSingleFile;
     workDir = "";
     bin;
+    sessionTimeoutMs;
     dirty = false;
     lockFd;
     sessionChild;
@@ -2532,6 +3347,10 @@ export class EmbeddedTrajectDb {
         this.targetPath = this.isMemory ? ":memory:" : path.resolve(targetPath);
         this.isSingleFile = !this.isMemory && this.targetPath.toLowerCase().endsWith(".tdb");
         this.bin = opts.binaryPath ?? process.env.TRAJECTDB_BIN ?? "trajectdb";
+        this.sessionTimeoutMs =
+            opts.sessionTimeoutMs !== undefined && Number.isFinite(opts.sessionTimeoutMs) && opts.sessionTimeoutMs > 0
+                ? opts.sessionTimeoutMs
+                : 0;
         if (this.isMemory) {
             this.workDir = fs.mkdtempSync(path.join(os.tmpdir(), "trajectdb-tdb-"));
         }
@@ -2609,7 +3428,8 @@ export class EmbeddedTrajectDb {
     }
     waitForSessionRes(seq, label) {
         const resPath = path.join(this.sessionControlDir, `res.${seq}`);
-        const deadline = Date.now() + 60_000;
+        const startedAt = Date.now();
+        const deadline = this.sessionTimeoutMs > 0 ? startedAt + this.sessionTimeoutMs : Number.POSITIVE_INFINITY;
         while (Date.now() < deadline) {
             if (fs.existsSync(resPath)) {
                 const reply = fs.readFileSync(resPath, "utf8").trim();
@@ -2639,7 +3459,10 @@ export class EmbeddedTrajectDb {
                     continue;
                 throw new Error(`trajectdb ${label} failed: embedded session exited before replying`);
             }
-            this.sleepSync(5);
+            const elapsed = Date.now() - startedAt;
+            const pollMs = elapsed < 1_000 ? 5 : 25;
+            const waitMs = Number.isFinite(deadline) ? Math.max(1, Math.min(pollMs, deadline - Date.now())) : pollMs;
+            this.sleepSync(waitMs);
         }
         throw new Error(`trajectdb ${label} failed: timed out waiting for embedded session`);
     }
@@ -2690,7 +3513,7 @@ export class EmbeddedTrajectDb {
         // SQL also accepts writes, so retain the workspace on any failed publish.
         this.dirty = true;
         const out = this.runCli(["query", "--data", this.workDir, "--format", "json", "--sql-stdin"], undefined, sql);
-        return parseJsonLossless(out);
+        return parseEmbeddedQueryOutput(out);
     }
     stats() {
         return this.query("STATS");

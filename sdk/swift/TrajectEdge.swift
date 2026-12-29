@@ -14,6 +14,11 @@
 // - Strict RAII `deinit` cleanup + Swift 6 `Sendable` concurrency safety
 
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 #if canImport(TrajectEdgeFFI)
 import TrajectEdgeFFI
 #endif
@@ -190,6 +195,46 @@ public struct FlightClip: Sendable, Equatable {
 public final class TrajectEdge: @unchecked Sendable {
     private let lock = NSLock()
     private var handle: OpaquePointer?
+    private let flightQueueLock = NSLock()
+    private var pendingExtraClips: [FlightClip] = []
+    private var retainedConsecutiveServes: Int = 0
+    private var nativeConsecutiveServes: Int = 0
+
+    /// A clip this handle has drained before; `queued` when it is back in the engine's queue.
+    private struct SeenClip {
+        let priority: Int
+        let bytes: Int
+        var queued: Bool
+    }
+
+    /// What is known about the engine's upload queue, see `probeForUrgentClipLocked`.
+    private struct QueueKnowledge {
+        var seenClips: [String: SeenClip] = [:]
+        var sizesUnknown = true  // clips were sealed whose single sizes are not known
+        var largestUnseen = 0  // no other clip that was not seen is larger,
+        var unseenPriority = TrajectEdge.noPriority  // or more urgent
+        var newClips = 0  // sealed since the last look
+        var newBytes = 0
+        var sealedClipsTotal = 0
+        var sealedBytesTotal = 0
+        var evictedTotal = 0
+        // A clip of this size could not be received. Larger budgets are avoided for some polls, so
+        // that such a clip does not hold up the others.
+        var receiveLimit = Int.max
+        var receiveLimitPolls = 0
+        var skippedLargeClips = false
+    }
+
+    private var queue = QueueKnowledge()
+    // Clips that `lookThroughQueueLocked` could not give back. The engine still stores them.
+    private var unreturnedClipIds: Set<String> = []
+    private var nackFails = false
+    private static let noPriority = 256
+    private static let receiveRetryPolls = 16
+    private static let maxBlindDrainBytes = 8 * 1024 * 1024
+
+    /// Default maximum `.tedge` snapshot size read into memory by passphrase `openEncrypted`.
+    public static let defaultMaxSnapshotBytes: Int = 512 * 1024 * 1024
 
     /// Static library version reported by the embedded Rust engine (e.g. `1.9.0-edge`).
     public static var version: String {
@@ -244,8 +289,11 @@ public final class TrajectEdge: @unchecked Sendable {
         self.handle = h
     }
 
-    /// Restore a database from an encrypted (`TEDE` v1) or plaintext (`TEDG`) `.tedge` snapshot
-    /// using a 32-byte raw 256-bit XChaCha20-Poly1305 key.
+    /// Restore a database from an encrypted (`TEDE` v1) `.tedge` snapshot using a 32-byte raw
+    /// 256-bit XChaCha20-Poly1305 key.
+    /// Plaintext (`TEDG`) snapshots are rejected fail-closed when a key is provided (downgrade
+    /// protection). To migrate a plaintext snapshot to encrypted storage, open it with
+    /// `init(snapshotData:)` and then call `setEncryptionKey(_:)`.
     public init(snapshotData: Data, encryptionKey key: Data) throws {
         guard !snapshotData.isEmpty else {
             throw TrajectEdgeError.openFailed("snapshotData is empty")
@@ -291,6 +339,37 @@ public final class TrajectEdge: @unchecked Sendable {
                 return keyBase.withMemoryRebound(to: CChar.self, capacity: keyUtf8.count) { cKey in
                     traject_edge_from_snapshot_with_key_hex(
                         snapBase, snapshotData.count, cKey, keyUtf8.count
+                    )
+                }
+            }
+        }
+        guard let h = ptr else {
+            throw TrajectEdgeError.encryptionFailed(Self.lastError())
+        }
+        self.handle = h
+    }
+
+    /// Restore a database from a format-level-2 passphrase-sealed `.tedge` snapshot (`TEDE` v1
+    /// with a `TKDF` block) using only the passphrase. The salt and iteration count are read and
+    /// validated from the snapshot's KDF block.
+    public init(snapshotData: Data, passphrase: String) throws {
+        guard !snapshotData.isEmpty else {
+            throw TrajectEdgeError.openFailed("snapshotData is empty")
+        }
+        var passUtf8 = Array(passphrase.utf8)
+        defer { Self.zeroize(&passUtf8) }
+        guard !passUtf8.isEmpty else {
+            throw TrajectEdgeError.invalidArgument("passphrase must not be empty")
+        }
+        let ptr: OpaquePointer? = snapshotData.withUnsafeBytes { snapBuf in
+            guard let snapBase = snapBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return nil
+            }
+            return passUtf8.withUnsafeBufferPointer { passBuf in
+                guard let passBase = passBuf.baseAddress else { return nil }
+                return passBase.withMemoryRebound(to: CChar.self, capacity: passUtf8.count) { cPass in
+                    traject_edge_from_snapshot_with_passphrase(
+                        snapBase, snapshotData.count, cPass, passUtf8.count
                     )
                 }
             }
@@ -369,6 +448,266 @@ public final class TrajectEdge: @unchecked Sendable {
         )
     }
 
+    /// Open (or create) a format-level-2 passphrase-encrypted persistent `.tedge` + `.tedge.wal`
+    /// database at `path` using only `passphrase`.
+    /// When `path` already exists, derives the key from the file's `TKDF` KDF block via
+    /// `traject_edge_from_snapshot_with_passphrase` and replays its sibling `.tedge.wal` while
+    /// preserving format level 2 and KDF metadata across future checkpoints.
+    /// When `path` does not exist yet, initializes a format-level-2 database with a CSPRNG salt.
+    public static func openEncrypted(
+        path: String,
+        passphrase: String,
+        walSync: Bool = false,
+        checkpointThresholdBytes: Int = 0,
+        maxSnapshotBytes: Int = TrajectEdge.defaultMaxSnapshotBytes
+    ) throws -> TrajectEdge {
+        guard !path.isEmpty else {
+            throw TrajectEdgeError.invalidArgument("path must not be empty")
+        }
+        guard !passphrase.isEmpty else {
+            throw TrajectEdgeError.invalidArgument("passphrase must not be empty")
+        }
+        guard maxSnapshotBytes > 0 else {
+            throw TrajectEdgeError.invalidArgument("maxSnapshotBytes must be > 0")
+        }
+        let thresh: Int? = checkpointThresholdBytes > 0 ? checkpointThresholdBytes : nil
+        let walPath = path + ".wal"
+
+        func errnoMessage(_ code: Int32) -> String {
+            String(cString: strerror(code))
+        }
+
+        func readBoundedSnapshot(at targetPath: String) throws -> Data {
+            var st = stat()
+            if stat(targetPath, &st) != 0 {
+                throw TrajectEdgeError.openFailed("failed to stat snapshot '\(targetPath)': \(errnoMessage(errno))")
+            }
+            if (st.st_mode & S_IFMT) != S_IFREG {
+                throw TrajectEdgeError.openFailed("snapshot path '\(targetPath)' is not a regular file")
+            }
+            let fileSize = Int64(st.st_size)
+            guard fileSize > 0 else {
+                throw TrajectEdgeError.openFailed("snapshot file '\(targetPath)' is empty")
+            }
+            guard fileSize <= Int64(maxSnapshotBytes) else {
+                throw TrajectEdgeError.openFailed(
+                    "snapshot file size (\(fileSize) bytes) exceeds maxSnapshotBytes (\(maxSnapshotBytes))"
+                )
+            }
+            let fd = open(targetPath, O_RDONLY)
+            guard fd >= 0 else {
+                throw TrajectEdgeError.openFailed("failed to open snapshot '\(targetPath)': \(errnoMessage(errno))")
+            }
+            defer { _ = DarwinOrGlibcClose(fd) }
+            var out = Data()
+            out.reserveCapacity(Int(fileSize))
+            var buf = [UInt8](repeating: 0, count: 65536)
+            while true {
+                let n = read(fd, &buf, buf.count)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw TrajectEdgeError.openFailed("failed reading snapshot '\(targetPath)': \(errnoMessage(errno))")
+                }
+                if n == 0 { break }
+                if out.count + n > maxSnapshotBytes {
+                    throw TrajectEdgeError.openFailed(
+                        "snapshot file grew past maxSnapshotBytes (\(maxSnapshotBytes)) while reading"
+                    )
+                }
+                out.append(contentsOf: buf[0..<n])
+            }
+            guard !out.isEmpty else {
+                throw TrajectEdgeError.openFailed("snapshot file '\(targetPath)' is empty")
+            }
+            return out
+        }
+
+        func openExistingSnapshot() throws -> TrajectEdge {
+            let snapData = try readBoundedSnapshot(at: path)
+            let db = try TrajectEdge(snapshotData: snapData, passphrase: passphrase)
+            _ = try db.openPersistent(path, sync: walSync, checkpointThresholdBytes: thresh)
+            return db
+        }
+
+        func ensureNoOrphanWal() throws {
+            var walSt = stat()
+            if stat(walPath, &walSt) == 0 {
+                // An interrupted first open can leave an empty WAL behind. The engine's lock file,
+                // which is never removed, tells it apart from a checkpointed database whose
+                // snapshot is missing.
+                var lockSt = stat()
+                if (walSt.st_mode & S_IFMT) == S_IFREG && walSt.st_size == 0 &&
+                    stat(path + ".lock", &lockSt) != 0 && errno == ENOENT {
+                    return
+                }
+                throw TrajectEdgeError.openFailed(
+                    "orphan WAL '\(walPath)' exists without snapshot file; refusing to create new database over it"
+                )
+            }
+            if errno != ENOENT {
+                throw TrajectEdgeError.openFailed("failed to inspect sibling WAL '\(walPath)': \(errnoMessage(errno))")
+            }
+        }
+
+        // Creates the empty sibling WAL right before the snapshot is published. Exclusive creation
+        // finds an existing WAL and takes the name in one step, so no one else can create a WAL
+        // between a check and the publish. Never removed on failure: another opener may already be
+        // using it. Same mode as a WAL created by the engine.
+        func reserveWal() throws {
+            let walFd = open(walPath, O_CREAT | O_EXCL | O_WRONLY, 0o666)
+            if walFd >= 0 {
+                _ = DarwinOrGlibcClose(walFd)
+                return
+            }
+            if errno != EEXIST {
+                throw TrajectEdgeError.openFailed("failed to create sibling WAL '\(walPath)': \(errnoMessage(errno))")
+            }
+            try ensureNoOrphanWal()
+        }
+
+        // Whether anything has the snapshot's name by now: a database another opener created since
+        // the first probe, or a symbolic link whose target is missing. The WAL of a linked database
+        // belongs beside the target, so none may be created beside the link.
+        func nameIsTaken() -> Bool {
+            var snapSt = stat()
+            return lstat(path, &snapSt) == 0
+        }
+
+        func writeAllAndSync(fd: Int32, data: Data) -> Int32 {
+            var offset = 0
+            let total = data.count
+            let rc: Int32 = data.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return 0 }
+                while offset < total {
+                    let w = write(fd, base.advanced(by: offset), total - offset)
+                    if w < 0 {
+                        if errno == EINTR { continue }
+                        return errno
+                    }
+                    if w == 0 { return EIO }
+                    offset += w
+                }
+                return 0
+            }
+            if rc != 0 { return rc }
+            if fsync(fd) != 0 { return errno }
+            return 0
+        }
+
+        var probeSt = stat()
+        if stat(path, &probeSt) == 0 {
+            return try openExistingSnapshot()
+        }
+        if errno != ENOENT {
+            throw TrajectEdgeError.openFailed("failed to inspect snapshot path '\(path)': \(errnoMessage(errno))")
+        }
+        if nameIsTaken() { return try openExistingSnapshot() }
+        do {
+            try ensureNoOrphanWal()
+        } catch {
+            if nameIsTaken() { return try openExistingSnapshot() }
+            throw error
+        }
+
+        let db = try TrajectEdge()
+        try db.setFormatLevel(2)
+        try db.setEncryptionPassphraseGeneratedSalt(passphrase)
+        let snapData = try db.saveData()
+
+        var tmpPath = ""
+        var tmpFd: Int32 = -1
+        for _ in 0..<32 {
+            let candidate = "\(path).init.\(ProcessInfo.processInfo.processIdentifier).\(UUID().uuidString)"
+            let fd = open(candidate, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+            if fd >= 0 {
+                tmpPath = candidate
+                tmpFd = fd
+                break
+            }
+            if errno != EEXIST {
+                throw TrajectEdgeError.openFailed("failed to create staged snapshot file: \(errnoMessage(errno))")
+            }
+        }
+        guard tmpFd >= 0 else {
+            throw TrajectEdgeError.openFailed("failed to allocate unique staged snapshot path")
+        }
+        let writeErr = writeAllAndSync(fd: tmpFd, data: snapData)
+        let closeRc = DarwinOrGlibcClose(tmpFd)
+        if writeErr != 0 || closeRc != 0 {
+            _ = unlink(tmpPath)
+            throw TrajectEdgeError.openFailed("failed to write/sync staged snapshot: \(errnoMessage(writeErr != 0 ? writeErr : errno))")
+        }
+        if nameIsTaken() {
+            _ = unlink(tmpPath)
+            db.close()
+            return try openExistingSnapshot()
+        }
+        do {
+            try reserveWal()
+        } catch {
+            _ = unlink(tmpPath)
+            if nameIsTaken() {
+                db.close()
+                return try openExistingSnapshot()
+            }
+            throw error
+        }
+
+        var racedExisting = false
+        if link(tmpPath, path) != 0 {
+            let linkErr = errno
+            _ = unlink(tmpPath)
+            if linkErr == EEXIST {
+                racedExisting = true
+            } else if linkErr == ENOTSUP || linkErr == EOPNOTSUPP || linkErr == EPERM || linkErr == EXDEV {
+                let exclFd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+                if exclFd < 0 {
+                    if errno == EEXIST {
+                        racedExisting = true
+                    } else {
+                        throw TrajectEdgeError.openFailed("failed to create initial snapshot: \(errnoMessage(errno))")
+                    }
+                } else {
+                    let wErr = writeAllAndSync(fd: exclFd, data: snapData)
+                    let cRc = DarwinOrGlibcClose(exclFd)
+                    if wErr != 0 || cRc != 0 {
+                        _ = unlink(path)
+                        throw TrajectEdgeError.openFailed("failed to write/sync initial snapshot: \(errnoMessage(wErr != 0 ? wErr : errno))")
+                    }
+                }
+            } else {
+                throw TrajectEdgeError.openFailed("failed to publish initial snapshot atomically: \(errnoMessage(linkErr))")
+            }
+        } else {
+            _ = unlink(tmpPath)
+            let parentPath = (path as NSString).deletingLastPathComponent
+            let dirPath = parentPath.isEmpty ? "." : parentPath
+            let dirFd = open(dirPath, O_RDONLY)
+            if dirFd >= 0 {
+                _ = fsync(dirFd)
+                _ = DarwinOrGlibcClose(dirFd)
+            }
+        }
+
+        if racedExisting {
+            db.close()
+            return try openExistingSnapshot()
+        }
+
+        _ = try db.openPersistent(path, sync: walSync, checkpointThresholdBytes: thresh)
+        return db
+    }
+
+    private static func DarwinOrGlibcClose(_ fd: Int32) -> Int32 {
+        #if canImport(Darwin)
+        return Darwin.close(fd)
+        #elseif canImport(Glibc)
+        return Glibc.close(fd)
+        #else
+        return 0
+        #endif
+    }
+
     private static func openEncryptedHexBytes(
         path: String,
         keyUtf8: inout [UInt8],
@@ -412,10 +751,17 @@ public final class TrajectEdge: @unchecked Sendable {
 
     /// Close and release the underlying native handle. Safe to call multiple times.
     public func close() {
+        flightQueueLock.lock()
+        pendingExtraClips.removeAll()
+        unreturnedClipIds.removeAll()
+        queue = QueueKnowledge()
+        retainedConsecutiveServes = 0
+        nativeConsecutiveServes = 0
         lock.lock()
         let h = handle
         handle = nil
         lock.unlock()
+        flightQueueLock.unlock()
         if let h {
             traject_edge_close(h)
         }
@@ -507,6 +853,10 @@ public final class TrajectEdge: @unchecked Sendable {
 
     /// Enable XChaCha20-Poly1305 encryption (`TEDE` v1 snapshots & `TEWE` v1 WAL frames) using a
     /// 32-byte raw 256-bit key (or 64-byte UTF-8 hex key). Mutable copies are volatile-zeroized.
+    ///
+    /// On a persistent handle, a thrown error (such as a post-rename directory sync error) may
+    /// still leave the database encrypted under the new key. Retain both the previous and new
+    /// key until a retry or reopen succeeds, and inspect `isEncrypted`.
     public func setEncryptionKey(_ key: Data) throws {
         if key.count == 64 {
             var hexBytes = Array(key)
@@ -541,6 +891,9 @@ public final class TrajectEdge: @unchecked Sendable {
     }
 
     /// Enable XChaCha20-Poly1305 encryption using a 64-character hex 256-bit key.
+    ///
+    /// On a persistent handle, retain both the previous and new key after any error until a
+    /// retry or reopen succeeds, and inspect `isEncrypted`.
     public func setEncryptionKeyHex(_ keyHex: String) throws {
         var utf8 = Array(keyHex.utf8)
         defer { Self.zeroize(&utf8) }
@@ -561,7 +914,11 @@ public final class TrajectEdge: @unchecked Sendable {
     }
 
     /// Derive a 256-bit XChaCha20-Poly1305 key via PBKDF2-HMAC-SHA256 with 600,000 iterations
-    /// (`salt.count >= 16`) and activate encryption on this handle.
+    /// (`salt.count >= 16`; at format level 2 the salt is stored in the snapshot KDF block and
+    /// must be `16...32` bytes) and activate encryption on this handle.
+    ///
+    /// On a persistent handle, retain both the previous and new key/passphrase material after any
+    /// error until a retry or reopen succeeds, and inspect `isEncrypted`.
     public func setEncryptionPassphrase(_ passphrase: String, salt: Data) throws {
         var passUtf8 = Array(passphrase.utf8)
         var saltBytes = Array(salt)
@@ -598,9 +955,10 @@ public final class TrajectEdge: @unchecked Sendable {
         (try? withHandle { h in traject_edge_is_encrypted(h) == 1 }) ?? false
     }
 
-    /// `.tedge` format level of the snapshots this handle writes: `1` (the default, the layout
-    /// earlier releases read) or `2` (snapshots sealed by a passphrase key also carry a KDF block
-    /// with the KDF id, round count and salt; releases before level 2 refuse these files).
+    /// `.tedge` format level of files this handle writes: `1` (the default, the layout earlier
+    /// releases read) or `2` (enables both KDF blocks on passphrase-sealed snapshots and paired
+    /// `TEDW\x02` WAL headers + snapshot pairing metadata on plaintext databases; v1.12.0 and
+    /// earlier releases refuse both encrypted and plaintext level-2 files).
     public func formatLevel() throws -> UInt32 {
         try withHandle { h in
             let level = traject_edge_format_level(h)
@@ -611,8 +969,10 @@ public final class TrajectEdge: @unchecked Sendable {
         }
     }
 
-    /// Choose the `.tedge` format level (`1` or `2`) of the snapshots this handle writes.
-    /// Lowering the level to `1` is refused while the active key came from a level-2 passphrase.
+    /// Choose the `.tedge` format level (`1` or `2`) of files this handle writes. Level `2`
+    /// switches both passphrase-sealed snapshots and plaintext WAL/snapshot files to formats
+    /// rejected by v1.12.0 and earlier. Lowering the level to `1` is refused while the active key
+    /// came from a level-2 passphrase.
     public func setFormatLevel(_ level: UInt32) throws {
         try withHandle { h in
             if traject_edge_set_format_level(h, level) != 0 {
@@ -1028,7 +1388,14 @@ public final class TrajectEdge: @unchecked Sendable {
         if let thresh = checkpointThresholdBytes {
             req["checkpoint_threshold_bytes"] = thresh
         }
-        return try exec(req)
+        flightQueueLock.lock()
+        defer { flightQueueLock.unlock() }
+        let result = try exec(req)
+        // The handle now holds another database with another upload queue.
+        pendingExtraClips.removeAll()
+        unreturnedClipIds.removeAll()
+        queue = QueueKnowledge()
+        return result
     }
 
     /// Flush & `sync_data()` the active native `.tedge.wal` file descriptor.
@@ -1154,10 +1521,16 @@ public final class TrajectEdge: @unchecked Sendable {
         }
         let parsed = try Self.parseJsonObject(outStr)
         let childrenRaw = (parsed["children"] as? [[String: Any]]) ?? []
-        let children = childrenRaw.map { c in
-            ProllyChildRef(
-                boundaryKey: (c["boundary_key"] as? String) ?? "",
-                subtreeHash: (c["subtree_hash"] as? String) ?? "",
+        let children = try childrenRaw.map { c -> ProllyChildRef in
+            guard let maxKey = c["max_key"] as? String,
+                  let subtreeHash = c["subtree_hash"] as? String else {
+                throw TrajectEdgeError.executionFailed(
+                    "prollyRoot child entry missing required 'max_key' or 'subtree_hash'"
+                )
+            }
+            return ProllyChildRef(
+                boundaryKey: maxKey,
+                subtreeHash: subtreeHash,
                 itemCount: (c["item_count"] as? Int) ?? 0
             )
         }
@@ -1187,11 +1560,17 @@ public final class TrajectEdge: @unchecked Sendable {
         }
         let parsed = try Self.parseJsonObject(outStr)
         let nodesRaw = (parsed["nodes"] as? [[String: Any]]) ?? []
-        return nodesRaw.map { n in
-            let ch = ((n["children"] as? [[String: Any]]) ?? []).map { c in
-                ProllyChildRef(
-                    boundaryKey: (c["boundary_key"] as? String) ?? "",
-                    subtreeHash: (c["subtree_hash"] as? String) ?? "",
+        return try nodesRaw.map { n -> ProllyNodeDetail in
+            let ch = try ((n["children"] as? [[String: Any]]) ?? []).map { c -> ProllyChildRef in
+                guard let maxKey = c["max_key"] as? String,
+                      let subtreeHash = c["subtree_hash"] as? String else {
+                    throw TrajectEdgeError.executionFailed(
+                        "prollyChildren child entry missing required 'max_key' or 'subtree_hash'"
+                    )
+                }
+                return ProllyChildRef(
+                    boundaryKey: maxKey,
+                    subtreeHash: subtreeHash,
                     itemCount: (c["item_count"] as? Int) ?? 0
                 )
             }
@@ -1231,121 +1610,182 @@ public final class TrajectEdge: @unchecked Sendable {
     }
 
     /// Perform multi-round `O(d log N)` Prolly-Tree set reconciliation against `remote`.
+    /// Detects concurrent writes that invalidate intermediate node hashes and retries from fresh
+    /// roots rather than dropping subtrees or returning a false `isConverged == true`. Keys are
+    /// matched by exact UTF-8 bytes so canonically equivalent Unicode forms remain distinct.
     public func prollyDiff(against remote: TrajectEdge) throws -> ProllyDiffResult {
-        let localSummary = try prollyRoot()
-        let remoteSummary = try remote.prollyRoot()
-        var rounds = 1
-
-        if localSummary.rootHash == remoteSummary.rootHash {
-            return ProllyDiffResult(missingOnRemote: [], missingOnLocal: [], rounds: rounds)
+        enum SnapshotRetry: Error {
+            case stale
         }
 
-        func fetchNodes(_ db: TrajectEdge, _ hashes: [String], countRound: Bool) throws -> [ProllyNodeDetail] {
-            var out = [ProllyNodeDetail]()
-            var i = 0
-            while i < hashes.count {
-                let end = min(i + 256, hashes.count)
-                let batch = Array(hashes[i..<end])
-                if countRound { rounds += 1 }
-                out.append(contentsOf: try db.prollyChildren(forHashes: batch))
-                i = end
-            }
-            return out
-        }
+        let maxAttempts = 8
+        var totalRounds = 0
 
-        func expandInternal(_ db: TrajectEdge, _ hashes: [String], countRound: Bool) throws -> [String] {
-            let details = try fetchNodes(db, hashes, countRound: countRound)
-            var next = [String]()
-            for d in details where d.kind == "internal" {
-                for c in d.children { next.append(c.subtreeHash) }
-            }
-            return next
-        }
+        for _ in 0..<maxAttempts {
+            do {
+                let localSummary = try prollyRoot()
+                let remoteSummary = try remote.prollyRoot()
+                var rounds = 1
 
-        if remoteSummary.totalItems == 0 {
-            var lv = localSummary.height <= 1 ? 0 : localSummary.height - 2
-            var fr = localSummary.height <= 1
-                ? [localSummary.rootHash]
-                : localSummary.children.map { $0.subtreeHash }
-            while lv > 0 {
-                fr = try expandInternal(self, fr, countRound: false)
-                lv -= 1
-            }
-            var keys = [String]()
-            for d in try fetchNodes(self, fr, countRound: false) where d.kind == "leaf" {
-                for e in d.entries { keys.append(e.key) }
-            }
-            keys.sort()
-            return ProllyDiffResult(missingOnRemote: keys, missingOnLocal: [], rounds: rounds)
-        }
+                if localSummary.rootHash == remoteSummary.rootHash {
+                    return ProllyDiffResult(
+                        missingOnRemote: [],
+                        missingOnLocal: [],
+                        rounds: totalRounds + rounds
+                    )
+                }
 
-        var rLevel = remoteSummary.height <= 1 ? 0 : remoteSummary.height - 2
-        var rFrontier = remoteSummary.height <= 1
-            ? [remoteSummary.rootHash]
-            : remoteSummary.children.map { $0.subtreeHash }
+                func fetchNodes(_ db: TrajectEdge, _ hashes: [String], countRound: Bool) throws -> [ProllyNodeDetail] {
+                    var uniqueHashes = [String]()
+                    var seen = Set<String>()
+                    uniqueHashes.reserveCapacity(hashes.count)
+                    for h in hashes where seen.insert(h).inserted {
+                        uniqueHashes.append(h)
+                    }
+                    var out = [ProllyNodeDetail]()
+                    var i = 0
+                    while i < uniqueHashes.count {
+                        let end = min(i + 256, uniqueHashes.count)
+                        let batch = Array(uniqueHashes[i..<end])
+                        if countRound { rounds += 1 }
+                        let nodes = try db.prollyChildren(forHashes: batch)
+                        let returned = Set(nodes.map { $0.hash })
+                        for h in batch where !returned.contains(h) {
+                            throw SnapshotRetry.stale
+                        }
+                        out.append(contentsOf: nodes)
+                        i = end
+                    }
+                    return out
+                }
 
-        var lLevel = 0
-        var lFrontier = [String]()
-        if localSummary.totalItems > 0 {
-            if localSummary.height <= 1 {
-                lLevel = 0
-                lFrontier = [localSummary.rootHash]
-            } else {
-                lLevel = localSummary.height - 2
-                lFrontier = localSummary.children.map { $0.subtreeHash }
-            }
-            while lLevel > rLevel {
-                lFrontier = try expandInternal(self, lFrontier, countRound: false)
-                lLevel -= 1
-            }
-        }
+                func expandInternal(_ db: TrajectEdge, _ hashes: [String], countRound: Bool) throws -> [String] {
+                    let details = try fetchNodes(db, hashes, countRound: countRound)
+                    var next = [String]()
+                    for d in details where d.kind == "internal" {
+                        for c in d.children { next.append(c.subtreeHash) }
+                    }
+                    return next
+                }
 
-        while true {
-            if rLevel > lLevel {
-                rFrontier = try expandInternal(remote, rFrontier, countRound: true)
-                rLevel -= 1
+                if remoteSummary.totalItems == 0 {
+                    var lv = localSummary.height <= 1 ? 0 : localSummary.height - 2
+                    var fr = localSummary.height <= 1
+                        ? [localSummary.rootHash]
+                        : localSummary.children.map { $0.subtreeHash }
+                    while lv > 0 {
+                        fr = try expandInternal(self, fr, countRound: false)
+                        lv -= 1
+                    }
+                    var keys = [String]()
+                    for d in try fetchNodes(self, fr, countRound: false) where d.kind == "leaf" {
+                        for e in d.entries { keys.append(e.key) }
+                    }
+                    if keys.isEmpty {
+                        throw SnapshotRetry.stale
+                    }
+                    keys.sort { $0.utf8.lexicographicallyPrecedes($1.utf8) }
+                    return ProllyDiffResult(
+                        missingOnRemote: keys,
+                        missingOnLocal: [],
+                        rounds: totalRounds + rounds
+                    )
+                }
+
+                var rLevel = remoteSummary.height <= 1 ? 0 : remoteSummary.height - 2
+                var rFrontier = remoteSummary.height <= 1
+                    ? [remoteSummary.rootHash]
+                    : remoteSummary.children.map { $0.subtreeHash }
+
+                var lLevel = 0
+                var lFrontier = [String]()
+                if localSummary.totalItems > 0 {
+                    if localSummary.height <= 1 {
+                        lLevel = 0
+                        lFrontier = [localSummary.rootHash]
+                    } else {
+                        lLevel = localSummary.height - 2
+                        lFrontier = localSummary.children.map { $0.subtreeHash }
+                    }
+                    while lLevel > rLevel {
+                        lFrontier = try expandInternal(self, lFrontier, countRound: false)
+                        lLevel -= 1
+                    }
+                }
+
+                while true {
+                    if rLevel > lLevel {
+                        rFrontier = try expandInternal(remote, rFrontier, countRound: true)
+                        rLevel -= 1
+                        continue
+                    }
+                    let rSet = Set(rFrontier)
+                    let lSet = Set(lFrontier)
+                    lFrontier = lFrontier.filter { !rSet.contains($0) }
+                    rFrontier = rFrontier.filter { !lSet.contains($0) }
+                    if lLevel == 0 { break }
+                    if !lFrontier.isEmpty {
+                        lFrontier = try expandInternal(self, lFrontier, countRound: false)
+                    }
+                    if !rFrontier.isEmpty {
+                        rFrontier = try expandInternal(remote, rFrontier, countRound: true)
+                    }
+                    lLevel -= 1
+                    rLevel -= 1
+                }
+
+                // Key leaf entries by exact UTF-8 bytes so canonically equivalent Unicode strings
+                // (e.g. NFC vs NFD) never overwrite each other in Swift Dictionary.
+                var localMap = [[UInt8]: (key: String, versionHash: String)]()
+                if !lFrontier.isEmpty {
+                    for d in try fetchNodes(self, lFrontier, countRound: false) where d.kind == "leaf" {
+                        for e in d.entries {
+                            localMap[Array(e.key.utf8)] = (key: e.key, versionHash: e.versionHash)
+                        }
+                    }
+                }
+                var remoteMap = [[UInt8]: (key: String, versionHash: String)]()
+                if !rFrontier.isEmpty {
+                    for d in try fetchNodes(remote, rFrontier, countRound: true) where d.kind == "leaf" {
+                        for e in d.entries {
+                            remoteMap[Array(e.key.utf8)] = (key: e.key, versionHash: e.versionHash)
+                        }
+                    }
+                }
+
+                var missingOnRemote = [String]()
+                for (rawKey, entry) in localMap {
+                    if remoteMap[rawKey]?.versionHash != entry.versionHash {
+                        missingOnRemote.append(entry.key)
+                    }
+                }
+                missingOnRemote.sort { $0.utf8.lexicographicallyPrecedes($1.utf8) }
+
+                var missingOnLocal = [String]()
+                for (rawKey, entry) in remoteMap {
+                    if localMap[rawKey]?.versionHash != entry.versionHash {
+                        missingOnLocal.append(entry.key)
+                    }
+                }
+                missingOnLocal.sort { $0.utf8.lexicographicallyPrecedes($1.utf8) }
+
+                if missingOnRemote.isEmpty && missingOnLocal.isEmpty {
+                    throw SnapshotRetry.stale
+                }
+
+                return ProllyDiffResult(
+                    missingOnRemote: missingOnRemote,
+                    missingOnLocal: missingOnLocal,
+                    rounds: totalRounds + rounds
+                )
+            } catch SnapshotRetry.stale {
+                totalRounds += 1
                 continue
             }
-            let rSet = Set(rFrontier)
-            let lSet = Set(lFrontier)
-            lFrontier = lFrontier.filter { !rSet.contains($0) }
-            rFrontier = rFrontier.filter { !lSet.contains($0) }
-            if lLevel == 0 { break }
-            if !lFrontier.isEmpty {
-                lFrontier = try expandInternal(self, lFrontier, countRound: false)
-            }
-            if !rFrontier.isEmpty {
-                rFrontier = try expandInternal(remote, rFrontier, countRound: true)
-            }
-            lLevel -= 1
-            rLevel -= 1
         }
 
-        var localMap = [String: String]()
-        if !lFrontier.isEmpty {
-            for d in try fetchNodes(self, lFrontier, countRound: false) where d.kind == "leaf" {
-                for e in d.entries { localMap[e.key] = e.versionHash }
-            }
-        }
-        var remoteMap = [String: String]()
-        if !rFrontier.isEmpty {
-            for d in try fetchNodes(remote, rFrontier, countRound: true) where d.kind == "leaf" {
-                for e in d.entries { remoteMap[e.key] = e.versionHash }
-            }
-        }
-
-        var missingOnRemote = [String]()
-        for (k, v) in localMap where remoteMap[k] != v { missingOnRemote.append(k) }
-        missingOnRemote.sort()
-
-        var missingOnLocal = [String]()
-        for (k, v) in remoteMap where localMap[k] != v { missingOnLocal.append(k) }
-        missingOnLocal.sort()
-
-        return ProllyDiffResult(
-            missingOnRemote: missingOnRemote,
-            missingOnLocal: missingOnLocal,
-            rounds: rounds
+        throw TrajectEdgeError.executionFailed(
+            "prollyDiff failed: concurrent writes prevented reading a consistent Prolly tree snapshot"
         )
     }
 
@@ -1584,14 +2024,26 @@ public final class TrajectEdge: @unchecked Sendable {
         return (res["flushed_clips"] as? Int) ?? 0
     }
 
-    /// Drain a byte-budgeted priority batch of sealed `TDFR` v1 clip bundles (P0 before P1..P255)
-    /// via `tdb_edge_flight_drain_clips_json`.
-    public func pollUploadClips(maxBytes: Int = 1_048_576) throws -> [FlightClip] {
-        let budget = max(0, maxBytes)
+    /// Default upload drain budget matching the native 128 MiB flight-recorder clip queue limit.
+    public static let defaultFlightUploadMaxBytes: Int = 128 * 1024 * 1024
+
+    private func drainFlightClipsOnce(budget: Int) throws -> [FlightClip] {
         let outStr = try callTdbOutBuf { h, outPtr, outLen in
             tdb_edge_flight_drain_clips_json(h, budget, outPtr, outLen)
         }
-        let parsed = try Self.parseJsonObject(outStr)
+        do {
+            let clips = try Self.parseDrainedClips(outStr)
+            for clip in clips { noteDrainedLocked(clip) }
+            return clips
+        } catch {
+            // The engine has drained clips nobody received.
+            giveBackStrandedLocked()
+            throw error
+        }
+    }
+
+    private static func parseDrainedClips(_ outStr: String) throws -> [FlightClip] {
+        let parsed = try parseJsonObject(outStr)
         let clipsRaw = (parsed["clips"] as? [[String: Any]]) ?? []
         var out = [FlightClip]()
         out.reserveCapacity(clipsRaw.count)
@@ -1613,49 +2065,15 @@ public final class TrajectEdge: @unchecked Sendable {
         return out
     }
 
-    /// Poll the highest-priority sealed `TDFR` v1 clip fitting within `maxBytes`, if any.
-    /// If multiple clips fit, only returns the first and re-enqueues any extras via `nackUploadClip`
-    /// so no clips are ever stranded.
-    public func pollUploadClip(maxBytes: Int = 1_048_576) throws -> FlightClip? {
-        let clips = try pollUploadClips(maxBytes: maxBytes)
-        guard let first = clips.first else { return nil }
-        for extra in clips.dropFirst() {
-            _ = try? nackUploadClip(extra.clipId)
-        }
-        return first
-    }
+    private static let singleClipInitialProbeMaxBytes: Int = 1024 * 1024
 
-    /// Idempotently acknowledge durable cloud upload of a `TDFR` clip by 64-char hex BLAKE3 `clipId`.
-    /// Returns `true` if newly acknowledged, `false` if already acknowledged / unknown.
-    @discardableResult
-    public func ackUploadClip(_ clipId: String) throws -> Bool {
-        let utf8 = Array(clipId.trimmingCharacters(in: .whitespacesAndNewlines).utf8)
+    private func nackUploadClipLocked(_ clipId: String) throws -> Bool {
+        let trimmed = clipId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let utf8 = Array(trimmed.utf8)
         guard !utf8.isEmpty else {
             throw TrajectEdgeError.invalidArgument("clipId must not be empty")
         }
-        return try withHandle { h in
-            let rc: Int32 = utf8.withUnsafeBufferPointer { buf in
-                guard let base = buf.baseAddress else { return -1 }
-                return base.withMemoryRebound(to: CChar.self, capacity: utf8.count) { cId in
-                    tdb_edge_flight_ack_clip(h, cId, utf8.count)
-                }
-            }
-            if rc < 0 {
-                throw TrajectEdgeError.executionFailed(Self.lastError())
-            }
-            return rc == 1
-        }
-    }
-
-    /// Re-enqueue a drained in-flight `TDFR` clip after a transient LTE/network failure.
-    /// Returns `true` if re-enqueued, `false` if not found / already acked.
-    @discardableResult
-    public func nackUploadClip(_ clipId: String) throws -> Bool {
-        let utf8 = Array(clipId.trimmingCharacters(in: .whitespacesAndNewlines).utf8)
-        guard !utf8.isEmpty else {
-            throw TrajectEdgeError.invalidArgument("clipId must not be empty")
-        }
-        return try withHandle { h in
+        let ok = try withHandle { h -> Bool in
             let rc: Int32 = utf8.withUnsafeBufferPointer { buf in
                 guard let base = buf.baseAddress else { return -1 }
                 return base.withMemoryRebound(to: CChar.self, capacity: utf8.count) { cId in
@@ -1667,6 +2085,390 @@ public final class TrajectEdge: @unchecked Sendable {
             }
             return rc == 1
         }
+        if ok {
+            pendingExtraClips.removeAll { $0.clipId == trimmed }
+        }
+        return ok
+    }
+
+    /// `true` only when the engine took the clip back. `false` covers a clip it has evicted in the
+    /// meantime and a failed WAL append (e.g. ENOSPC): the drained bytes may then be the only copy.
+    private func requeuedByEngineLocked(_ clip: FlightClip) -> Bool {
+        guard let requeued = try? nackUploadClipLocked(clip.clipId) else {
+            nackFails = true
+            return false
+        }
+        if requeued {
+            queue.seenClips[clip.clipId] = SeenClip(priority: clip.priority, bytes: clip.sealedBytesLen, queued: true)
+        }
+        return requeued
+    }
+
+    private func retainExtraClipLocked(_ clip: FlightClip) {
+        if !pendingExtraClips.contains(where: { $0.clipId == clip.clipId }) {
+            pendingExtraClips.append(clip)
+        }
+    }
+
+    private func requeueOrRetainExtrasLocked<S: Sequence>(_ extras: S) where S.Element == FlightClip {
+        for extra in extras where !requeuedByEngineLocked(extra) {
+            // Retain on handle under flightQueueLock so later polls can re-nack once space frees
+            // or deliver in priority order without stranding.
+            retainExtraClipLocked(extra)
+        }
+    }
+
+    private func retryRequeueRetainedExtrasLocked() {
+        nackFails = false
+        let unreturned = unreturnedClipIds
+        unreturnedClipIds.removeAll()
+        giveBackLeasedLocked(unreturned)
+        guard !pendingExtraClips.isEmpty else { return }
+        let snapshot = pendingExtraClips
+        pendingExtraClips.removeAll()
+        for clip in snapshot where !requeuedByEngineLocked(clip) {
+            retainExtraClipLocked(clip)
+        }
+    }
+
+    private func takeRetainedClipsLocked(maxBytes: Int, singleOnly: Bool) -> [FlightClip] {
+        guard maxBytes > 0, !pendingExtraClips.isEmpty else { return [] }
+        let sorted = pendingExtraClips.sorted { $0.priority < $1.priority }
+        if singleOnly {
+            let chosen = sorted[0]
+            if let idx = pendingExtraClips.firstIndex(where: { $0.clipId == chosen.clipId }) {
+                pendingExtraClips.remove(at: idx)
+            }
+            return [chosen]
+        }
+        var out = [FlightClip]()
+        var used = 0
+        for clip in sorted {
+            let sz = max(0, clip.sealedBytesLen)
+            if out.isEmpty || used + sz <= maxBytes {
+                out.append(clip)
+                used += sz
+            }
+        }
+        let chosenIds = Set(out.map { $0.clipId })
+        pendingExtraClips.removeAll { chosenIds.contains($0.clipId) }
+        return out
+    }
+
+    private func noteDrainedLocked(_ clip: FlightClip) {
+        queue.seenClips[clip.clipId] = SeenClip(priority: clip.priority, bytes: clip.sealedBytesLen, queued: false)
+    }
+
+    private func giveBackStrandedLocked() {
+        let inFlight = (try? flightStats())?["in_flight_clip_ids"] as? [String] ?? []
+        for id in inFlight {
+            let known = queue.seenClips[id]?.queued == false || unreturnedClipIds.contains(id) ||
+                pendingExtraClips.contains { $0.clipId == id }
+            if !known { giveBackLeasedLocked([id]) }
+        }
+    }
+
+    /// NACK clips whose bytes are not kept here. The engine stores them until this succeeds.
+    private func giveBackLeasedLocked<Ids: Sequence>(_ ids: Ids) where Ids.Element == String {
+        for id in ids {
+            guard let requeued = try? nackUploadClipLocked(id) else {
+                nackFails = true
+                unreturnedClipIds.insert(id)
+                continue
+            }
+            if requeued {
+                queue.seenClips[id]?.queued = true
+            } else {
+                queue.seenClips[id] = nil
+            }
+        }
+    }
+
+    /// Read the engine's totals. Clips sealed after this call count as new at the next one.
+    private func noteTotalsLocked(_ stats: [String: Any]) {
+        let sealedClips = (stats["clips_frozen"] as? Int) ?? 0
+        let sealedBytes = (stats["frozen_sealed_bytes_total"] as? Int) ?? 0
+        let evicted = (stats["clips_evicted_low_priority"] as? Int) ?? 0
+        if evicted != queue.evictedTotal {
+            // Any queued clip may be gone. Forgetting them also keeps the map as small as the queue.
+            let inFlight = Set((stats["in_flight_clip_ids"] as? [String]) ?? [])
+            for (id, clip) in queue.seenClips where clip.queued || !inFlight.contains(id) {
+                if clip.queued {
+                    queue.largestUnseen = max(queue.largestUnseen, clip.bytes)
+                    queue.unseenPriority = min(queue.unseenPriority, clip.priority)
+                }
+                queue.seenClips[id] = nil
+            }
+        }
+        if sealedClips < queue.sealedClipsTotal || sealedBytes < queue.sealedBytesTotal {
+            queue.sizesUnknown = true
+        } else {
+            queue.newClips += sealedClips - queue.sealedClipsTotal
+            queue.newBytes += sealedBytes - queue.sealedBytesTotal
+        }
+        queue.sealedClipsTotal = sealedClips
+        queue.sealedBytesTotal = sealedBytes
+        queue.evictedTotal = evicted
+    }
+
+    /// A plain drain skips every clip larger than its budget, so a large urgent clip would wait
+    /// behind smaller, less urgent ones. Return a queued clip that is more urgent than those in
+    /// `first`, the result of a plain drain with `budget`, if there is one.
+    ///
+    /// The engine offers no way to list its queue. But it returns the most urgent clip that fits the
+    /// budget first. So a drain with the size of the largest clip not seen yet also tells how urgent
+    /// the other ones can be at most, and a clip that was seen before is drained with just its own size.
+    private func probeForUrgentClipLocked(first: [FlightClip], budget: Int) throws -> FlightClip? {
+        let maxBudget = Self.defaultFlightUploadMaxBytes
+        var urgent: FlightClip?
+        var best = first.first?.priority ?? Self.noPriority
+
+        // Keeps the bytes of one clip only.
+        func take(_ clips: [FlightClip]) -> Int {
+            guard let top = clips.first else { return Self.noPriority }
+            if top.priority < best {
+                let previous = urgent
+                urgent = top
+                best = top.priority
+                if let previous { requeueOrRetainExtrasLocked([previous]) }
+                requeueOrRetainExtrasLocked(clips.dropFirst())
+            } else {
+                requeueOrRetainExtrasLocked(clips)
+            }
+            return top.priority
+        }
+
+        // Returns the priority of the most urgent clip that fitted, or nil if that failed.
+        func drainMore(_ size: Int) -> Int? {
+            receiveLocked(size).map(take)
+        }
+
+        if queue.newClips == 1 || queue.newBytes <= Self.maxBlindDrainBytes {
+            let top: Int
+            if queue.newClips == 0 {
+                top = Self.noPriority
+            } else if queue.newBytes <= budget {
+                top = best
+            } else if best == 0 || nackFails {
+                top = 0
+            } else {
+                top = drainMore(queue.newBytes) ?? 0
+            }
+            queue.largestUnseen = max(queue.largestUnseen, queue.newBytes)
+            queue.unseenPriority = min(queue.unseenPriority, top)
+        } else {
+            queue.sizesUnknown = true
+        }
+        queue.newClips = 0
+        queue.newBytes = 0
+        if queue.sizesUnknown && best > 0 && !nackFails && lookThroughQueueLocked() {
+            queue.sizesUnknown = false
+            queue.largestUnseen = 0
+            queue.unseenPriority = Self.noPriority
+        }
+        if best > queue.unseenPriority && queue.largestUnseen > budget && !nackFails,
+           let top = drainMore(queue.largestUnseen) {
+            queue.unseenPriority = top
+        }
+        while !nackFails,
+              let next = queue.seenClips
+                  .filter({ $0.value.queued && $0.value.priority < best && $0.value.bytes < queue.receiveLimit })
+                  .min(by: { $0.value.priority < $1.value.priority }) {
+            // Not returned: evicted in the meantime.
+            if drainMore(next.value.bytes) != nil && best > next.value.priority { queue.seenClips[next.key] = nil }
+        }
+        var probe = budget
+        while best == Self.noPriority && probe < maxBudget && queuedClipCount() > 0 {
+            // Nothing else is left to deliver, so a failure is reported to the caller.
+            probe = min(probe * 2, maxBudget)
+            _ = take(try drainFlightClipsOnce(budget: probe))
+        }
+        if queue.largestUnseen > 0, let stats = try? flightStats(),
+           (stats["clips_evicted_low_priority"] as? Int) == queue.evictedTotal,
+           (stats["upload_queue_clips"] as? Int) == queue.seenClips.values.filter({ $0.queued }).count {
+            queue.largestUnseen = 0
+            queue.unseenPriority = Self.noPriority
+        }
+        return urgent
+    }
+
+    /// The result of a drain, or nil if it failed; what it had drained is back in the queue then.
+    private func receiveLocked(_ size: Int) -> [FlightClip]? {
+        if size >= queue.receiveLimit { return nil }
+        if let clips = try? drainFlightClipsOnce(budget: min(size, Self.defaultFlightUploadMaxBytes)) {
+            return clips
+        }
+        queue.receiveLimit = size
+        queue.receiveLimitPolls = Self.receiveRetryPolls
+        queue.skippedLargeClips = true
+        queue.sizesUnknown = true
+        return nil
+    }
+
+    private func queuedClipCount() -> Int {
+        ((try? flightStats())?["upload_queue_clips"] as? Int) ?? 0
+    }
+
+    /// Learn priority and size of every queued clip, for a backlog of an earlier run or of a longer
+    /// time without a poll. Holds the bytes of one small batch or one clip at a time: the clips stay
+    /// leased until the end, so each drain returns others, and the budget grows only when none that
+    /// small is left.
+    private func lookThroughQueueLocked() -> Bool {
+        var leased = [String]()
+        defer { giveBackLeasedLocked(leased) }
+        var probe = Self.singleClipInitialProbeMaxBytes
+        var nackWorks = false
+        while queuedClipCount() > 0, let clips = receiveLocked(probe) {
+            if clips.isEmpty {
+                if probe >= Self.defaultFlightUploadMaxBytes { break }
+                probe = min(probe * 2, Self.defaultFlightUploadMaxBytes)
+            } else if !nackWorks {
+                // On a full disk nothing could be given back later, so try it with the first ones.
+                requeueOrRetainExtrasLocked(clips)
+                if nackFails { return false }
+                nackWorks = true
+            } else {
+                leased += clips.map { $0.clipId }
+            }
+        }
+        return true
+    }
+
+    private func drainNativeWithPriorityEscalationLocked(initialBudget: Int, singleOnly: Bool) throws -> [FlightClip] {
+        if queue.receiveLimitPolls > 0 { queue.receiveLimitPolls -= 1 }
+        if queue.receiveLimitPolls == 0 && queue.skippedLargeClips {
+            queue.receiveLimit = Int.max
+            queue.skippedLargeClips = false
+            queue.sizesUnknown = true
+        }
+        noteTotalsLocked(try flightStats())
+        var clips = try drainFlightClipsOnce(budget: initialBudget)
+        if let urgent = try probeForUrgentClipLocked(first: clips, budget: initialBudget) {
+            requeueOrRetainExtrasLocked(clips)
+            clips = [urgent]
+        }
+        if singleOnly && clips.count > 1 {
+            requeueOrRetainExtrasLocked(clips.dropFirst())
+            clips = [clips[0]]
+        }
+        return clips
+    }
+
+    private func pollUploadLocked(maxBytes: Int, singleOnly: Bool) throws -> [FlightClip] {
+        retryRequeueRetainedExtrasLocked()
+        let budget = max(0, maxBytes)
+        if budget == 0 {
+            return []
+        }
+        let nativeProbe = singleOnly ? min(budget, Self.singleClipInitialProbeMaxBytes) : budget
+        let nativeClips = try drainNativeWithPriorityEscalationLocked(
+            initialBudget: nativeProbe,
+            singleOnly: singleOnly
+        )
+        if pendingExtraClips.isEmpty {
+            if !nativeClips.isEmpty {
+                nativeConsecutiveServes += 1
+                retainedConsecutiveServes = 0
+            }
+            return nativeClips
+        }
+        if nativeClips.isEmpty {
+            retainedConsecutiveServes += 1
+            nativeConsecutiveServes = 0
+            return takeRetainedClipsLocked(maxBytes: budget, singleOnly: singleOnly)
+        }
+        let bestRetainedPriority = pendingExtraClips.map { $0.priority }.min() ?? 255
+        let bestNativePriority = nativeClips[0].priority
+        let preferRetained =
+            bestRetainedPriority < bestNativePriority ||
+            (bestRetainedPriority == bestNativePriority && nativeConsecutiveServes >= 4) ||
+            (bestRetainedPriority > bestNativePriority && nativeConsecutiveServes >= 8)
+        if preferRetained && retainedConsecutiveServes < 8 {
+            requeueOrRetainExtrasLocked(nativeClips)
+            retainedConsecutiveServes += 1
+            nativeConsecutiveServes = 0
+            return takeRetainedClipsLocked(maxBytes: budget, singleOnly: singleOnly)
+        }
+        nativeConsecutiveServes += 1
+        retainedConsecutiveServes = 0
+        return nativeClips
+    }
+
+    /// Drain a byte-budgeted priority batch of sealed `TDFR` v1 clip bundles (P0 before P1..P255)
+    /// via `tdb_edge_flight_drain_clips_json`.
+    /// Defaults to `defaultFlightUploadMaxBytes` (128 MiB, matching the native queue limit).
+    /// Escalates smaller positive budgets so oversized high-priority clips are never stranded or
+    /// starved behind smaller lower-priority clips.
+    public func pollUploadClips(maxBytes: Int = TrajectEdge.defaultFlightUploadMaxBytes) throws -> [FlightClip] {
+        flightQueueLock.lock()
+        defer { flightQueueLock.unlock() }
+        let clips = try pollUploadLocked(maxBytes: maxBytes, singleOnly: false)
+        for clip in clips { noteDrainedLocked(clip) }
+        return clips
+    }
+
+    /// Poll the highest-priority sealed `TDFR` v1 clip fitting within `maxBytes`, if any.
+    /// Uses a bounded initial single-clip probe (up to 1 MiB) before escalating, minimizing
+    /// transient extra leases while guaranteeing oversized high-priority clips are delivered first.
+    public func pollUploadClip(maxBytes: Int = TrajectEdge.defaultFlightUploadMaxBytes) throws -> FlightClip? {
+        flightQueueLock.lock()
+        defer { flightQueueLock.unlock() }
+        guard let clip = try pollUploadLocked(maxBytes: maxBytes, singleOnly: true).first else { return nil }
+        noteDrainedLocked(clip)
+        return clip
+    }
+
+    /// Idempotently acknowledge durable cloud upload of a `TDFR` clip by 64-char hex BLAKE3 `clipId`.
+    /// Returns `true` if newly acknowledged, `false` if already acknowledged / unknown.
+    @discardableResult
+    public func ackUploadClip(_ clipId: String) throws -> Bool {
+        let trimmed = clipId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let utf8 = Array(trimmed.utf8)
+        guard !utf8.isEmpty else {
+            throw TrajectEdgeError.invalidArgument("clipId must not be empty")
+        }
+        flightQueueLock.lock()
+        defer { flightQueueLock.unlock() }
+        let ok = try withHandle { h -> Bool in
+            let rc: Int32 = utf8.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else { return -1 }
+                return base.withMemoryRebound(to: CChar.self, capacity: utf8.count) { cId in
+                    tdb_edge_flight_ack_clip(h, cId, utf8.count)
+                }
+            }
+            if rc < 0 {
+                throw TrajectEdgeError.executionFailed(Self.lastError())
+            }
+            return rc == 1
+        }
+        pendingExtraClips.removeAll { $0.clipId == trimmed }
+        queue.seenClips[trimmed] = nil
+        return ok
+    }
+
+    /// Re-enqueue a drained in-flight `TDFR` clip after a transient LTE/network failure.
+    /// Returns `true` if re-enqueued, `false` if not found / already acked / evicted by a higher-priority
+    /// clip, unless this handle still retains the clip: it is then offered again from the retained copy.
+    @discardableResult
+    public func nackUploadClip(_ clipId: String) throws -> Bool {
+        flightQueueLock.lock()
+        defer { flightQueueLock.unlock() }
+        let id = clipId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let retained = pendingExtraClips.contains { $0.clipId == id }
+        let requeued: Bool
+        do {
+            requeued = try nackUploadClipLocked(id)
+        } catch {
+            if retained { return true }
+            throw error
+        }
+        if requeued {
+            if queue.seenClips[id] == nil { queue.sizesUnknown = true }
+            queue.seenClips[id]?.queued = true
+        } else if queue.seenClips[id]?.queued == false && !retained {
+            queue.seenClips[id] = nil  // evicted
+        }
+        return requeued || retained
     }
 
     public func flightStats() throws -> [String: Any] {

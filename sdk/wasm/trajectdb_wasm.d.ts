@@ -34,8 +34,13 @@ export interface EdgeSpanInput {
   input_tokens?: number;
   output_tokens?: number;
   cost_usd?: number;
-  prompt_head_hash?: string;
   output_text?: string;
+  /**
+   * @deprecated Unsupported on `ingestSpan()`. Pass `messages` on the span or call
+   * `ingestMessages()` to link a prompt head. Only `null` / `undefined` are accepted for
+   * migration compatibility; non-null values throw `TypeError` at runtime.
+   */
+  prompt_head_hash?: null | undefined;
   messages?: EdgeMessage[] | [string, string][];
   attrs?: Record<string, unknown>;
 }
@@ -382,12 +387,28 @@ export interface EnableWalOptions {
 }
 
 export interface OpenSnapshotOptions {
-  encryptionKeyHex?: string;
-  autoFlushOnWrite?: boolean;
-  autoFlushOnPageHide?: boolean;
+  encryptionKeyHex?: string | null;
+  /**
+   * @deprecated Non-WAL opens do not perform automatic WAL flushing. Only `false` / `null` /
+   * `undefined` are accepted for v1.13.2 compatibility; use `openFromOpfsWithWal()` to enable auto-flushing.
+   */
+  autoFlushOnWrite?: false | null;
+  /**
+   * @deprecated Non-WAL opens do not perform automatic pagehide WAL flushing. Only `false` / `null` /
+   * `undefined` are accepted for v1.13.2 compatibility; use `openFromOpfsWithWal()` instead.
+   */
+  autoFlushOnPageHide?: false | null;
+  /**
+   * @deprecated Non-WAL opens do not register WAL flush error callbacks. Only `null` / `undefined`
+   * are accepted for v1.13.2 compatibility; use `openFromOpfsWithWal()` instead.
+   */
+  onFlushError?: null;
 }
 
-export interface OpenOpfsWithWalOptions extends OpenSnapshotOptions {
+export interface OpenOpfsWithWalOptions
+  extends Omit<OpenSnapshotOptions, "autoFlushOnWrite" | "autoFlushOnPageHide" | "onFlushError"> {
+  autoFlushOnWrite?: boolean | null;
+  autoFlushOnPageHide?: boolean | null;
   onFlushError?: ((error: unknown) => void) | null;
 }
 
@@ -680,6 +701,18 @@ export class OpfsSnapshotCorruptError extends Error {
     filename: string,
     message: string,
     options?: { code?: OpfsSnapshotCorruptErrorCode; cause?: unknown }
+  );
+}
+
+export type OpfsWalPendingErrorCode = "OPFS_WAL_PENDING";
+
+export class OpfsWalPendingError extends Error {
+  readonly code: OpfsWalPendingErrorCode;
+  readonly filename: string;
+  constructor(
+    filename: string,
+    message: string,
+    options?: { code?: OpfsWalPendingErrorCode; cause?: unknown }
   );
 }
 
