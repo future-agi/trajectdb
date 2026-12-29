@@ -30459,27 +30459,44 @@ impl MultiRaftClusterNode {
             let wants_keep_alive = parsed.req.headers.iter().any(|(k, v)| {
                 k.eq_ignore_ascii_case("connection") && v.trim().eq_ignore_ascii_case("keep-alive")
             }) && req_seq + 1 < 512;
-            let (reply, response) = std::sync::mpsc::sync_channel(1);
-            if let Err(e) = consensus_tx.try_send((parsed.req, reply)) {
-                // As for a proposal, no worker saw the request, so it was not processed.
-                let resp = match e {
-                    std::sync::mpsc::TrySendError::Full(_) => {
-                        propose_not_processed_response_classed(
-                            PROPOSE_OVERLOADED_REASON,
-                            "consensus worker pool saturated; retry",
-                            PROPOSE_OVERLOADED_RETRY_AFTER_MS,
-                            Some(ProposeRefusalClass::Unavailable),
-                        )
-                    }
-                    std::sync::mpsc::TrySendError::Disconnected(_) => {
-                        propose_not_processed_response("draining", "consensus worker pool stopped", 0)
-                    }
-                };
-                permit.refuse();
-                let _ = write_http_response(reader.get_mut(), resp, false, None);
-                return;
-            }
-            let Ok(resp) = response.recv() else { return };
+            // A reader waits for the reply either way, so it installs snapshot chunks itself. The
+            // chunks of one connection are then decoded by one thread. Spread over the workers,
+            // every worker would keep the freed memory of its chunks in a heap of its own.
+            let is_snapshot = parsed.req.method == "POST"
+                && matches!(
+                    parse_group_route(&parsed.req.path),
+                    Some((_, "install_snapshot" | "install_snapshot_v2"))
+                );
+            let resp = if is_snapshot {
+                if self.shutdown.load(Ordering::SeqCst) {
+                    return;
+                }
+                let request = parsed.req;
+                MultiRaftTransport::dispatch_http_request(&self.manager, &request)
+            } else {
+                let (reply, response) = std::sync::mpsc::sync_channel(1);
+                if let Err(e) = consensus_tx.try_send((parsed.req, reply)) {
+                    // As for a proposal, no worker saw the request, so it was not processed.
+                    let resp = match e {
+                        std::sync::mpsc::TrySendError::Full(_) => {
+                            propose_not_processed_response_classed(
+                                PROPOSE_OVERLOADED_REASON,
+                                "consensus worker pool saturated; retry",
+                                PROPOSE_OVERLOADED_RETRY_AFTER_MS,
+                                Some(ProposeRefusalClass::Unavailable),
+                            )
+                        }
+                        std::sync::mpsc::TrySendError::Disconnected(_) => {
+                            propose_not_processed_response("draining", "consensus worker pool stopped", 0)
+                        }
+                    };
+                    permit.refuse();
+                    let _ = write_http_response(reader.get_mut(), resp, false, None);
+                    return;
+                }
+                let Ok(resp) = response.recv() else { return };
+                resp
+            };
             if write_http_response(reader.get_mut(), resp, wants_keep_alive, None).is_err()
                 || !wants_keep_alive
             {

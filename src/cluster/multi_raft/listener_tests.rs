@@ -460,10 +460,9 @@ fn a_proposal_that_waited_too_long_for_its_handshake_was_not_sent() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// A request found the queue of the consensus workers without room.
-#[test]
-fn a_full_consensus_queue_answers_that_nothing_was_processed() {
-    let dir = temp_dir("listener_full_queue");
+/// The reply to `request` when no consensus worker can take it, and how many were refused.
+fn reply_without_workers(label: &str, request: &[u8]) -> (String, u64) {
+    let dir = temp_dir(label);
     let node = MultiRaftClusterNode::spawn(node_cfg(&dir)).unwrap();
     // Nobody receives from these queues.
     let (consensus_tx, _consensus) = std::sync::mpsc::sync_channel(0);
@@ -489,20 +488,44 @@ fn a_full_consensus_queue_answers_that_nothing_was_processed() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    peer.write_all(b"GET /raft/status HTTP/1.1\r\n\r\n").unwrap();
+    peer.write_all(request).unwrap();
     let (socket, remote) = listener.accept().unwrap();
     readers.submit(socket, remote.ip());
 
     let reply = read_reply(&mut peer);
-    assert!(reply.starts_with("HTTP/1.1 503"), "{reply}");
-    assert!(reply.contains(r#""processed":false"#), "{reply}");
-    assert_eq!(admission.counts().refused, 1);
+    let refused = admission.counts().refused;
     drop(readers);
     for join in joins {
         join.join().unwrap();
     }
     node.stop();
     let _ = fs::remove_dir_all(&dir);
+    (reply, refused)
+}
+
+/// A request found the queue of the consensus workers without room.
+#[test]
+fn a_full_consensus_queue_answers_that_nothing_was_processed() {
+    let (reply, refused) =
+        reply_without_workers("listener_full_queue", b"GET /raft/status HTTP/1.1\r\n\r\n");
+    assert!(reply.starts_with("HTTP/1.1 503"), "{reply}");
+    assert!(reply.contains(r#""processed":false"#), "{reply}");
+    assert_eq!(refused, 1);
+}
+
+/// Its reader serves a snapshot chunk, so the chunks of a connection stay on one thread. The node
+/// has no shard, and only the handler of the request can say so.
+#[test]
+fn a_snapshot_chunk_does_not_need_a_consensus_worker() {
+    for action in ["install_snapshot", "install_snapshot_v2"] {
+        let request = format!(
+            "POST /raft/group/0/{action} HTTP/1.1\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        let (reply, refused) = reply_without_workers("listener_snapshot", request.as_bytes());
+        assert!(reply.starts_with("HTTP/1.1 404"), "{action}: {reply}");
+        assert!(reply.contains("not hosted on node"), "{action}: {reply}");
+        assert_eq!(refused, 0);
+    }
 }
 
 #[test]
