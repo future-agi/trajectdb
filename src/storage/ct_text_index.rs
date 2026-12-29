@@ -6903,6 +6903,33 @@ fn normalize_row_ranges(ranges: &[(u32, u32)], row_count: u32) -> Vec<(u32, u32)
     out
 }
 
+/// Most separate evaluations one multi-range count of a compound query may run.
+const MAX_COUNT_WINDOWS: usize = 8;
+
+/// Whether `row` lies in one of the sorted, disjoint, half-open `norm` ranges.
+fn row_in_ranges(norm: &[(u32, u32)], row: u32) -> bool {
+    let next = norm.partition_point(|&(lo, _)| lo <= row);
+    next > 0 && row < norm[next - 1].1
+}
+
+/// Split sorted, disjoint ranges into at most `max_windows` runs of neighbors, cutting at the
+/// widest gaps so that the spans of the runs cover as few unrequested rows as possible.
+fn split_at_widest_gaps(norm: &[(u32, u32)], max_windows: usize) -> Vec<&[(u32, u32)]> {
+    let mut cuts: Vec<usize> = (1..norm.len()).collect();
+    cuts.sort_by_key(|&i| std::cmp::Reverse(norm[i].0 - norm[i - 1].1));
+    cuts.truncate(max_windows.saturating_sub(1));
+    cuts.sort_unstable();
+    let mut windows = Vec::with_capacity(cuts.len() + 1);
+    let mut start = 0usize;
+    for cut in cuts.into_iter().chain([norm.len()]) {
+        if cut > start {
+            windows.push(&norm[start..cut]);
+            start = cut;
+        }
+    }
+    windows
+}
+
 /// Fill `out_words[..n_words]` with the exact bitmask of `norm_ranges ∩ [chunk_start, chunk_start + chunk_docs)`.
 fn fill_chunk_range_mask(
     norm_ranges: &[(u32, u32)],
@@ -8371,6 +8398,16 @@ pub fn write_ctidx_file<S: AsRef<str>>(
 }
 
 fn save_atomic_bytes(path: &Path, data: &[u8]) -> Result<()> {
+    save_atomic_bytes_with(path, data, |dir| crate::storage::kernel_io::sync_dir(dir))
+}
+
+/// [`save_atomic_bytes`] with the directory flush passed in. A failed flush is returned: the new
+/// file is in place but may not survive a power loss, so the write must not count as durable.
+fn save_atomic_bytes_with(
+    path: &Path,
+    data: &[u8],
+    sync_dir: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -8394,7 +8431,7 @@ fn save_atomic_bytes(path: &Path, data: &[u8]) -> Result<()> {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    let _ = crate::storage::kernel_io::sync_dir(dir_path);
+    sync_dir(dir_path)?;
     Ok(())
 }
 
@@ -9626,21 +9663,12 @@ impl CtTextIndexReader {
                 verify_stream_file_crc(&mut f, len)
             }
             CtIndexSource::ObjectStore { key, store, .. } => {
-                let buf = store.get(key)?;
-                if buf.len() as u64 != self.header.file_len {
-                    return Err(DbError::Corruption(
-                        "CTIX1 remote object length mismatch".into(),
-                    ));
-                }
-                let stored =
-                    u32::from_le_bytes(buf[buf.len() - 8..buf.len() - 4].try_into().unwrap());
-                let computed = crc32c(&buf[..buf.len() - 8]);
-                if stored != computed {
-                    return Err(DbError::Corruption(format!(
-                        "CTIX1 remote CRC32C mismatch (stored={stored:#010x}, computed={computed:#010x})"
-                    )));
-                }
-                Ok(())
+                verify_remote_object_crc(
+                    store.as_ref(),
+                    key,
+                    self.header.file_len,
+                    REMOTE_CRC_CHUNK_BYTES,
+                )
             }
         }
     }
@@ -11637,13 +11665,14 @@ impl CtTextIndexReader {
 
     /// Zero-allocation document count for `Phrase` (`slop == 0`) or `Proximity` (`slop > 0`)
     /// over half-open `[lo, hi)`: avoids allocating `Vec<(u32, u32)>` / `Vec<u32>` on high-hit
-    /// sloppy proximity queries (50M+ hits!).
+    /// sloppy proximity queries (50M+ hits!). Counts only the rows `row_filter` accepts.
     fn eval_phrase_or_proximity_count(
         &self,
         terms_raw: &[String],
         slop: u32,
         lo: u32,
         hi: u32,
+        row_filter: Option<&dyn Fn(u32) -> bool>,
     ) -> Result<u64> {
         if terms_raw.is_empty() || lo >= hi {
             return Ok(0);
@@ -11653,6 +11682,11 @@ impl CtTextIndexReader {
             .map(|s| normalize_query_lower(s).into_owned())
             .collect();
         if terms.len() == 1 {
+            if row_filter.is_some() {
+                let hits = self
+                    .eval_phrase_or_proximity(&terms, slop, lo, hi, row_filter, None, None, None)?;
+                return Ok(hits.len() as u64);
+            }
             return self.count_matches(&CtTextQuery::Term(terms[0].clone()), Some((lo, hi)));
         }
         if !self.pos_enabled() {
@@ -11665,11 +11699,11 @@ impl CtTextIndexReader {
         // Preserve 0-Sec-5-GET template / hot-bigram fast paths for exact phrases (`slop == 0`).
         if slop == 0 {
             if let Some(tpl) = self.resolve_exact_phrase_template(&terms) {
-                if lo == 0 && hi >= self.header.row_count {
+                if row_filter.is_none() && lo == 0 && hi >= self.header.row_count {
                     return Ok(tpl.df as u64);
                 }
                 return Ok(self
-                    .eval_bigram_2term(tpl, lo, hi, None, None, None, None)?
+                    .eval_bigram_2term(tpl, lo, hi, row_filter, None, None, None)?
                     .len() as u64);
             }
             if terms.len() >= 3 && self.has_hot_bigrams() {
@@ -11690,7 +11724,7 @@ impl CtTextIndexReader {
                             &bg_entries,
                             lo,
                             hi,
-                            None,
+                            row_filter,
                             None,
                             None,
                             None,
@@ -11701,7 +11735,7 @@ impl CtTextIndexReader {
                             &bg_entries,
                             lo,
                             hi,
-                            None,
+                            row_filter,
                             None,
                             None,
                             None,
@@ -11718,7 +11752,7 @@ impl CtTextIndexReader {
             slop,
             lo,
             hi,
-            None,
+            row_filter,
             None,
             None,
             None,
@@ -14200,10 +14234,7 @@ impl CtTextIndexReader {
             }
             (c, 0usize)
         } else {
-            let mut c = state.decode_all_docs_in_range_u(rarest, lo, hi)?;
-            if let Some(f) = row_filter {
-                c.retain(|&d| f(d));
-            }
+            let mut c = state.decode_all_docs_in_range_u(rarest, lo, hi, row_filter)?;
             if let Some(allow) = allow_slice {
                 c = intersect_sorted_u32(&c, allow);
             }
@@ -14342,10 +14373,10 @@ impl CtTextIndexReader {
         }
         match q {
             CtTextQuery::Proximity { terms, slop } if terms.len() >= 2 => {
-                return self.eval_phrase_or_proximity_count(terms, *slop, lo, hi);
+                return self.eval_phrase_or_proximity_count(terms, *slop, lo, hi, None);
             }
             CtTextQuery::Phrase(ts) if ts.len() >= 2 => {
-                return self.eval_phrase_or_proximity_count(ts, 0, lo, hi);
+                return self.eval_phrase_or_proximity_count(ts, 0, lo, hi, None);
             }
             _ => {}
         }
@@ -14380,7 +14411,29 @@ impl CtTextIndexReader {
         if norm.len() == 1 {
             return self.count_matches(q, Some(norm[0]));
         }
-        Ok(self.match_doc_ids_in_ranges(q, &norm)?.len() as u64)
+        // Only queries that need positions reach this point. Setting one up resolves terms and
+        // fetches postings, so the number of setups must not grow with the number of ranges. A
+        // phrase or proximity query takes one pass and skips rows between the ranges.
+        let (lo, hi) = (norm[0].0, norm[norm.len() - 1].1);
+        let in_ranges = |d: u32| row_in_ranges(&norm, d);
+        match q {
+            CtTextQuery::Proximity { terms, slop } if terms.len() >= 2 => {
+                return self.eval_phrase_or_proximity_count(terms, *slop, lo, hi, Some(&in_ranges));
+            }
+            CtTextQuery::Phrase(ts) if ts.len() >= 2 => {
+                return self.eval_phrase_or_proximity_count(ts, 0, lo, hi, Some(&in_ranges));
+            }
+            _ => {}
+        }
+        // A compound query takes a few passes, one per window, stepping over the widest gaps. It
+        // holds the hits of one window at a time, including those between that window's ranges.
+        let mut total = 0u64;
+        for window in split_at_widest_gaps(&norm, MAX_COUNT_WINDOWS) {
+            let span = (window[0].0, window[window.len() - 1].1);
+            let hits = self.match_doc_ids(q, Some(span))?;
+            total += hits.into_iter().filter(|&d| row_in_ranges(window, d)).count() as u64;
+        }
+        Ok(total)
     }
 
     /// Return strictly ascending, unique physical `row_idx: u32` IDs matching
@@ -20521,13 +20574,22 @@ struct PhrasePosState<'a> {
 }
 
 impl<'a> PhrasePosState<'a> {
-    fn decode_all_docs_in_range_u(&mut self, u_idx: usize, lo: u32, hi: u32) -> Result<Vec<u32>> {
+    /// Documents of term `u_idx` in `[lo, hi)` that `row_filter` accepts. Rejected documents are
+    /// dropped block by block, so they are never all held at once.
+    fn decode_all_docs_in_range_u(
+        &mut self,
+        u_idx: usize,
+        lo: u32,
+        hi: u32,
+        row_filter: Option<&dyn Fn(u32) -> bool>,
+    ) -> Result<Vec<u32>> {
+        let keep = |d: u32| d >= lo && d < hi && row_filter.is_none_or(|f| f(d));
         if lo >= hi {
             return Ok(Vec::new());
         }
         match self.entries[u_idx].loc {
             TermPostingLoc::Inline { doc_id, .. } => {
-                if doc_id >= lo && doc_id < hi {
+                if keep(doc_id) {
                     Ok(vec![doc_id])
                 } else {
                     Ok(Vec::new())
@@ -20547,7 +20609,7 @@ impl<'a> PhrasePosState<'a> {
                         if d >= hi {
                             break;
                         }
-                        if d >= lo {
+                        if keep(d) {
                             out.push(d);
                         }
                     }
@@ -20559,8 +20621,11 @@ impl<'a> PhrasePosState<'a> {
                 let full_ref = self.sec4_full_bufs[u_idx].as_deref();
                 let sb_cache = &mut self.sec4_sb_caches[u_idx];
                 let start_b = table.skips.partition_point(|s| s.max_doc_id < lo);
-                let mut out =
-                    Vec::with_capacity(self.entries[u_idx].df.min(hi.saturating_sub(lo)) as usize);
+                let mut out = if row_filter.is_some() {
+                    Vec::new()
+                } else {
+                    Vec::with_capacity(self.entries[u_idx].df.min(hi.saturating_sub(lo)) as usize)
+                };
                 let mut blk_docs = Vec::with_capacity(POSTING_BLOCK_SIZE);
                 for b_idx in start_b..table.skips.len() {
                     if let Some(first_doc) =
@@ -20582,11 +20647,7 @@ impl<'a> PhrasePosState<'a> {
                         break;
                     }
                     decode_section4_block_docs(&blk_bytes, sk, self.row_count, &mut blk_docs)?;
-                    for &d in &blk_docs {
-                        if d >= lo && d < hi {
-                            out.push(d);
-                        }
-                    }
+                    out.extend(blk_docs.iter().copied().filter(|&d| keep(d)));
                 }
                 Ok(out)
             }
@@ -22253,6 +22314,63 @@ fn verify_stream_file_crc(f: &mut File, file_len: u64) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Bytes fetched per request while checking a remote object's CRC32C. Holds memory to one chunk
+/// and keeps the largest index file to a few hundred requests.
+const REMOTE_CRC_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Check a remote object's length and trailing CRC32C, reading at most `chunk_bytes` at a time.
+fn verify_remote_object_crc(
+    store: &dyn ObjectStore,
+    key: &str,
+    file_len: u64,
+    chunk_bytes: u64,
+) -> Result<()> {
+    let length_mismatch = || DbError::Corruption("CTIX1 remote object length mismatch".into());
+    let payload_len = file_len.checked_sub(8).ok_or_else(length_mismatch)?;
+    let check = |computed: u32, tail: &[u8]| -> Result<()> {
+        if &tail[4..8] != CTIX_MAGIC {
+            return Err(DbError::Corruption("CTIX1 invalid trailing magic".into()));
+        }
+        let stored = u32::from_le_bytes(tail[0..4].try_into().unwrap());
+        if stored != computed {
+            return Err(DbError::Corruption(format!(
+                "CTIX1 remote CRC32C mismatch (stored={stored:#010x}, computed={computed:#010x})"
+            )));
+        }
+        Ok(())
+    };
+
+    let Some(object_len) = store.head_size(key)? else {
+        // The store cannot report a size, and ranges alone cannot show trailing bytes.
+        let buf = store.get(key)?;
+        if buf.len() as u64 != file_len {
+            return Err(length_mismatch());
+        }
+        let (payload, tail) = buf.split_at(buf.len() - 8);
+        return check(crc32c(payload), tail);
+    };
+    if object_len != file_len {
+        return Err(length_mismatch());
+    }
+
+    let mut crc = 0u32;
+    let mut tail: Vec<u8> = Vec::with_capacity(8);
+    let mut off = 0u64;
+    while off < file_len {
+        let take = chunk_bytes.max(1).min(file_len - off);
+        let chunk = store.get_range(key, off, off + take - 1)?;
+        if chunk.len() as u64 != take {
+            return Err(length_mismatch());
+        }
+        // The last 8 bytes, which may straddle two chunks, are the trailer.
+        let in_payload = payload_len.saturating_sub(off).min(take) as usize;
+        crc = crc32c_append(crc, &chunk[..in_payload]);
+        tail.extend_from_slice(&chunk[in_payload..]);
+        off += take;
+    }
+    check(crc, &tail)
 }
 
 // ── Sorted u32 Set Operations ────────────────────────────────────────────────────────────────────
@@ -27179,35 +27297,230 @@ mod tests {
         // 3. Fail-closed corruption tests on Impact Fast-Lane & Facet Histograms sub-frames!
         let mut corrupt_fl = bytes_all3.clone();
         corrupt_fl[s1_off as usize + fl_off + 4 + fl_len / 2] ^= 0xFF;
-        assert!(
-            matches!(
-                CtTextIndexReader::from_bytes(corrupt_fl),
-                Err(DbError::Corruption(_))
-            ),
-            "corrupted Impact Fast-Lane sub-frame MUST fail closed with DbError::Corruption!"
-        );
+        reseal_file_crc(&mut corrupt_fl);
+        assert_corruption_names(corrupt_fl, "Impact Fast-Lane");
 
         let mut corrupt_fh = bytes_all3.clone();
         corrupt_fh[s1_off as usize + fh_off + 4 + fh_len / 2] ^= 0xFF;
-        assert!(
-            matches!(
-                CtTextIndexReader::from_bytes(corrupt_fh),
-                Err(DbError::Corruption(_))
-            ),
-            "corrupted Facet Histograms sub-frame MUST fail closed with DbError::Corruption!"
-        );
+        reseal_file_crc(&mut corrupt_fh);
+        assert_corruption_names(corrupt_fh, "Facet Histograms");
 
-        // Strip `CTIX_FLAG_HAS_HOT_BIGRAMS` bit in header (`flags` is at bytes `[8..12]`) ->
-        // `decode_dict_entries_ext` MUST reject NUL bigram keys fail-closed with `DbError::Corruption`!
-        let mut bad_flag = bytes_all3;
-        let orig_flags = u32::from_le_bytes(bad_flag[8..12].try_into().unwrap());
-        assert_ne!(orig_flags & CTIX_FLAG_HAS_HOT_BIGRAMS, 0);
-        let stripped = orig_flags & !CTIX_FLAG_HAS_HOT_BIGRAMS;
-        bad_flag[8..12].copy_from_slice(&stripped.to_le_bytes());
-        assert!(matches!(
-            CtTextIndexReader::from_bytes(bad_flag),
-            Err(DbError::Corruption(_))
-        ));
+        // Header `flags` are bytes `[8..12]`. Clearing only the hot-bigram bit breaks the rule that
+        // template phrases need it; clearing both leaves NUL-joined keys that no flag explains.
+        let orig_flags = u32::from_le_bytes(bytes_all3[8..12].try_into().unwrap());
+        for (cleared, part) in [
+            (CTIX_FLAG_HAS_HOT_BIGRAMS, "requires HAS_HOT_BIGRAMS"),
+            (
+                CTIX_FLAG_HAS_HOT_BIGRAMS | CTIX_FLAG_HAS_TEMPLATE_PHRASES,
+                "unexpected NUL hot-bigram key",
+            ),
+        ] {
+            assert_eq!(orig_flags & cleared, cleared);
+            let mut bad_flag = bytes_all3.clone();
+            bad_flag[8..12].copy_from_slice(&(orig_flags & !cleared).to_le_bytes());
+            reseal_file_crc(&mut bad_flag);
+            assert_corruption_names(bad_flag, part);
+        }
+    }
+
+    /// Recompute the trailing CRC32C after an edit, so a test reaches the check of the edited part
+    /// instead of stopping at the whole-file checksum.
+    fn reseal_file_crc(bytes: &mut [u8]) {
+        let crc_off = bytes.len() - 8;
+        let crc = crc32c(&bytes[..crc_off]);
+        bytes[crc_off..crc_off + 4].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    fn assert_corruption_names(bytes: Vec<u8>, part: &str) {
+        match CtTextIndexReader::from_bytes(bytes) {
+            Err(DbError::Corruption(msg)) => {
+                assert!(msg.contains(part), "expected an error naming {part:?}, got {msg:?}")
+            }
+            Err(other) => panic!("expected corruption naming {part:?}, got {other:?}"),
+            Ok(_) => panic!("damaged {part} was accepted"),
+        }
+    }
+
+    #[test]
+    fn test_save_atomic_bytes_returns_directory_sync_error() {
+        let tmp = make_temp_dir("dir_sync_error");
+        let path = tmp.join("seg.ctidx");
+        let mut synced = None;
+        let res = save_atomic_bytes_with(&path, b"payload", |dir| {
+            synced = Some((dir.to_path_buf(), path.is_file()));
+            Err(std::io::Error::other("directory flush failed"))
+        });
+        match res {
+            Err(DbError::Io(e)) => assert_eq!(e.to_string(), "directory flush failed"),
+            other => panic!("a failed directory flush must be returned, got {other:?}"),
+        }
+        assert_eq!(synced, Some((tmp.clone(), true)), "the flush must follow the rename");
+        save_atomic_bytes(&path, b"payload").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"payload");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// An object store whose size probe reports nothing, as the trait allows.
+    struct NoSizeStore(Arc<dyn ObjectStore>);
+
+    impl ObjectStore for NoSizeStore {
+        fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+            self.0.put(key, data)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+            self.0.put_if_none_match(key, data)
+        }
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            self.0.get(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+            self.0.get_range(key, start, end_inclusive)
+        }
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.0.exists(key)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            self.0.delete(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.0.list(prefix)
+        }
+    }
+
+    #[test]
+    fn test_remote_crc_check_is_chunked_and_checks_length() {
+        let docs: Vec<String> = (0..400).map(|i| format!("alpha beta row{i}")).collect();
+        let good = build_ctidx_bytes(&docs, None, CtIndexBuildOptions::default()).unwrap();
+        let len = good.len() as u64;
+        let tmp = make_temp_dir("remote_crc");
+        let fs_store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&tmp).unwrap());
+        let no_size = NoSizeStore(fs_store.clone());
+        let tracker = RangeTrackingObjectStore::new(fs_store.clone());
+
+        // Chunk sizes that split the 8-byte trailer, hit its start, and exceed the object.
+        fs_store.put("good", &good).unwrap();
+        for chunk in [7, 1_000, len - 8, len - 4, len, len + 1] {
+            tracker.reset_ranges();
+            verify_remote_object_crc(&tracker, "good", len, chunk).unwrap();
+            let ranges = tracker.ranges.lock().unwrap().clone();
+            assert_eq!(ranges.len() as u64, len.div_ceil(chunk), "chunk {chunk}");
+            assert!(ranges.iter().all(|&(s, e)| e - s < chunk), "chunk {chunk}");
+        }
+        // The production chunk keeps the largest permitted file to a few hundred requests.
+        const { assert!((2u64 << 30).div_ceil(REMOTE_CRC_CHUNK_BYTES) <= 256) };
+
+        let mut flipped = good.clone();
+        flipped[good.len() / 2] ^= 0x01;
+        let mut longer = good.clone();
+        longer.extend_from_slice(b"extra");
+        let mut bad_magic = good.clone();
+        *bad_magic.last_mut().unwrap() ^= 0xFF;
+        for (key, bytes, want) in [
+            ("flipped", flipped, "CRC32C mismatch"),
+            ("longer", longer, "length mismatch"),
+            ("shorter", good[..good.len() - 1].to_vec(), "length mismatch"),
+            ("magic", bad_magic, "trailing magic"),
+        ] {
+            fs_store.put(key, &bytes).unwrap();
+            for store in [&tracker as &dyn ObjectStore, &no_size] {
+                match verify_remote_object_crc(store, key, len, 1_000) {
+                    Err(DbError::Corruption(msg)) => assert!(msg.contains(want), "{key}: {msg}"),
+                    other => panic!("{key} must be reported as corruption, got {other:?}"),
+                }
+            }
+        }
+        verify_remote_object_crc(&no_size, "good", len, 1_000).unwrap();
+        assert!(verify_remote_object_crc(&tracker, "absent", len, 1_000).is_err());
+
+        // The reader's own entry point uses the same check.
+        let shared: Arc<dyn ObjectStore> = fs_store.clone();
+        let reader = CtTextIndexReader::open_remote("good".into(), shared).unwrap();
+        reader.verify_file_crc().unwrap();
+        fs_store.put("good", &[good.as_slice(), b"extra"].concat()).unwrap();
+        assert!(matches!(reader.verify_file_crc(), Err(DbError::Corruption(_))));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_split_at_widest_gaps_and_row_in_ranges() {
+        let norm = [(0, 2), (3, 5), (100, 110), (111, 120), (500, 501)];
+        assert_eq!(split_at_widest_gaps(&norm, 1), vec![&norm[..]]);
+        assert_eq!(split_at_widest_gaps(&norm, 3), vec![&norm[..2], &norm[2..4], &norm[4..]]);
+        assert_eq!(split_at_widest_gaps(&norm, 8).len(), 5);
+        for row in 0..600u32 {
+            let want = norm.iter().any(|&(lo, hi)| row >= lo && row < hi);
+            assert_eq!(row_in_ranges(&norm, row), want, "row {row}");
+        }
+        assert!(!row_in_ranges(&[], 0));
+    }
+
+    #[test]
+    fn test_multi_range_phrase_count_sets_up_once() {
+        // Every word pair here is too varied to be stored as a phrase template, so counting has to
+        // read positions.
+        let n_rows = 40_000usize;
+        let docs: Vec<String> = (0..n_rows)
+            .map(|i| match i % 5 {
+                0 => format!("omega u{i} delta common"),
+                1 => format!("delta u{i} omega common"),
+                2 => format!("omega delta u{i} common"),
+                3 => format!("u{i} omega filler{} words delta", i % 97),
+                _ => format!("common u{i} filler{}", i % 89),
+            })
+            .collect();
+        let ts: Vec<i64> = vec![0; n_rows];
+        let oracle = BruteForceOracle::new(&docs, &ts);
+        let bytes = build_ctidx_bytes(&docs, Some(&ts), CtIndexBuildOptions::default()).unwrap();
+        let tmp = make_temp_dir("range_count");
+        let fs_store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&tmp).unwrap());
+        fs_store.put("seg.ctidx", &bytes).unwrap();
+        let tracker = Arc::new(RangeTrackingObjectStore::new(fs_store));
+
+        let words = |ws: &[&str]| -> Vec<String> { ws.iter().map(|w| w.to_string()).collect() };
+        let phrase = CtTextQuery::Phrase(words(&["omega", "delta"]));
+        let near = CtTextQuery::Proximity { terms: words(&["omega", "delta"]), slop: 1 };
+        let near3 = CtTextQuery::Proximity { terms: words(&["omega", "delta", "common"]), slop: 2 };
+        let common = CtTextQuery::Term("common".into());
+        let direct = [phrase.clone(), near.clone(), near3];
+        let compound = [
+            CtTextQuery::And(vec![near.clone(), common.clone()]),
+            CtTextQuery::Or(vec![phrase, CtTextQuery::Term("filler7".into())]),
+            CtTextQuery::AndNot(Box::new(common), Box::new(near)),
+        ];
+
+        let step = |n: u32, width: u32| -> Vec<(u32, u32)> {
+            (0..n).map(|i| (i * (n_rows as u32 / n), i * (n_rows as u32 / n) + width)).collect()
+        };
+        let (two, many) = (vec![(0, 40), (39_900, 39_960)], step(400, 31));
+        let requests = |q: &CtTextQuery, ranges: &[(u32, u32)]| -> usize {
+            // A new reader each time, so nothing is served from its caches.
+            let store: Arc<dyn ObjectStore> = tracker.clone();
+            let reader = CtTextIndexReader::open_remote("seg.ctidx".into(), store).unwrap();
+            assert!(reader.compile_chunk_bool_expr(q).unwrap().is_none(), "{q:?} needs positions");
+            tracker.reset_ranges();
+            let got = reader.count_matches_in_ranges(q, ranges).unwrap();
+            let want = oracle
+                .match_doc_ids(q, None)
+                .into_iter()
+                .filter(|&d| ranges.iter().any(|&(lo, hi)| d >= lo && d < hi))
+                .count() as u64;
+            assert!(want > 0, "{q:?} must match inside the ranges");
+            assert_eq!(got, want, "{q:?} over {} ranges", ranges.len());
+            assert_eq!(got, reader.match_doc_ids_in_ranges(q, ranges).unwrap().len() as u64);
+            tracker.reset_ranges();
+            reader.count_matches_in_ranges(q, ranges).unwrap();
+            tracker.ranges.lock().unwrap().len()
+        };
+        for q in &direct {
+            let (few, lots) = (requests(q, &two), requests(q, &many));
+            assert!(lots <= few + 4, "{q:?}: {few} requests for 2 ranges, {lots} for 400");
+        }
+        for q in &compound {
+            let one = requests(q, &[(0, 20_000), (20_001, 40_000)]).max(1);
+            let lots = requests(q, &many);
+            assert!(lots <= one * MAX_COUNT_WINDOWS, "{q:?}: {one} then {lots} requests");
+        }
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     // ── V3 Index Engine Breakthroughs Unit Tests ──
