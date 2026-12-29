@@ -219,7 +219,10 @@ fn copies_taken_on_a_standby_fit_the_stream() {
     let want: Vec<String> = (1..=50).map(|id| format!("{id}|100.00|3000")).collect();
     let want: Vec<&str> = want.iter().map(String::as_str).collect();
     fx.wait_live("s_acc", "id, amount, length(note)", &want);
-    assert!(mirror.metrics.streamed_tx_committed_total.load(Ordering::SeqCst) > 0);
+    // The copy can end before the mirror reads the commit of the streamed transaction.
+    wait_until("the commit of the streamed transaction", || {
+        mirror.metrics.streamed_tx_committed_total.load(Ordering::SeqCst) > 0
+    });
     mirror.stop().unwrap();
 
     // A prepared transaction that creates a table, and renames a column after its first row. It is
@@ -524,5 +527,39 @@ fn late_copy_needs_only_the_published_columns() {
     fx.sql("INSERT INTO t VALUES (2, 'b', 's')");
     fx.wait_live("t", "id, v", &["1|a", "2|b"]);
     assert_eq!(fx.columns("t"), ["id", "v"]);
+    mirror.stop().unwrap();
+}
+
+/// PostgreSQL sends the new layout of a table only with its next change, so the mirror compares
+/// the tables that transactions have changed with the catalog. It does that for many transactions
+/// at once, and a transaction that converts a column after its changes still arrives.
+#[test]
+fn small_transactions_share_the_check_for_a_rewritten_table() {
+    let settings = ["log_connections=on"];
+    let Some(fx) = Fixture::start_with("shared_layout_check", &settings) else {
+        return;
+    };
+    fx.each(&[
+        "CREATE TABLE t(id int PRIMARY KEY, amount numeric(12, 2))",
+        "CREATE PUBLICATION p FOR TABLE t",
+    ]);
+    let mirror = fx.mirror(fx.config("s", "p"));
+    let connections = || {
+        let log = std::fs::read_to_string(fx.dir.join("postgres.log")).unwrap();
+        log.matches("connection received").count()
+    };
+    let before = connections();
+    let inserts: String = (1..=500).map(|id| format!("INSERT INTO t VALUES ({id}, 1);\n")).collect();
+    fx.session().run(&inserts);
+    wait_until("the small transactions", || fx.live("t", "id").len() == 500);
+    let made = connections() - before;
+    assert!(made < 100, "{made} connections for 500 transactions");
+
+    fx.sql(
+        "BEGIN; UPDATE t SET amount = 2 WHERE id = 1; \
+         ALTER TABLE t ALTER amount TYPE numeric(14, 2) USING amount * 100; COMMIT",
+    );
+    let converted = "SELECT count() FROM t FINAL WHERE amount IN ('100.00', '200.00')";
+    wait_until("the converted rows", || fx.rows(converted)[0][0].as_i64() == Some(500));
     mirror.stop().unwrap();
 }

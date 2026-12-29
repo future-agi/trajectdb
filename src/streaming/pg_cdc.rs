@@ -13643,6 +13643,13 @@ impl PgMirrorRunner {
         };
 
         let mut xlog_frames_since_status: u64 = 0;
+        // Tables that ordinary transactions have changed since their layout was last compared with
+        // the catalog, and the last of these transactions with the end of its commit.
+        let mut layout_checks_due: BTreeSet<String> = BTreeSet::new();
+        let mut last_layout_tx = (0u32, 0u64);
+        let mut layout_checks_due_since = Instant::now();
+        let mut last_layout_check: Option<Instant> = None;
+        let mut stream_is_quiet = false;
         let mut last_pending_copy_check = Instant::now();
         let mut last_partition_check: Option<Instant> = None;
         let mut next_partition_copy = Instant::now();
@@ -13682,6 +13689,45 @@ impl PgMirrorRunner {
                     let ended = Instant::now();
                     next_partition_copy = ended + (ended - now);
                 }
+            }
+            // A transaction can change rows and then rewrite their table. PostgreSQL sends the new
+            // layout only with the next change of the table, so look for it in the catalog once
+            // nothing more arrives, or after a second. One connection for each ordinary transaction
+            // would be slow.
+            if !cur_tx.active
+                && active_stream_xid.is_none()
+                && !layout_checks_due.is_empty()
+                && (stream_is_quiet || layout_checks_due_since.elapsed() >= Duration::from_secs(1))
+                && last_layout_check.is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
+            {
+                last_layout_check = Some(Instant::now());
+                let (xid, end_lsn) = last_layout_tx;
+                let mut changed = InFlightTx::default();
+                changed.xid = xid;
+                changed.touched_sources = std::mem::take(&mut layout_checks_due);
+                self.reconcile_committed_deferred_tx(
+                    &mut changed,
+                    end_lsn,
+                    repl_conn,
+                    ck,
+                    shutdown,
+                    &mut relations,
+                    &mut reserved_layouts,
+                    &mut cur_tx,
+                    &mut streaming_txs,
+                    &mut prepared_txs,
+                    &mut pending_batches,
+                    &mut pending_toast_index,
+                    &mut pending_rows,
+                    &mut toast_cache,
+                    lag_tracker,
+                    &mut highest_applied_lsn,
+                    &mut last_acked_lsn,
+                    &mut last_flush,
+                    &mut last_status_sent,
+                    true,
+                )?;
+                continue;
             }
             if !cur_tx.active
                 && active_stream_xid.is_none()
@@ -13756,6 +13802,7 @@ impl PgMirrorRunner {
                 }),
                 None => repl_conn.read_replication_msg(poll_dur)?,
             };
+            stream_is_quiet = frame.is_none();
             match frame {
                 Some(PgReplFrame::XLogData {
                     wal_start,
@@ -14802,10 +14849,20 @@ impl PgMirrorRunner {
                                 &mut last_acked_lsn,
                                 &mut last_flush,
                                 &mut last_status_sent,
+                                false,
                             )?;
                             if shutdown.load(Ordering::Acquire) {
                                 break;
                             }
+                            if layout_checks_due.is_empty() {
+                                layout_checks_due_since = Instant::now();
+                            }
+                            for source in &cur_tx.touched_sources {
+                                if !layout_checks_due.contains(source) {
+                                    layout_checks_due.insert(source.clone());
+                                }
+                            }
+                            last_layout_tx = (cur_tx.xid, effective_end);
                             if cur_tx.is_spilled() {
                                 if !pending_batches.is_empty() {
                                     self.flush_committed_batches(
@@ -14936,6 +14993,7 @@ impl PgMirrorRunner {
                                 &mut last_acked_lsn,
                                 &mut last_flush,
                                 &mut last_status_sent,
+                                true,
                             )?;
                             if shutdown.load(Ordering::Acquire) {
                                 break;
@@ -15089,6 +15147,7 @@ impl PgMirrorRunner {
                                 &mut last_acked_lsn,
                                 &mut last_flush,
                                 &mut last_status_sent,
+                                true,
                             )?;
                             if shutdown.load(Ordering::Acquire) {
                                 // It is not stored, so the final flush must keep its PREPARE
@@ -16863,7 +16922,8 @@ impl PgMirrorRunner {
     /// Reconcile deferred uncommitted `Relation` messages and live `pg_attribute` changes at
     /// `StreamCommit` or `CommitPrepared`, when the transaction's own DDL has just committed and
     /// become visible in PostgreSQL catalogs, BEFORE applying any of the transaction's buffered
-    /// operations.
+    /// operations. Without `check_layouts` the tables it touched are not compared with
+    /// `pg_attribute`, which takes a connection.
     #[allow(clippy::too_many_arguments)]
     fn reconcile_committed_deferred_tx(
         &self,
@@ -16886,6 +16946,7 @@ impl PgMirrorRunner {
         last_acked_lsn: &mut u64,
         last_flush: &mut Instant,
         last_status_sent: &mut Instant,
+        check_layouts: bool,
     ) -> Result<()> {
         // `tx` is no longer in `prepared_txs`, but PostgreSQL must send its PREPARE again after a
         // restart until its rows are stored.
@@ -17083,6 +17144,9 @@ impl PgMirrorRunner {
             self.cache_relation_for_meta(relations, reserved_layouts, rel, true, &active_meta);
         }
 
+        if !check_layouts {
+            return Ok(());
+        }
         // Step B: Check live pg_attribute for every mirrored table this transaction touched.
         // This catches DDL requiring a full snapshot re-copy (or fail-closed on incompatible
         // in-place type change) when no deferred Relation ran in Step A: same-type DROP + re-ADD

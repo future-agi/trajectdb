@@ -233,6 +233,12 @@ impl LivePostgresGuard {
         self.try_exec_sql(sql)
             .unwrap_or_else(|e| panic!("psql failed for `{sql}`: {e}"))
     }
+
+    /// The newest `pgoutput` protocol of this server. Version 4 is new in PostgreSQL 16.
+    fn pgoutput_proto_version(&self) -> u8 {
+        let version: u32 = self.exec_sql("SHOW server_version_num").trim().parse().unwrap();
+        if version >= 160_000 { 4 } else { 3 }
+    }
 }
 
 impl Drop for LivePostgresGuard {
@@ -1533,7 +1539,7 @@ fn test_live_pg_streaming_and_two_phase_drop_readd_and_retype() {
         "public.filler_stream".into(),
     ];
     cfg.compat_columns = PgCdcCompatColumns::PeerDb;
-    cfg.pgoutput_proto_version = 4;
+    cfg.pgoutput_proto_version = pg.pgoutput_proto_version();
     cfg.pgoutput_streaming = true;
     cfg.pgoutput_two_phase = true;
     cfg.flush_interval = Duration::from_millis(50);
@@ -1804,7 +1810,7 @@ fn test_live_pg_stream_commit_with_ahead_rename_and_drop_after_lag() {
             "public.filler_lag".into(),
         ];
         cfg.compat_columns = PgCdcCompatColumns::PeerDb;
-        cfg.pgoutput_proto_version = 4;
+        cfg.pgoutput_proto_version = pg.pgoutput_proto_version();
         cfg.pgoutput_streaming = true;
         cfg.tx_spill_threshold_bytes = spill_thresh;
         cfg.flush_interval = Duration::from_millis(50);
