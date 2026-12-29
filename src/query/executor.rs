@@ -143244,7 +143244,8 @@ fn unqualified_span_predicate(stmt: &SelectStmt) -> Option<Expr> {
         return None;
     }
     let keep_spans_attrs = !crate::cluster::apply_level::legacy_dotted_attr_row_path_active();
-    let stripped = strip_alias_prefix_expr_inner(predicate, alias, keep_spans_attrs);
+    let stripped =
+        strip_alias_prefix_expr_inner(predicate, &AliasStrip::new(alias, keep_spans_attrs));
     (stripped != *predicate).then_some(stripped)
 }
 
@@ -143306,72 +143307,133 @@ fn stmt_has_bare_virtual_attr_map_col(stmt: &SelectStmt) -> bool {
         .any(|c| is_bare_virtual_attr_map_col(c) || is_bare_attributes_dotted_col(c))
 }
 
-fn strip_alias_prefix_expr(expr: &Expr, alias: &str) -> Expr {
-    strip_alias_prefix_expr_inner(expr, alias, false)
+/// What [`strip_alias_prefix_expr_inner`] rewrites while it copies an expression.
+struct AliasStrip {
+    /// Lower-cased `alias.`; `None` inside a lambda whose parameter has the alias's name.
+    prefix: Option<String>,
+    keep_spans_attributes: bool,
+    /// [`direct_sql_rules_active`]: also rewrite lambda bodies, window arguments, `COUNT(DISTINCT)`
+    /// and the left side of `IN (SELECT ...)`. Replicated entries keep them as written.
+    direct: bool,
+    /// Lambda parameters in scope that would hide a stripped column, with their new names.
+    renamed_params: Vec<(String, String)>,
 }
 
-fn strip_alias_prefix_expr_inner(expr: &Expr, alias: &str, keep_spans_attributes: bool) -> Expr {
-    let prefix_low = format!("{}.", alias.to_ascii_lowercase());
-    let strip = |c: &str, keep_spans_attrs: bool| -> String {
-        if c.to_ascii_lowercase().starts_with(&prefix_low) {
-            let rest = &c[prefix_low.len()..];
-            if keep_spans_attrs && is_bare_attributes_dotted_col(rest) {
+impl AliasStrip {
+    fn new(alias: &str, keep_spans_attributes: bool) -> Self {
+        Self {
+            prefix: Some(format!("{}.", alias.to_ascii_lowercase())),
+            keep_spans_attributes,
+            direct: direct_sql_rules_active(),
+            renamed_params: Vec::new(),
+        }
+    }
+
+    /// `name` without the alias prefix.
+    fn unprefixed<'a>(&self, name: &'a str) -> Option<&'a str> {
+        let prefix = self.prefix.as_deref()?;
+        name.to_ascii_lowercase()
+            .starts_with(prefix)
+            .then(|| &name[prefix.len()..])
+    }
+
+    fn param(&self, name: &str) -> String {
+        self.renamed_params
+            .iter()
+            .find(|(from, _)| name.eq_ignore_ascii_case(from))
+            .map_or_else(|| name.to_string(), |(_, to)| to.clone())
+    }
+
+    fn name(&self, name: &str, keep_spans_attributes: bool) -> String {
+        if let Some(rest) = self.unprefixed(name) {
+            return if keep_spans_attributes && is_bare_attributes_dotted_col(rest) {
                 format!("spans.{rest}")
             } else {
                 rest.to_string()
-            }
-        } else {
-            c.to_string()
+            };
         }
-    };
+        match name.split_once('.') {
+            Some((head, rest)) => format!("{}.{rest}", self.param(head)),
+            None => self.param(name),
+        }
+    }
+
+    /// The rewrite for the body of a lambda. A parameter with the alias's name hides the alias.
+    /// A parameter named like a column that is about to lose its prefix is renamed, so
+    /// `name -> name = s.name` does not become `name -> name = name`.
+    fn for_lambda(&self, params: &[String], body: &Expr) -> Self {
+        let hides_alias = self.prefix.as_deref().is_some_and(|prefix| {
+            params.iter().any(|p| {
+                prefix
+                    .strip_suffix('.')
+                    .is_some_and(|a| p.eq_ignore_ascii_case(a))
+            })
+        });
+        let mut inner = Self {
+            prefix: if hides_alias {
+                None
+            } else {
+                self.prefix.clone()
+            },
+            keep_spans_attributes: self.keep_spans_attributes,
+            direct: self.direct,
+            renamed_params: self.renamed_params.clone(),
+        };
+        inner
+            .renamed_params
+            .retain(|(from, _)| !params.iter().any(|p| p.eq_ignore_ascii_case(from)));
+        let mut refs = Vec::new();
+        collect_col_refs_deep_expr(body, &mut refs);
+        for param in params {
+            let hidden = refs.iter().any(|c| {
+                inner.unprefixed(c).is_some_and(|rest| {
+                    rest.split('.')
+                        .next()
+                        .is_some_and(|head| head.eq_ignore_ascii_case(param))
+                })
+            });
+            if hidden {
+                let written = format!("{params:?}{body:?}");
+                let mut fresh = format!("__lambda_{param}");
+                while written.contains(&fresh) {
+                    fresh.push('_');
+                }
+                inner.renamed_params.push((param.clone(), fresh));
+            }
+        }
+        inner
+    }
+}
+
+fn strip_alias_prefix_expr(expr: &Expr, alias: &str) -> Expr {
+    strip_alias_prefix_expr_inner(expr, &AliasStrip::new(alias, false))
+}
+
+fn strip_alias_prefix_expr_inner(expr: &Expr, strip: &AliasStrip) -> Expr {
     match expr {
-        Expr::Column(c) => Expr::Column(strip(c, keep_spans_attributes)),
+        Expr::Column(c) => Expr::Column(strip.name(c, strip.keep_spans_attributes)),
         Expr::JsonExtract {
             column,
             path,
             source_column,
         } => Expr::JsonExtract {
-            column: strip(column, false),
+            column: strip.name(column, false),
             path: path.clone(),
             source_column: source_column.clone(),
         },
         Expr::Binary { left, op, right } => Expr::Binary {
-            left: Box::new(strip_alias_prefix_expr_inner(
-                left,
-                alias,
-                keep_spans_attributes,
-            )),
+            left: Box::new(strip_alias_prefix_expr_inner(left, strip)),
             op: *op,
-            right: Box::new(strip_alias_prefix_expr_inner(
-                right,
-                alias,
-                keep_spans_attributes,
-            )),
+            right: Box::new(strip_alias_prefix_expr_inner(right, strip)),
         },
-        Expr::Not(e) => Expr::Not(Box::new(strip_alias_prefix_expr_inner(
-            e,
-            alias,
-            keep_spans_attributes,
-        ))),
-        Expr::UnaryNeg(e) => Expr::UnaryNeg(Box::new(strip_alias_prefix_expr_inner(
-            e,
-            alias,
-            keep_spans_attributes,
-        ))),
+        Expr::Not(e) => Expr::Not(Box::new(strip_alias_prefix_expr_inner(e, strip))),
+        Expr::UnaryNeg(e) => Expr::UnaryNeg(Box::new(strip_alias_prefix_expr_inner(e, strip))),
         Expr::Cast { expr, target_type } => Expr::Cast {
-            expr: Box::new(strip_alias_prefix_expr_inner(
-                expr,
-                alias,
-                keep_spans_attributes,
-            )),
+            expr: Box::new(strip_alias_prefix_expr_inner(expr, strip)),
             target_type: target_type.clone(),
         },
         Expr::IsNull { expr, negated } => Expr::IsNull {
-            expr: Box::new(strip_alias_prefix_expr_inner(
-                expr,
-                alias,
-                keep_spans_attributes,
-            )),
+            expr: Box::new(strip_alias_prefix_expr_inner(expr, strip)),
             negated: *negated,
         },
         Expr::Between {
@@ -143380,44 +143442,24 @@ fn strip_alias_prefix_expr_inner(expr: &Expr, alias: &str, keep_spans_attributes
             high,
             negated,
         } => Expr::Between {
-            expr: Box::new(strip_alias_prefix_expr_inner(
-                expr,
-                alias,
-                keep_spans_attributes,
-            )),
-            low: Box::new(strip_alias_prefix_expr_inner(
-                low,
-                alias,
-                keep_spans_attributes,
-            )),
-            high: Box::new(strip_alias_prefix_expr_inner(
-                high,
-                alias,
-                keep_spans_attributes,
-            )),
+            expr: Box::new(strip_alias_prefix_expr_inner(expr, strip)),
+            low: Box::new(strip_alias_prefix_expr_inner(low, strip)),
+            high: Box::new(strip_alias_prefix_expr_inner(high, strip)),
             negated: *negated,
         },
         Expr::InList { expr, list } => Expr::InList {
-            expr: Box::new(strip_alias_prefix_expr_inner(
-                expr,
-                alias,
-                keep_spans_attributes,
-            )),
+            expr: Box::new(strip_alias_prefix_expr_inner(expr, strip)),
             list: list.clone(),
         },
         Expr::NotInList { expr, list } => Expr::NotInList {
-            expr: Box::new(strip_alias_prefix_expr_inner(
-                expr,
-                alias,
-                keep_spans_attributes,
-            )),
+            expr: Box::new(strip_alias_prefix_expr_inner(expr, strip)),
             list: list.clone(),
         },
         Expr::Function { name, args } => Expr::Function {
             name: name.clone(),
             args: args
                 .iter()
-                .map(|a| strip_alias_prefix_expr_inner(a, alias, keep_spans_attributes))
+                .map(|a| strip_alias_prefix_expr_inner(a, strip))
                 .collect(),
         },
         Expr::Case {
@@ -143425,29 +143467,74 @@ fn strip_alias_prefix_expr_inner(expr: &Expr, alias: &str, keep_spans_attributes
             branches,
             else_expr,
         } => Expr::Case {
-            operand: operand.as_ref().map(|op| {
-                Box::new(strip_alias_prefix_expr_inner(
-                    op,
-                    alias,
-                    keep_spans_attributes,
-                ))
-            }),
+            operand: operand
+                .as_ref()
+                .map(|op| Box::new(strip_alias_prefix_expr_inner(op, strip))),
             branches: branches
                 .iter()
                 .map(|(c, t)| {
                     (
-                        strip_alias_prefix_expr_inner(c, alias, keep_spans_attributes),
-                        strip_alias_prefix_expr_inner(t, alias, keep_spans_attributes),
+                        strip_alias_prefix_expr_inner(c, strip),
+                        strip_alias_prefix_expr_inner(t, strip),
                     )
                 })
                 .collect(),
-            else_expr: else_expr.as_ref().map(|e| {
-                Box::new(strip_alias_prefix_expr_inner(
-                    e,
-                    alias,
-                    keep_spans_attributes,
-                ))
-            }),
+            else_expr: else_expr
+                .as_ref()
+                .map(|e| Box::new(strip_alias_prefix_expr_inner(e, strip))),
+        },
+        Expr::Lambda { params, body } if strip.direct => {
+            let inner = strip.for_lambda(params, body);
+            Expr::Lambda {
+                params: params.iter().map(|p| inner.param(p)).collect(),
+                body: Box::new(strip_alias_prefix_expr_inner(body, &inner)),
+            }
+        }
+        Expr::CountDistinct(e) if strip.direct => {
+            Expr::CountDistinct(Box::new(strip_alias_prefix_expr_inner(e, strip)))
+        }
+        Expr::InSubquery { expr, subquery } if strip.direct => Expr::InSubquery {
+            expr: Box::new(strip_alias_prefix_expr_inner(expr, strip)),
+            subquery: subquery.clone(),
+        },
+        Expr::NotInSubquery { expr, subquery } if strip.direct => Expr::NotInSubquery {
+            expr: Box::new(strip_alias_prefix_expr_inner(expr, strip)),
+            subquery: subquery.clone(),
+        },
+        Expr::Window {
+            func,
+            args,
+            partition_by,
+            partition_by_exprs,
+            order_by,
+            frame,
+        } if strip.direct => Expr::Window {
+            func: func.clone(),
+            args: args
+                .iter()
+                .map(|a| strip_alias_prefix_expr_inner(a, strip))
+                .collect(),
+            partition_by: partition_by
+                .iter()
+                .map(|c| strip.name(c, strip.keep_spans_attributes))
+                .collect(),
+            partition_by_exprs: partition_by_exprs
+                .iter()
+                .map(|e| strip_alias_prefix_expr_inner(e, strip))
+                .collect(),
+            order_by: order_by
+                .iter()
+                .map(|o| OrderByItem {
+                    column: strip.name(&o.column, strip.keep_spans_attributes),
+                    desc: o.desc,
+                    expr: o
+                        .expr
+                        .as_ref()
+                        .map(|e| strip_alias_prefix_expr_inner(e, strip)),
+                    nulls_first: o.nulls_first,
+                })
+                .collect(),
+            frame: frame.clone(),
         },
         other => other.clone(),
     }
@@ -143495,8 +143582,7 @@ fn extract_alias_necessary_where_inner(
             if expr_only_uses_alias(other, alias) {
                 Some(strip_alias_prefix_expr_inner(
                     other,
-                    alias,
-                    keep_spans_attributes,
+                    &AliasStrip::new(alias, keep_spans_attributes),
                 ))
             } else {
                 None

@@ -502,3 +502,94 @@ fn external_join_keys_of_another_type_match_nothing() {
         format!("SELECT h.n FROM hot AS h JOIN parquet('{uri}') AS e ON h.k = e.k WHERE e.n = 'x'");
     assert!(db.query(&own).unwrap_err().to_string().contains("22P02"));
 }
+
+fn tagged_span(name: &str, tags: &[&str], n: u64) -> Span {
+    let mut span = trace_span(TraceId([n as u8 + 1; 16]), n);
+    span.name = name.into();
+    let tags = tags
+        .iter()
+        .map(|t| JsonValue::String((*t).into()))
+        .collect();
+    span.attributes
+        .insert("tags".into(), JsonValue::Array(tags));
+    span
+}
+
+#[test]
+fn lambda_body_reads_the_aliased_span() {
+    let db = open("lambda_alias");
+    db.ingest_spans(vec![
+        tagged_span("checkout", &["checkout", "web"], 0),
+        tagged_span("search", &["web"], 1),
+    ])
+    .unwrap();
+    for flushed in [false, true] {
+        if flushed {
+            db.flush().unwrap();
+        }
+        // A normal parameter, one with the column's name, a nested lambda that reuses the column's
+        // name, and one with the alias's name (which hides the alias, so nothing matches).
+        for (predicate, direct) in [
+            (
+                "arrayExists(t -> t = s.name, s.attributes.tags)",
+                &["checkout"][..],
+            ),
+            (
+                "arrayExists(name -> name = s.name, s.attributes.tags)",
+                &["checkout"][..],
+            ),
+            (
+                "arrayExists(t -> arrayExists(name -> name = t AND name = s.name, s.attributes.tags), \
+                 s.attributes.tags)",
+                &["checkout"][..],
+            ),
+            (
+                "arrayExists(s -> s = 'web', s.attributes.tags)",
+                &["checkout", "search"][..],
+            ),
+            ("arrayExists(s -> s = s.name, s.attributes.tags)", &[][..]),
+        ] {
+            let sql = format!("SELECT s.name FROM spans s WHERE {predicate} LIMIT 10");
+            assert_eq!(firsts(&rows(&db, &sql)), direct, "flushed={flushed}: {sql}");
+        }
+        // Replicated entries keep the earlier rule, which finds no `s.name` on the scanned row.
+        let sql = "SELECT s.name FROM spans s \
+                   WHERE arrayExists(t -> t = s.name, s.attributes.tags) LIMIT 10";
+        for level in LEVELS {
+            let got = at_level(Some(level), || rows(&db, sql));
+            assert!(got.is_empty(), "flushed={flushed} level {level}: {got:?}");
+        }
+    }
+}
+
+#[test]
+fn alias_stripping_never_captures_a_lambda_parameter() {
+    let strip = |predicate: &str| {
+        let stmt = select(&format!("SELECT 1 FROM spans s WHERE {predicate}"));
+        strip_alias_prefix_expr(&stmt.where_clause.unwrap(), "s")
+    };
+    let expect = |sql: &str| {
+        select(&format!("SELECT 1 FROM spans WHERE {sql}"))
+            .where_clause
+            .unwrap()
+    };
+    assert_eq!(
+        strip("arrayExists(name -> name = s.name, s.tags)"),
+        expect("arrayExists(__lambda_name -> __lambda_name = name, tags)")
+    );
+    // Both levels use the column's name; each parameter still binds its own body.
+    assert_eq!(
+        strip(
+            "arrayExists(name -> name = s.name AND arrayExists(name -> name = s.name, s.tags), s.tags)"
+        ),
+        expect(
+            "arrayExists(__lambda_name -> __lambda_name = name AND \
+             arrayExists(__lambda_name -> __lambda_name = name, tags), tags)",
+        )
+    );
+    assert_eq!(
+        strip("arrayExists(s -> s = 'web', s.tags)"),
+        expect("arrayExists(s -> s = 'web', tags)")
+    );
+    assert_eq!(strip("s.name IN (SELECT 1)"), expect("name IN (SELECT 1)"));
+}
