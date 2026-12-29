@@ -69768,6 +69768,22 @@ fn compare_sql_pred_exprs_in_row_with_meta<'a>(
     )
 }
 
+/// `true` when a range comparison reads a span attribute map. Attribute values have no declared
+/// type, so a number compared with other text does not match instead of failing the query.
+#[inline]
+fn suppresses_range_error(
+    is_equality: bool,
+    left: &Expr,
+    right: &Expr,
+    row: Option<&RowMap>,
+    ctx: &EvalContext,
+) -> bool {
+    !is_equality
+        && ctx.attr_maps.is_some()
+        && (expr_reads_attr_map(left, row, ctx.attr_maps.as_deref())
+            || expr_reads_attr_map(right, row, ctx.attr_maps.as_deref()))
+}
+
 #[inline]
 fn compare_sql_pred_exprs_in_row(
     lv: &JsonValue,
@@ -69781,10 +69797,7 @@ fn compare_sql_pred_exprs_in_row(
     if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
         return None;
     }
-    let suppress_range_err = !is_equality
-        && ctx.attr_maps.is_some()
-        && (expr_reads_attr_map(left, row, ctx.attr_maps.as_deref())
-            || expr_reads_attr_map(right, row, ctx.attr_maps.as_deref()));
+    let suppress_range_err = suppresses_range_error(is_equality, left, right, row, ctx);
     compare_sql_pred_exprs_in_row_inner(
         lv,
         rv,
@@ -72040,14 +72053,15 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                         return JsonValue::Null;
                     }
                 }
+                let is_equality = matches!(op, BinOp::Eq | BinOp::Neq);
                 let Some(cmp) = compare_sql_pred_exprs_in_row_with_meta(
                     &lv,
                     &rv,
                     left,
                     right,
-                    matches!(op, BinOp::Eq | BinOp::Neq),
+                    is_equality,
                     Some(row),
-                    false,
+                    suppresses_range_error(is_equality, left, right, Some(row), ctx),
                     Some(l_meta),
                     Some(r_meta),
                     ctx,
