@@ -33,7 +33,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -51,8 +51,7 @@ impl Drop for ChildGuard {
 }
 
 fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind free port");
-    l.local_addr().unwrap().port()
+    crate::ports::reserve_port()
 }
 
 fn make_temp_dir(tag: &str) -> PathBuf {
