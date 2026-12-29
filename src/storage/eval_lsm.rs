@@ -1708,6 +1708,8 @@ pub(crate) struct LinkedTextSnapshot {
     mem: BTreeMap<String, LsmEntry>,
     ssts: Vec<SstMeta>,
     keys: Option<KeyRing>,
+    /// What the snapshot reserved in the query's memory budget.
+    charged: usize,
 }
 
 impl EvalLsmStore {
@@ -1724,35 +1726,49 @@ impl EvalLsmStore {
         ]
         .map(|ns| Self::composite_key(ns, ""));
         let mut mem = BTreeMap::new();
-        for prefix in &prefixes {
-            for (k, v) in self
-                .memtable
-                .range(prefix.clone()..)
-                .take_while(|(k, _)| k.starts_with(prefix))
-            {
-                qctx.reserve_memory(128 + k.len() + v.payload.len())?;
-                mem.insert(k.clone(), v.clone());
-            }
-        }
         let mut ssts = Vec::new();
-        for sst in &self.ssts {
-            if !prefixes
-                .iter()
-                .any(|prefix| sst_key_range_overlaps_prefix(sst, prefix))
-            {
-                continue;
+        let mut charged = 0usize;
+        let result = (|| -> Result<()> {
+            let mut reserve = |bytes: usize| -> Result<()> {
+                qctx.reserve_memory(bytes)?;
+                charged += bytes;
+                Ok(())
+            };
+            for prefix in &prefixes {
+                for (k, v) in self
+                    .memtable
+                    .range(prefix.clone()..)
+                    .take_while(|(k, _)| k.starts_with(prefix))
+                {
+                    reserve(128 + k.len() + v.payload.len())?;
+                    mem.insert(k.clone(), v.clone());
+                }
             }
-            qctx.reserve_memory(
-                std::mem::size_of::<SstMeta>()
-                    + sst.blocks.len() * std::mem::size_of::<SstBlockMeta>()
-                    + sst.scol_granules.len() * std::mem::size_of::<ScolGranuleMeta>(),
-            )?;
-            ssts.push(sst.clone());
+            for sst in &self.ssts {
+                if !prefixes
+                    .iter()
+                    .any(|prefix| sst_key_range_overlaps_prefix(sst, prefix))
+                {
+                    continue;
+                }
+                reserve(
+                    std::mem::size_of::<SstMeta>()
+                        + sst.blocks.len() * std::mem::size_of::<SstBlockMeta>()
+                        + sst.scol_granules.len() * std::mem::size_of::<ScolGranuleMeta>(),
+                )?;
+                ssts.push(sst.clone());
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            qctx.release_memory(charged);
+            return Err(error);
         }
         Ok(LinkedTextSnapshot {
             mem,
             ssts,
             keys: self.key_ring.clone(),
+            charged,
         })
     }
 }
@@ -1873,6 +1889,7 @@ impl EvalLsmStore {
             memtable: snap.mem,
             ssts: snap.ssts,
             key_ring: snap.keys,
+            charged: snap.charged,
         })
     }
 }
@@ -1888,9 +1905,17 @@ pub struct EvalLsmLinkedSnapshot {
     memtable: BTreeMap<String, LsmEntry>,
     ssts: Vec<SstMeta>,
     key_ring: Option<KeyRing>,
+    /// What the snapshot reserved in the query's memory budget. Nothing while a replicated log
+    /// entry is applied.
+    charged: usize,
 }
 
 impl EvalLsmLinkedSnapshot {
+    /// What the caller has to give back to the query's memory budget if the read fails.
+    pub(crate) fn charged(&self) -> usize {
+        self.charged
+    }
+
     /// Approximate heap bytes of the memtable entries cloned into this snapshot (key, payload
     /// and a fixed per-entry overhead), so a query can charge the clone to its memory budget.
     pub fn memtable_bytes(&self) -> usize {
@@ -9532,6 +9557,7 @@ impl EvalLsmStore {
             memtable,
             ssts: self.ssts.clone(),
             key_ring: self.key_ring.clone(),
+            charged: 0,
         }
     }
 
