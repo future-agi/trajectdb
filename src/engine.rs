@@ -17622,13 +17622,14 @@ impl TrajectDb {
                 spans_b.len()
             )));
         }
-        crate::query::merkle_diff::diff_trajectories_merkle(
+        crate::query::merkle_diff::diff_trajectories_merkle_charged(
             tid_a,
             &spans_a,
             tid_b,
             &spans_b,
             &merkle_handle,
             hydrate_divergence,
+            Some(&mut scratch),
         )
     }
 
