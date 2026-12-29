@@ -1315,7 +1315,7 @@ impl RaftNode {
         let mut f = OpenOptions::new().create(true).append(true).open(&dst)?;
         let orig_len = f.metadata()?.len();
         if let Err(e) = self.write_log_frames(&mut f, &buf) {
-            if let Err(rollback) = self.take_back_log_frames(&f, orig_len) {
+            if let Err(rollback) = self.take_back_log_frames(&dst, orig_len) {
                 self.mark_log_file_unknown(&rollback);
             }
             return Err(e.into());
@@ -1367,13 +1367,12 @@ impl RaftNode {
         f.sync_data()
     }
 
-    fn take_back_log_frames(&self, f: &File, orig_len: u64) -> std::io::Result<()> {
+    fn take_back_log_frames(&self, path: &Path, orig_len: u64) -> std::io::Result<()> {
         #[cfg(test)]
         if self.test_append_fault.take() == Some(AppendFault::SyncAndRollback) {
             return Err(std::io::Error::other("injected rollback failure"));
         }
-        f.set_len(orig_len)?;
-        f.sync_data()
+        crate::storage::kernel_io::truncate_and_sync(path, orig_len)
     }
 
     #[cfg(test)]

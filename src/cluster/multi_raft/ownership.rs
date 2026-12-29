@@ -626,8 +626,7 @@ pub(super) fn append(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut f = OpenOptions::new().create(true).append(true).open(path)?;
     let len = f.metadata()?.len();
     if let Err(err) = append_and_sync(&mut f, bytes) {
-        f.set_len(len)?;
-        f.sync_data()?;
+        crate::storage::kernel_io::truncate_and_sync(path, len)?;
         return Err(err.into());
     }
     if len == 0
