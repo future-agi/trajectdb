@@ -347,3 +347,42 @@ fn only_conjuncts_on_a_true_alias_stay_out_of_the_scan() {
     plan_external_scan(&mut plain, scope(None, None), true, &no_lookup).unwrap();
     assert_eq!(plain.where_clause, None);
 }
+
+#[test]
+fn column_alias_list_on_an_external_table() {
+    let db = open("col_aliases");
+    let uri = parquet_file(
+        &db,
+        "xy",
+        vec![col("x", DataType::Int64), col("y", DataType::Int64)],
+        vec![ints(&[1, 2]), ints(&[10, 20])],
+    );
+    let one = |sql: &str| rows(&db, sql).swap_remove(0);
+    // The earlier plan pushes `a` as a file column, so no row passes.
+    check(
+        &db,
+        &format!("SELECT * FROM parquet('{uri}') AS t(a, b) WHERE a = 1"),
+        &["1"],
+        &[],
+    );
+    // `y` is now the first file column. The earlier plan returned the columns swapped.
+    let swapped = format!("SELECT y, x FROM parquet('{uri}') AS t(y, x) ORDER BY y LIMIT 1");
+    assert_eq!(one(&swapped), [JsonValue::Int(1), JsonValue::Int(10)]);
+    for level in LEVELS {
+        let got = at_level(Some(level), || one(&swapped));
+        assert_eq!(
+            got,
+            [JsonValue::Int(10), JsonValue::Int(1)],
+            "level {level}"
+        );
+    }
+    // Fewer selected columns than aliases failed the count check.
+    let partial = format!("SELECT b FROM parquet('{uri}') AS t(a, b) WHERE a = 2");
+    assert_eq!(one(&partial), [JsonValue::Int(20)]);
+    for level in LEVELS {
+        assert!(
+            at_level(Some(level), || db.query(&partial)).is_err(),
+            "level {level}"
+        );
+    }
+}

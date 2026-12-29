@@ -154107,6 +154107,11 @@ fn plan_external_scan(
     Option<Vec<String>>,
     Option<crate::storage::external_lake::ExternalPredicate>,
 )> {
+    if scope.direct && !stmt.from_column_aliases.is_empty() {
+        // `AS t(a, b)` renames every source column by position after the load, so the scan must
+        // return them all, and the WHERE names the new names.
+        return Ok((None, None));
+    }
     let source_cols;
     let mut scope = scope;
     let mut held_aliases = HashSet::new();
