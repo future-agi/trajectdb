@@ -3488,6 +3488,9 @@ struct AuthLookupCache {
 mod role_cache_tests;
 
 #[cfg(test)]
+mod process_control_tests;
+
+#[cfg(test)]
 mod media_track_tests;
 
 #[cfg(test)]
@@ -27766,13 +27769,17 @@ impl TrajectDb {
     // first durable mutation. Predicate DELETE has no main-WAL purge record,
     // so WAL replay alone cannot close the crash window for these views.
     fn begin_span_view_rebuild(&self, db: &DbInner) -> Result<()> {
+        self.begin_span_view_rebuild_with_config(&db.config)
+    }
+
+    fn begin_span_view_rebuild_with_config(&self, config: &DbConfig) -> Result<()> {
         if self.mv_catalog.span_rebuild_pending() {
             return Ok(());
         }
         if !self.has_span_views() {
             return Ok(());
         }
-        let _ = self.unlocked_keyring_for(db)?;
+        self.unlocked_keyring_for_config(config)?;
         if let Some(s3) = self.stateless_s3() {
             s3.put_state_object(SPAN_VIEW_REBUILD_MARKER, b"1")?;
         } else {
@@ -27783,7 +27790,7 @@ impl TrajectDb {
         }
         self.mv_catalog.set_span_rebuild_pending(true);
         // Also fence cached results if a later storage operation fails.
-        db.data_generation.fetch_add(1, Ordering::Relaxed);
+        self.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -29136,6 +29143,9 @@ impl TrajectDb {
                 }
             };
         let in_replicated_level = crate::cluster::apply_level::in_scoped_apply_level();
+        // Selection can stop before the plan is durable. An entry never observes a
+        // local cancellation flag, and a long scan does not poll the query deadline.
+        let local_scan = qctx.filter(|_| !is_replicated && !in_replicated_level && !is_plain_form);
         let by_visible = !is_plain_form
             && if in_replicated_level {
                 // Inside a Multi-Raft entry, visible-span selection activates strictly by apply
@@ -29160,8 +29170,10 @@ impl TrajectDb {
                 let maybe_selection = visible_delete::select_visible(
                     &self.storage_root,
                     &db,
-                    qctx,
+                    local_scan,
                     |sp, under_delete_mark| {
+                        #[cfg(test)]
+                        self.pause_maintenance("span_delete_visible_selection");
                         if !rls_policies.is_empty() && !span_matches_rls_policies(sp, rls_policies) {
                             return Ok(false);
                         }
@@ -29234,7 +29246,12 @@ impl TrajectDb {
         };
         if visible_selection.is_none() {
             let mut mem_has_match = false;
-            for sp in db.snapshot_all_memtable() {
+            for (i, sp) in db.snapshot_all_memtable().into_iter().enumerate() {
+                if i & 255 == 0
+                    && let Some(ctx) = local_scan
+                {
+                    ctx.check_shutdown_or_cancel()?;
+                }
                 if by_visible
                     && (!sp.trace_id.is_zero() || !sp.span_id.is_zero())
                     && span_is_deleted(&sp)
@@ -29355,7 +29372,9 @@ impl TrajectDb {
             // Segment IDs and row offsets aren't portable across flush/replica boundaries,
             // so persist bounded `(id, blake3(unhydrated_row))` frames strictly BEFORE mutating
             // any local or cold segments.
-            self.begin_span_view_rebuild(&db)?;
+            if local_scan.is_none() {
+                self.begin_span_view_rebuild(&db)?;
+            }
             let delete_all = where_clause.is_none() && rls_policies.is_empty();
             let mut plan = SpanDeletePlan {
                 ids: &mut ivf_excluded_ids,
@@ -29369,6 +29388,9 @@ impl TrajectDb {
             let del_kr = db.config.resolved_key_ring();
             let mut remote_committed = false;
             let mut untracked_deleted = 0usize;
+            #[cfg(test)]
+            self.pause_maintenance("span_delete_first_pass");
+            let mut scanned = 0usize;
             let purge_res = {
                 let DbInner {
                     columnar,
@@ -29427,6 +29449,12 @@ impl TrajectDb {
                         let mut kept = Vec::new();
                         let mut cold_removed = 0;
                         seg.visit_live_span_bytes(|idx, row| {
+                            if let Some(ctx) = local_scan {
+                                if scanned & 255 == 0 {
+                                    ctx.check_shutdown_or_cancel()?;
+                                }
+                                scanned += 1;
+                            }
                             if delete_all {
                                 plan.ids.insert(*span_row_id(row)?);
                                 if wan_feed_on {
@@ -29579,6 +29607,10 @@ impl TrajectDb {
                     |plan| {
                         if visible_selection.is_some() {
                             plan.keep_copies_together();
+                        }
+                        if let Some(ctx) = local_scan {
+                            ctx.check_shutdown_or_cancel()?;
+                            self.begin_span_view_rebuild_with_config(config)?;
                         }
                         plan.persist(wal, config)
                     },
@@ -30926,6 +30958,40 @@ impl TrajectDb {
         Ok(Some(out))
     }
 
+    /// An ordinary key login waits for a catalog update. Only a process command
+    /// needs a bounded wait when its cache entry has to be recovered from storage.
+    fn http_auth_lookup<T>(
+        &self,
+        req: Option<&crate::server::http::HttpRequest>,
+        lookup: impl Fn(&AuthLookupCache) -> T,
+    ) -> Result<T> {
+        if let Some(req) = req {
+            if let Ok(cache) = self.auth_cache.try_read()
+                && cache.valid
+            {
+                return Ok(lookup(&cache));
+            }
+            if crate::server::routes::is_process_control_request(req) {
+                return self.with_auth_cache_bounded(std::time::Duration::from_millis(200), lookup)?
+                    .ok_or_else(|| DbError::unavailable(
+                        "auth_store_busy", 200, false, "authorization store busy, try again",
+                    ));
+            }
+        }
+        self.with_auth_cache(lookup)
+    }
+
+    pub(crate) fn requires_auth_for_http(&self, req: &crate::server::http::HttpRequest) -> Result<bool> {
+        if self.oidc.is_configured() {
+            return Ok(true);
+        }
+        match self.http_auth_lookup(Some(req), |cache| cache.requires_auth || cache.has_key_auth) {
+            Ok(required) => Ok(required),
+            Err(e) if crate::server::routes::is_process_control_request(req) => Err(e),
+            Err(_) => Ok(true),
+        }
+    }
+
     pub(crate) fn cached_role_and_policies_bounded(
         &self,
         role_name: &str,
@@ -31519,7 +31585,7 @@ impl TrajectDb {
         &self,
         supplied: Option<&str>,
     ) -> std::result::Result<AuthenticatedPrincipal, HttpAuthFailure> {
-        self.authenticate_http_bearer_with_oidc_and_audit(supplied, true)
+        self.authenticate_http_bearer_with_oidc_and_audit(supplied, true, None)
             .map(|(principal, _)| principal)
     }
 
@@ -31530,6 +31596,7 @@ impl TrajectDb {
         &self,
         supplied: Option<&str>,
         record_success_audit: bool,
+        req: Option<&crate::server::http::HttpRequest>,
     ) -> std::result::Result<(AuthenticatedPrincipal, Option<OidcRoleValues>), HttpAuthFailure> {
         let (mut result, oidc_values) = (|| -> std::result::Result<(AuthenticatedPrincipal, Option<OidcRoleValues>), HttpAuthFailure> {
             if let Some(tok) = supplied
@@ -31584,7 +31651,7 @@ impl TrajectDb {
             }
 
             let decision = self
-                .with_auth_cache(|cache| {
+                .http_auth_lookup(req, |cache| {
                     let auth_required = cache.requires_auth || cache.has_key_auth || oidc_on;
                     if let Some(kh) = supplied_hash {
                         if let Some(role) = cache.key_to_role.get(&kh)
@@ -42830,15 +42897,6 @@ impl TrajectDb {
         let start_quiescent = self.span_memtable.in_flight_inserts() == 0;
         let cache_enabled = self.query_config.enable_query_cache;
         let cache_cap = self.query_config.query_cache_capacity;
-        let session_has_tx = if self.active_tx_count.load(Ordering::Acquire) > 0 {
-            let db = self
-                .inner
-                .read()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            db.active_txs.contains_key(session_id)
-        } else {
-            false
-        };
         // Parse AST BEFORE query-cache lookup so whitespace/comment `AS\nOF` time-travel
         // syntax and plain `SELECT * FROM <external_iceberg_table>` (including CTEs, subqueries,
         // JOINs, and SetOps) are ALWAYS excluded from BOTH lookup AND insertion.
@@ -42856,13 +42914,24 @@ impl TrajectDb {
                 return Err(err);
             }
         };
+        let process_control = crate::query::executor::is_local_process_control(&stmt);
+        let session_has_tx = if !process_control && self.active_tx_count.load(Ordering::Acquire) > 0 {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            db.active_txs.contains_key(session_id)
+        } else {
+            false
+        };
         let safe_sql: String = self
             .sql_audit_resource(crate::server::routes::format_safe_stmt_for_audit(&stmt, trimmed))
             .chars()
             .take(256)
             .collect();
         let mutating = audit::requires_intent(&stmt);
-        let sees_scan_counters = self.role_sees_scan_counters(effective_role.as_deref());
+        let sees_scan_counters =
+            !process_control && self.role_sees_scan_counters(effective_role.as_deref());
         let mut out = self.audited_statement(
             effective_role.as_deref(),
             active_actor,
@@ -42870,7 +42939,9 @@ impl TrajectDb {
             is_pure_select_stmt(&stmt),
             mutating,
             || {
-                if !matches!(stmt, crate::query::ast::Statement::RollbackTx { .. }) {
+                if !process_control
+                    && !matches!(stmt, crate::query::ast::Statement::RollbackTx { .. })
+                {
                     let is_write_stmt = !crate::query::executor::is_read_only_sql_stmt(&stmt)
                         || matches!(stmt, crate::query::ast::Statement::CommitTx { .. });
                     self.ensure_tx_session_usable(session_id, is_write_stmt)?;
@@ -43131,6 +43202,7 @@ impl TrajectDb {
                 let insert_published =
                     STATELESS_CUSTOM_INSERT_PUBLISHED.with(|published| published.replace(false));
                 if is_non_select_mutation
+                    && !process_control
                     && self.is_stateless_s3()
                     && !(insert_values && insert_published)
                 {
@@ -43160,7 +43232,13 @@ impl TrajectDb {
                 let skip_cache_for_width_report = cached_width_report
                     .as_ref()
                     .is_some_and(|r| !r.is_clean_match());
-                if let Ok(db) = self.inner.read() {
+                // Control statements are audited even when the in-memory query log is busy.
+                let log_guard = if process_control {
+                    self.inner.try_read().ok()
+                } else {
+                    self.inner.read().ok()
+                };
+                if let Some(db) = log_guard {
                     if let Some(ck) = cache_key
                         && !skip_cache_for_width_report
                         && cache_cap > 0
@@ -44383,6 +44461,8 @@ impl TrajectDb {
         {
             return Ok(None);
         }
+        #[cfg(test)]
+        self.pause_maintenance("optimize_spans_final");
         let pre_seg_ids: HashSet<u64> = db
             .columnar
             .segments
@@ -65488,7 +65568,11 @@ impl TrajectDb {
     }
 
     fn unlocked_keyring_for(&self, db: &DbInner) -> Result<Option<KeyRing>> {
-        let resolved = db.config.resolved_key_ring();
+        self.unlocked_keyring_for_config(&db.config)
+    }
+
+    fn unlocked_keyring_for_config(&self, config: &DbConfig) -> Result<Option<KeyRing>> {
+        let resolved = config.resolved_key_ring();
         if resolved.as_ref().is_some_and(KeyRing::is_master_locked) {
             return Err(DbError::PermissionDenied(
                 "KMS KeyRing is locked; refusing cryptographic/persistence operation".into(),

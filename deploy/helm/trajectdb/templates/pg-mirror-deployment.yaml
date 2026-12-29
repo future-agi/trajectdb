@@ -177,7 +177,7 @@ spec:
             {{- end }}
             {{- if .Values.pgMirror.pgoutputProtoVersion }}
             - "--pgoutput-proto-version"
-            - {{ .Values.pgMirror.pgoutputProtoVersion | quote }}
+            - {{ include "trajectdb.uint" (dict "name" "pgMirror.pgoutputProtoVersion" "value" .Values.pgMirror.pgoutputProtoVersion) | quote }}
             {{- end }}
             {{- if .Values.pgMirror.pgoutputStreaming }}
             - "--pgoutput-streaming"
@@ -190,7 +190,7 @@ spec:
             {{- end }}
             {{- if .Values.pgMirror.snapshotParallelism }}
             - "--snapshot-parallelism"
-            - {{ .Values.pgMirror.snapshotParallelism | quote }}
+            - {{ include "trajectdb.uint" (dict "name" "pgMirror.snapshotParallelism" "value" .Values.pgMirror.snapshotParallelism) | quote }}
             {{- end }}
             {{- if .Values.pgMirror.errorPolicy }}
             - "--error-policy"
@@ -220,27 +220,19 @@ spec:
             - "/etc/trajectdb/kms/kms-keys"
             {{- end }}
             - "--flush-interval-ms"
-            - {{ .Values.pgMirror.flushIntervalMs | default 250 | quote }}
+            - {{ include "trajectdb.uint" (dict "name" "pgMirror.flushIntervalMs" "value" (.Values.pgMirror.flushIntervalMs | default 250)) | quote }}
             - "--flush-max-rows"
-            - {{ .Values.pgMirror.flushMaxRows | default 4096 | quote }}
+            - {{ include "trajectdb.uint" (dict "name" "pgMirror.flushMaxRows" "value" (.Values.pgMirror.flushMaxRows | default 4096)) | quote }}
             - "--max-tx-buffer-mb"
-            - {{ .Values.pgMirror.maxTxBufferMb | default 64 | quote }}
+            - {{ include "trajectdb.uint" (dict "name" "pgMirror.maxTxBufferMb" "value" (.Values.pgMirror.maxTxBufferMb | default 64)) | quote }}
             - "--max-tx-buffer-ops"
-            - {{ .Values.pgMirror.maxTxBufferOps | default 250000 | quote }}
-            {{- if kindIs "float64" .Values.pgMirror.txSpillThresholdMb }}
+            - {{ include "trajectdb.uint" (dict "name" "pgMirror.maxTxBufferOps" "value" (.Values.pgMirror.maxTxBufferOps | default 250000)) | quote }}
             - "--tx-spill-threshold-mb"
-            - {{ .Values.pgMirror.txSpillThresholdMb | int | quote }}
-            {{- else if kindIs "int64" .Values.pgMirror.txSpillThresholdMb }}
-            - "--tx-spill-threshold-mb"
-            - {{ .Values.pgMirror.txSpillThresholdMb | quote }}
-            {{- else }}
-            - "--tx-spill-threshold-mb"
-            - "32"
-            {{- end }}
+            - {{ include "trajectdb.uint" (dict "name" "pgMirror.txSpillThresholdMb" "value" .Values.pgMirror.txSpillThresholdMb) | default "32" | quote }}
             - "--max-tx-spill-mb"
-            - {{ .Values.pgMirror.maxTxSpillMb | default 4096 | quote }}
+            - {{ include "trajectdb.uint" (dict "name" "pgMirror.maxTxSpillMb" "value" (.Values.pgMirror.maxTxSpillMb | default 4096)) | quote }}
             - "--max-slot-lag-mb"
-            - {{ .Values.pgMirror.maxSlotLagMb | default 4096 | quote }}
+            - {{ include "trajectdb.uint" (dict "name" "pgMirror.maxSlotLagMb" "value" (.Values.pgMirror.maxSlotLagMb | default 4096)) | quote }}
             {{- /* A values file decodes whole numbers as float64, which `quote` prints in
                    exponent form from 1e6 up. Emit decimal strings for the CLI, keep an explicit
                    zero distinct from unset, and omit null, empty and false. */}}
@@ -262,7 +254,7 @@ spec:
             {{- end }}
             {{- if .Values.pgMirror.statusIntervalSecs }}
             - "--status-interval-secs"
-            - {{ .Values.pgMirror.statusIntervalSecs | quote }}
+            - {{ include "trajectdb.uint" (dict "name" "pgMirror.statusIntervalSecs" "value" .Values.pgMirror.statusIntervalSecs) | quote }}
             {{- end }}
             - "--metrics-bind"
             - "0.0.0.0:{{ .Values.pgMirror.metricsPort | default 8082 }}"

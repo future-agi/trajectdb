@@ -18,10 +18,14 @@ objectStore:
   # Each publishing flush rotates a WAL segment into wal_archive/; see docs/operations/backup-restore-pitr.md.
   publishIntervalMs: 1000
   # Set to your own bucket, for example `--set objectStore.uri=s3://BUCKET` or `gs://BUCKET`.
-  # The placeholder below is not a valid bucket name.
+  # The placeholder below is not a valid bucket name. Name only the bucket: a path after it fails
+  # the render, because objects are stored under `prefixRoot`.
   uri: "s3://<your-bucket>"
   endpoint: ""
   region: "us-east-1"
+  # Objects of each shard pod are stored at <prefixRoot>/<release>-shard-<ordinal>. Give every
+  # release that shares a bucket its own prefixRoot; the namespace is not part of the path. Keep the
+  # value for the life of a release: a changed prefixRoot starts the shards without their objects.
   prefixRoot: "cluster-v3"
   # Set true when using AWS EKS IRSA (AWS_WEB_IDENTITY_TOKEN_FILE + AWS_ROLE_ARN auto-injected)
   useIrsa: false
@@ -76,6 +80,8 @@ kms:
   enabled: true
   existingSecret: "trajectdb-kms"
 
+# `helm upgrade` restarts the pods that read a changed setting, shards one at a time. A shard without
+# replicas is unavailable while its pod restarts. See docs/operations/kubernetes.md#change-settings.
 engine:
   workers: 16
   pgMaxConns: 256
@@ -157,7 +163,18 @@ shards:
 coordinator:
   # With coordinator.hpa.enabled=true, this is only the start value; tools that render without a cluster should ignore spec.replicas.
   replicas: 2
+  # HTTP worker threads. A worker can hold one request body of up to 96 MiB, so
+  # resources.limits.memory has to cover workers x 96Mi (3Gi for the default). Leave room on top for the
+  # process and for queries that run at the same time: each distributed aggregate may use memoryLimitMb.
   workers: 32
+  # Most shard response data that one query may gather, in MiB of encoded rows (--max-fanin-mb).
+  # Null keeps the server default of 64. A query over the cap gets HTTP 413. Raise
+  # resources.limits.memory together with this value.
+  maxFaninMb: null
+  # Working memory of one distributed aggregate query, in MiB (--coordinator-memory-limit-mb). Null
+  # keeps the server default of 256. Shuffles and joins start to spill to disk at the smaller of this
+  # value and maxFaninMb, so raise both to give them more memory.
+  memoryLimitMb: null
   serviceType: ClusterIP
   minAvailable: 1
   # Custom tables replicated to every shard on coordinator INSERT so table-backed dictionaries
@@ -174,13 +191,14 @@ coordinator:
   # replacement. Set an existing ReadWriteOnce PVC (with coordinator.replicas=1) to allow it.
   stateDir:
     existingClaim: ""
+  # The limit is above the request so that an upgrade needs no more schedulable memory per pod.
   resources:
     requests:
       cpu: "2"
       memory: "2Gi"
     limits:
       cpu: "2"
-      memory: "2Gi"
+      memory: "4Gi"
 
 compactor:
   enabled: true

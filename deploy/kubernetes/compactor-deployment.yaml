@@ -42,7 +42,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: compactor
-          image: ghcr.io/future-agi/trajectdb:v1.14.0
+          image: ghcr.io/future-agi/trajectdb:v1.14.1
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
@@ -95,6 +95,9 @@ spec:
             - name: kms
               mountPath: /etc/trajectdb/kms
               readOnly: true
+            - name: s3-creds
+              mountPath: /etc/trajectdb/s3-creds
+              readOnly: true
             - name: scratch
               mountPath: /scratch
             - name: tmp
@@ -103,6 +106,11 @@ spec:
         - name: kms
           secret:
             secretName: trajectdb-kms
+        # Mounted as a directory without subPath, so a rotated Secret reaches the running pod. Read only
+        # when configmap.yaml sets TRAJECTDB_S3_CREDS_FILE.
+        - name: s3-creds
+          secret:
+            secretName: trajectdb-s3-creds
         - name: scratch
           emptyDir:
             sizeLimit: 20Gi
@@ -139,7 +147,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: gc
-              image: ghcr.io/future-agi/trajectdb:v1.14.0
+              image: ghcr.io/future-agi/trajectdb:v1.14.1
               imagePullPolicy: IfNotPresent
               securityContext:
                 allowPrivilegeEscalation: false
@@ -166,11 +174,17 @@ spec:
                 - name: kms
                   mountPath: /etc/trajectdb/kms
                   readOnly: true
+                - name: s3-creds
+                  mountPath: /etc/trajectdb/s3-creds
+                  readOnly: true
                 - name: tmp
                   mountPath: /tmp
           volumes:
             - name: kms
               secret:
                 secretName: trajectdb-kms
+            - name: s3-creds
+              secret:
+                secretName: trajectdb-s3-creds
             - name: tmp
               emptyDir: {}

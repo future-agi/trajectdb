@@ -28,6 +28,88 @@ trajectdb
 {{- if .Values.tls.enabled -}}https{{- else -}}http{{- end -}}
 {{- end -}}
 
+{{- /*
+Render a whole number from values as plain decimal digits. Numbers in a values file decode as
+float64, which `quote` prints in exponent form from 1000000 up (2592000 becomes "2.592e+06"), a form
+the server does not parse. Null and an empty string render as an empty string, which the server
+reads as unset. Anything else that is not a non-negative whole number fails the render.
+Call with (dict "name" "engine.gcGraceSecs" "value" .Values.engine.gcGraceSecs).
+*/ -}}
+{{- define "trajectdb.uint" -}}
+{{- $v := .value -}}
+{{- if kindIs "string" $v -}}
+{{- $s := toString $v | trim -}}
+{{- if not (regexMatch "^([+]?[0-9]+)?$" $s) -}}
+{{- fail (printf "%s must be a non-negative whole number, got %q" .name $s) -}}
+{{- end -}}
+{{- $s -}}
+{{- else if or (kindIs "float64" $v) (kindIs "int64" $v) (kindIs "int" $v) -}}
+{{- $n := int64 $v -}}
+{{- if or (lt $n 0) (ne (float64 $v) (float64 $n)) -}}
+{{- fail (printf "%s must be a non-negative whole number, got %v" .name $v) -}}
+{{- end -}}
+{{- $n -}}
+{{- else if not (kindIs "invalid" $v) -}}
+{{- fail (printf "%s must be a non-negative whole number, got %v" .name $v) -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+objectStore.uri names a bucket. Every role gets its object prefix from objectStore.prefixRoot, and an
+explicit prefix makes the server ignore a path in the URI. Refuse such a path instead of dropping it:
+two releases that differ only in the path would share their objects. The path is never prepended to
+the prefixes, because existing objects live at <prefixRoot>/<release>-shard-<ordinal>.
+*/ -}}
+{{- define "trajectdb.validateObjectStoreUri" -}}
+{{- $uri := toString (.Values.objectStore.uri | default "") | trim -}}
+{{- if regexMatch "^(s3|gs)://" $uri -}}
+{{- $path := regexReplaceAll "^(s3|gs)://[^/]*" $uri "" | trimAll "/" -}}
+{{- if $path -}}
+{{- $root := toString .Values.objectStore.prefixRoot -}}
+{{- $bucket := regexFind "^(s3|gs)://[^/]*" $uri -}}
+{{- fail (printf "objectStore.uri must name only the bucket, got %q: the chart stores objects under objectStore.prefixRoot and never uses the path %q. Set objectStore.uri=%s. For a new release, put the path into objectStore.prefixRoot (for example %s/%s). For an existing release, keep objectStore.prefixRoot=%s, because its objects are at %s/%s-shard-<ordinal>" $uri $path $bucket $path $root $root $root (include "trajectdb.fullname" .)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+Checksum of the tuning settings that one role reads from the ConfigMap. Pods take the ConfigMap
+through envFrom, which Kubernetes resolves only when a container starts, so this pod template
+annotation is what makes `helm upgrade` roll a workload after one of its settings changed.
+
+A role lists only settings that it uses, so other changes never restart it: a shard without replicas
+is unavailable while its pod restarts. The bucket, its endpoint and region and the shard list are left
+out on purpose. They decide where data is, so this checksum restarts no pod for them. A container that
+starts later, for any reason, reads the new value. Raft members and the PostgreSQL mirror use
+none of these settings.
+Call with (dict "root" $ "role" "shard").
+*/ -}}
+{{- define "trajectdb.configChecksum" -}}
+{{- $query := list "TRAJECTDB_BLOCK_CACHE_MB" "TRAJECTDB_MAX_QUERY_MS" "TRAJECTDB_MAX_QUERY_MEMORY_MB" "TRAJECTDB_RATE_LIMIT_RPS" -}}
+{{- $shard := concat $query (list "TRAJECTDB_WORKERS" "TRAJECTDB_DRAIN_SECS" "TRAJECTDB_SCRUB_INTERVAL_SECS") -}}
+{{- if .root.Values.statelessS3.enabled -}}
+{{- $shard = append $shard "TRAJECTDB_GC_GRACE_SECS" -}}
+{{- else -}}
+{{- $shard = append $shard "TRAJECTDB_OBJECT_STORE_PUBLISH_INTERVAL_MS" -}}
+{{- end -}}
+{{- $coordinator := list -}}
+{{- if .root.Values.pgwire.enabled -}}
+{{- $shard = append $shard "TRAJECTDB_PG_MAX_CONNS" -}}
+{{- $coordinator = append $coordinator "TRAJECTDB_PG_MAX_CONNS" -}}
+{{- end -}}
+{{- $compactor := list "TRAJECTDB_COMPACT_INTERVAL_SECS" "TRAJECTDB_GC_GRACE_SECS" "TRAJECTDB_KEEP_MANIFESTS" "TRAJECTDB_OBJECT_STORE_PREFIXES" -}}
+{{- $roles := dict "shard" $shard "reader" $query "coordinator" $coordinator "compactor" $compactor -}}
+{{- $config := include (print .root.Template.BasePath "/configmap.yaml") .root | fromYaml -}}
+{{- if not (kindIs "map" (get $config "data")) -}}
+{{- fail (printf "cannot read the rendered ConfigMap for the config checksum: %v" (get $config "Error")) -}}
+{{- end -}}
+{{- $read := dict -}}
+{{- range get $roles .role -}}
+{{- $_ := set $read . (get $config.data .) -}}
+{{- end -}}
+{{- toJson $read | sha256sum -}}
+{{- end -}}
+
 {{- define "trajectdb.shardPrefixes" -}}
 {{- $full := include "trajectdb.fullname" . -}}
 {{- $root := .Values.objectStore.prefixRoot -}}

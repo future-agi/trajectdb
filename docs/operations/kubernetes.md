@@ -16,7 +16,7 @@ kubectl -n trajectdb-dev port-forward --address 127.0.0.1 svc/trajectdb 4318:431
 
 ## Production prerequisites
 
-1. Create the namespace, label it for Pod Security Admission and check admission events. The chart sets security contexts compatible with the restricted profile. It does not label namespaces. QoS depends on all containers' requests and limits. Default reader resources yield Burstable QoS.
+1. Create the namespace, label it for Pod Security Admission and check admission events. The chart sets security contexts compatible with the restricted profile. It does not label namespaces. QoS depends on all containers' requests and limits. Default reader and coordinator resources yield Burstable QoS. Each coordinator worker can hold one request body of up to 96 MiB, so `coordinator.resources.limits.memory` has to cover `coordinator.workers` × 96 MiB. Leave room on top for the process and for queries that run at the same time: each distributed aggregate may use `coordinator.memoryLimitMb` (256 MiB by default). The default limit is 4Gi per coordinator pod. Compare it with the `limits.memory` quota and the LimitRange of the namespace before an upgrade, including the pods that the HPA can add.
 2. Provision the storage classes named in your overlay, a private bucket, and an immutable image digest. Confirm access from every role using the bucket. Install Prometheus Operator CRDs if enabling `serviceMonitor.enabled` or `monitoring.prometheusRule.enabled`.
 3. Provision the Secrets below in the release namespace before starting pods. Validate keys, file permissions, issuers, expiration dates and certificate chains. Helm fails rendering when an enabled TLS, mesh, Raft, authentication or KMS Secret name is empty, validates the backup PVC claim name when `backupVerify.enabled=true` and enforces distinct Multi-Raft mesh role Secret names when `tls.enabled=true` and `multiRaft.enabled=true`, but it does not check whether Secrets exist in the cluster or inspect their contents.
 
@@ -41,7 +41,7 @@ For the examples, both release and namespace are `trajectdb`. In the DNS rules, 
 | `raft.tls.clientSecret` → `trajectdb-raft-client-tls` | `ca.crt`, `tls.crt` and `tls.key` for the coordinator client, SAN `R-coordinator.N.svc.cluster.local`. Keep this identity separate from peers. |
 | `auth.existingSecret` → `trajectdb-auth` | `api-keys` with one `role:secret` per line. Use separate random values for admin, ingestion and read roles. |
 | `kms.existingSecret` → `trajectdb-kms` | `kms-keys` in [KeyRing format](key-management.md). Preserve the original keys for existing volumes and backups. |
-| `objectStore.credentialsSecret` → `trajectdb-s3-creds` | With static S3 credentials supply `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, for temporary credentials, `AWS_SESSION_TOKEN`. |
+| `objectStore.credentialsSecret` → `trajectdb-s3-creds` | `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` of a long-lived S3 key. Pods read them once at start, so restart the workloads after a change. A temporary `AWS_SESSION_TOKEN` stops working when it expires, so use IRSA or Workload Identity (`objectStore.useIrsa=true`) for short-lived credentials. |
 | `objectStore.caSecret` → unset | Optional. `ca.crt` with the PEM CA that signed a private object-store endpoint, see [MinIO or Ceph](#cloud-overlays). |
 | `objectStore.publishIntervalMs` → `1000` | Timed publication flush interval in ms under `objectStore.primary=true` (`0` disables; each flush rotates a WAL archive segment, see [retention and restore](backup-restore-pitr.md#point-in-time-recovery-limits)). |
 
@@ -60,6 +60,8 @@ kubectl create secret generic trajectdb-coordinator-mesh-tls -n trajectdb \
 
 ## Cloud overlays
 
+`objectStore.uri` names a bucket without a path. The chart stores the objects of each shard at `<objectStore.prefixRoot>/<release>-shard-<ordinal>` and fails the render when the URI has a path. The namespace is not part of that location, so give every release that shares a bucket its own `objectStore.prefixRoot`. Do not change it on an existing release.
+
 - **EKS**. Use `values-aws-eks.yaml`, set `objectStore.uri=s3://BUCKET` and `objectStore.region` to the bucket region. Leave `objectStore.endpoint` empty for a regional AWS endpoint. Bind the IAM role to the Kubernetes ServiceAccount and replace its `eks.amazonaws.com/role-arn` annotation. The S3 client can use IRSA. [AWS KMS has different requirements](key-management.md).
 - **GKE**. Use `values-gcp-gke.yaml` with native `gs://BUCKET`. Enable Workload Identity Federation for the cluster and node pool. Grant the Google service account `roles/storage.objectAdmin` on the bucket. Grant `roles/iam.workloadIdentityUser` on that account to `serviceAccount:PROJECT_ID.svc.id.goog[trajectdb/trajectdb-sa]`. Set the annotation `iam.gke.io/gcp-service-account` to its email. The overlay suppresses the static S3 Secret. Confirm the pod can use the GKE metadata server.
 - **AKS**. Use `values-azure-aks.yaml` with a compatible S3 gateway, matching endpoint, bucket, region and credentials. Native Azure Blob URIs are outside this configuration.
@@ -75,6 +77,28 @@ helm template trajectdb deploy/helm/trajectdb -n trajectdb \
   --set-string "serviceAccount.annotations.iam\.gke\.io/gcp-service-account=${GSA_EMAIL:?}" \
   --set-string "image.digest=${TRAJECTDB_IMAGE_DIGEST:?}"
 ```
+
+## Change settings on a running release {#change-settings}
+
+`helm upgrade` restarts the pods that use one of the settings below when it changes. Shard pods restart one at a time. A shard without replicas is unavailable while its pod restarts, so plan such a change like a [rolling upgrade](production-deployment.md#rolling-upgrades-and-rollback).
+
+| Setting | Pods that restart |
+| --- | --- |
+| `engine.drainSecs` | Shards, readers and coordinators |
+| `engine.pgMaxConns` | Shards and coordinators, only with `pgwire.enabled=true` |
+| `engine.blockCacheMb`, `engine.maxQueryMs`, `engine.maxQueryMemoryMb`, `engine.rateLimitRps` | Shards and readers |
+| `engine.workers`, `engine.walFsyncEvery`, `engine.piiRedact`, `engine.scrubIntervalSecs` | Shards |
+| `objectStore.publishIntervalMs` | Shards, only with `statelessS3.enabled=false` |
+| `engine.compactIntervalSecs`, `engine.gcGraceSecs`, `engine.keepManifests` | Compactors. With `statelessS3.enabled=true`, `engine.gcGraceSecs` also restarts the shards. |
+
+`objectStore.uri`, `objectStore.endpoint` and `objectStore.region` decide where data is stored. The upgrade restarts no pod for them, except the PostgreSQL mirror for a new `objectStore.uri`. A running pod keeps the old value. A container that starts later, for any reason, and the next garbage collection job use the new one. To move to another bucket:
+
+1. Stop all writes, including the PostgreSQL mirror. Run `helm upgrade` with `compactor.enabled=false`, which removes the compactors and the garbage collection job, so that no object is deleted during the copy. With `statelessS3.enabled=true`, also scale the shards to zero for the copy, because they delete retired objects themselves.
+2. Copy the objects and compare the inventories of both buckets.
+3. Run `helm upgrade` with the new location, still with `compactor.enabled=false`, and restart shards, readers, coordinators and the mirror.
+4. Check reads, then set `compactor.enabled=true` and resume writes.
+
+`shards.replicas` decides how keys are routed, and a new value adds or removes shard pods at once. Read [Scale out without changing the live ring](#scale-out-without-changing-the-live-ring) first. With `multiRaft.enabled=true` the upgrade also restarts all shards and coordinators. A new `raft.replicas` does not restart the running Raft members, which keep their list of peers.
 
 ## Mount replicated cold readers
 

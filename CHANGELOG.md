@@ -4,6 +4,41 @@ All notable changes to TrajectDB are documented in this file.
 
 ## [Unreleased]
 
+## [1.14.1] - 2026-12-29
+
+A patch release with coordinator, process control and deployment fixes. The replicated apply
+level stays at 3, so no level change is needed when upgrading from 1.14.0.
+
+### Changed
+
+- **Helm `objectStore.uri`:** The chart now stops with an error when the bucket address contains a
+  path. Set the path with `objectStore.prefixRoot` instead; see `docs/operations/kubernetes.md`
+  before changing the location of an existing release.
+- **Coordinator memory:** The default coordinator memory limit is now `4Gi`, sized from the worker
+  count. The request stays at `2Gi`. `coordinator.maxFaninMb` and `coordinator.memoryLimitMb` are
+  available as chart values.
+- **Configuration changes restart pods:** `helm upgrade` restarts the pods that read a changed setting.
+- **Span IDs through a coordinator:** On `/api/v1/spans` and `/api/v1/spans/batch`, a span that has
+  only an `id` keeps that ID.
+
+### Fixed
+
+- **Process control:** `KILL QUERY` and `SHOW PROCESSLIST` answer while a write is running, over
+  HTTP and the PostgreSQL protocol.
+- **Aggregate aliases across shards:** A projection that reads the alias of a total, such as
+  `round(total / 1000, 1)`, is computed from the merged total.
+- **All-zero span IDs:** Spans sent through a coordinator with all-zero trace or span IDs receive
+  their own IDs, equal on every replica and stable when a request is repeated with the same
+  `Idempotency-Key`.
+- **Migration and sandbox tools:** The ClickHouse migrator keeps the scope columns of a span row, the
+  soak audit reads shards of any size, and the cutover verifier reads workload files statement by
+  statement with read-only queries.
+
+### Added
+
+- **Alert `TrajectDbPgMirrorDown`:** Fires when the PostgreSQL mirror stops reporting or restarts in a loop.
+- **Rotated S3 credentials:** The raw Kubernetes manifests can read S3 credentials from a mounted file.
+
 ## [1.14.0] - 2026-12-29
 
 ### Added

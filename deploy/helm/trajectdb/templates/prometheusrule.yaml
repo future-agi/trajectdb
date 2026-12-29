@@ -261,6 +261,29 @@ spec:
             description: "Job {{ "{{ $labels.job_name }}" }} failed to execute `trajectdb backup` + `trajectdb verify-backup`. The drill keeps no backup; check retained backups separately."
             runbook_url: "{{ $runbook }}/backup-verify-failed/"
 
+        {{- if dig "enabled" false (.Values.pgMirror | default dict) }}
+        # A fatal error ends the mirror process and its series with it, so the two rules below cannot
+        # see it. The chart runs one mirror pod: fire when it reported in less than half of the last
+        # 5m. A restart loop that is scraped once in a while still counts as down. The restart count
+        # comes from kube-state-metrics and shows a loop with minutes between two exits.
+        # On a new install the time before the first scrape counts as down, too.
+        - alert: TrajectDbPgMirrorDown
+          expr: >-
+            avg_over_time(((count(trajectdb_pg_mirror_ready{namespace="{{ $ns }}",pod=~"{{ $full }}-pg-mirror.+"}) > bool 0) or vector(0))[5m:15s]) < 0.5
+            or
+            max(increase(kube_pod_container_status_restarts_total{namespace="{{ $ns }}",pod=~"{{ $full }}-pg-mirror.+"}[1h])) > 2.5
+          for: 5m
+          labels:
+            severity: critical
+            component: pg-mirror
+            namespace: {{ $ns }}
+            deployment: {{ $full }}-pg-mirror
+          annotations:
+            summary: "TrajectDB PostgreSQL CDC mirror {{ $full }}-pg-mirror is down in {{ $ns }}"
+            description: "The mirror pod reported no metrics for most of the last 5m, or its container restarted more than twice within 1h. The process stopped with a fatal error, keeps restarting or is not scraped. Until it streams again, the replication slot keeps WAL on the source PostgreSQL."
+            runbook_url: "{{ $runbook }}/pg-mirror-not-ready/"
+
+        {{- end }}
         - alert: TrajectDbPgMirrorNotReady
           expr: >-
             trajectdb_pg_mirror_snapshot_complete{namespace="{{ $ns }}"} == 1

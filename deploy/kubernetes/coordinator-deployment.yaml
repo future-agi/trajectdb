@@ -37,7 +37,7 @@ spec:
       containers:
         - name: coordinator
           # Pin to immutable @sha256:<digest> in release CI
-          image: ghcr.io/future-agi/trajectdb:v1.14.0
+          image: ghcr.io/future-agi/trajectdb:v1.14.1
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
@@ -86,13 +86,16 @@ spec:
               containerPort: 4318
             - name: health
               containerPort: 8081
+          # A worker can hold one request body of up to 96 MiB, so limits.memory has to cover --workers x
+          # 96Mi. Leave room on top for the process and for queries that run at the same time: each
+          # distributed aggregate may use --coordinator-memory-limit-mb (256 by default).
           resources:
             requests:
               cpu: "2"
               memory: "2Gi"
             limits:
               cpu: "2"
-              memory: "2Gi"
+              memory: "4Gi"
           readinessProbe:
             httpGet:
               path: /readyz

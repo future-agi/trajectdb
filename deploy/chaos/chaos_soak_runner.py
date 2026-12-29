@@ -340,32 +340,54 @@ def query_shard_verify_integrity(port: int, shard_idx: int) -> dict[str, Any]:
 
 
 def collect_shard_spans_into_oracle(port: int, oracle: ExternalWriteOracle, page_size: int = 25000) -> int:
-    total_fetched = 0
-    offset = 0
-    while True:
+    """Record every `(span_id, trace_id)` of one shard and return the number of rows read.
+
+    Each page starts at the `start_ns` where the page before it ended. A server keeps `OFFSET + LIMIT`
+    rows of an ordered query in memory, so paging a whole shard with OFFSET would exceed its query
+    memory budget. Here it never keeps more than one page.
+    """
+
+    def fetch(where: str, offset: int = 0) -> list[tuple[int, str, str]]:
         sql = (
-            "SELECT span_id, trace_id FROM spans "
-            f"ORDER BY start_ns ASC, span_id ASC LIMIT {page_size} OFFSET {offset}"
+            f"SELECT start_ns, span_id, trace_id FROM spans {where}"
+            f"ORDER BY start_ns ASC, span_id ASC LIMIT {page_size}" + (f" OFFSET {offset}" if offset else "")
         )
         st, raw = http_json(port, "POST", "/api/v1/query", {"sql": sql}, timeout=60.0)
         if st != 200:
             raise RuntimeError(f"Shard :{port} audit query failed HTTP {st}: {raw.decode('utf-8', 'replace')}")
-        rows = extract_rows_as_dicts(raw)
-        if not rows:
-            break
-        pairs: list[tuple[str, str]] = []
-        for r in rows:
-            sid = str(r.get("span_id", "")).strip()
-            tid = str(r.get("trace_id", "")).strip()
-            if sid:
-                pairs.append((sid, tid))
+        return [
+            (int(r["start_ns"]), str(r.get("span_id") or "").strip(), str(r.get("trace_id") or "").strip())
+            for r in extract_rows_as_dicts(raw)
+        ]
+
+    def record(rows: list[tuple[int, str, str]]) -> int:
+        pairs = [(sid, tid) for _, sid, tid in rows if sid]
         if pairs:
             oracle.record_observed_spans(pairs)
-        total_fetched += len(rows)
+        return len(rows)
+
+    total_fetched = 0
+    where = ""
+    while True:
+        rows = fetch(where)
         if len(rows) < page_size:
-            break
-        offset += page_size
-    return total_fetched
+            return total_fetched + record(rows)
+        last_ns = rows[-1][0]
+        complete = [row for row in rows if row[0] < last_ns]
+        total_fetched += record(complete)
+        if complete:
+            # More rows with this start_ns can follow, so the next page reads all of them again.
+            where = f"WHERE start_ns >= {last_ns} "
+            continue
+        # One start_ns fills the whole page: read just these rows with OFFSET, then go on behind them.
+        offset = 0
+        while True:
+            rows = fetch(f"WHERE start_ns = {last_ns} ", offset)
+            total_fetched += record(rows)
+            if len(rows) < page_size:
+                break
+            offset += page_size
+        where = f"WHERE start_ns > {last_ns} "
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -887,38 +909,74 @@ def main(argv: list[str] | None = None) -> int:
         for t in workers:
             t.join(timeout=20.0)
 
-        # Ensure every shard is up & healthy, then flush all shards before final durability audit
-        for i in range(num_shards):
-            with shard_locks[i]:
-                if shard_procs[i] is None or shard_procs[i].poll() is not None:
-                    shard_procs[i] = start_shard(i)
-                wait_healthz(shard_ports[i], timeout=20.0)
-                st_f, _ = http_json(shard_ports[i], "POST", "/api/v1/admin/flush", {}, timeout=30.0)
+        # From here on a step that fails is part of the result. The measurements of a long run are only
+        # in memory, so the report is written even when the audit itself cannot finish.
+        audit_errors: list[str] = []
+
+        def audit_step(what: str, step: Any, default: Any) -> Any:
+            try:
+                return step()
+            except Exception as exc:
+                audit_errors.append(f"{what} did not finish: {type(exc).__name__}: {exc}")
+                return default
+
+        # Ensure every shard is up & healthy, then flush it before the final durability audit
+        def settle_shard(idx: int) -> None:
+            with shard_locks[idx]:
+                proc = shard_procs[idx]
+                if proc is None or proc.poll() is not None:
+                    shard_procs[idx] = start_shard(idx)
+                wait_healthz(shard_ports[idx], timeout=20.0)
+                st_f, _ = http_json(shard_ports[idx], "POST", "/api/v1/admin/flush", {}, timeout=30.0)
                 if st_f != 200:
-                    raise RuntimeError(f"Post-soak flush failed on shard-{i}: HTTP {st_f}")
+                    raise RuntimeError(f"HTTP {st_f}")
+
+        for i in range(num_shards):
+            audit_step(f"post-soak flush of shard-{i}", lambda i=i: settle_shard(i), None)
 
         # 1. Exact Durability Audit: collect every persisted (span_id, trace_id) from every shard
-        per_shard_counts: list[int] = []
-        for i in range(num_shards):
-            cnt = collect_shard_spans_into_oracle(shard_ports[i], oracle)
-            per_shard_counts.append(cnt)
+        per_shard_counts: list[int | None] = [
+            audit_step(
+                f"durability audit of shard-{i}",
+                lambda i=i: collect_shard_spans_into_oracle(shard_ports[i], oracle),
+                None,
+            )
+            for i in range(num_shards)
+        ]
+        audit_complete = all(cnt is not None for cnt in per_shard_counts)
 
-        st_cc, raw_cc = http_json(
-            coord_port, "POST", "/api/v1/query", {"sql": "SELECT COUNT(*) AS cnt FROM spans"}, timeout=30.0
-        )
-        coord_count = 0
-        if st_cc == 200:
-            c_rows = extract_rows_as_dicts(raw_cc)
-            if c_rows:
-                coord_count = int(next(iter(c_rows[0].values())))
+        def coordinator_span_count() -> int:
+            # A shard that has just been started again can be missing for a moment.
+            deadline = time.monotonic() + 15.0
+            while True:
+                st_cc, raw_cc = http_json(
+                    coord_port, "POST", "/api/v1/query", {"sql": "SELECT COUNT(*) AS cnt FROM spans"}, timeout=30.0
+                )
+                c_rows = extract_rows_as_dicts(raw_cc) if st_cc == 200 else []
+                if c_rows:
+                    return int(next(iter(c_rows[0].values())))
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"HTTP {st_cc} without a count")
+                time.sleep(1.0)
+
+        coord_count = audit_step("coordinator span count", coordinator_span_count, None)
 
         durability = oracle.audit_zero_loss()
+        if not audit_complete:
+            # Spans of a shard that could not be read are unknown, not lost.
+            durability.update(lost_acknowledged_spans=None, lost_acknowledged_traces=None, sample_lost_span_ids=[])
+        durability["audit_complete"] = audit_complete
         durability["coordinator_total_count"] = coord_count
         durability["per_shard_span_counts"] = per_shard_counts
 
         # 2. Deep Integrity Scrub (`VERIFY INTEGRITY`) on EVERY shard
         integrity_results = [
-            query_shard_verify_integrity(shard_ports[i], i) for i in range(num_shards)
+            audit_step(
+                f"VERIFY INTEGRITY of shard-{i}",
+                lambda i=i: query_shard_verify_integrity(shard_ports[i], i),
+                {"shard": i, "healthy": False, "corruptions": -1, "error": "did not finish"},
+            )
+            for i in range(num_shards)
         ]
         all_shards_healthy = all(r.get("healthy") is True and r.get("corruptions") == 0 for r in integrity_results)
 
@@ -964,9 +1022,10 @@ def main(argv: list[str] | None = None) -> int:
                 f"soak interrupted by signal {interrupted_signal[0]} after {load_elapsed_secs:.1f}s "
                 f"(configured duration {duration_secs:.1f}s)"
             )
+        failures.extend(audit_errors)
         if durability["acked_spans"] == 0:
             failures.append("zero spans were acknowledged during soak")
-        if durability["lost_acknowledged_spans"] != 0:
+        if durability["lost_acknowledged_spans"]:
             failures.append(
                 f"DATA LOSS: {durability['lost_acknowledged_spans']} acknowledged spans missing "
                 f"(sample: {durability['sample_lost_span_ids'][:5]})"
@@ -975,7 +1034,7 @@ def main(argv: list[str] | None = None) -> int:
             failures.append(
                 f"TRACE MISMATCH: {durability['wrong_trace_spans']} acknowledged spans observed under wrong trace_id"
             )
-        if durability["lost_acknowledged_traces"] != 0:
+        if durability["lost_acknowledged_traces"]:
             failures.append(
                 f"DATA LOSS: {durability['lost_acknowledged_traces']} acknowledged traces missing"
             )
@@ -1047,7 +1106,7 @@ def main(argv: list[str] | None = None) -> int:
         print("=" * 84)
         print(
             f"CHAOS SOAK {report['status']} | acked_spans={durability['acked_spans']:,} "
-            f"| lost_spans={durability['lost_acknowledged_spans']} "
+            f"| lost_spans={durability['lost_acknowledged_spans'] if audit_complete else 'unknown'} "
             f"| sigkills={len(chaos_events)} | compactions={comps_ok} "
             f"| verify_integrity={'OK' if all_shards_healthy else 'FAIL'} "
             f"| peak_rss={peak_rss_mb:.1f} MiB"

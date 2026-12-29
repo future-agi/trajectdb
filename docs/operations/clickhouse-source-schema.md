@@ -48,6 +48,7 @@ Use one span source per comparison. Avoid ambiguous aliases with different data,
 | `status` | `status` | Normalized to `OK`, `ERROR` or `UNSET`. |
 | `input`, `output` | `input_text`, `input_messages`, `output_text` | Recognized message lists become structured messages, plain input becomes a user message. |
 | `attributes_extra`, `resource_attrs`, `metadata`, `attrs_string`, `attrs_number`, `attrs_bool` | `attributes` | Maps merge by key. Check collisions and scalar types. |
+| `project_id` or `tracer_project_id`, `org_id` or `organization_id`, `workspace_id` | `project_id`, `org_id`, `workspace_id` | The value of the column becomes the attribute of that name. A `project_id`, `org_id` or `workspace_id` key with another value inside a map moves to `nested_project_id`, `nested_org_id` or `nested_workspace_id`. Such a key is used only when the column is missing, empty or an all-zero UUID. Other keys stay as they are. |
 | `_peerdb_version`, `_peerdb_is_deleted` | `_version`, `is_deleted` | Explicit version and delete fields take precedence. |
 | Score / annotation `id`, `created_at`, `output_float`, `output_bool`, `output_str` | `score_id`, `created_ns`, `value_num`, `value_bool`, `value_cat` | Preserves source ID, timestamp, tenant project and delete flags for both eval and human rows. Identical `(score_id, trace_id, span_id, name, project_id)` entries across `scores` and `annotations` converge into one TrajectDB row (while `--shadow-diff` sums both source tables). |
 

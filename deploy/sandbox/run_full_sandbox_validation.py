@@ -6,7 +6,8 @@ Spins up 100% isolated temporary sandboxes using `./target/release/trajectdb`
 (never touching production data or clusters), runs all 7 production readiness
 gates live, writes structured JSON + Markdown reports, cleans up every child
 process group and temporary directory on exit or SIGINT/SIGTERM, and exits 0
-ONLY if EVERY gate passes:
+ONLY if EVERY gate passes. The servers do not inherit TrajectDB settings or cloud
+credentials from the calling shell:
 
   Gate A — Real ClickHouse Migrations (002..028) + CLI Ops
   Gate B — Live Python `clickhouse-driver` Native TCP :9000 + Schema Evolution
@@ -203,6 +204,28 @@ ALTER TABLE spans
 # ── Process & Sandbox Lifecycle Manager ───────────────────────────────────────
 
 
+# What a server started here inherits from the calling shell: the needs of the operating system, the
+# loader and the language runtime. Nothing else is passed on, because `trajectdb` also reads its
+# settings, object-store addresses and cloud credentials from its environment, and a shell that is set
+# up for a deployment must not connect a throwaway server to it.
+INHERITED_ENV_NAMES = frozenset(
+    ("PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "TMP", "TEMP", "LANG", "TZ")
+    + ("SYSTEMROOT", "WINDIR", "USERPROFILE", "LLVM_PROFILE_FILE")
+)
+INHERITED_ENV_PREFIXES = ("LC_", "LD_", "DYLD_", "MALLOC_", "GLIBC_", "RUST_", "ASAN_", "LSAN_", "TSAN_", "UBSAN_")
+
+
+def clean_child_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Return the environment of a child server: the inherited basics plus `extra`."""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key.upper() in INHERITED_ENV_NAMES or key.upper().startswith(INHERITED_ENV_PREFIXES)
+    }
+    env.update(extra or {})
+    return env
+
+
 class SandboxManager:
     """Tracks every spawned subprocess and temp directory so nothing ever leaks."""
 
@@ -226,15 +249,12 @@ class SandboxManager:
     ) -> Tuple[subprocess.Popen[bytes], Path]:
         log_dir = self.subdir("logs")
         log_path = log_dir / f"{label}.log"
-        full_env = os.environ.copy()
-        if env:
-            full_env.update(env)
         with open(log_path, "wb") as log_fh:
             proc = subprocess.Popen(
                 cmd,
                 stdout=log_fh,
                 stderr=subprocess.STDOUT,
-                env=full_env,
+                env=clean_child_env(env),
                 start_new_session=(os.name == "posix"),
             )
         with self._lock:
@@ -344,15 +364,12 @@ def run_cli(
     timeout: float = 120.0,
     env: Optional[Dict[str, str]] = None,
 ) -> subprocess.CompletedProcess[str]:
-    full_env = os.environ.copy()
-    if env:
-        full_env.update(env)
     return subprocess.run(
         [str(bin_path), *args],
         capture_output=True,
         text=True,
         timeout=timeout,
-        env=full_env,
+        env=clean_child_env(env),
     )
 
 
@@ -1021,7 +1038,8 @@ def run_gate_a(
         if st_ing not in (200, 201, 202):
             raise RuntimeError(f"Gate A span ingest failed ({st_ing}): {raw_ing}")
 
-        traces_view = sql_query(base_url, "SELECT count() FROM traces")
+        # Only the built-in summary has a `trace_id`. The `traces` table of the migrations has an `id`.
+        traces_view = sql_query(base_url, "SELECT count(trace_id) FROM traces")
         if int(row_value(extract_rows(traces_view)[0], traces_view.get("columns", []), "count", 0)) < 1:
             raise RuntimeError(f"Built-in traces view returned 0 rows after span ingest: {traces_view}")
 
@@ -1134,7 +1152,7 @@ for mode_name, comp in modes:
     ti_rows = c.execute(f"SELECT role, content FROM trajectory_items WHERE item_hash = '{item_hash}'")
     assert len(ti_rows) == 1 and ti_rows[0][0] == "assistant", f"{mode_name} trajectory_items mismatch: {ti_rows}"
 
-    # 6. Query `trace_dict` (seeded via dictionary API) & `trace_sessions_dict` (reloaded from trace_sessions!)
+    # 6. Query `trace_dict` & `trace_sessions_dict` (reloaded from traces & trace_sessions!)
     c.execute("SYSTEM RELOAD DICTIONARIES")
     dict_rows = c.execute(f"SELECT dictGetOrDefault('trace_dict', 'name', '{trace_id}', 'missing')")
     assert dict_rows and dict_rows[0][0] == "tcp-trace-dict-verified", f"{mode_name} trace_dict lookup mismatch: {dict_rows}"
@@ -1267,26 +1285,12 @@ def run_gate_b(
         if st not in (200, 201, 202):
             raise RuntimeError(f"Gate B seed span ingest failed ({st}): {raw}")
 
-        # Seed trace_dict row via HTTP dictionary rows API so Native TCP dictGetOrDefault verifies live dict reads
-        st_d, _, raw_d = http_json(
+        # Seed the source table of trace_dict. The driver reloads all dictionaries before it reads this row.
+        sql_query(
             base_url,
-            "POST",
-            "/api/v1/dictionaries/trace_dict/rows",
-            [
-                {
-                    "id": trace_id,
-                    "project_id": project_id,
-                    "name": "tcp-trace-dict-verified",
-                    "session_id": session_id,
-                    "external_id": "ext-tcp",
-                    "tags": "[]",
-                    "error_analysis_status": "PENDING",
-                    "is_deleted": 0,
-                }
-            ],
+            f"INSERT INTO traces (id, project_id, name, session_id, created_at) "
+            f"VALUES ('{trace_id}', '{project_id}', 'tcp-trace-dict-verified', '{session_id}', '2026-01-15 00:00:00')",
         )
-        if st_d not in (200, 201, 202):
-            raise RuntimeError(f"Gate B trace_dict seed failed ({st_d}): {raw_d}")
 
         # Execute the clickhouse-driver test harness either in-process or via `uv run --with clickhouse-driver[lz4]`
         has_driver, has_lz4 = check_clickhouse_driver_available()
@@ -2095,26 +2099,10 @@ def run_gate_e(
             f"INSERT INTO trace_sessions (project_id, trace_session_id, external_session_id, first_seen, is_deleted) "
             f"VALUES ('{proj_id}', '{sess_id}', 'backup-verified-session', '2026-01-20 00:00:00.000000', 0)",
         )
-        st_td, _, raw_td = http_json(
-            src_url,
-            "POST",
-            "/api/v1/dictionaries/trace_dict/rows",
-            [
-                {
-                    "id": tr_id,
-                    "project_id": proj_id,
-                    "name": "backup-verified-trace",
-                    "session_id": sess_id,
-                    "external_id": "ext-backup",
-                    "tags": "[]",
-                    "error_analysis_status": "PENDING",
-                    "is_deleted": 0,
-                }
-            ],
-            api_key=api_key,
+        src_sql(
+            f"INSERT INTO traces (id, project_id, name, session_id, created_at) "
+            f"VALUES ('{tr_id}', '{proj_id}', 'backup-verified-trace', '{sess_id}', '2026-01-20 00:00:00')",
         )
-        if st_td not in (200, 201, 202):
-            raise RuntimeError(f"Gate E trace_dict seed failed ({st_td}): {raw_td}")
         src_sql("SYSTEM RELOAD DICTIONARIES")
 
         # 5. Populate disk-backed .ctseg evolved custom table

@@ -137139,6 +137139,15 @@ mod routed_replication_tests {
         let waiting_peer_id = (waiting_idx + 1) as u64;
 
         let init_leader_g = nodes[init_leader_idx].shard_group(0).unwrap();
+        let replaced = |g: &Arc<ShardRaftGroup>, idx: u64, term: u64| -> bool {
+            let rt = g.runtime.lock().unwrap();
+            let applied = rt
+                .applied_terms
+                .get(&idx)
+                .copied()
+                .unwrap_or_else(|| rt.node.term_at(idx));
+            rt.node.last_applied >= idx && applied != 0 && applied != term
+        };
         let propose_on = |g: &Arc<ShardRaftGroup>, sql: String| -> u64 {
             let retry_dl = Instant::now() + Duration::from_secs(20);
             loop {
@@ -137152,9 +137161,13 @@ mod routed_replication_tests {
                             Err(DbError::Timeout(e)) => {
                                 panic!("write must commit on leader: {e}");
                             }
+                            // Another entry was applied at this index, so the write can never
+                            // commit: send it again.
+                            Err(_) if Instant::now() < retry_dl && replaced(g, idx, term) => break,
+                            // Any other error leaves the outcome open. Keep waiting for the same
+                            // entry, because a second INSERT would add the row twice.
                             Err(_) if Instant::now() < retry_dl => {
                                 thread::sleep(Duration::from_millis(25));
-                                break;
                             }
                             Err(e) => panic!("write must commit on leader: {e}"),
                         }
@@ -137377,7 +137390,8 @@ mod routed_replication_tests {
             .unwrap()
             .peer_snapshot_repair_at
             .remove(&waiting_peer_id);
-        let heal_dl = Instant::now() + Duration::from_secs(10);
+        // A failed repair is retried after 10 seconds, so allow for more than one attempt.
+        let heal_dl = Instant::now() + Duration::from_secs(30);
         while waiting_g.is_snapshot_install_pending()
             || dbs[waiting_idx].is_multi_raft_apply_halted()
             || nodes[waiting_idx].shard_status(0).unwrap().last_applied < last_idx
@@ -176069,16 +176083,21 @@ mod shared_refusal_tests {
         let pad_3_5m = "a".repeat(3_600_000);
         let p_big1 = format!("PREPARE p_big1 AS DELETE FROM audit_cap WHERE label = 'none' /* {pad_3_5m} */");
         let q_big2 = format!("PREPARE q_big2 AS EXECUTE p_big1 /* {pad_3_5m} */");
-        let r1 = cluster
-            .router
-            .propose_ddl_quorum(0, p_big1, None, Duration::from_secs(15))
-            .expect("3.5 MiB PREPARE p_big1 must fit");
-        cluster.wait_all_applied(r1.index, Duration::from_secs(15));
-        let r2 = cluster
-            .router
-            .propose_ddl_quorum(0, q_big2, None, Duration::from_secs(15))
-            .expect("3.5 MiB PREPARE q_big2 must fit");
-        cluster.wait_all_applied(r2.index, Duration::from_secs(15));
+        // Propose to the leader directly and wait for that one entry: the router resends a command
+        // whose commit takes longer than its per-attempt cap, which a slow runner can exceed here.
+        let propose_big = |sql: String| {
+            let group = cluster.group(cluster.leader_idx());
+            let (idx, term, quorum) = group
+                .propose_cmd_local(MultiRaftCmd::execute_ddl(0, sql, None), None)
+                .expect("3.5 MiB PREPARE must fit")
+                .expect("leader must accept the PREPARE");
+            group
+                .wait_for_commit(idx, term, quorum, Duration::from_secs(60))
+                .expect("3.5 MiB PREPARE must commit");
+            cluster.wait_all_applied(idx, Duration::from_secs(60));
+        };
+        propose_big(p_big1);
+        propose_big(q_big2);
 
         let log_len_before = cluster.group(leader_idx).status().unwrap().log_len;
         let big_err = cluster

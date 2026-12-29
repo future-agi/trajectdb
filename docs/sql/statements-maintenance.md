@@ -245,6 +245,21 @@ SYSTEM SYNC REPLICA;
 
 Monitor currently executing queries and cancel runaway or expensive queries cleanly via `query_id`. The executor sets the cancellation flag without waiting for completion. It returns `CANCELLED` or `NOT_FOUND`.
 
+On a standalone server, `SHOW PROCESSLIST` (alias `SHOW PROCESSES`) and
+`KILL QUERY` work while a span writer holds the store lock. Use an existing
+PostgreSQL session because a new login may wait for that writer. A superuser
+or admin without row-level policies can use these commands, including
+`EXPLAIN ANALYZE KILL QUERY`, in a `BEGIN READ ONLY` transaction. The server
+checks the current grants and policies. If it cannot refresh them within
+200 ms, retry when the store is available. The audit log records the command
+even when a busy store prevents an entry in `query_log`.
+
+A local `DELETE FROM spans WHERE name = 'example'` can stop during its
+predicate scan, before it saves the deletion plan. Once the plan is being
+saved the operation finishes. Do not rely on cancellation for an applied
+replication entry, `OPTIMIZE TABLE spans FINAL`, `ALTER TABLE spans DELETE WHERE`,
+or the direct `trace_id` or `user_id` deletion paths.
+
 ### Syntax
 
 <!-- illustrative -->
