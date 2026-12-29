@@ -191,3 +191,35 @@ fn struct_field_filter_reads_the_struct_not_a_same_named_column() {
         None
     );
 }
+
+#[test]
+fn limit_by_reads_its_key_from_an_external_table() {
+    let db = open("limit_by");
+    let uri = parquet_file(
+        &db,
+        "scores",
+        vec![
+            col("id", DataType::Int64),
+            col("score", DataType::Int64),
+            col("region", DataType::Utf8),
+        ],
+        vec![
+            ints(&[1, 2, 3, 4]),
+            ints(&[10, 20, 30, 40]),
+            texts(&["eu", "us", "ap", "eu"]),
+        ],
+    );
+    // The earlier plan does not read `region`, so every row falls into one NULL group.
+    check(
+        &db,
+        &format!("SELECT id, score FROM parquet('{uri}') ORDER BY score DESC LIMIT 1 BY region"),
+        &["2", "3", "4"],
+        &["4"],
+    );
+    check(
+        &db,
+        &format!("SELECT id FROM parquet('{uri}') ORDER BY id LIMIT 1 BY upper(region)"),
+        &["1", "2", "3"],
+        &["1"],
+    );
+}

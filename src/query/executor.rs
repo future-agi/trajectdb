@@ -154104,6 +154104,16 @@ fn extract_external_projection(
             raw_cols.push(ob.column.clone());
         }
     }
+    if scope.direct
+        && let Some((_, by_exprs)) = &stmt.limit_by
+    {
+        for be in by_exprs {
+            expr_collect_col_refs(be, &mut raw_cols, &mut has_wildcard);
+            if has_wildcard {
+                return None;
+            }
+        }
+    }
 
     let legacy_lake = crate::cluster::apply_level::legacy_lake_reader_active();
     let mut out: Vec<String> = Vec::new();
