@@ -568,7 +568,7 @@ Stop writes to affected storage and preserve evidence. Check key availability be
 ### Runbook C: Coordinator Returning HTTP `413` on High-Cardinality Queries
 
 1. HTTP `413` indicates a scatter-gather query exceeded `--max-fanin-mb` (default `64 MiB`).
-2. Add a tighter time range, tenant predicate, or `LIMIT`, or increase `--max-fanin-mb` on coordinator replicas if memory headroom allows. Verify memory headroom before increasing the limit.
+2. Add a tighter time range, tenant predicate, or `LIMIT`, or increase `--max-fanin-mb` (`coordinator.maxFaninMb` in the Helm chart) on coordinator replicas if memory headroom allows. Verify memory headroom before increasing the limit.
 
 ### Runbook D: Rising `trajectdb_columnar_segments` (Compaction Lag)
 

@@ -3579,3 +3579,732 @@ fn coordinator_datetime_and_date_having_and_computed_columns_match_single_node()
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn coordinator_simple_merge_alias_of_total_matches_single_node() {
+    let dir = make_temp_dir("coord_alias_of_total_p1");
+    let spawn_node = |path: std::path::PathBuf| {
+        let db = trajectdb::TrajectDb::open(trajectdb::DbConfig::new(path)).unwrap();
+        let srv = trajectdb::server::http::spawn_server(db.clone(), "127.0.0.1:0", 8).unwrap();
+        let addr = srv.addr.clone();
+        (db, addr, srv)
+    };
+    let (single_db, single, _single_srv) = spawn_node(dir.join("single"));
+    let (s0_db, a0, _s0_srv) = spawn_node(dir.join("shard0"));
+    let (s1_db, a1, _s1_srv) = spawn_node(dir.join("shard1"));
+    let (s2_db, a2, _s2_srv) = spawn_node(dir.join("shard2"));
+    let (_coord_h, coord) = spawn_coordinator(&[a0.clone(), a1.clone(), a2.clone()], &[]);
+
+    let ingest_both = |shard_db: &trajectdb::TrajectDb, sp: trajectdb::Span| {
+        shard_db.ingest_span(sp.clone()).unwrap();
+        single_db.ingest_span(sp).unwrap();
+    };
+
+    // Three rows of model `m1` on each of 3 shards (9 total), with distinct costs per shard
+    // and colocated traces for `GROUP BY trace_id`.
+    let base_ns: u64 = 1_798_279_200 * 1_000_000_000;
+    let shard_dbs = [&s0_db, &s1_db, &s2_db];
+    for (si, sdb) in shard_dbs.iter().enumerate() {
+        let tid = trajectdb::TraceId::new_random();
+        for ri in 0..3u64 {
+            let start_ns = base_ns + (si as u64) * 100_000_000_000 + ri * 5_000_000_000;
+            let end_ns = start_ns + 2_000_000_000;
+            let sp = trajectdb::Span {
+                trace_id: tid,
+                span_id: trajectdb::SpanId::new_random(),
+                name: format!("op_{si}_{ri}"),
+                model: "m1".into(),
+                provider: format!("prov_{si}"),
+                start_ns,
+                end_ns,
+                input_tokens: 10 + (si as u64) * 5,
+                output_tokens: 5,
+                cost_usd: 1.0 + (si as f64) * 2.0 + (ri as f64) * 0.25,
+                ..trajectdb::Span::default()
+            };
+            ingest_both(sdb, sp);
+        }
+    }
+
+    // 1. Statement 1: `count(*) AS n, n * 2 AS d` -> `(m1, 9, 18)`, and chained `d + 1 AS e`.
+    let rows_stmt1 = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT model, count(*) AS n, n * 2 AS d FROM spans GROUP BY model",
+        1e-9,
+        "alias_total_stmt1",
+    );
+    assert_eq!(
+        rows_stmt1,
+        vec![vec![
+            JsonValue::String("m1".into()),
+            JsonValue::Int(9),
+            JsonValue::Int(18),
+        ]]
+    );
+
+    let rows_chained = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT model, count(*) AS n, n * 2 AS d, d + 1 AS e FROM spans GROUP BY model",
+        1e-9,
+        "alias_total_chained_d_plus_1",
+    );
+    assert_eq!(
+        rows_chained,
+        vec![vec![
+            JsonValue::String("m1".into()),
+            JsonValue::Int(9),
+            JsonValue::Int(18),
+            JsonValue::Int(19),
+        ]]
+    );
+
+    // 2. `model AS m, count(*) AS n, if(n > 5, model, 'few') AS s`: returns model name (`m1`).
+    //    With `provider` as second argument: rule b is skipped because `provider` is not in the
+    //    merged row; all three shards sent `'few'` (each shard has n = 3 <= 5), so rule c keeps
+    //    `'few'` rather than silently evaluating missing `provider` as NULL.
+    let rows_if_model = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT model AS m, count(*) AS n, if(n > 5, model, 'few') AS s FROM spans GROUP BY model",
+        1e-9,
+        "alias_total_if_model_key",
+    );
+    assert_eq!(
+        rows_if_model,
+        vec![vec![
+            JsonValue::String("m1".into()),
+            JsonValue::Int(9),
+            JsonValue::String("m1".into()),
+        ]]
+    );
+    let doc_if_provider = run_sql_ok(
+        &coord,
+        "SELECT model AS m, count(*) AS n, if(n > 5, provider, 'few') AS s FROM spans GROUP BY model",
+    );
+    let rows_if_provider = extract_rows(&doc_if_provider, "if_provider");
+    assert_eq!(
+        rows_if_provider,
+        vec![vec![
+            JsonValue::String("m1".into()),
+            JsonValue::Int(9),
+            JsonValue::String("few".into()),
+        ]],
+        "missing non-key column `provider` must keep shard `'few'`, never NULL"
+    );
+
+    // 3. `sum(total_tokens) AS total_tokens, if(total_tokens > 30, 'big', 'small') AS s` with
+    //    15 on shard 0 and 25 on shard 1: stays `'small'` (matching single server).
+    for (sdb, tok) in [(&s0_db, 15u64), (&s1_db, 25u64)] {
+        let sp = trajectdb::Span {
+            trace_id: trajectdb::TraceId::new_random(),
+            span_id: trajectdb::SpanId::new_random(),
+            name: "tok_check".into(),
+            model: "tok_m".into(),
+            start_ns: base_ns,
+            end_ns: base_ns + 1_000_000_000,
+            input_tokens: tok,
+            output_tokens: 0,
+            cost_usd: 0.5,
+            ..trajectdb::Span::default()
+        };
+        ingest_both(sdb, sp);
+    }
+    let rows_tok = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT model, sum(total_tokens) AS total_tokens, if(total_tokens > 30, 'big', 'small') AS s FROM spans WHERE model = 'tok_m' GROUP BY model",
+        1e-9,
+        "alias_total_shadowed_total_tokens",
+    );
+    assert_eq!(
+        rows_tok,
+        vec![vec![
+            JsonValue::String("tok_m".into()),
+            JsonValue::Int(40),
+            JsonValue::String("small".into()),
+        ]]
+    );
+
+    // 4. `sum(cost_usd) AS cost_usd, round(cost_usd, 2) AS r`, different costs per shard: 400
+    //    naming `r`. Wrapping in `SELECT sum(cost_usd) FROM (...)` reruns unmarked and returns
+    //    the full total matching the single server.
+    let cost_sql =
+        "SELECT model, sum(cost_usd) AS cost_usd, round(cost_usd, 2) AS r FROM spans WHERE model = 'm1' GROUP BY model";
+    let (st_cost, body_cost) = run_sql_status(&coord, cost_sql);
+    assert_eq!(
+        st_cost, 400,
+        "expected HTTP 400 for shadowed function alias `r`, got {st_cost}: {body_cost}"
+    );
+    assert!(
+        body_cost.contains("'r'") || body_cost.contains("r"),
+        "HTTP 400 message must name the column `r`: {body_cost}"
+    );
+
+    let outer_sum_sql = format!("SELECT sum(cost_usd) AS total_cost FROM ({cost_sql}) sub");
+    let rows_outer = assert_rows_parity(
+        &coord,
+        &single,
+        &outer_sum_sql,
+        1e-9,
+        "alias_total_derived_rerun_unmarked",
+    );
+    let expected_m1_cost: f64 = (0..3)
+        .flat_map(|si| (0..3).map(move |ri| 1.0 + (si as f64) * 2.0 + (ri as f64) * 0.25))
+        .sum();
+    let got_m1_cost = rows_outer[0][0].as_f64().expect("float total_cost");
+    assert!(
+        (got_m1_cost - expected_m1_cost).abs() < 1e-6,
+        "outer derived sum mismatch: got={got_m1_cost} expected={expected_m1_cost}"
+    );
+
+    // 5. `min(start_ns) AS t0, max(end_ns) AS t1, dateDiff('second', t0, t1) AS s`,
+    //    GROUP BY trace_id: matches single server (and rule a avoids issuing DESCRIBE).
+    let trace_diff_sql =
+        "SELECT trace_id, min(start_ns) AS t0, max(end_ns) AS t1, dateDiff('second', t0, t1) AS s FROM spans GROUP BY trace_id ORDER BY trace_id";
+    let m_before_trace = read_coordinator_scatter_queries_total(&coord);
+    let rows_trace_diff = assert_rows_parity(
+        &coord,
+        &single,
+        trace_diff_sql,
+        1e-9,
+        "alias_total_trace_datediff",
+    );
+    let m_after_trace = read_coordinator_scatter_queries_total(&coord);
+    assert_eq!(
+        rows_trace_diff.len(),
+        5,
+        "expected 3 m1 traces + 2 tok_m traces"
+    );
+    assert_eq!(
+        m_after_trace - m_before_trace,
+        1,
+        "rule a on single-shard trace_id groups must not issue an extra DESCRIBE scatter query"
+    );
+
+    // 6. Scatter counter: multi-group rule b calls DESCRIBE TABLE at most once per query.
+    let m_before_b = read_coordinator_scatter_queries_total(&coord);
+    run_sql_ok(
+        &coord,
+        "SELECT model, count(*) AS n, n * 2 AS d, d + 1 AS e FROM spans GROUP BY model ORDER BY model",
+    );
+    let m_after_b = read_coordinator_scatter_queries_total(&coord);
+    assert_eq!(
+        m_after_b - m_before_b,
+        2,
+        "rule b must issue at most one DESCRIBE scatter query across all marked items and groups"
+    );
+
+    // 7. Date/DateTime column read via key/MIN/MAX/ANY: rule b does not evaluate it.
+    let dt_ddl =
+        "CREATE TABLE alias_dt_ev (k String, ts DateTime, d Date) ENGINE = MergeTree ORDER BY k";
+    run_sql_ok(&coord, dt_ddl);
+    run_sql_ok(&single, dt_ddl);
+    for (addr, ins) in [
+        (&a0, "INSERT INTO alias_dt_ev VALUES ('g', 1798279200, 20813)"),
+        (&a0, "INSERT INTO alias_dt_ev VALUES ('g', 1798279260, 20814)"),
+        (&a1, "INSERT INTO alias_dt_ev VALUES ('g', 1798365600, 20820)"),
+        (&a1, "INSERT INTO alias_dt_ev VALUES ('g', 1798365720, 20822)"),
+    ] {
+        run_sql_ok(addr, ins);
+        run_sql_ok(&single, ins);
+    }
+    let dt_alias_sql =
+        "SELECT k, min(ts) AS t0, max(ts) AS t1, t1 - t0 AS s FROM alias_dt_ev GROUP BY k";
+    let (st_dt, body_dt) = run_sql_status(&coord, dt_alias_sql);
+    assert_eq!(
+        st_dt, 400,
+        "DateTime total read across shards must not use rule b, got {st_dt}: {body_dt}"
+    );
+    assert!(body_dt.contains("'s'"), "400 must name column `s`: {body_dt}");
+
+    let date_alias_sql =
+        "SELECT k, min(d) AS d0, max(d) AS d1, d1 - d0 AS days FROM alias_dt_ev GROUP BY k";
+    let (st_date, body_date) = run_sql_status(&coord, date_alias_sql);
+    assert_eq!(
+        st_date, 400,
+        "Date total read across shards must not use rule b, got {st_date}: {body_date}"
+    );
+    assert!(
+        body_date.contains("'days'"),
+        "400 must name column `days`: {body_date}"
+    );
+
+    // Date read by key (`GROUP BY d`): shard 0 has 1 row for day 20813 (n=1 -> 0),
+    // shard 1 has 2 rows for day 20813 (n=2 -> 20813); rule b must be blocked by Bullet 4 -> 400.
+    for (addr, ins) in [
+        (&a1, "INSERT INTO alias_dt_ev VALUES ('dk', 1798279200, 20813)"),
+        (&a1, "INSERT INTO alias_dt_ev VALUES ('dk', 1798279201, 20813)"),
+    ] {
+        run_sql_ok(addr, ins);
+        run_sql_ok(&single, ins);
+    }
+    let date_key_sql =
+        "SELECT d, count(*) AS n, if(n > 1, d, 0) AS dk FROM alias_dt_ev WHERE d = 20813 GROUP BY d";
+    let (st_dk, body_dk) = run_sql_status(&coord, date_key_sql);
+    assert_eq!(
+        st_dk, 400,
+        "Date key read in marked item must not use rule b, got {st_dk}: {body_dk}"
+    );
+    assert!(
+        body_dk.contains("'dk'"),
+        "400 must name column `dk`: {body_dk}"
+    );
+
+    // 8. Added column on `spans` is discovered via `DESCRIBE TABLE spans`: a function reading an
+    //    alias that matches an added column blocks rule b (400 when shard values differ).
+    let alter_sql = "ALTER TABLE spans ADD COLUMN added_metric Float64 DEFAULT 0.0";
+    for addr in [&a0, &a1, &a2, &single] {
+        run_sql_ok(addr, alter_sql);
+    }
+    for (si, sdb) in [(&s0_db, 1.25f64), (&s1_db, 2.75f64)] {
+        let mut sp = trajectdb::Span {
+            trace_id: trajectdb::TraceId::new_random(),
+            span_id: trajectdb::SpanId::new_random(),
+            name: "ext_span".into(),
+            model: "ext_m".into(),
+            start_ns: base_ns,
+            end_ns: base_ns + 1_000_000_000,
+            ..trajectdb::Span::default()
+        };
+        sp.attributes
+            .insert("added_metric".into(), JsonValue::Float(sdb));
+        ingest_both(si, sp);
+    }
+    let ext_sql =
+        "SELECT model, sum(added_metric) AS added_metric, round(added_metric, 2) AS r FROM spans WHERE model = 'ext_m' GROUP BY model";
+    let (st_ext, body_ext) = run_sql_status(&coord, ext_sql);
+    assert_eq!(
+        st_ext, 400,
+        "added spans column shadowed by aggregate alias must block rule b, got {st_ext}: {body_ext}"
+    );
+    assert!(body_ext.contains("'r'"), "400 must name `r`: {body_ext}");
+
+    // 8b. UNION ALL (`subquery_depth > 0`) over a rule-d query reruns unmarked and preserves
+    //     outer sum totals.
+    let union_outer_sql = format!(
+        "SELECT sum(cost_usd) AS total_cost FROM (({cost_sql}) UNION ALL (SELECT model, sum(cost_usd) AS cost_usd, round(cost_usd, 2) AS r FROM spans WHERE model = 'tok_m' GROUP BY model)) u"
+    );
+    let rows_union_outer = assert_rows_parity(
+        &coord,
+        &single,
+        &union_outer_sql,
+        1e-9,
+        "alias_total_union_rerun_unmarked",
+    );
+    let got_union_cost = rows_union_outer[0][0].as_f64().expect("float union total_cost");
+    assert!(
+        (got_union_cost - (expected_m1_cost + 1.0)).abs() < 1e-6,
+        "UNION ALL outer sum mismatch: got={got_union_cost} expected={}",
+        expected_m1_cost + 1.0
+    );
+
+    // 9. DESCRIBE failure (400 / 403 / 503 / empty) means no answer -> no rule b (falls through
+    //    to rule c when shards agree, or rule d HTTP 400 when shards differ — never HTTP 503).
+    let stmt1_sql = "SELECT model, count(*) AS n, n * 2 AS d FROM spans WHERE model = 'm1' GROUP BY model";
+    let agree_sql = "SELECT model, count(*) AS n, if(n > 5, model, 'few') AS s FROM spans WHERE model = 'm1' GROUP BY model";
+    for (status, body) in [
+        (400u16, r#"{"error":"describe bad request"}"#),
+        (403u16, r#"{"error":"describe forbidden"}"#),
+        (200u16, r#"{"columns":["name","type"],"rows":[]}"#),
+        (503u16, r#"{"error":"describe unavailable"}"#),
+    ] {
+        let mut stops = Vec::new();
+        let mut paddrs = Vec::new();
+        for upstream in [&a0, &a1, &a2] {
+            let (paddr, stop) =
+                spawn_describe_status_proxy(upstream.clone(), status, body.to_string());
+            paddrs.push(paddr);
+            stops.push(stop);
+        }
+        let (_pc, pcoord) = spawn_coordinator(&paddrs, &[]);
+        // All 3 shards have n = 3 so every shard sends d = 6 (rule c keeps 6 when rule b has no answer).
+        let doc_c = run_sql_ok(&pcoord, stmt1_sql);
+        let rows_c = extract_rows(&doc_c, "describe_fail_rule_c");
+        assert_eq!(
+            rows_c,
+            vec![vec![
+                JsonValue::String("m1".into()),
+                JsonValue::Int(9),
+                JsonValue::Int(6),
+            ]],
+            "DESCRIBE status {status}: no rule b should fall through to rule c"
+        );
+        // With differing per-shard counts (`m1` has 3/3/3 vs `ext_m` has 1/1 -> add 1 row to s0),
+        // test via `agree_sql` (all shards send `'few'`, rule c keeps `'few'`).
+        let doc_agree = run_sql_ok(&pcoord, agree_sql);
+        assert_eq!(
+            extract_rows(&doc_agree, "describe_fail_agree"),
+            vec![vec![
+                JsonValue::String("m1".into()),
+                JsonValue::Int(9),
+                JsonValue::String("few".into()),
+            ]]
+        );
+        // When shards send different values for a marked item and DESCRIBE fails, rule d returns 400 (never 503).
+        let diff_sql = "SELECT model, sum(cost_usd) AS c, c * 2 AS d FROM spans WHERE model = 'm1' GROUP BY model";
+        let (st_diff, body_diff) = run_sql_status(&pcoord, diff_sql);
+        assert_eq!(
+            st_diff, 400,
+            "DESCRIBE status {status} with differing shard values must return 400 (no rule b), got {st_diff}: {body_diff}"
+        );
+        assert!(body_diff.contains("'d'"), "400 must name `d`: {body_diff}");
+        for s in stops {
+            s.store(true, Ordering::Relaxed);
+        }
+    }
+
+    // 10. Built-in `traces` row-builder columns (`total_tokens`) and undeclared custom-table keys
+    //     (`tok`) are recognized as stored names so rule b does not shadow them.
+    for (sdb, tok) in [(&s0_db, 15u64), (&s1_db, 25u64)] {
+        let sp = trajectdb::Span {
+            trace_id: trajectdb::TraceId::new_random(),
+            span_id: trajectdb::SpanId::new_random(),
+            user_id: "u_tok".into(),
+            name: "trace_tok_check".into(),
+            model: "trace_tok_m".into(),
+            start_ns: base_ns,
+            end_ns: base_ns + 1_000_000_000,
+            input_tokens: tok,
+            output_tokens: 0,
+            cost_usd: 0.25,
+            ..trajectdb::Span::default()
+        };
+        ingest_both(sdb, sp);
+    }
+    let traces_tok_where_sql =
+        "SELECT user_id, sum(total_tokens) AS total_tokens, if(total_tokens > 30, 'big', 'small') AS s FROM traces WHERE user_id = 'u_tok' GROUP BY user_id";
+    let rows_traces_tok_where = assert_rows_parity(
+        &coord,
+        &single,
+        traces_tok_where_sql,
+        1e-9,
+        "alias_total_traces_total_tokens_where",
+    );
+    let expected_u_tok = vec![
+        JsonValue::String("u_tok".into()),
+        JsonValue::Int(40),
+        JsonValue::String("small".into()),
+    ];
+    assert_eq!(
+        rows_traces_tok_where,
+        vec![expected_u_tok.clone()],
+        "traces sum(total_tokens) AS total_tokens must stay 'small' matching single server"
+    );
+    // Also verify the fixed `traces` row-builder column list blocks rule b even when
+    // `total_tokens` does not appear inside any aggregate, WHERE, or GROUP BY clause:
+    // merged count(*) = 2 <= 5, while each trace's stored total_tokens (15 and 25) is > 5 -> `'big'`.
+    let traces_fixed_list_sql =
+        "SELECT user_id, count(*) AS total_tokens, if(total_tokens > 5, 'big', 'small') AS s FROM traces WHERE user_id = 'u_tok' GROUP BY user_id";
+    let rows_traces_fixed = assert_rows_parity(
+        &coord,
+        &single,
+        traces_fixed_list_sql,
+        1e-9,
+        "alias_total_traces_fixed_builder_list",
+    );
+    assert_eq!(
+        rows_traces_fixed,
+        vec![vec![
+            JsonValue::String("u_tok".into()),
+            JsonValue::Int(2),
+            JsonValue::String("big".into()),
+        ]],
+        "traces fixed row-builder list must keep 'big' matching single server"
+    );
+
+    let flex_ddl =
+        "CREATE TABLE flex_tok (k String) ENGINE = MergeTree ORDER BY k SETTINGS allow_extra_columns = 1";
+    run_sql_ok(&coord, flex_ddl);
+    run_sql_ok(&single, flex_ddl);
+    for (addr, ins) in [
+        (&a0, "INSERT INTO flex_tok (k, tok) VALUES ('g', 15)"),
+        (&a1, "INSERT INTO flex_tok (k, tok) VALUES ('g', 25)"),
+    ] {
+        run_sql_ok(addr, ins);
+        run_sql_ok(&single, ins);
+    }
+    let desc_flex = extract_rows(&run_sql_ok(&a0, "DESCRIBE TABLE flex_tok"), "describe flex_tok");
+    assert!(
+        !desc_flex
+            .iter()
+            .any(|r| r.first().and_then(|v| v.as_str()) == Some("tok")),
+        "tok must be an undeclared key omitted by DESCRIBE TABLE flex_tok: {desc_flex:?}"
+    );
+    let rows_flex_tok = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT k, sum(tok) AS tok, if(tok > 30, 'big', 'small') AS s FROM flex_tok GROUP BY k",
+        1e-9,
+        "alias_total_custom_undeclared_tok",
+    );
+    assert_eq!(
+        rows_flex_tok,
+        vec![vec![
+            JsonValue::String("g".into()),
+            JsonValue::Int(40),
+            JsonValue::String("small".into()),
+        ]],
+        "undeclared custom-table key `tok` must stay 'small' matching single server"
+    );
+
+    // 11. When DISTINCT, ORDER BY, and LIMIT BY read no marked item, sort and cut merged groups
+    //     first so a group behind LIMIT that would return 400 does not fail the query.
+    //     `'a_lim'` lives only on shard 0 (rule a succeeds); `'z_lim'` spans shards 0 and 1 with
+    //     differing `cost_usd` (rule d returns 400).
+    for (sdb, model, cost) in [
+        (&s0_db, "a_lim", 1.25f64),
+        (&s0_db, "a_lim", 1.25f64),
+        (&s0_db, "z_lim", 1.11f64),
+        (&s1_db, "z_lim", 2.22f64),
+    ] {
+        let sp = trajectdb::Span {
+            trace_id: trajectdb::TraceId::new_random(),
+            span_id: trajectdb::SpanId::new_random(),
+            name: format!("lim_{model}"),
+            model: model.into(),
+            start_ns: base_ns,
+            end_ns: base_ns + 1_000_000_000,
+            cost_usd: cost,
+            ..trajectdb::Span::default()
+        };
+        ingest_both(sdb, sp);
+    }
+    let lim1_sql =
+        "SELECT model, sum(cost_usd) AS cost_usd, round(cost_usd, 2) AS r FROM spans WHERE model IN ('a_lim', 'z_lim') GROUP BY model ORDER BY model LIMIT 1";
+    let rows_lim1 = assert_rows_parity(
+        &coord,
+        &single,
+        lim1_sql,
+        1e-9,
+        "alias_total_limit_cuts_off_400_group",
+    );
+    assert_eq!(rows_lim1.len(), 1);
+    assert_eq!(rows_lim1[0][0], JsonValue::String("a_lim".into()));
+    assert!((rows_lim1[0][1].as_f64().unwrap() - 2.50).abs() < 1e-9);
+    assert!((rows_lim1[0][2].as_f64().unwrap() - 1.25).abs() < 1e-9);
+
+    let nolim_sql =
+        "SELECT model, sum(cost_usd) AS cost_usd, round(cost_usd, 2) AS r FROM spans WHERE model IN ('a_lim', 'z_lim') GROUP BY model ORDER BY model";
+    let (st_nolim, body_nolim) = run_sql_status(&coord, nolim_sql);
+    assert_eq!(
+        st_nolim, 400,
+        "without LIMIT, the z_lim group must return 400, got {st_nolim}: {body_nolim}"
+    );
+    assert!(body_nolim.contains("'r'"), "400 must name `r`: {body_nolim}");
+
+    for lim0_sql in [
+        "SELECT model, sum(cost_usd) AS cost_usd, round(cost_usd, 2) AS r FROM spans WHERE model IN ('a_lim', 'z_lim') GROUP BY model ORDER BY model LIMIT 0",
+        "SELECT model, sum(cost_usd) AS cost_usd, round(cost_usd, 2) AS r FROM spans WHERE model IN ('a_lim', 'z_lim') GROUP BY model LIMIT 0",
+    ] {
+        let (st_l0, body_l0) = run_sql_status(&coord, lim0_sql);
+        assert_eq!(
+            st_l0, 200,
+            "LIMIT 0 must return 200 empty without failing on cut-off groups, got {st_l0}: {body_l0}"
+        );
+        let rows_l0 = extract_rows(&trajectdb::codec::json::parse(&body_l0).unwrap(), lim0_sql);
+        assert!(rows_l0.is_empty(), "LIMIT 0 must return 0 rows: {rows_l0:?}");
+    }
+
+    // When ORDER BY reads the marked item (`r`), all groups must be resolved first -> 400.
+    let ord_marked_sql =
+        "SELECT model, sum(cost_usd) AS cost_usd, round(cost_usd, 2) AS r FROM spans WHERE model IN ('a_lim', 'z_lim') GROUP BY model ORDER BY r LIMIT 1";
+    let (st_om, body_om) = run_sql_status(&coord, ord_marked_sql);
+    assert_eq!(
+        st_om, 400,
+        "ORDER BY marked item must resolve all groups first and return 400, got {st_om}: {body_om}"
+    );
+    assert!(body_om.contains("'r'"), "400 must name `r`: {body_om}");
+
+    // 12. Dictionary functions (`dictGet`, `dictHas`) are excluded from rule b so rules c and d
+    //     decide rather than evaluating NULL / 0 on a coordinator without dictionaries.
+    let create_dict_sql =
+        "CREATE DICTIONARY alias_dict (key String, label String) PRIMARY KEY key SOURCE(TRAJECTDB()) LAYOUT(HASHED())";
+    let dict_rows_body =
+        r#"{"rows":[{"key":"m1","label":"lbl_m1"},{"key":"m_dict_diff","label":"lbl_diff"}]}"#;
+    for addr in [&a0, &a1, &a2, &single] {
+        run_sql_ok(addr, create_dict_sql);
+        let (st_dr, body_dr) =
+            http_request(addr, "POST", "/api/v1/dictionaries/alias_dict/rows", dict_rows_body);
+        assert!(
+            (200..300).contains(&st_dr),
+            "load alias_dict rows on {addr} failed ({st_dr}): {body_dr}"
+        );
+    }
+    let dict_get_c_sql =
+        "SELECT model, count(*) AS n, if(n > 5, dictGet('alias_dict', 'label', model), 'few') AS s FROM spans WHERE model = 'm1' GROUP BY model";
+    let rows_dict_get_c = extract_rows(&run_sql_ok(&coord, dict_get_c_sql), "dict_get_rule_c");
+    assert_eq!(
+        rows_dict_get_c,
+        vec![vec![
+            JsonValue::String("m1".into()),
+            JsonValue::Int(9),
+            JsonValue::String("few".into()),
+        ]],
+        "dictGet must skip rule b and keep rule c `'few'`, never NULL"
+    );
+
+    let dict_has_c_sql =
+        "SELECT model, count(*) AS n, if(n > 5, dictHas('alias_dict', model), -1) AS h FROM spans WHERE model = 'm1' GROUP BY model";
+    let rows_dict_has_c = extract_rows(&run_sql_ok(&coord, dict_has_c_sql), "dict_has_rule_c");
+    assert_eq!(
+        rows_dict_has_c,
+        vec![vec![
+            JsonValue::String("m1".into()),
+            JsonValue::Int(9),
+            JsonValue::Int(-1),
+        ]],
+        "dictHas must skip rule b and keep rule c -1, never 0"
+    );
+
+    for (sdb, cnt) in [(&s0_db, 6u64), (&s1_db, 2u64)] {
+        for i in 0..cnt {
+            let sp = trajectdb::Span {
+                trace_id: trajectdb::TraceId::new_random(),
+                span_id: trajectdb::SpanId::new_random(),
+                name: format!("dict_diff_{i}"),
+                model: "m_dict_diff".into(),
+                start_ns: base_ns,
+                end_ns: base_ns + 1_000_000_000,
+                ..trajectdb::Span::default()
+            };
+            ingest_both(sdb, sp);
+        }
+    }
+    let (st_dg_d, body_dg_d) = run_sql_status(
+        &coord,
+        "SELECT model, count(*) AS n, if(n > 5, dictGet('alias_dict', 'label', model), 'few') AS s FROM spans WHERE model = 'm_dict_diff' GROUP BY model",
+    );
+    assert_eq!(
+        st_dg_d, 400,
+        "dictGet with differing shard values must return 400, got {st_dg_d}: {body_dg_d}"
+    );
+    assert!(body_dg_d.contains("'s'"), "400 must name `s`: {body_dg_d}");
+
+    let (st_dh_d, body_dh_d) = run_sql_status(
+        &coord,
+        "SELECT model, count(*) AS n, if(n > 5, dictHas('alias_dict', model), -1) AS h FROM spans WHERE model = 'm_dict_diff' GROUP BY model",
+    );
+    assert_eq!(
+        st_dh_d, 400,
+        "dictHas with differing shard values must return 400, got {st_dh_d}: {body_dh_d}"
+    );
+    assert!(body_dh_d.contains("'h'"), "400 must name `h`: {body_dh_d}");
+
+    // 13. `sumIf(CAST(x AS UInt64), ...)` without a match on `spans` resolves to integer `0`
+    //     (not `0.0`) matching single server without sending DESCRIBE TABLE.
+    let m_before_sumif = read_coordinator_scatter_queries_total(&coord);
+    let rows_sumif_cast = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT model, sumIf(CAST(input_tokens AS UInt64), model = 'no_match') AS z FROM spans WHERE model = 'm1' GROUP BY model",
+        1e-9,
+        "spans_sumif_cast_uint64_empty_zero",
+    );
+    let m_after_sumif = read_coordinator_scatter_queries_total(&coord);
+    assert_eq!(
+        rows_sumif_cast,
+        vec![vec![JsonValue::String("m1".into()), JsonValue::Int(0)]],
+        "sumIf(CAST(... AS UInt64), ...) without match on spans must return Int(0), not Float(0.0)"
+    );
+    assert_eq!(
+        m_after_sumif - m_before_sumif,
+        1,
+        "sumIf on built-in spans must not send an extra DESCRIBE scatter query"
+    );
+
+    // Each trace has a short critical path even though the two durations sum to 40 ms.
+    for (sdb, ms) in [(&s0_db, 15u64), (&s1_db, 25u64)] {
+        ingest_both(
+            sdb,
+            trajectdb::Span {
+                trace_id: trajectdb::TraceId::new_random(),
+                span_id: trajectdb::SpanId::new_random(),
+                name: "short_path".into(),
+                user_id: "u_path".into(),
+                start_ns: base_ns,
+                end_ns: base_ns + ms * 1_000_000,
+                ..trajectdb::Span::default()
+            },
+        );
+    }
+    let paths = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT user_id, sum(critical_path_ms) AS critical_path_ms, if(critical_path_ms > 30, 'long', 'short') AS s FROM traces WHERE user_id = 'u_path' GROUP BY user_id",
+        1e-9,
+        "traces_critical_path_alias",
+    );
+    assert_eq!(paths.len(), 1);
+    assert_eq!(paths[0][1].as_f64(), Some(40.0));
+    assert_eq!(paths[0][2].as_str(), Some("short"));
+
+    let cust_ddl = "CREATE TABLE cust (region String) ENGINE = MergeTree ORDER BY region";
+    run_sql_ok(&coord, cust_ddl);
+    run_sql_ok(&single, cust_ddl);
+    for addr in [&a0, &a1, &a2] {
+        let insert = "INSERT INTO cust VALUES ('eu'), ('eu'), ('eu')";
+        run_sql_ok(addr, insert);
+        run_sql_ok(&single, insert);
+    }
+    let cust_rows = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT region AS g, count(*) AS n, if(n > 5, g, 'few') AS s FROM cust WHERE g != 'test' GROUP BY g",
+        1e-9,
+        "customer_where_alias",
+    );
+    assert_eq!(
+        cust_rows,
+        vec![vec![
+            JsonValue::String("eu".into()),
+            JsonValue::Int(9),
+            JsonValue::String("eu".into()),
+        ]]
+    );
+
+    for addr in [&a0, &a1, &a2, &single] {
+        run_sql_ok(addr, "CREATE DATABASE analytics");
+        run_sql_ok(
+            addr,
+            "CREATE TABLE analytics.traces (k String, tok UInt64) ENGINE = MergeTree ORDER BY k",
+        );
+    }
+    run_sql_ok(&a0, "INSERT INTO analytics.traces VALUES ('x', 15)");
+    run_sql_ok(&a1, "INSERT INTO analytics.traces VALUES ('x', 25)");
+    run_sql_ok(
+        &single,
+        "INSERT INTO analytics.traces VALUES ('x', 15), ('x', 25)",
+    );
+    let analytics_sql =
+        "SELECT k, sum(tok) AS total_tokens, if(total_tokens > 30, 'big', 'small') AS s FROM traces GROUP BY k";
+    let analytics_body = format!(
+        r#"{{"query":{}}}"#,
+        JsonValue::String(analytics_sql.into()).to_canonical_string()
+    );
+    let query_with_db = |addr: &str| {
+        let (st, body) = http_request_with_headers(
+            addr,
+            "POST",
+            "/api/v1/query",
+            &[("X-ClickHouse-Database", "analytics")],
+            &analytics_body,
+        );
+        assert_eq!(st, 200, "analytics query on {addr} failed ({st}): {body}");
+        extract_rows(&json::parse(&body).unwrap(), analytics_sql)
+    };
+    let coord_analytics = query_with_db(&coord);
+    let single_analytics = query_with_db(&single);
+    assert_eq!(coord_analytics, single_analytics);
+    assert_eq!(
+        coord_analytics,
+        vec![vec![
+            JsonValue::String("x".into()),
+            JsonValue::Int(40),
+            JsonValue::String("big".into()),
+        ]]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -26,7 +26,7 @@ Option B is the universal installer (Linux amd64/arm64 & macOS arm64, SHA-256 ve
   set -euo pipefail
   stage="$(mktemp -d)"
   trap 'rm -rf "$stage"' EXIT
-  curl -fsSL https://raw.githubusercontent.com/future-agi/trajectdb/v1.14.0/scripts/install.sh -o "$stage/install.sh"
+  curl -fsSL https://raw.githubusercontent.com/future-agi/trajectdb/v1.14.1/scripts/install.sh -o "$stage/install.sh"
   less "$stage/install.sh" || cat "$stage/install.sh"
   bash "$stage/install.sh"
 )
@@ -72,7 +72,7 @@ For the [local Compose cluster](operations/production-deployment.md#local-compos
 
 ## 3. Deploy on Any Cloud (1-Command Helm Overlays)
 
-The production cloud overlays run with an **isolated PKI** (`trajectdb-public-tls`, `trajectdb-mesh-tls` with per-pod exact SANs plus separate coordinator, reader and backup mesh identities, `trajectdb-raft-tls` with per-pod exact SANs, `trajectdb-raft-client-tls`), security contexts compatible with **Pod Security `restricted`**, **Guaranteed-QoS resource shapes** (equal requests and limits) for shard, coordinator, compactor and Raft containers (default reader resources are Burstable; pod QoS depends on every container), **S3-primary stateless compute**, an **atomic CAS Compactor + GC CronJob**, and **hourly background CRC32C+BLAKE3 bit-rot scrubbing**. Helm does not create these Secrets: provision every entry in the [Secret inventory](operations/kubernetes.md#secret-inventory) before installing, and label the namespace for Pod Security Admission yourself.
+The production cloud overlays run with an **isolated PKI** (`trajectdb-public-tls`, `trajectdb-mesh-tls` with per-pod exact SANs plus separate coordinator, reader and backup mesh identities, `trajectdb-raft-tls` with per-pod exact SANs, `trajectdb-raft-client-tls`), security contexts compatible with **Pod Security `restricted`**, **Guaranteed-QoS resource shapes** (equal requests and limits) for shard, compactor and Raft containers (default reader and coordinator resources are Burstable; pod QoS depends on every container), **S3-primary stateless compute**, an **atomic CAS Compactor + GC CronJob**, and **hourly background CRC32C+BLAKE3 bit-rot scrubbing**. Helm does not create these Secrets: provision every entry in the [Secret inventory](operations/kubernetes.md#secret-inventory) before installing, and label the namespace for Pod Security Admission yourself.
 
 ### AWS EKS (S3-Primary + Native IRSA STS Refresh)
 

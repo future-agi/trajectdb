@@ -303,8 +303,8 @@ fn spawn_three_nodes(
     for &(node_id, ref addr) in addrs {
         let node_dir = dir.join(format!("node_{node_id}"));
         let mut ncfg = MultiRaftNodeConfig::new(node_id, addr, &node_dir);
-        ncfg.heartbeat_ms = 35;
-        ncfg.election_timeout_ms = 260;
+        ncfg.heartbeat_ms = 100;
+        ncfg.election_timeout_ms = 1000;
         let node = MultiRaftClusterNode::spawn(ncfg).expect("spawn MultiRaftClusterNode");
         let db = open_node_db(dir, node_id, opts);
         let mut scfg = ShardRaftConfig::new(
@@ -315,8 +315,8 @@ fn spawn_three_nodes(
             node_dir,
             Arc::clone(&db),
         );
-        scfg.heartbeat_ms = 35;
-        scfg.election_timeout_ms = 260;
+        scfg.heartbeat_ms = 100;
+        scfg.election_timeout_ms = 1000;
         scfg.apply_level_max_override = Some(opts.level);
         scfg.preserve_downgrade = opts.level == 1;
         node.add_shard_with_config(scfg).expect("attach shard 0");
@@ -1430,8 +1430,8 @@ fn three_servers_unreadable_segment_during_mcap_upload_returns_500_and_halts_onl
     let victim_db_dir = dir.path().join(format!("db_n{victim_node_id}_s0"));
     {
         let mut ncfg = MultiRaftNodeConfig::new(victim_node_id, &victim_addr, &placeholder_dir);
-        ncfg.heartbeat_ms = 35;
-        ncfg.election_timeout_ms = 260;
+        ncfg.heartbeat_ms = 100;
+        ncfg.election_timeout_ms = 1000;
         let new_node = MultiRaftClusterNode::spawn(ncfg).expect("respawn victim node");
         let new_db = open_node_db(dir.path(), victim_node_id, &opts);
         let mut scfg = ShardRaftConfig::new(
@@ -1442,8 +1442,8 @@ fn three_servers_unreadable_segment_during_mcap_upload_returns_500_and_halts_onl
             placeholder_dir,
             Arc::clone(&new_db),
         );
-        scfg.heartbeat_ms = 35;
-        scfg.election_timeout_ms = 260;
+        scfg.heartbeat_ms = 100;
+        scfg.election_timeout_ms = 1000;
         scfg.apply_level_max_override = Some(3);
         scfg.preserve_downgrade = false;
         new_node

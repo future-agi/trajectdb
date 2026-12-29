@@ -99,6 +99,8 @@ spec:
       labels:
         {{- include "trajectdb.commonLabels" . | nindent 8 }}
         app: {{ include "trajectdb.fullname" . }}-shard
+      annotations:
+        checksum/config: {{ include "trajectdb.configChecksum" (dict "root" $ "role" "shard") }}
     spec:
       serviceAccountName: {{ include "trajectdb.serviceAccountName" . }}
       terminationGracePeriodSeconds: {{ .Values.shards.terminationGracePeriodSeconds }}
@@ -216,14 +218,14 @@ spec:
                 fieldRef:
                   fieldPath: metadata.name
             - name: TRAJECTDB_WAL_FSYNC_EVERY
-              value: {{ .Values.engine.walFsyncEvery | default 1 | quote }}
+              value: {{ include "trajectdb.uint" (dict "name" "engine.walFsyncEvery" "value" (.Values.engine.walFsyncEvery | default 1)) | quote }}
             {{- if .Values.statelessS3.enabled }}
             - name: TRAJECTDB_STATELESS_S3
               value: "true"
             - name: TRAJECTDB_STATELESS_DURABILITY
               value: {{ .Values.statelessS3.durability | default "sync" | quote }}
             - name: TRAJECTDB_STATELESS_SNAPSHOT_EVERY
-              value: {{ .Values.statelessS3.snapshotEvery | default 64 | quote }}
+              value: {{ include "trajectdb.uint" (dict "name" "statelessS3.snapshotEvery" "value" (.Values.statelessS3.snapshotEvery | default 64)) | quote }}
             {{- end }}
             {{- if .Values.clickhouseTcp.enabled }}
             - name: TRAJECTDB_CLICKHOUSE_TCP_PORT
@@ -328,7 +330,7 @@ spec:
             - --stateless-s3-durability
             - {{ .Values.statelessS3.durability | default "sync" | quote }}
             - --stateless-s3-snapshot-every
-            - {{ .Values.statelessS3.snapshotEvery | default 64 | quote }}
+            - {{ include "trajectdb.uint" (dict "name" "statelessS3.snapshotEvery" "value" (.Values.statelessS3.snapshotEvery | default 64)) | quote }}
             {{- end }}
             {{- if .Values.clickhouseTcp.enabled }}
             - --clickhouse-tcp-port

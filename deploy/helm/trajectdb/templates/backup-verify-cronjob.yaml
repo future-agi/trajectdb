@@ -61,7 +61,7 @@ spec:
                 {{- end }}
               env:
                 - name: BACKUP_TIMEOUT_SECS
-                  value: {{ .Values.backupVerify.timeoutSecs | default 600 | quote }}
+                  value: {{ include "trajectdb.uint" (dict "name" "backupVerify.timeoutSecs" "value" (.Values.backupVerify.timeoutSecs | default 600)) | quote }}
                 - name: VERIFY_SHARD_REPLICAS
                   value: {{ ternary (int .Values.shards.replicas) 1 .Values.backupVerify.verifyAllShards | quote }}
               command:
