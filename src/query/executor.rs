@@ -16801,19 +16801,15 @@ fn execute_statement_inner_body(
                         )
                         .is_ok();
                 if is_priv || owner_ok || (mv.owner_role.is_none() && mv.tenant_scope.is_none() && explicit_grant) {
-                    let row_cnt = db
-                        .mv_catalog()
-                        .count_mv_rows_scoped(
-                            &mv.name,
-                            caller.tenant_scope.as_deref(),
-                            caller.is_admin,
-                        )
-                        .unwrap_or(0);
+                    let (row_cnt, row_note) = listed_view_rows(db, &mv.name, &caller);
                     let mut desc = format!(
                         "AggregatingMergeTree FROM {} ({} aggs)",
                         mv.source_table.as_str(),
                         mv.aggregates.len()
                     );
+                    if let Some(note) = row_note {
+                        desc.push_str(&format!(" [{note}]"));
+                    }
                     if let Some(reason) = db.mv_catalog().mv_unsupported_eval_reason(&mv.name) {
                         desc.push_str(&format!(
                             " [UNSUPPORTED EXPRESSION - REBUILD REQUIRED: {reason}]"
@@ -16821,7 +16817,7 @@ fn execute_statement_inner_body(
                     }
                     rows.push(vec![
                         JsonValue::String(mv.name.clone()),
-                        JsonValue::Int(row_cnt as i64),
+                        row_cnt,
                         JsonValue::Int(mv.created_ns as i64),
                         JsonValue::String(desc),
                     ]);
@@ -17007,7 +17003,7 @@ fn execute_statement_inner_body(
                         ("database", "String"),
                         ("name", "String"),
                         ("engine", "String"),
-                        ("total_rows", "UInt64"),
+                        ("total_rows", "Nullable(UInt64)"),
                         ("total_bytes", "UInt64"),
                         ("sorting_key", "String"),
                         ("partition_key", "String"),
@@ -147289,6 +147285,39 @@ fn build_show_create_ddl(
     }
 }
 
+/// The row count of an incremental materialized view for `SHOW VIEWS` and `system.tables`, and a
+/// note when it cannot be read. A view with an unsupported expression has its own note there.
+///
+/// Replicas and earlier releases must agree on what a committed entry reads, so inside an entry
+/// such a view has 0 rows and no note, as it always had.
+fn listed_view_rows(
+    db: &TrajectDb,
+    view: &str,
+    caller: &CallerIdentity,
+) -> (JsonValue, Option<String>) {
+    let catalog = db.mv_catalog();
+    let err = match catalog.count_mv_rows_scoped(
+        view,
+        caller.tenant_scope.as_deref(),
+        caller.is_admin,
+    ) {
+        Ok(rows) => return (JsonValue::Int(rows as i64), None),
+        Err(err) => err,
+    };
+    if crate::cluster::apply_level::forwarded_apply_level().is_some() {
+        return (JsonValue::Int(0), None);
+    }
+    let refused = matches!(err, DbError::InvalidArgument(_));
+    let note = if refused && catalog.is_view_damaged(view) {
+        Some(format!("UNAVAILABLE - REBUILD REQUIRED: {err}"))
+    } else if refused && catalog.mv_unsupported_eval_reason(view).is_some() {
+        None
+    } else {
+        Some(format!("UNAVAILABLE: {err}"))
+    };
+    (JsonValue::Null, note)
+}
+
 /// Materialize all 11 ClickHouse-compatible `system.*` virtual introspection tables cleanly
 /// outside `db.inner` read locks.
 fn materialize_system_table(
@@ -147407,30 +147436,29 @@ fn materialize_system_table(
                 if seen.insert(mv.name.to_ascii_lowercase()) {
                     let ddl = build_show_create_ddl(db, ShowCreateKind::View, &mv.name, caller)
                         .unwrap_or_default();
-                    let row_cnt = db
-                        .mv_catalog()
-                        .count_mv_rows_scoped(
-                            &mv.name,
-                            caller.tenant_scope.as_deref(),
-                            caller.is_admin,
-                        )
-                        .unwrap_or(0);
+                    let (row_cnt, row_note) = listed_view_rows(db, &mv.name, caller);
                     let mut r = BTreeMap::new();
                     r.insert("database".into(), JsonValue::String("default".into()));
                     r.insert("name".into(), JsonValue::String(mv.name.clone()));
                     r.insert("engine".into(), JsonValue::String("MaterializedView".into()));
-                    r.insert("total_rows".into(), JsonValue::Int(row_cnt as i64));
+                    r.insert("total_rows".into(), row_cnt);
                     r.insert("total_bytes".into(), JsonValue::Int(0));
                     r.insert("sorting_key".into(), JsonValue::String(String::new()));
                     r.insert("partition_key".into(), JsonValue::String(String::new()));
                     r.insert("primary_key".into(), JsonValue::String(String::new()));
                     r.insert("create_table_query".into(), JsonValue::String(ddl));
-                    let comment = match db.mv_catalog().mv_unsupported_eval_reason(&mv.name) {
+                    let mut comment = match db.mv_catalog().mv_unsupported_eval_reason(&mv.name) {
                         Some(reason) => {
                             format!("UNSUPPORTED EXPRESSION - REBUILD REQUIRED: {reason}")
                         }
                         None => String::new(),
                     };
+                    if let Some(note) = row_note {
+                        if !comment.is_empty() {
+                            comment.push_str("; ");
+                        }
+                        comment.push_str(&note);
+                    }
                     r.insert("comment".into(), JsonValue::String(comment));
                     rows.push(r);
                 }

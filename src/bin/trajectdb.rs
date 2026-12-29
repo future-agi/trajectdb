@@ -294,7 +294,7 @@ fn usage_text() -> String {
            trajectdb audit-upgrade --legacy FILE --output FILE --expected-count N --expected-head HASH\n\
            trajectdb verify-compliance (--bundle FILE [--url URL] | --url URL) [--public-key FILE|JSON]\n\
                                  [--api-key KEY] [--fetch-attestation-key] [--json]\n\
-           trajectdb doctor      [--url URL | --data-dir DIR] [--api-key KEY] [--json]\n\
+           trajectdb doctor      [--url URL | --data-dir DIR] [--api-key KEY] [--json] [--downgrade-check]\n\
            trajectdb shell       [--url URL | --data-dir DIR] [--api-key KEY]\n\
                                  Interactive SQL + ATQL REPL (supports \\dt, \\d <table>, \\q)\n\
            trajectdb query       [--url URL | --data-dir DIR] [--api-key KEY] [--format table|json|tsv|csv]\n\
@@ -9509,12 +9509,14 @@ fn cmd_doctor(args: &[String]) -> Result<()> {
             "--client-key",
             "--timeout-secs",
         ],
-        &["--json", "--help", "-h"],
+        &["--json", "--downgrade-check", "--help", "-h"],
     )?;
     if parsed.bools.contains("--help") || parsed.bools.contains("-h") {
         println!(
             "USAGE:\n\
-               trajectdb doctor [--url <URL> | --data-dir <DIR>] [--api-key <KEY>] [--json]"
+               trajectdb doctor [--url <URL> | --data-dir <DIR>] [--api-key <KEY>] [--json] [--downgrade-check]\n\n\
+             --downgrade-check exits with an error while this node has a materialized view that must be\n\
+             rebuilt before a return to an earlier release. Run it against every replica."
         );
         return Ok(());
     }
@@ -9591,6 +9593,7 @@ fn cmd_doctor(args: &[String]) -> Result<()> {
         println!("Applied migrations: {migs}");
         println!("Integrity checks:   {}", if all_checks { "ALL PASSED" } else { "FAILED" });
         println!("Disk usage:         {disk} bytes");
+        println!("{}", doctor_damaged_views_line(&report));
         for line in doctor_legacy_restore_lines(&report) {
             println!("{line}");
         }
@@ -9601,7 +9604,47 @@ fn cmd_doctor(args: &[String]) -> Result<()> {
             "doctor reported unhealthy storage integrity checks".into(),
         ));
     }
+    if parsed.bools.contains("--downgrade-check") {
+        doctor_downgrade_check(&report)?;
+    }
     Ok(())
+}
+
+/// Refuse a return to an earlier release while the node that wrote `report` has a view that such
+/// a release would leave behind or read differently from the other replicas.
+fn doctor_downgrade_check(report: &JsonValue) -> Result<()> {
+    if report.get("shards_checked").is_some() {
+        return Err(DbError::InvalidArgument(
+            "--downgrade-check needs the report of one node, and this one comes from a coordinator; run it with --url of every replica of every shard".into(),
+        ));
+    }
+    let names: Option<Vec<String>> = report
+        .get("damaged_materialized_views")
+        .and_then(JsonValue::as_array)
+        .and_then(|names| names.iter().map(|n| n.as_str().map(str::to_string)).collect());
+    match names {
+        None => Err(DbError::InvalidArgument(
+            "--downgrade-check: this server does not report damaged materialized views".into(),
+        )),
+        Some(names) if !names.is_empty() => Err(DbError::InvalidArgument(format!(
+            "--downgrade-check failed: {}",
+            trajectdb::storage::materialized_views::damaged_views_message(&names)
+        ))),
+        Some(_) => Ok(()),
+    }
+}
+
+/// The `doctor` text line for damaged views.
+fn doctor_damaged_views_line(report: &JsonValue) -> String {
+    let names = report.get("damaged_materialized_views").and_then(JsonValue::as_array);
+    match names {
+        None => "Damaged views:      not reported by this server".to_string(),
+        Some(names) => {
+            let names: Vec<&str> = names.iter().filter_map(JsonValue::as_str).collect();
+            let list = if names.is_empty() { "none".to_string() } else { names.join(", ") };
+            format!("Damaged views:      {list}")
+        }
+    }
 }
 
 /// The `doctor` text lines for legacy restore directories. A server from an earlier release
@@ -13619,6 +13662,32 @@ mod tests {
         let parsed = ParsedArgs::parse(&args, &flags, &[]).unwrap();
         let cfg = http_admission_overrides(&parsed, HttpServerConfig::new("127.0.0.1:0")).unwrap();
         assert_eq!((cfg.max_queue_depth, cfg.max_connections), (Some(512), Some(2048)));
+    }
+
+    #[test]
+    fn doctor_downgrade_check_passes_only_a_node_without_damaged_views() {
+        let check = |report: &str| {
+            let report = json::parse(report).unwrap();
+            (doctor_downgrade_check(&report), doctor_damaged_views_line(&report))
+        };
+        let (clean, line) = check(r#"{"damaged_materialized_views":[]}"#);
+        clean.unwrap();
+        assert_eq!(line, "Damaged views:      none");
+        let (damaged, line) = check(r#"{"damaged_materialized_views":["a","b"]}"#);
+        let err = damaged.unwrap_err().to_string();
+        for name in ["a", "b"] {
+            let rebuild = format!("CREATE OR REPLACE MATERIALIZED VIEW {name} ... POPULATE");
+            assert!(err.contains(&rebuild), "{err}");
+        }
+        assert_eq!(line, "Damaged views:      a, b");
+        // Neither an unknown state nor the first shard behind a coordinator is a clean result.
+        for report in [
+            "{}",
+            r#"{"damaged_materialized_views":null}"#,
+            r#"{"damaged_materialized_views":[],"shards_checked":3}"#,
+        ] {
+            assert!(check(report).0.is_err(), "{report}");
+        }
     }
 
     /// `doctor --url` against a server from an earlier release, whose report has no

@@ -12623,6 +12623,20 @@ impl ShardRaftGroup {
                 raft_node.last_log_index() == 0 && raft_node.snapshot_index == 0,
             )?,
         };
+        // The shard must open: the statement that rebuilds such a view is a log entry, so only a
+        // running shard can apply it. `doctor --downgrade-check` is what stops a downgrade.
+        match cfg.db.mv_catalog().damaged_views() {
+            Ok(names) if names.is_empty() => {}
+            Ok(names) => eprintln!(
+                "[trajectdb] WARN: shard {}: {}",
+                cfg.shard_id,
+                crate::storage::materialized_views::damaged_views_message(&names)
+            ),
+            Err(e) => eprintln!(
+                "[trajectdb] WARN: shard {}: could not list damaged materialized views: {e}",
+                cfg.shard_id
+            ),
+        }
         cfg.db.custom_tables().set_shard_compact_v2_level1_blocked(
             cfg.shard_id,
             cfg.preserve_downgrade || active_apply_level < 2,
@@ -119141,6 +119155,93 @@ mod tests {
             rebuilt.contains(&expected_key),
             "owned-key rebuild must preserve level-2 sensor frame key {expected_key}; got {rebuilt:?}"
         );
+        Ok(())
+    }
+
+    /// A shard with a damaged view starts at every apply level and with `preserve_downgrade`. It
+    /// applies entries, and the replicated rebuild clears the mark for good.
+    #[test]
+    fn a_shard_with_a_damaged_view_starts_and_applies_its_rebuild() -> Result<()> {
+        use crate::cluster::apply_level::{encode_apply_level_state, APPLY_LEVEL_STATE_FILE};
+        const COUNT: &str = "SELECT model, countState() AS c FROM spans GROUP BY model";
+        const READ: &str = "SELECT model, countMerge(c) FROM v_t GROUP BY model";
+        for (level, preserve_downgrade) in [(1, false), (1, true), (2, false), (2, true), (3, true)] {
+            // The mark of an earlier release or a failed update, and the mark of a damaged log.
+            for damaged_log in [false, true] {
+                let tag = format!("level {level}, preserve {preserve_downgrade}, log {damaged_log}");
+                let dir = temp_dir("damaged_view_start");
+                let open_db = || TrajectDb::open(DbConfig::new(dir.join("db"))).map(Arc::new);
+                let db = open_db()?;
+                db.query(&format!("CREATE MATERIALIZED VIEW v TO v_t POPULATE AS {COUNT}"))?;
+                for name in ["a", "b", "c"] {
+                    db.ingest_spans(vec![apply_level_test_span(name)])?;
+                }
+                if !damaged_log {
+                    db.mv_catalog().invalidate_span_state_corrupt();
+                    db.mv_catalog().flush()?;
+                }
+                drop(db);
+                if damaged_log {
+                    // A byte in the middle of the log, which has a frame for each batch.
+                    let path = dir.join("db").join("mv_states").join("v.wal");
+                    let mut raw = fs::read(&path)?;
+                    let middle = raw.len() / 2;
+                    raw[middle] ^= 0xFF;
+                    fs::write(&path, raw)?;
+                }
+
+                let db = open_db()?;
+                assert_eq!(db.mv_catalog().damaged_views()?, ["v"], "{tag}");
+                let report = db.doctor_report();
+                let listed = report.get("damaged_materialized_views").and_then(JsonValue::as_array);
+                assert_eq!(listed, Some([JsonValue::String("v".into())].as_slice()), "{tag}");
+                assert!(db.query(READ).is_err(), "{tag}");
+
+                let shard_dir = dir.join("raft").join("multi_raft").join("shard_0");
+                fs::create_dir_all(&shard_dir)?;
+                fs::write(shard_dir.join(APPLY_LEVEL_STATE_FILE), encode_apply_level_state(level))?;
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    1,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    dir.join("raft"),
+                    Arc::clone(&db),
+                );
+                cfg.preserve_downgrade = preserve_downgrade;
+                let group = ShardRaftGroup::open(cfg)?;
+                assert_eq!(group.apply_level(), level, "{tag}");
+                assert!(group.trigger_election()?.is_none(), "{tag}");
+                let apply = |cmd: MultiRaftCmd| -> Result<()> {
+                    group.propose_cmd_local(cmd, None)?.expect("leader");
+                    group.apply_committed()?;
+                    Ok(())
+                };
+                apply(MultiRaftCmd::from_spans(0, &[apply_level_test_span("d")]))?;
+                let spans = |db: &TrajectDb| db.query("SELECT count() FROM spans").map(|r| r.rows);
+                assert_eq!(spans(&db)?, [[JsonValue::Int(4)]], "{tag}");
+                assert!(db.query(READ).is_err(), "{tag}: refused until the rebuild");
+
+                apply(MultiRaftCmd::execute_ddl(
+                    0,
+                    format!("CREATE OR REPLACE MATERIALIZED VIEW v TO v_t POPULATE AS {COUNT}"),
+                    None,
+                ))?;
+                assert_eq!(group.apply_level(), level, "{tag}");
+                apply(MultiRaftCmd::from_spans(0, &[apply_level_test_span("e")]))?;
+                let total = |db: &TrajectDb| -> Result<i64> {
+                    Ok(db.query(READ)?.rows.iter().filter_map(|row| row[1].as_i64()).sum())
+                };
+                assert_eq!(total(&db)?, 5, "{tag}");
+                drop(group);
+                drop(db);
+                let db = open_db()?;
+                assert!(db.mv_catalog().damaged_views()?.is_empty(), "{tag}");
+                assert_eq!(total(&db)?, 5, "{tag}");
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
         Ok(())
     }
 

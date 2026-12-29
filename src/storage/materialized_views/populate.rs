@@ -326,12 +326,25 @@ struct PublishIntent {
     had_wal: bool,
 }
 
+/// Names of the damaged catalogs that opens set aside in `data_dir`.
+fn set_aside_catalogs(data_dir: &Path) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(data_dir)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if name.starts_with("mv_catalog.json.corrupt.") {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
 fn state_file_hash(bytes: &[u8]) -> String {
     crate::model::ids::Hash256(blake3::hash(bytes)).to_hex()
 }
 
 impl PublishIntent {
-    fn write(&self, staging: &Path) -> Result<()> {
+    fn write(&self, staging: &Path, data_dir: &Path) -> Result<()> {
         let mut doc = BTreeMap::new();
         doc.insert("view".into(), JsonValue::String(self.view.clone()));
         doc.insert("new_created_ns".into(), JsonValue::from_u64(self.new_created_ns));
@@ -339,6 +352,9 @@ impl PublishIntent {
             doc.insert("previous_created_ns".into(), JsonValue::from_u64(ns));
         }
         doc.insert("new_state".into(), JsonValue::String(self.new_state.clone()));
+        // Any other name that recovery finds is a catalog that was lost after this point.
+        let set_aside = set_aside_catalogs(data_dir)?.into_iter().map(JsonValue::String);
+        doc.insert("set_aside_catalogs".into(), JsonValue::Array(set_aside.collect()));
         doc.insert("had_state".into(), JsonValue::Bool(self.had_state));
         doc.insert("had_wal".into(), JsonValue::Bool(self.had_wal));
         atomic_write_bytes(
@@ -423,21 +439,52 @@ impl PublishIntent {
             }
             return Ok(Recovery::Settled);
         };
-        let live_state = file(states_dir, "bin")?;
-        let saved_state = file(staging, "bin")?;
-        let is_new = live_state.as_deref().is_some_and(|b| state_file_hash(b) == self.new_state);
-        // The old state file is in place: it was put back, or never replaced.
-        let is_old = !is_new
-            && match (&live_state, &saved_state) {
-                (Some(live), Some(saved)) => live == saved,
-                (_, None) => self.had_state || live_state.is_none(),
-                (None, Some(_)) => false,
-            };
-        let started = staging.join(PUBLISH_STARTED_FILE).try_exists()?;
-        if is_old || (!is_new && (!started || Some(def.created_ns) != self.previous_created_ns)) {
-            return Ok(Recovery::Settled);
+        Ok(if self.is_unsettled(staging, states_dir, def)? {
+            Recovery::Unsettled
+        } else {
+            Recovery::Settled
+        })
+    }
+
+    /// Whether the live state file does not belong to `def`, the definition in the catalog. It
+    /// only reads, so a read-only open and the end of [`Self::recover`] decide the same way. A
+    /// read-only open cannot roll back first, so for it the new state is always unsettled.
+    fn is_unsettled(
+        &self,
+        staging: &Path,
+        states_dir: &Path,
+        def: &MaterializedViewDef,
+    ) -> Result<bool> {
+        let file = format!("{}.bin", self.view);
+        Ok(self.live_state_is_unsettled(
+            read_if_exists(&states_dir.join(&file))?.as_deref(),
+            read_if_exists(&staging.join(&file))?.as_deref(),
+            staging.join(PUBLISH_STARTED_FILE).try_exists()?,
+            def.created_ns,
+        ))
+    }
+
+    fn live_state_is_unsettled(
+        &self,
+        live: Option<&[u8]>,
+        saved: Option<&[u8]>,
+        started: bool,
+        created_ns: u64,
+    ) -> bool {
+        if created_ns == self.new_created_ns {
+            return false;
         }
-        Ok(Recovery::Unsettled)
+        if live.is_some_and(|b| state_file_hash(b) == self.new_state) {
+            return true;
+        }
+        // The old state file is in place: it was put back, or never replaced.
+        let is_old = match (live, saved) {
+            (Some(live), Some(saved)) => live == saved,
+            (_, None) => self.had_state || live.is_none(),
+            (None, Some(_)) => false,
+        };
+        // Neither file is in place, so the view was written to after the publication started.
+        !is_old && started && Some(created_ns) == self.previous_created_ns
     }
 
     /// Whether the files are as the interrupted publication left them. An earlier release does
@@ -502,6 +549,61 @@ enum Recovery {
     CatalogLost,
 }
 
+/// Whether a damaged catalog was set aside after the publication in `staging` began. An intent
+/// without the list of earlier ones says nothing about that, so any of them counts.
+fn catalog_lost_since_intent(data_dir: &Path, staging: &Path) -> Result<bool> {
+    let known: Option<HashSet<String>> = fs::read(staging.join(PUBLISH_INTENT_FILE))
+        .ok()
+        .and_then(|raw| std::str::from_utf8(&raw).ok().and_then(|text| json::parse(text).ok()))
+        .and_then(|doc| {
+            let names = doc.get("set_aside_catalogs")?.as_array()?;
+            names.iter().map(|name| name.as_str().map(str::to_string)).collect()
+        });
+    Ok(set_aside_catalogs(data_dir)?
+        .iter()
+        .any(|name| known.as_ref().is_none_or(|known| !known.contains(name))))
+}
+
+/// The staging folders of `CREATE ... POPULATE` statements in `states_dir`.
+fn staging_folders(states_dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut folders = Vec::new();
+    for entry in fs::read_dir(states_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .is_some_and(|n| n.starts_with(".populate-") && n.ends_with(".tmp"))
+            && entry.file_type()?.is_dir()
+        {
+            folders.push(entry.path());
+        }
+    }
+    Ok(folders)
+}
+
+/// The views whose state file does not belong to their definition because of an interrupted
+/// publication, for a read-only open, which changes no file.
+pub(super) fn find_interrupted_populate_views(
+    states_dir: &Path,
+    defs: &[MaterializedViewDef],
+) -> Result<HashSet<String>> {
+    let mut affected = HashSet::new();
+    if !states_dir.try_exists()? {
+        return Ok(affected);
+    }
+    for folder in staging_folders(states_dir)? {
+        let Some(intent) = PublishIntent::read(&folder)? else {
+            continue;
+        };
+        if let Some(def) = defs.iter().find(|def| def.name == intent.view)
+            && intent.is_unsettled(&folder, states_dir, def)?
+        {
+            affected.insert(intent.view);
+        }
+    }
+    Ok(affected)
+}
+
 /// Finish or undo every publication that a crash interrupted, and remove its staging folder.
 /// Must run before any state file is read and before unreferenced identity runs are removed.
 ///
@@ -515,30 +617,10 @@ pub(super) fn recover_interrupted_populate_dirs(
     defs: &[MaterializedViewDef],
     active_kr: Option<&KeyRing>,
 ) -> Result<Vec<(String, PathBuf)>> {
-    let mut folders = Vec::new();
-    for entry in fs::read_dir(states_dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name
-            .to_str()
-            .is_some_and(|n| n.starts_with(".populate-") && n.ends_with(".tmp"))
-            && entry.file_type()?.is_dir()
-        {
-            folders.push(entry.path());
-        }
-    }
     let mut unsettled = Vec::new();
-    if folders.is_empty() {
-        return Ok(unsettled);
-    }
-    // A damaged catalog is set aside under this name.
-    let mut catalog_lost = false;
-    for entry in fs::read_dir(data_dir)? {
-        let name = entry?.file_name();
-        catalog_lost |= name.to_string_lossy().starts_with("mv_catalog.json.corrupt.");
-    }
-    for folder in folders {
+    for folder in staging_folders(states_dir)? {
         if let Some(intent) = PublishIntent::read(&folder)? {
+            let catalog_lost = catalog_lost_since_intent(data_dir, &folder)?;
             match intent.recover(&folder, states_dir, defs, active_kr, catalog_lost)? {
                 // The live files must be durable before the record that can restore them goes.
                 Recovery::Settled => crate::storage::kernel_io::sync_dir(states_dir)?,
@@ -1044,7 +1126,7 @@ impl<'a> Population<'a> {
             had_state: had[0],
             had_wal: had[1],
         }
-        .write(&self.staging)?;
+        .write(&self.staging, &catalog.data_dir)?;
         crate::storage::kernel_io::sync_dir(&self.staging)?;
         crate::storage::kernel_io::sync_dir(&catalog.states_dir)?;
         let mut installed = Vec::new();
@@ -1402,7 +1484,7 @@ mod tests {
                     had_state: name != "created_later",
                     had_wal: name != "created_later",
                 }
-                .write(&staging)
+                .write(&staging, &dir.0)
                 .unwrap(),
             }
         }
@@ -1421,7 +1503,7 @@ mod tests {
             had_state: false,
             had_wal: false,
         }
-        .write(&staging)
+        .write(&staging, &dir.0)
         .unwrap();
         // The staging folder of another subsystem has a similar name.
         let foreign = states.join("populate-notes");
@@ -1513,6 +1595,54 @@ mod tests {
         assert_eq!(db.query(READ_NEW).unwrap().rows, new_rows());
     }
 
+    /// `SHOW VIEWS` and `system.tables` say why a view has no row count, and ask for a rebuild
+    /// only when that helps. What an entry reads from them stays as it was.
+    #[test]
+    fn listings_give_the_reason_for_an_unreadable_view() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        let dir = TestDir::new("listing");
+        let db = db_with_old_view(&dir.0);
+        let listed = || {
+            let shown = db.query("SHOW VIEWS").unwrap().rows.remove(0);
+            let table = db
+                .query("SELECT total_rows, comment FROM system.tables WHERE name = 'm'")
+                .unwrap()
+                .rows
+                .remove(0);
+            assert_eq!(shown[1], table[0], "both listings agree");
+            let text = |value: &JsonValue| value.as_str().unwrap().to_string();
+            (table[0].clone(), text(&shown[3]), text(&table[1]))
+        };
+        let (rows, shown, comment) = listed();
+        assert_eq!((rows, comment.as_str()), (JsonValue::Int(1), ""));
+        assert!(!shown.contains("UNAVAILABLE"), "{shown}");
+
+        let cat = db.mv_catalog();
+        cat.span_rebuild_pending.store(true, AtomicOrdering::Release);
+        let (rows, shown, comment) = listed();
+        cat.span_rebuild_pending.store(false, AtomicOrdering::Release);
+        assert_eq!(rows, JsonValue::Null);
+        for text in [shown, comment] {
+            assert!(text.contains("UNAVAILABLE: ") && !text.contains("REBUILD REQUIRED"), "{text}");
+        }
+
+        cat.mvs.write().unwrap().views.get_mut("m").unwrap().state_corrupt = true;
+        let (rows, shown, comment) = listed();
+        assert_eq!(rows, JsonValue::Null);
+        for text in [shown, comment] {
+            assert_eq!(text.matches("UNAVAILABLE - REBUILD REQUIRED").count(), 1, "{text}");
+        }
+        for level in 1..=3 {
+            let _entry = ApplyLevelScope::enter(level);
+            let (rows, shown, comment) = listed();
+            assert_eq!((rows, comment.as_str()), (JsonValue::Int(0), ""), "level {level}");
+            assert!(!shown.contains("UNAVAILABLE"), "level {level}: {shown}");
+        }
+        let described = db.query("DESCRIBE system.tables").unwrap().rows;
+        let total_rows = described.iter().find(|r| r[0].as_str() == Some("total_rows")).unwrap();
+        assert_eq!(total_rows[1].as_str(), Some("Nullable(UInt64)"));
+    }
+
     /// Without the catalog nobody can tell whether a publication was committed, so its files
     /// and its folder wait for the operator who puts the catalog back.
     #[test]
@@ -1535,7 +1665,7 @@ mod tests {
             had_state: false,
             had_wal: false,
         }
-        .write(&staging)
+        .write(&staging, &dir.0)
         .unwrap();
         let catalog = dir.0.join("mv_catalog.json");
         fs::write(&catalog, b"{ not a catalog").unwrap();
@@ -1599,35 +1729,118 @@ mod tests {
         }
     }
 
+    fn all_files(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = BTreeMap::new();
+        let mut folders = vec![folder.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    files.insert(path.clone(), fs::read(path).unwrap());
+                }
+            }
+        }
+        files
+    }
+
     #[test]
     fn read_only_open_keeps_populate_folders() {
         let (live, crashed) = (TestDir::new("ro_live"), TestDir::new("ro_copy"));
         let db = db_with_old_view(&live.0);
         with_crash_copy(&live.0, &crashed.0, || db.query(NEW_VIEW).unwrap());
         drop(db);
-        let states = crashed.0.join("mv_states");
-        let snapshot = || {
-            let mut files = BTreeMap::new();
-            let mut folders = vec![states.clone()];
-            while let Some(folder) = folders.pop() {
-                for entry in fs::read_dir(folder).unwrap() {
-                    let path = entry.unwrap().path();
-                    if path.is_dir() {
-                        folders.push(path);
-                    } else {
-                        files.insert(path.clone(), fs::read(path).unwrap());
-                    }
-                }
-            }
-            files
-        };
-        let before = snapshot();
+        let before = all_files(&crashed.0);
         assert!(before.keys().any(|p| p.ends_with(PUBLISH_INTENT_FILE)));
-        drop(MaterializedViewCatalog::open_with_keyring_opts(&crashed.0, None, true).unwrap());
-        assert_eq!(snapshot(), before, "a read-only open changes no file");
-
+        let read_only =
+            MaterializedViewCatalog::open_with_keyring_opts(&crashed.0, None, true).unwrap();
+        let err = read_only.query_mv_rows("m").unwrap_err().to_string();
+        assert!(err.contains("corrupted or incomplete state"), "{err}");
+        drop(read_only);
+        assert_eq!(all_files(&crashed.0), before, "a read-only open changes no file");
         let db = TrajectDb::open(DbConfig::new(&crashed.0)).unwrap();
         assert_eq!(db.query(READ_OLD).unwrap().rows, old_rows());
+    }
+
+    /// An earlier release went on with the new state under the old definition and wrote a
+    /// checkpoint, so the live state file is neither the new nor the saved one. A read-only open
+    /// refuses the view like a writable one.
+    #[test]
+    fn read_only_open_refuses_a_view_that_an_earlier_release_checkpointed() {
+        let (live, crashed) = (TestDir::new("ro_used_live"), TestDir::new("ro_used_copy"));
+        let db = db_with_old_view(&live.0);
+        with_crash_copy(&live.0, &crashed.0, || db.query(NEW_VIEW).unwrap());
+        drop(db);
+        used_by_an_earlier_release(&crashed.0);
+
+        let states = crashed.0.join("mv_states");
+        let staging = states.join(files_starting_with(&crashed.0, ".populate-").remove(0));
+        let state = states.join("m.bin");
+        let mut mv = LoadedMv::new(model_view("m", 1));
+        assert!(matches!(load_mv_state_file(&state, &mut mv, None), MvLoadOutcome::Loaded(())));
+        let runs: Vec<_> = std::mem::take(&mut mv.pending_runs)
+            .into_iter()
+            .map(|(seq, level)| {
+                let path = mv_seen_sst_path(&states, "m", seq);
+                let mut run = SeenSstHandle::open("m", path, seq, None).unwrap();
+                run.level = level;
+                Arc::new(run)
+            })
+            .collect();
+        mv.wal_seq += 1;
+        fs::write(&state, mv.encode_state_with_runs(&runs, false)).unwrap();
+        let intent = PublishIntent::read(&staging).unwrap().unwrap();
+        let checkpoint = fs::read(&state).unwrap();
+        assert_ne!(state_file_hash(&checkpoint), intent.new_state);
+        assert_ne!(checkpoint, fs::read(staging.join("m.bin")).unwrap());
+
+        let before = all_files(&crashed.0);
+        for open in 1..=2 {
+            let cat =
+                MaterializedViewCatalog::open_with_keyring_opts(&crashed.0, None, true).unwrap();
+            let err = cat.query_mv_rows("m").unwrap_err().to_string();
+            assert!(err.contains("corrupted or incomplete state"), "open {open}: {err}");
+            drop(cat);
+            assert_eq!(all_files(&crashed.0), before, "open {open} changes no file");
+        }
+        let cat = MaterializedViewCatalog::open(&crashed.0).unwrap();
+        let err = cat.query_mv_rows("m").unwrap_err().to_string();
+        assert!(err.contains("corrupted or incomplete state"), "writable: {err}");
+    }
+
+    /// Only a catalog that was set aside after the publication began can have lost its row. The
+    /// time in the name does not matter: the clock may have been set back in between.
+    #[test]
+    fn only_a_catalog_lost_after_the_intent_keeps_a_first_create() {
+        for lost_later in [false, true] {
+            let dir = TestDir::new("set_aside_catalog");
+            let states = dir.0.join("mv_states");
+            fs::create_dir_all(&states).unwrap();
+            fs::write(dir.0.join(format!("mv_catalog.json.corrupt.{}", u64::MAX)), b"old").unwrap();
+            let staging = states.join(".populate-new_mv.tmp");
+            fs::create_dir(&staging).unwrap();
+            let state = b"new state from an interrupted first create".to_vec();
+            fs::write(states.join("new_mv.bin"), &state).unwrap();
+            fs::write(staging.join(PUBLISH_STARTED_FILE), b"").unwrap();
+            PublishIntent {
+                view: "new_mv".into(),
+                new_created_ns: 2_000,
+                previous_created_ns: None,
+                new_state: state_file_hash(&state),
+                had_state: false,
+                had_wal: false,
+            }
+            .write(&staging, &dir.0)
+            .unwrap();
+            if lost_later {
+                fs::write(dir.0.join("mv_catalog.json.corrupt.1"), b"lost").unwrap();
+            }
+            let unsettled = recover_interrupted_populate_dirs(&dir.0, &states, &[], None).unwrap();
+            assert!(unsettled.is_empty());
+            assert_eq!(staging.exists(), lost_later);
+            assert_eq!(states.join("new_mv.bin").exists(), lost_later);
+        }
     }
 
     #[test]

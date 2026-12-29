@@ -704,6 +704,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--client-key` | value | — | Unset |
 | `--data` | value | `TRAJECTDB_DATA_DIR` | Unset |
 | `--data-dir` | value | `TRAJECTDB_DATA_DIR` | Unset |
+| `--downgrade-check` | switch | — | Off |
 | `--help` | switch | — | Off |
 | `--json` | switch | — | Off |
 | `--timeout-secs` | value | — | 60 s |

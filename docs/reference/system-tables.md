@@ -70,7 +70,7 @@ Lists every table and view registered in the engine (built-in tables, user-defin
 | `database` | `String` | Database name (`default`, `system`, or user-created database) |
 | `name` | `String` | Table or view name |
 | `engine` | `String` | Storage engine (`NativeColumnar` for spans, `NativeRollup`, `NativeLSM`, `NativeShredded`, custom engines such as `MergeTree`, `ReplacingMergeTree`, `AggregatingMergeTree`, `SummingMergeTree`, `CollapsingMergeTree`, `VersionedCollapsingMergeTree`, plus `MaterializedView`, `View`, `Dictionary`, `SystemVirtual`, ...) |
-| `total_rows` | `UInt64` | Row count. Custom tables include memtable rows. Span totals use visible on-disk parts and exclude pending writes; some built-in and system rows report a placeholder `0`. Obtain an exact count from the table itself. |
+| `total_rows` | `Nullable(UInt64)` | Row count. Custom tables include memtable rows. Span totals use visible on-disk parts and exclude pending writes; some built-in and system rows report a placeholder `0`. Obtain an exact count from the table itself. `NULL` for a materialized view that cannot be read; `comment` gives the reason. |
 | `total_bytes` | `UInt64` | Approximate on-disk compressed byte footprint (`0` where not tracked) |
 | `sorting_key` | `String` | Comma-separated `ORDER BY` key columns |
 | `partition_key` | `String` | `PARTITION BY` expression (empty if unpartitioned) |

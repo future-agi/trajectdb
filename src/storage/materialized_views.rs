@@ -3944,7 +3944,8 @@ fn encode_seen_chunk(records: &[(Vec<u8>, SeenSpanRecord)]) -> JsonValue {
 /// One view as [`MaterializedViewCatalog::export_state_bytes`] writes it.
 struct ExportedMvView {
     name: String,
-    /// `def`, `has_retraction`, `coverage_valid`, and `state_corrupt` when set.
+    /// `def`, `has_retraction`, `coverage_valid`, and `state_corrupt` and `file_damage` when set.
+    /// Unlike in a state file, the two marks are the ones that entries go by.
     header: BTreeMap<String, JsonValue>,
     groups: Vec<JsonValue>,
     /// Identity history of a `spans` or `scores` view; `None` for every other source.
@@ -4053,12 +4054,17 @@ fn decode_exported_view(item: &JsonValue) -> Result<LoadedMv> {
     if let Some(hr) = item.get("has_retraction").and_then(|x| x.as_bool()) {
         loaded.has_retraction = hr;
     }
+    // The two marks decide what entries, ingest and rewrites inside entries do, so the receiver
+    // takes them exactly as the sender has them. `file_damage` alone refuses direct statements
+    // here as well. The document does not say which custom-table rows the groups cover, so only a
+    // rebuild repairs the copy.
     if let Some(cv) = item.get("coverage_valid").and_then(|x| x.as_bool()) {
         loaded.coverage_valid = cv;
     }
     if let Some(sc) = item.get("state_corrupt").and_then(|x| x.as_bool()) {
         loaded.state_corrupt = sc;
     }
+    loaded.file_damage = item.get("file_damage").map(|_| FileDamage::Rebuild);
     if let Some(garr) = item.get("groups").and_then(|x| x.as_array()) {
         for g in garr {
             let (k, e) = MvGroupEntry::from_json(g, loaded.def.aggregates.len())?;
@@ -4431,6 +4437,12 @@ impl SeenLookup {
 
 static NEXT_MV_GENERATION: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(test)]
+thread_local! {
+    /// Stands in for a full disk when an open writes the checkpoint of a view with a damaged log.
+    static REFUSE_DAMAGE_CHECKPOINT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 struct LoadedMv {
     generation: u64,
     def: MaterializedViewDef,
@@ -4458,9 +4470,11 @@ struct LoadedMv {
     state_corrupt: bool,
     /// Set when a state or log file of this view was damaged and earlier releases went on with
     /// what was left. Direct statements then refuse to read the view. Replicas must agree on
-    /// what a committed Multi-Raft entry reads, so nothing else looks at this field: entries,
-    /// ingest and snapshots go by `coverage_valid` and `state_corrupt` alone, as before. The
-    /// state file also sets those two for such a view, so that an earlier release refuses it.
+    /// what a committed Multi-Raft entry reads, so entries and ingest never look at this field:
+    /// they go by `coverage_valid` and `state_corrupt` alone, as before. A snapshot carries it
+    /// next to those two marks, which stay as they are, so the receiver refuses direct statements
+    /// and still answers entries like the sender. Only the state file also sets the two marks for
+    /// such a view, so that an earlier release refuses it.
     file_damage: Option<FileDamage>,
     /// Highest `write_seq` of the source table at this open, set for [`FileDamage::CatchUp`].
     /// Never persisted.
@@ -4637,6 +4651,14 @@ impl FileDamage {
         match self {
             FileDamage::Rebuild => "rebuild",
             FileDamage::CatchUp => "catch_up",
+        }
+    }
+
+    fn from_json(value: &JsonValue) -> Self {
+        if value.get("repair").and_then(JsonValue::as_str) == Some(Self::CatchUp.as_str()) {
+            Self::CatchUp
+        } else {
+            Self::Rebuild
         }
     }
 
@@ -6242,13 +6264,7 @@ impl LoadedMv {
         self.legacy_span_checkpoint = self.def.source_table == MvSourceTable::Spans
             && parsed.get("erasure_aware").and_then(JsonValue::as_bool) != Some(true);
         let damage = parsed.get("file_damage");
-        self.file_damage = damage.map(|d| {
-            if d.get("repair").and_then(JsonValue::as_str) == Some(FileDamage::CatchUp.as_str()) {
-                FileDamage::CatchUp
-            } else {
-                FileDamage::Rebuild
-            }
-        });
+        self.file_damage = damage.map(FileDamage::from_json);
         // For a view with damaged files the outer marks are for earlier releases.
         let marks = damage.unwrap_or(&parsed);
         self.coverage_valid = if legacy_capped_seen {
@@ -6572,6 +6588,11 @@ impl MaterializedViewCatalog {
         } else {
             Vec::new()
         };
+        let read_only_unsettled = if read_only {
+            populate::find_interrupted_populate_views(&states_dir, &defs)?
+        } else {
+            HashSet::new()
+        };
         let unsettled = if read_only {
             Vec::new()
         } else {
@@ -6591,6 +6612,7 @@ impl MaterializedViewCatalog {
                 );
             }
             let mut quarantined_on_open = false;
+            let mut checkpoint_deferred = false;
             let state_path = states_dir.join(format!("{}.bin", loaded.def.name));
             let wal_path = states_dir.join(format!("{}.wal", loaded.def.name));
             let is_span_view = loaded.def.source_table == MvSourceTable::Spans;
@@ -6731,43 +6753,68 @@ impl MaterializedViewCatalog {
                                 .wal_seq
                                 .max(loaded.seen_store.sst_seq().saturating_add(1));
                             let name = loaded.def.name.clone();
-                            let obsolete = loaded.seen_store.spill(
-                                &states_dir,
-                                &name,
-                                loaded.wal_seq,
-                                active_kr,
-                            )?;
-                            loaded.checkpoint_wal_seq = loaded.wal_seq;
-                            let bytes = loaded.encode_state_with_runs(
-                                &loaded.seen_store.runs,
-                                crate::cluster::apply_level::canonicalize_non_finite_floats_active(),
-                            );
-                            let disk_bytes = if let Some(kr) = active_kr {
-                                kr.encrypt(&mv_state_aad(&loaded.def.name), &bytes)?
-                            } else {
-                                bytes
-                            };
-                            atomic_write_bytes(&state_path, &disk_bytes)?;
-                            quarantine_corrupt_file(
-                                &wal_path,
-                                &format!("MV '{}' WAL: {err}", loaded.def.name),
-                            );
-                            init_mv_wal_file(&wal_path)?;
-                            for path in obsolete {
-                                remove_file_if_exists(&path)?;
+                            let durable = (|| -> Result<()> {
+                                // Until the state file is replaced, the old one needs the old
+                                // identity runs, so spill a copy.
+                                let mut store = SeenSpanStore {
+                                    mem: loaded.seen_store.mem.clone(),
+                                    runs: loaded.seen_store.runs.clone(),
+                                };
+                                let obsolete =
+                                    store.spill(&states_dir, &name, loaded.wal_seq, active_kr)?;
+                                let bytes = loaded.encode_state_with_runs(
+                                    &store.runs,
+                                    crate::cluster::apply_level::canonicalize_non_finite_floats_active(),
+                                );
+                                let disk_bytes = if let Some(kr) = active_kr {
+                                    kr.encrypt(&mv_state_aad(&loaded.def.name), &bytes)?
+                                } else {
+                                    bytes
+                                };
+                                #[cfg(test)]
+                                if REFUSE_DAMAGE_CHECKPOINT.with(std::cell::Cell::get) {
+                                    return Err(std::io::Error::other("injected write failure").into());
+                                }
+                                atomic_write_bytes(&state_path, &disk_bytes)?;
+                                loaded.seen_store = store;
+                                loaded.checkpoint_wal_seq = loaded.wal_seq;
+                                quarantine_corrupt_file(
+                                    &wal_path,
+                                    &format!("MV '{}' WAL: {err}", loaded.def.name),
+                                );
+                                if wal_path.exists() {
+                                    return Err(DbError::Io(std::io::Error::other(
+                                        "could not quarantine damaged MV WAL",
+                                    )));
+                                }
+                                init_mv_wal_file(&wal_path)?;
+                                for path in obsolete {
+                                    remove_file_if_exists(&path)?;
+                                }
+                                Ok(())
+                            })();
+                            loaded.upgrade_snapshot = false;
+                            if let Err(persist_err) = durable {
+                                checkpoint_deferred = true;
+                                eprintln!(
+                                    "[trajectdb] WARN: MV '{}' durable refusal checkpoint deferred, will retry on next writable open: {persist_err}",
+                                    loaded.def.name
+                                );
                             }
                         }
                     }
                 }
             }
-            if unsettled.iter().any(|(view, _)| *view == loaded.def.name) {
+            if unsettled.iter().any(|(view, _)| *view == loaded.def.name)
+                || read_only_unsettled.iter().any(|view| view == &loaded.def.name)
+            {
                 loaded.mark_files_damaged(FileDamage::Rebuild);
                 eprintln!(
                     "[trajectdb] WARN: materialized view '{}' was in use after an interrupted CREATE ... POPULATE, so its groups may not fit its definition; rebuild it with CREATE OR REPLACE MATERIALIZED VIEW ... POPULATE",
                     loaded.def.name
                 );
             }
-            if !read_only {
+            if !read_only && !checkpoint_deferred {
                 let _ = cleanup_mv_seen_sst_files(
                     &states_dir,
                     &loaded.def.name,
@@ -7776,6 +7823,35 @@ impl MaterializedViewCatalog {
         remove_file_if_exists(&self.wal_path(&mv_name))?;
         let _ = cleanup_mv_seen_sst_files(&self.states_dir, &mv_name, &[]);
         Ok(true)
+    }
+
+    /// Names of the views that refuse direct statements because part of their state is lost,
+    /// sorted. Each needs `CREATE OR REPLACE MATERIALIZED VIEW ... POPULATE` before a return to
+    /// an earlier release. That release reads both marks from the state file, so it skips the
+    /// updates of such a view on spans, and refuses inside entries what this release answers.
+    pub fn damaged_views(&self) -> Result<Vec<String>> {
+        let guard = self
+            .mvs
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut names: Vec<String> = guard
+            .views
+            .values()
+            .filter(|mv| mv.state_corrupt || mv.file_damage.is_some())
+            .map(|mv| mv.def.name.clone())
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
+    /// Whether a direct statement is refused because part of the state of
+    /// `mv_or_target_name` is lost.
+    pub(crate) fn is_view_damaged(&self, mv_or_target_name: &str) -> bool {
+        self.mvs.read().is_ok_and(|guard| {
+            find_mv_key(&guard, mv_or_target_name)
+                .and_then(|name| guard.views.get(&name))
+                .is_some_and(|mv| mv.state_corrupt || mv.file_damage.is_some())
+        })
     }
 
     /// List all registered Materialized View definitions sorted by name.
@@ -9962,16 +10038,15 @@ impl MaterializedViewCatalog {
                 let mut header: BTreeMap<String, JsonValue> = BTreeMap::new();
                 header.insert("def".into(), mv.def_to_catalog_json());
                 header.insert("has_retraction".into(), JsonValue::Bool(mv.has_retraction));
+                // The marks that entries go by, not the ones a state file shows to an earlier
+                // release: with those, the receiver would refuse reads inside entries that this
+                // replica answers.
                 header.insert("coverage_valid".into(), JsonValue::Bool(mv.coverage_valid));
                 if mv.state_corrupt {
                     header.insert("state_corrupt".into(), JsonValue::Bool(true));
                 }
-                // The receiver would have to refuse reads inside entries that this replica
-                // answers, so the damage itself stays out of the snapshot.
-                if mv.file_damage.is_some() {
-                    eprintln!(
-                        "[trajectdb] WARN: MV '{name}' goes into a snapshot although its files were damaged here; rebuild it with CREATE OR REPLACE MATERIALIZED VIEW ... POPULATE"
-                    );
+                if let Some(damage) = mv.file_damage {
+                    header.insert("file_damage".into(), damage.to_json(mv));
                 }
                 let groups: Vec<JsonValue> = mv
                     .groups
@@ -10219,6 +10294,19 @@ fn mv_state_aad(mv_name: &str) -> Vec<u8> {
 #[inline]
 fn mv_wal_aad(mv_name: &str, wal_seq: u64) -> Vec<u8> {
     format!("trajectdb:mv:wal:{mv_name}:{wal_seq}").into_bytes()
+}
+
+/// What an operator has to do about [`MaterializedViewCatalog::damaged_views`].
+pub fn damaged_views_message(names: &[String]) -> String {
+    let rebuilds: Vec<String> = names
+        .iter()
+        .map(|name| format!("CREATE OR REPLACE MATERIALIZED VIEW {name} ... POPULATE"))
+        .collect();
+    format!(
+        "{} materialized view(s) lost part of their state and refuse direct reads. Rebuild them before any return to an earlier release: {}",
+        names.len(),
+        rebuilds.join("; ")
+    )
 }
 
 fn backfill_refused(mv_name: &str) -> DbError {
@@ -13507,13 +13595,17 @@ mod tests {
                 }
             }
             let exported = String::from_utf8(cat.export_state_bytes().unwrap()).unwrap();
-            assert!(!exported.contains("file_damage"));
             let exported = json::parse(&exported).unwrap();
             for view in exported.get("views").and_then(JsonValue::as_array).unwrap() {
                 let name = view.get("def").unwrap().get("name").and_then(JsonValue::as_str).unwrap();
                 let marked = view.get("state_corrupt").is_some();
                 let valid = view.get("coverage_valid").and_then(JsonValue::as_bool).unwrap();
                 assert_eq!((marked, valid), (name == SPAN_VIEW, name != SPAN_VIEW), "{name}");
+                if name == SPAN_VIEW {
+                    assert!(view.get("file_damage").is_none(), "span state loss has no repair kind");
+                } else {
+                    assert_eq!(view.get("file_damage").and_then(|d| d.get("repair")).and_then(JsonValue::as_str), Some("rebuild"), "{name}");
+                }
             }
         }
 
@@ -13554,6 +13646,59 @@ mod tests {
                 let _level = ApplyLevelScope::enter(2);
                 assert_refused(&cat, view, "entry");
             }
+        }
+    }
+
+    /// The checkpoint that records a damaged log merges identity runs. When it cannot be written,
+    /// the state file on disk still names the unmerged ones, so the next open must find them.
+    #[test]
+    fn a_failed_checkpoint_of_a_damaged_log_keeps_the_identity_runs() {
+        let dir = DamageDir::new("deferred");
+        let runs = || {
+            let mut names: Vec<String> = fs::read_dir(dir.0.join("mv_states"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with(&format!("{SPAN_VIEW}.seen.")))
+                .collect();
+            names.sort();
+            names
+        };
+        {
+            let cat = dir.open();
+            cat.create_mv(count_by(SPAN_VIEW, MvSourceTable::Spans, "model"), false).unwrap();
+            for seq in 1..=8 {
+                feed_all_views(&cat, seq, "one");
+                cat.checkpoint_one(SPAN_VIEW, None).unwrap();
+            }
+            for seq in 9..=11 {
+                feed_all_views(&cat, seq, "one");
+            }
+        }
+        let before = runs();
+        assert_eq!(before.len(), 8, "the next checkpoint merges seven of them");
+        let path = dir.file(SPAN_VIEW, "wal");
+        let mut raw = fs::read(&path).unwrap();
+        let second = frame_offsets(&raw)[1];
+        raw[second + 16] ^= 0xFF;
+        fs::write(&path, raw).unwrap();
+        let state = fs::read(dir.file(SPAN_VIEW, "bin")).unwrap();
+
+        REFUSE_DAMAGE_CHECKPOINT.with(|c| c.set(true));
+        let cat = dir.open();
+        REFUSE_DAMAGE_CHECKPOINT.with(|c| c.set(false));
+        assert_refused(&cat, SPAN_VIEW, "deferred");
+        drop(cat);
+        assert_eq!(fs::read(dir.file(SPAN_VIEW, "bin")).unwrap(), state);
+        assert!(before.iter().all(|run| runs().contains(run)), "{before:?} {:?}", runs());
+
+        for open in 1..=2 {
+            let cat = dir.open();
+            assert_refused(&cat, SPAN_VIEW, &format!("open {open}"));
+            assert_eq!(quarantined(&dir, SPAN_VIEW, "bin"), 0, "open {open}");
+            assert_eq!(quarantined(&dir, SPAN_VIEW, "wal"), 1, "open {open}");
+            assert_eq!(runs().len(), 2, "open {open}: the base run and the merged one");
+            let _level = ApplyLevelScope::enter(3);
+            assert_eq!(read_counts(&cat, SPAN_VIEW).unwrap(), [("one".to_string(), 9)]);
         }
     }
 
@@ -15042,6 +15187,97 @@ mod tests {
         assert_eq!(by_parts.export_state_bytes().unwrap(), by_document.export_state_bytes().unwrap());
         drop((src, by_parts, by_document));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A receiver of a snapshot refuses the direct statements that the sender refuses, and does
+    /// the same as the sender inside entries: reads, the choice of a view for a query, and
+    /// updates from new rows.
+    #[test]
+    fn a_snapshot_of_damaged_views_answers_entries_like_its_sender() {
+        for level in 1..=3 {
+            let source = DamageDir::new("snapshot_source");
+            {
+                let cat = source.open();
+                create_all_views(&cat);
+                for seq in 1..=3 {
+                    feed_all_views(&cat, seq, "one");
+                }
+            }
+            for view in ALL_VIEWS {
+                let path = source.file(view, "wal");
+                let mut raw = fs::read(&path).unwrap();
+                let second = frame_offsets(&raw)[1];
+                raw[second + 16] ^= 0xFF;
+                fs::write(path, raw).unwrap();
+            }
+            let sender = source.open();
+            assert_eq!(damage_of(&sender, SPAN_VIEW), (true, Some(FileDamage::Rebuild)));
+            assert_eq!(damage_of(&sender, EVENT_VIEW), (true, Some(FileDamage::CatchUp)));
+
+            let whole = sender.export_state_bytes().unwrap();
+            let (defs, parts) = collect_state_parts(&sender, 512);
+            let (by_document, by_parts) =
+                (DamageDir::new("snapshot_document"), DamageDir::new("snapshot_parts"));
+            by_document.open().import_state_bytes(&whole).unwrap();
+            let mut import = MvStateImport::begin(defs.as_bytes()).unwrap();
+            for part in &parts {
+                import.add_part(part.as_bytes()).unwrap();
+            }
+            by_parts.open().finish_state_import(import).unwrap();
+
+            // The receivers were closed after the install, so this is what they stored.
+            let receivers = [("document", by_document.open()), ("parts", by_parts.open())];
+            for (kind, cat) in &receivers {
+                for view in ALL_VIEWS {
+                    let tag = format!("level {level}, {kind}, {view}");
+                    let marks = |cat: &MaterializedViewCatalog| {
+                        let guard = cat.mvs.read().unwrap();
+                        let mv = &guard.views[view];
+                        (mv.coverage_valid, mv.state_corrupt)
+                    };
+                    assert_eq!(marks(&sender), (true, false), "{tag}");
+                    assert_eq!(marks(cat), marks(&sender), "{tag}");
+                    // The receiver cannot catch up from the table, so only a rebuild repairs the copy.
+                    assert_eq!(damage_of(cat, view), (true, Some(FileDamage::Rebuild)), "{tag}");
+                }
+            }
+
+            let rewrite = |cat: &MaterializedViewCatalog, live_spans: u64| {
+                (
+                    cat.list_span_rewrite_candidates().unwrap().len(),
+                    cat.query_span_rewrite_candidate_and_rows(SPAN_VIEW, live_spans, None, true)
+                        .unwrap()
+                        .is_some(),
+                )
+            };
+            let all = || std::iter::once(("sender", &sender)).chain(receivers.iter().map(|(k, c)| (*k, c)));
+            for expected in [1, 2] {
+                for (kind, cat) in all() {
+                    let tag = format!("level {level}, {kind}, {expected} rows");
+                    for view in ALL_VIEWS {
+                        assert_refused(cat, view, &tag);
+                    }
+                    assert_eq!(rewrite(cat, expected), (0, false), "{tag}: direct");
+                    let _level = ApplyLevelScope::enter(level);
+                    for view in ALL_VIEWS {
+                        let counts = [("one".to_string(), expected)];
+                        assert_eq!(read_counts(cat, view).unwrap(), counts, "{tag}, {view}");
+                    }
+                    assert_eq!(rewrite(cat, expected), (1, true), "{tag}: entry");
+                    if expected == 1 {
+                        // A new row counts once, and a span that was counted before does not.
+                        feed_all_views(cat, 9, "one");
+                        cat.on_spans_ingested(&[Span {
+                            trace_id: TraceId([1; 16]),
+                            span_id: SpanId([1; 8]),
+                            model: "one".into(),
+                            ..Default::default()
+                        }])
+                        .unwrap();
+                    }
+                }
+            }
+        }
     }
 
     #[test]

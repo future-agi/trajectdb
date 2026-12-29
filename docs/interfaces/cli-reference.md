@@ -276,10 +276,13 @@ trajectdb restore --backup /backups/snap-2026-06-01 --data-dir /var/lib/trajectd
 
 Runs a comprehensive diagnostic health check against a live server (`GET /api/v1/admin/doctor`) or a local data directory (`--data-dir`), reporting binary version, storage stats, table & part counts, `CHECK TABLE` pass/fail across `spans` and every custom table, applied migration count, auth/KMS configuration status, and disk usage. Exits `1` if any integrity check fails.
 
+With `--downgrade-check` it also exits `1` while the node has a materialized view that must be rebuilt before a return to an earlier release, and prints the statement to run. Run it against every replica of every shard: it refuses the report of a coordinator, which covers one replica per shard. See [downgrade and rollback](../operations/upgrades.md#rollback).
+
 <!-- illustrative -->
 ```bash
 trajectdb doctor --url https://db.internal:4318 --api-key-file "$ADMIN_KEY_FILE"
 trajectdb doctor --data-dir /var/lib/trajectdb
+trajectdb doctor --url https://shard-0-replica-1.internal:4318 --api-key-file "$ADMIN_KEY_FILE" --downgrade-check
 ```
 
 ### `trajectdb compact`, `check-table`, `scrub`, `stats`, and `ingest`

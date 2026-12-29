@@ -12785,6 +12785,13 @@ impl TrajectDb {
                 .span_rebuild_error()
                 .map_or(JsonValue::Null, |code| JsonValue::String(code.into())),
         );
+        // Views that need a rebuild because part of their state is lost, or null if unknown.
+        root.insert(
+            "damaged_materialized_views".into(),
+            self.mv_catalog.damaged_views().map_or(JsonValue::Null, |names| {
+                JsonValue::Array(names.into_iter().map(JsonValue::String).collect())
+            }),
+        );
         root.insert("merges_paused".into(), JsonValue::Bool(self.merges_paused()));
         // Directories left next to the data directory by the sibling-swap restore of older
         // releases. They are kept until an operator runs the listed command. A node with no
