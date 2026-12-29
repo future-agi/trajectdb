@@ -137139,6 +137139,15 @@ mod routed_replication_tests {
         let waiting_peer_id = (waiting_idx + 1) as u64;
 
         let init_leader_g = nodes[init_leader_idx].shard_group(0).unwrap();
+        let replaced = |g: &Arc<ShardRaftGroup>, idx: u64, term: u64| -> bool {
+            let rt = g.runtime.lock().unwrap();
+            let applied = rt
+                .applied_terms
+                .get(&idx)
+                .copied()
+                .unwrap_or_else(|| rt.node.term_at(idx));
+            rt.node.last_applied >= idx && applied != 0 && applied != term
+        };
         let propose_on = |g: &Arc<ShardRaftGroup>, sql: String| -> u64 {
             let retry_dl = Instant::now() + Duration::from_secs(20);
             loop {
@@ -137152,9 +137161,13 @@ mod routed_replication_tests {
                             Err(DbError::Timeout(e)) => {
                                 panic!("write must commit on leader: {e}");
                             }
+                            // Another entry was applied at this index, so the write can never
+                            // commit: send it again.
+                            Err(_) if Instant::now() < retry_dl && replaced(g, idx, term) => break,
+                            // Any other error leaves the outcome open. Keep waiting for the same
+                            // entry, because a second INSERT would add the row twice.
                             Err(_) if Instant::now() < retry_dl => {
                                 thread::sleep(Duration::from_millis(25));
-                                break;
                             }
                             Err(e) => panic!("write must commit on leader: {e}"),
                         }
@@ -137377,7 +137390,8 @@ mod routed_replication_tests {
             .unwrap()
             .peer_snapshot_repair_at
             .remove(&waiting_peer_id);
-        let heal_dl = Instant::now() + Duration::from_secs(10);
+        // A failed repair is retried after 10 seconds, so allow for more than one attempt.
+        let heal_dl = Instant::now() + Duration::from_secs(30);
         while waiting_g.is_snapshot_install_pending()
             || dbs[waiting_idx].is_multi_raft_apply_halted()
             || nodes[waiting_idx].shard_status(0).unwrap().last_applied < last_idx
