@@ -1385,29 +1385,31 @@ fn eval_join_plan(node: &JoinPlanNode, rels: &[Vec<PlanRow>]) -> (Vec<String>, V
     (cols, out)
 }
 
-#[test]
-fn capped_or_cancelled_join_planning_keeps_outer_join_rows_and_nulls() {
-    fn rel(cols: [&str; 2], rows: &[[i64; 2]]) -> Vec<PlanRow> {
-        rows.iter()
-            .map(|r| {
-                cols.iter()
-                    .zip(r)
-                    .map(|(c, v)| (c.to_string(), Some(*v)))
-                    .collect()
-            })
-            .collect()
-    }
-    fn edge(l: usize, r: usize, lc: &str, rc: &str, join_type: CboJoinType) -> JoinEdge {
-        JoinEdge {
-            left_rel: l,
-            right_rel: r,
-            left_col: lc.to_string(),
-            right_col: rc.to_string(),
-            join_type,
-        }
-    }
+fn rel(cols: [&str; 2], rows: &[[i64; 2]]) -> Vec<PlanRow> {
+    rows.iter()
+        .map(|r| {
+            cols.iter()
+                .zip(r)
+                .map(|(c, v)| (c.to_string(), Some(*v)))
+                .collect()
+        })
+        .collect()
+}
 
-    // Every relation has rows without a partner, and `t2` also fans out on `a_id = 1`.
+fn edge(l: usize, r: usize, lc: &str, rc: &str, join_type: CboJoinType) -> JoinEdge {
+    JoinEdge {
+        left_rel: l,
+        right_rel: r,
+        left_col: lc.to_string(),
+        right_col: rc.to_string(),
+        join_type,
+    }
+}
+
+/// Relations `t0 (a_id, a_v)`, `t1 (b_id, b_v)`, and `t2 (c_id, c_v)` as tables, reference rows,
+/// and planner statistics. Every relation has rows without a partner, and `t2` also fans out on
+/// `a_id = 1`.
+fn outer_join_fixture(tag: &str) -> (TempDirGuard, TrajectDb, [Vec<PlanRow>; 3], Vec<TableStats>) {
     let t0 = [[1i64, 10], [2, 20], [3, 30]];
     let t1 = [[1i64, 100], [2, 200], [7, 700], [8, 800]];
     let t2 = [[1i64, 1000], [1, 1001], [3, 3000], [9, 9000], [9, 9001]];
@@ -1428,7 +1430,7 @@ fn capped_or_cancelled_join_planning_keeps_outer_join_rows_and_nulls() {
         })
         .collect();
 
-    let dir = TempDirGuard::new("cbo_outer_fallback");
+    let dir = TempDirGuard::new(tag);
     let db = open_uncached(dir.path());
     for (name, cols, rows) in [
         ("t0", ["a_id", "a_v"], &t0[..]),
@@ -1445,22 +1447,32 @@ fn capped_or_cancelled_join_planning_keeps_outer_join_rows_and_nulls() {
                 .unwrap();
         }
     }
+    (dir, db, rels, tables)
+}
+
+/// Rows of an integer query in the order it returns them.
+fn nullable_ints(db: &TrajectDb, sql: &str) -> Vec<Vec<Option<i64>>> {
+    db.query(sql)
+        .unwrap_or_else(|e| panic!("{e}: {sql}"))
+        .rows
+        .iter()
+        .map(|r| {
+            r.iter()
+                .map(|v| match v {
+                    JsonValue::Null => None,
+                    JsonValue::Int(i) => Some(*i),
+                    other => panic!("unexpected value {other:?} from {sql}"),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn capped_or_cancelled_join_planning_keeps_outer_join_rows_and_nulls() {
+    let (_dir, db, rels, tables) = outer_join_fixture("cbo_outer_fallback");
     let sql_rows = |sql: &str| -> Vec<Vec<Option<i64>>> {
-        let mut rows: Vec<Vec<Option<i64>>> = db
-            .query(sql)
-            .unwrap()
-            .rows
-            .iter()
-            .map(|r| {
-                r.iter()
-                    .map(|v| match v {
-                        JsonValue::Null => None,
-                        JsonValue::Int(i) => Some(*i),
-                        other => panic!("unexpected value {other:?} from {sql}"),
-                    })
-                    .collect()
-            })
-            .collect();
+        let mut rows = nullable_ints(&db, sql);
         rows.sort();
         rows
     };
@@ -1696,6 +1708,230 @@ fn capped_or_cancelled_join_planning_keeps_outer_join_rows_and_nulls() {
             );
         }
     }
+}
+
+/// The unlimited planner returns the rows of the parsed SQL for a flat join list, and no plan for
+/// a graph whose nesting its edges cannot carry. The SQL then runs as parsed, also where the
+/// statement is not a direct read.
+#[test]
+fn unlimited_join_planning_matches_parsed_sql_or_returns_no_plan() {
+    use CboJoinType::{Anti, Inner, Left, Semi};
+    let (_dir, db, rels, tables) = outer_join_fixture("cbo_unlimited");
+    type Rows = Vec<Vec<Option<i64>>>;
+    let first = |rows: &Rows, k: usize| -> Rows { rows.iter().take(k).cloned().collect() };
+
+    // Flat lists: join, edges, and rows in output order.
+    let ids = [Some(1), Some(10), Some(1), Some(100), Some(1)];
+    let fan = |v: i64| [&ids[..], &[Some(v)]].concat();
+    let t2_unmatched = vec![Some(2), Some(20), Some(2), Some(200), None, None];
+    let t1_unmatched = vec![Some(3), Some(30), None, None, Some(3), Some(3000)];
+    let flat: Vec<(&str, Vec<JoinEdge>, Rows)> = vec![
+        (
+            "INNER JOIN t1 AS t1 ON t0.a_id = t1.b_id LEFT JOIN t2 AS t2 ON t0.a_id = t2.c_id",
+            vec![
+                edge(0, 1, "a_id", "b_id", Inner),
+                edge(0, 2, "a_id", "c_id", Left),
+            ],
+            vec![fan(1000), fan(1001), t2_unmatched.clone()],
+        ),
+        (
+            "LEFT JOIN t1 AS t1 ON t0.a_id = t1.b_id INNER JOIN t2 AS t2 ON t0.a_id = t2.c_id",
+            vec![
+                edge(0, 1, "a_id", "b_id", Left),
+                edge(0, 2, "a_id", "c_id", Inner),
+            ],
+            vec![fan(1000), fan(1001), t1_unmatched.clone()],
+        ),
+        (
+            "LEFT JOIN t1 AS t1 ON t0.a_id = t1.b_id \
+             INNER JOIN t2 AS t2 ON t0.a_id = t2.c_id AND t1.b_id = t2.c_id",
+            vec![
+                edge(0, 1, "a_id", "b_id", Left),
+                edge(0, 2, "a_id", "c_id", Inner),
+                edge(1, 2, "b_id", "c_id", Inner),
+            ],
+            vec![fan(1000), fan(1001)],
+        ),
+        (
+            "LEFT JOIN t1 AS t1 ON t0.a_id = t1.b_id LEFT JOIN t2 AS t2 ON t0.a_id = t2.c_id",
+            vec![
+                edge(0, 1, "a_id", "b_id", Left),
+                edge(0, 2, "a_id", "c_id", Left),
+            ],
+            vec![fan(1000), fan(1001), t2_unmatched, t1_unmatched],
+        ),
+    ];
+    for (joins, edges, expected) in &flat {
+        let plan = CostBasedJoinOptimizer::optimize(&tables, edges)
+            .unwrap_or_else(|| panic!("no plan for {joins}"));
+        let planned: Rows = eval_join_plan(&plan, &rels)
+            .1
+            .into_iter()
+            .map(|r| r.into_values().collect())
+            .collect();
+        assert_eq!(&planned, expected, "{joins}\n{}", plan.format_explain());
+        let sql = format!(
+            "SELECT t0.a_id, t0.a_v, t1.b_id, t1.b_v, t2.c_id, t2.c_v FROM t0 AS t0 {joins}"
+        );
+        for k in 1..=expected.len() + 1 {
+            let got = nullable_ints(&db, &format!("{sql} LIMIT {k}"));
+            assert_eq!(got, first(expected, k), "{joins} LIMIT {k}");
+        }
+    }
+
+    // Nested and right joins: edges, the SQL they come from, and its rows in output order. The
+    // second column is `t0.a_v`.
+    let four: Vec<TableStats> = tables.iter().chain([&tables[0]]).cloned().collect();
+    let no_partner = |a_id: i64, width: usize| -> Vec<Option<i64>> {
+        let mut row = vec![Some(a_id), Some(a_id * 10)];
+        row.resize(width, None);
+        row
+    };
+    let right_only = |c_id: i64, c_v: i64| vec![None, None, None, None, Some(c_id), Some(c_v)];
+    let nested: Vec<(&[TableStats], Vec<JoinEdge>, &str, Rows)> = vec![
+        // `t0 LEFT JOIN (t1 JOIN t2)`, not `(t0 x t1) LEFT JOIN t2`.
+        (
+            &tables,
+            vec![
+                edge(0, 2, "a_id", "c_id", Left),
+                edge(1, 2, "b_id", "c_id", Inner),
+            ],
+            "SELECT t0.a_id AS x0, t0.a_v AS x1, s.b_id AS x2, s.b_v AS x3, s.c_id AS x4, \
+             s.c_v AS x5 FROM t0 AS t0 LEFT JOIN \
+             (SELECT t1.b_id AS b_id, t1.b_v AS b_v, t2.c_id AS c_id, t2.c_v AS c_v \
+             FROM t1 AS t1 INNER JOIN t2 AS t2 ON t1.b_id = t2.c_id) AS s ON t0.a_id = s.c_id",
+            vec![fan(1000), fan(1001), no_partner(2, 6), no_partner(3, 6)],
+        ),
+        // `t0 JOIN (t1 LEFT JOIN t2)`
+        (
+            &tables,
+            vec![
+                edge(0, 2, "a_id", "c_id", Inner),
+                edge(1, 2, "b_id", "c_id", Left),
+            ],
+            "SELECT t0.a_id AS x0, t0.a_v AS x1, s.b_id AS x2, s.b_v AS x3, s.c_id AS x4, \
+             s.c_v AS x5 FROM t0 AS t0 INNER JOIN \
+             (SELECT t1.b_id AS b_id, t1.b_v AS b_v, t2.c_id AS c_id, t2.c_v AS c_v \
+             FROM t1 AS t1 LEFT JOIN t2 AS t2 ON t1.b_id = t2.c_id) AS s ON t0.a_id = s.c_id",
+            vec![fan(1000), fan(1001)],
+        ),
+        // `t0 LEFT JOIN (t1 JOIN t2 JOIN t3)`, where `t0` and `t1` both join `t3`.
+        (
+            &four,
+            vec![
+                edge(1, 2, "b_id", "c_id", Inner),
+                edge(1, 3, "b_id", "d_id", Inner),
+                edge(0, 3, "a_id", "d_id", Left),
+            ],
+            "SELECT t0.a_id AS x0, t0.a_v AS x1, s.b_v AS x2, s.c_v AS x3, s.d_v AS x4 \
+             FROM t0 AS t0 LEFT JOIN \
+             (SELECT t1.b_v AS b_v, t2.c_v AS c_v, t3.a_id AS d_id, t3.a_v AS d_v \
+             FROM t1 AS t1 INNER JOIN t2 AS t2 ON t1.b_id = t2.c_id \
+             INNER JOIN t0 AS t3 ON t1.b_id = t3.a_id) AS s ON t0.a_id = s.d_id",
+            vec![
+                vec![Some(1), Some(10), Some(100), Some(1000), Some(10)],
+                vec![Some(1), Some(10), Some(100), Some(1001), Some(10)],
+                no_partner(2, 5),
+                no_partner(3, 5),
+            ],
+        ),
+        // `(t0 JOIN t1) RIGHT JOIN t2`
+        (
+            &tables,
+            vec![
+                edge(0, 1, "a_id", "b_id", Inner),
+                edge(2, 0, "c_id", "a_id", Left),
+            ],
+            "SELECT t0.a_id AS x0, t0.a_v AS x1, t1.b_id AS x2, t1.b_v AS x3, t2.c_id AS x4, \
+             t2.c_v AS x5 FROM t0 AS t0 INNER JOIN t1 AS t1 ON t0.a_id = t1.b_id \
+             RIGHT JOIN t2 AS t2 ON t0.a_id = t2.c_id",
+            vec![
+                fan(1000),
+                fan(1001),
+                right_only(3, 3000),
+                right_only(9, 9000),
+                right_only(9, 9001),
+            ],
+        ),
+    ];
+    for (n, (tables, edges, sql, expected)) in nested.iter().enumerate() {
+        let reversed: Vec<JoinEdge> = edges.iter().rev().cloned().collect();
+        for edges in [edges, &reversed] {
+            let plan = CostBasedJoinOptimizer::optimize(tables, edges);
+            assert!(plan.is_none(), "{sql}\n{}", plan.unwrap().format_explain());
+        }
+        assert_eq!(&nullable_ints(&db, sql), expected, "{sql}");
+        for k in 1..=expected.len() + 1 {
+            let limited = format!("{sql} LIMIT {k}");
+            assert_eq!(nullable_ints(&db, &limited), first(expected, k), "{limited}");
+
+            // The same statement as a stored view and as the subquery of a `DELETE`.
+            db.query(&format!("CREATE VIEW nested_{n}_{k} AS {limited}")).unwrap();
+            let view = nullable_ints(&db, &format!("SELECT * FROM nested_{n}_{k}"));
+            assert_eq!(view, first(expected, k), "view of {limited}");
+            let kept = format!("kept_{n}_{k}");
+            db.query(&format!(
+                "CREATE TABLE {kept} (p Int64) ENGINE = MergeTree ORDER BY p"
+            ))
+            .unwrap();
+            db.query(&format!("INSERT INTO {kept} VALUES (10), (20), (30)"))
+                .unwrap();
+            db.query(&format!(
+                "DELETE FROM {kept} WHERE p IN (SELECT q.x1 FROM ({limited}) AS q)"
+            ))
+            .unwrap();
+            let deleted: Vec<Option<i64>> = first(expected, k).iter().map(|r| r[1]).collect();
+            let want: Rows = [10, 20, 30]
+                .into_iter()
+                .filter(|p| !deleted.contains(&Some(*p)))
+                .map(|p| vec![Some(p)])
+                .collect();
+            let got = nullable_ints(&db, &format!("SELECT p FROM {kept} ORDER BY p"));
+            assert_eq!(got, want, "DELETE by {limited}");
+        }
+    }
+
+    // More graphs without a flat list.
+    let rejected: Vec<(&str, Vec<JoinEdge>)> = vec![
+        (
+            "inner and left keys in one join after an inner join",
+            vec![
+                edge(0, 1, "a_id", "b_id", Inner),
+                edge(0, 2, "a_id", "c_id", Left),
+                edge(1, 2, "b_id", "c_id", Inner),
+            ],
+        ),
+        (
+            "left and anti in one join",
+            vec![
+                edge(0, 2, "a_id", "c_id", Left),
+                edge(1, 2, "b_id", "c_id", Anti),
+            ],
+        ),
+        (
+            "left and semi in one join",
+            vec![
+                edge(0, 2, "a_id", "c_id", Left),
+                edge(1, 2, "b_id", "c_id", Semi),
+            ],
+        ),
+        (
+            "both sides preserved",
+            vec![
+                edge(0, 2, "a_id", "c_id", Left),
+                edge(2, 0, "c_id", "a_id", Left),
+            ],
+        ),
+        ("right anti join", vec![edge(2, 0, "c_id", "a_id", Anti)]),
+        ("unknown relation", vec![edge(0, 3, "a_id", "x", Inner)]),
+        ("self join key", vec![edge(1, 1, "b_id", "b_v", Inner)]),
+    ];
+    for (graph, edges) in &rejected {
+        assert!(CostBasedJoinOptimizer::optimize(&tables, edges).is_none(), "{graph}");
+        assert!(build_written_order_plan(&tables, edges).is_none(), "{graph}");
+    }
+    assert!(CostBasedJoinOptimizer::optimize(&tables[..1], &[]).is_some());
+    assert!(CostBasedJoinOptimizer::optimize(&[], &[]).is_some());
 }
 
 // ============================================================================

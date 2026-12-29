@@ -148097,7 +148097,12 @@ fn reorder_inner_joins_with_cbo(
         };
         plan
     } else {
-        CostBasedJoinOptimizer::optimize(&tables, &edges)
+        // Always a plan here: the joins are all `INNER` and the snapshot's edges join two
+        // different relations of this statement.
+        let Some(plan) = CostBasedJoinOptimizer::optimize(&tables, &edges) else {
+            return Ok(());
+        };
+        plan
     };
     let mut cbo_order = Vec::with_capacity(stmt.joins.len() + 1);
     collect_cbo_plan_rel_order(&plan, &mut cbo_order);

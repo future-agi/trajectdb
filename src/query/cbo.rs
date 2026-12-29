@@ -781,8 +781,7 @@ fn join_next_relation(
     }
 }
 
-/// Build a left-deep join plan in written relation order `0..tables.len()` without pair
-/// enumeration, in near-linear time in relations and edges.
+/// Group `edges` by the step that joins them when relations `0..n` join in written order.
 ///
 /// Relation `i` joins the accumulated relations `0..i` through every edge whose later endpoint
 /// is `i`, exactly like the `i`-th `JOIN` clause of a flat SQL `FROM` list, so a join key may skip
@@ -791,11 +790,7 @@ fn join_next_relation(
 /// - a non-`Inner` edge preserves the later relation (`left_rel > right_rel`, a right join),
 /// - the edges that join one relation mix join types (for example `a LEFT JOIN (b JOIN c)`),
 /// - an edge names an unknown relation or joins a relation to itself.
-pub fn build_written_order_plan(
-    tables: &[TableStats],
-    edges: &[JoinEdge],
-) -> Option<JoinPlanNode> {
-    let n = tables.len();
+fn written_order_steps(n: usize, edges: &[JoinEdge]) -> Option<Vec<Vec<(&JoinEdge, bool)>>> {
     let mut edges_by_step: Vec<Vec<(&JoinEdge, bool)>> = vec![Vec::new(); n];
     for e in edges {
         let step = e.left_rel.max(e.right_rel);
@@ -810,6 +805,20 @@ pub fn build_written_order_plan(
         }
         edges_by_step[step].push((e, e.left_rel < e.right_rel));
     }
+    Some(edges_by_step)
+}
+
+/// Build a left-deep join plan in written relation order `0..tables.len()` without pair
+/// enumeration, in near-linear time in relations and edges.
+///
+/// Returns `None` when the edges are not a flat SQL `FROM` list: a right join, a relation joined
+/// through mixed join types (for example `a LEFT JOIN (b JOIN c)`), or an edge that names an
+/// unknown relation or the same relation twice.
+pub fn build_written_order_plan(
+    tables: &[TableStats],
+    edges: &[JoinEdge],
+) -> Option<JoinPlanNode> {
+    let edges_by_step = written_order_steps(tables.len(), edges)?;
     Some(left_deep_plan(tables, &edges_by_step))
 }
 
@@ -852,15 +861,24 @@ impl CostBasedJoinOptimizer {
     /// Compute the lowest-cost physical [`JoinPlanNode`] tree for `tables` and `edges` without
     /// any limit or cancellation.
     ///
+    /// Returns `None` for every join graph that [`build_written_order_plan`] cannot represent.
+    /// The caller then runs the joins as parsed. Graphs of `Inner` edges between known, distinct
+    /// relations always get a plan.
+    ///
     /// Replicated apply, leader trials, DML, DDL, migrations, and stored-view evaluation plan
     /// their joins with this function. Its join order decides which rows an unordered `LIMIT`
     /// stores, so it must stay the same in every release that replays the same log. Direct reads
     /// use [`Self::optimize_with_options`].
-    pub fn optimize(tables: &[TableStats], edges: &[JoinEdge]) -> JoinPlanNode {
+    pub fn optimize(tables: &[TableStats], edges: &[JoinEdge]) -> Option<JoinPlanNode> {
+        let edges_by_step = written_order_steps(tables.len(), edges)?;
         if tables.len() < 2 {
-            return left_deep_plan(tables, &vec![Vec::new(); tables.len()]);
+            return Some(left_deep_plan(tables, &edges_by_step));
         }
-        Self::plan_with_budget(tables, edges, &mut GreedyBudget::unbounded())
+        Some(Self::plan_with_budget(
+            tables,
+            edges,
+            &mut GreedyBudget::unbounded(),
+        ))
     }
 
     /// Compute a physical [`JoinPlanNode`] tree under explicit relation, edge, greedy-evaluation,
@@ -2478,7 +2496,7 @@ mod tests {
             },
         ];
 
-        let plan = CostBasedJoinOptimizer::optimize(&tables, &edges);
+        let plan = CostBasedJoinOptimizer::optimize(&tables, &edges).expect("flat join list");
         let explain = plan.format_explain();
         assert!(explain.contains("HashJoin"));
         assert!(explain.contains("bloom_pushdown=true"));
@@ -2530,7 +2548,7 @@ mod tests {
             JoinEdge { left_rel: 3, right_rel: 4, left_col: "k3".into(), right_col: "k3".into(), join_type: CboJoinType::Inner },
         ];
 
-        let plan = CostBasedJoinOptimizer::optimize(&tables, &edges);
+        let plan = CostBasedJoinOptimizer::optimize(&tables, &edges).expect("flat join list");
         let mut rels = HashSet::new();
         collect_rels(&plan, &mut rels);
         assert_eq!(rels.len(), 5);
@@ -2566,7 +2584,7 @@ mod tests {
                 });
             }
         }
-        let plan = CostBasedJoinOptimizer::optimize(&tables, &edges);
+        let plan = CostBasedJoinOptimizer::optimize(&tables, &edges).expect("flat join list");
         let mut rels = HashSet::new();
         collect_rels(&plan, &mut rels);
         assert_eq!(rels.len(), 15);
@@ -2588,7 +2606,7 @@ mod tests {
             JoinEdge { left_rel: 0, right_rel: 1, left_col: "id".into(), right_col: "id".into(), join_type: CboJoinType::Inner },
             JoinEdge { left_rel: 2, right_rel: 3, left_col: "id".into(), right_col: "id".into(), join_type: CboJoinType::Inner },
         ];
-        let plan = CostBasedJoinOptimizer::optimize(&tables, &edges);
+        let plan = CostBasedJoinOptimizer::optimize(&tables, &edges).expect("flat join list");
         let mut rels = HashSet::new();
         collect_rels(&plan, &mut rels);
         assert_eq!(rels.len(), 4);
@@ -2609,7 +2627,7 @@ mod tests {
             right_col: "id".into(),
             join_type: CboJoinType::Left,
         }];
-        let plan = CostBasedJoinOptimizer::optimize(&tables, &edges);
+        let plan = CostBasedJoinOptimizer::optimize(&tables, &edges).expect("flat join list");
         match &plan {
             JoinPlanNode::HashJoin {
                 build,
@@ -2692,7 +2710,8 @@ mod tests {
             }
         }
         let (_, expected_opt_cost) = oracle[(1 << n) - 1].expect("connected graph has optimal plan");
-        let dpccp_plan = CostBasedJoinOptimizer::optimize(&tables, &edges);
+        let dpccp_plan =
+            CostBasedJoinOptimizer::optimize(&tables, &edges).expect("flat join list");
         assert!(
             (dpccp_plan.estimated_cost() - expected_opt_cost).abs() <= 1e-6 * expected_opt_cost.max(1.0),
             "DPccp cost ({}) != exhaustive DPsub optimal cost ({expected_opt_cost})",
