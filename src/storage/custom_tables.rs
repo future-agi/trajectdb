@@ -32548,25 +32548,15 @@ impl CustomTableStore {
                 }
             }
 
+            /// Drop duplicates and the room they took, which `retained_bytes` would count.
             fn dedup_all(&mut self) {
-                for p in 0..SHARDS {
-                    if self.a_u128[p].len() > 1 {
-                        self.a_u128[p].sort_unstable();
-                        self.a_u128[p].dedup();
-                    }
-                    if self.b_u128[p].len() > 1 {
-                        self.b_u128[p].sort_unstable();
-                        self.b_u128[p].dedup();
-                    }
-                    if self.a_other[p].len() > 1 {
-                        self.a_other[p].sort_unstable();
-                        self.a_other[p].dedup();
-                    }
-                    if self.b_other[p].len() > 1 {
-                        self.b_other[p].sort_unstable();
-                        self.b_other[p].dedup();
-                    }
+                fn dedup<T: Ord>(keys: &mut Vec<T>) {
+                    keys.sort_unstable();
+                    keys.dedup();
+                    keys.shrink_to_fit();
                 }
+                self.a_u128.iter_mut().chain(&mut self.b_u128).for_each(dedup);
+                self.a_other.iter_mut().chain(&mut self.b_other).for_each(dedup);
             }
         }
 
@@ -33776,6 +33766,10 @@ impl CustomTableStore {
                 }
             }
         }
+
+        // The parts are merged now, so each distinct text of a dictionary is there only once.
+        total_charge
+            .release_excess(combined.as_ref().map_or(0, CtTypedColumnarTable::estimated_bytes));
 
         // Fold any un-flushed memtable rows.
         if !state.memtable.is_empty() {
@@ -153692,6 +153686,45 @@ mod maintenance_io_concurrency_tests {
             drop(store);
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    /// Repeated join keys of a segment take room only until they are told apart.
+    #[test]
+    fn self_join_keys_are_charged_without_their_duplicates() {
+        let dir = std::env::temp_dir()
+            .join(format!("trajectdb_self_join_charge_{}", generate_table_uuid()));
+        let store = CustomTableStore::open(&dir).unwrap();
+        let columns = vec![CustomColDef::new("k", CustomColType::String)];
+        let engine = CustomTableEngine::MergeTree;
+        let schema = CustomTableSchema::new("sj_charge", columns, engine, vec!["k".into()]);
+        store.create_table(schema, false).unwrap();
+        // 60,000 trace IDs, of which 40,000 appear twice. More repetition would give the segment
+        // a dictionary, which lists each key once.
+        let rows = (0..100_000u128).map(|i| {
+            let id = (i % 60_000 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835);
+            CustomRow::from([("k".to_string(), JsonValue::String(format!("{id:032x}")))])
+        });
+        store.insert_rows("sj_charge", rows.collect()).unwrap();
+        store.flush_table("sj_charge").unwrap();
+        let fits = |limit: usize| {
+            let qc = crate::query::executor::QueryExecutionContext::new(None, limit, None);
+            let _budget = enter_ct_query_budget(Some(qc.to_ct_query_budget()));
+            let joined = with_ct_worker_cap_for_test(1, || {
+                store.execute_self_join_distinct_str_keys("sj_charge", false, &[], &[], "k", true)
+            });
+            joined.is_ok_and(|n| n == Some(60_000))
+        };
+        let (mut low, mut high) = (0usize, 32 << 20);
+        assert!(fits(high));
+        while high - low > 50_000 {
+            let mid = (low + high) / 2;
+            if fits(mid) { high = mid } else { low = mid }
+        }
+        // Both sides keep 16 bytes for each of the 60,000 keys: 1.9 MB, and matching them takes
+        // more. The buffers that the 100,000 rows filled before are 2.3 MB larger.
+        assert!(high < 4_000_000, "{high} bytes");
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Side B of a self join on a remote segment filters on a thread of its own. A pattern there

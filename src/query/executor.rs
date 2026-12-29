@@ -53831,17 +53831,19 @@ fn execute_select_with_ctes_depth_inner(
                     &from_col_aliases,
                     "derived table",
                 )?;
-                // A derived FROM has exactly one consumer. Keep the schema available
-                // for binding and move the charged rows into that scan. The owner
-                // scratch remains live until the leaf has finished.
+                // A derived FROM has exactly one consumer. Keep the schema available for
+                // binding and move the rows with their charge into that scan, which gives it
+                // back as it consumes them.
+                let mut derived_scratch = QueryScratch::new_scan(qctx);
                 let mut derived = MaterializedCte::from_result(
                     *sub_res,
                     sub_col_types,
                     sub_already_ns,
                     sub_sort_types,
-                    &mut cte_scratch,
+                    &mut derived_scratch,
                 )?;
-                derived_rows = Some((synth_name.clone(), std::mem::take(&mut derived.rows)));
+                let rows = std::mem::take(&mut derived.rows);
+                derived_rows = Some((synth_name.clone(), rows, derived_scratch));
                 merged_ctes.insert(synth_name, Arc::new(derived));
             }
         }
@@ -53894,7 +53896,7 @@ fn execute_select_leaf_boxed(
     db: &TrajectDb,
     stmt: Box<SelectStmt>,
     ctes: &CteMap,
-    derived_rows: Option<(String, Vec<RowMap>)>,
+    derived_rows: Option<(String, Vec<RowMap>, QueryScratch<'_>)>,
     start: Instant,
     active_role: Option<&str>,
     session_id: &str,
@@ -54373,7 +54375,7 @@ fn execute_select_leaf_inner(
     db: &TrajectDb,
     mut stmt: SelectStmt,
     ctes: &CteMap,
-    derived_rows: Option<(String, Vec<RowMap>)>,
+    derived_rows: Option<(String, Vec<RowMap>, QueryScratch<'_>)>,
     start: Instant,
     active_role: Option<&str>,
     session_id: &str,
@@ -60580,7 +60582,10 @@ fn execute_select_leaf_inner(
                     ctx.bind_wide_sort_types_map(&cte.sort_types, Some(qual));
                 }
                 let rows = match derived_rows {
-                    Some((name, rows)) if name == low => rows,
+                    Some((name, rows, charge)) if name == low => {
+                        charge.move_into(&mut scan_scratch);
+                        rows
+                    }
                     _ => cte.mutable_rows(&mut scan_scratch)?,
                 };
                 (cte.columns.clone(), rows)
@@ -65028,6 +65033,11 @@ impl<'a> QueryScratch<'a> {
 
     pub(crate) fn absorb(&mut self, bytes: usize) {
         self.bytes = self.bytes.saturating_add(bytes);
+    }
+
+    /// Hand the whole charge to `owner`, along with the rows it covers.
+    fn move_into(mut self, owner: &mut QueryScratch<'_>) {
+        owner.absorb(std::mem::take(&mut self.bytes));
     }
 
     pub(crate) fn release_partial(&mut self, bytes: usize) {
@@ -89700,6 +89710,16 @@ fn eval_agg_expr(
                         return Ok(res.unwrap_or(JsonValue::Null));
                     }
                 }
+                // Only the result outlives this call, so only its charge may.
+                let mark = eval_thread_charged();
+                let finish = |value: JsonValue| {
+                    let charged = eval_thread_charged().saturating_sub(mark);
+                    if charged > 0 {
+                        let kept = json_value_mem_bytes(&value);
+                        ctx.release_eval_memory(charged.saturating_sub(kept));
+                    }
+                    Ok(value)
+                };
                 let mut eval_vals: Vec<Option<JsonValue>> = Vec::with_capacity(args.len());
                 for a in args {
                     if matches!(a, Expr::Lambda { .. }) {
@@ -89774,14 +89794,14 @@ fn eval_agg_expr(
                     args: lit_args,
                 };
                 if synth_temporal.is_empty() && synth_nums.is_empty() {
-                    Ok(eval_expr(&synth, projected, ctx))
+                    finish(eval_expr(&synth, projected, ctx))
                 } else {
                     let mut synth_row = projected.clone();
                     for (col_name, av) in synth_nums {
                         synth_row.insert(col_name, av);
                     }
                     if synth_temporal.is_empty() {
-                        Ok(eval_expr(&synth, &synth_row, ctx))
+                        finish(eval_expr(&synth, &synth_row, ctx))
                     } else {
                         let mut synth_types: HashMap<String, CustomColType> =
                             HashMap::with_capacity(synth_temporal.len());
@@ -89791,7 +89811,7 @@ fn eval_agg_expr(
                         }
                         let mut synth_ctx = ctx.clone();
                         synth_ctx.bind_subscript_types_map(&synth_types, None);
-                        Ok(eval_expr(&synth, &synth_row, &synth_ctx))
+                        finish(eval_expr(&synth, &synth_row, &synth_ctx))
                     }
                 }
             }
@@ -98123,10 +98143,30 @@ impl VjIntDistinctAcc {
         VjIntDistinctAcc::Small(Vec::new())
     }
 
-    // Merging moves entries already charged to the source worker. Include the
-    // spare capacity of the hash table used after the small vector fills.
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Small(vec) => vec.capacity() * std::mem::size_of::<i64>(),
+            Self::Large(set) => ct_hash_table_bytes::<i64>(set.capacity()),
+        }
+    }
+
+    /// Heap bytes once one more value is in, when the value needs a larger buffer.
+    fn grown_bytes(&self) -> Option<usize> {
+        match self {
+            Self::Small(vec) if vec.len() >= 32 => Some(ct_hash_table_bytes::<i64>(64)),
+            Self::Small(vec) if vec.len() == vec.capacity() => {
+                Some((vec.capacity() * 2).max(4) * std::mem::size_of::<i64>())
+            }
+            Self::Large(set) if set.len() == set.capacity() => {
+                Some(ct_hash_table_bytes::<i64>(set.capacity() + 1))
+            }
+            _ => None,
+        }
+    }
+
+    /// Charge the buffer behind the values, each time before it grows.
     fn insert_charged(&mut self, v: i64, budget: &VjBudget<'_>) -> Result<()> {
-        if !budget.exempt && budget.ctx.max_memory_bytes > 0 {
+        if let Some(next) = self.grown_bytes() {
             let exists = match self {
                 Self::Small(vec) => vec.contains(&v),
                 Self::Large(set) => set.contains(&v),
@@ -98134,9 +98174,21 @@ impl VjIntDistinctAcc {
             if exists {
                 return Ok(());
             }
-            budget.reserve(40)?;
+            budget.reserve(next - self.heap_bytes())?;
         }
         self.insert(v);
+        Ok(())
+    }
+
+    /// Merge a worker's values and keep only the charge of the buffer that remains.
+    fn merge_charged(&mut self, other: Self, budget: &VjBudget<'_>) -> Result<()> {
+        let before = self.heap_bytes() + other.heap_bytes();
+        self.merge(other);
+        let after = self.heap_bytes();
+        if after > before {
+            return budget.reserve(after - before);
+        }
+        budget.release(before - after);
         Ok(())
     }
     #[inline(always)]
@@ -99110,7 +99162,7 @@ impl VjAcc {
     fn merge(&mut self, other: Self, budget: &VjBudget<'_>) -> Result<()> {
         match (self, other) {
             (VjAcc::Count(a), VjAcc::Count(b)) => *a += b,
-            (VjAcc::CountDistinctInt(a), VjAcc::CountDistinctInt(b)) => a.merge(b),
+            (VjAcc::CountDistinctInt(a), VjAcc::CountDistinctInt(b)) => a.merge_charged(b, budget)?,
             (VjAcc::Sum { sum: sa, any: aa }, VjAcc::Sum { sum: sb, any: ab }) => {
                 if ab {
                     *sa += sb;
@@ -99212,24 +99264,10 @@ impl VjAcc {
                 }
             }
             (VjAcc::MinStr(a), VjAcc::MinStr(b)) => {
-                let b_len = b.as_ref().map_or(0, String::len);
-                if b.as_deref().is_some_and(|b| a.as_deref().is_none_or(|cur| b < cur)) {
-                    let old_len = a.as_ref().map_or(0, String::len);
-                    *a = b;
-                    budget.release_text(old_len);
-                } else {
-                    budget.release_text(b_len);
-                }
+                merge_text_extremum(a, b, false, budget);
             }
             (VjAcc::MaxStr(a), VjAcc::MaxStr(b)) => {
-                let b_len = b.as_ref().map_or(0, String::len);
-                if b.as_deref().is_some_and(|b| a.as_deref().is_none_or(|cur| b > cur)) {
-                    let old_len = a.as_ref().map_or(0, String::len);
-                    *a = b;
-                    budget.release_text(old_len);
-                } else {
-                    budget.release_text(b_len);
-                }
+                merge_text_extremum(a, b, true, budget);
             }
             _ => {}
         }
@@ -99591,6 +99629,41 @@ enum CtJoinLookup {
     },
 }
 
+/// Memory of a join lookup during its build.
+trait CtLookupMem {
+    type Err;
+    /// The build now holds `bytes`, temporary buffers included. Called before it allocates.
+    fn set(&mut self, bytes: usize) -> std::result::Result<(), Self::Err>;
+    /// Bytes that the build can hold at most.
+    fn free(&self) -> usize;
+}
+
+/// For lookups that their caller accounts for.
+struct CtLookupUnmetered;
+
+impl CtLookupMem for CtLookupUnmetered {
+    type Err = std::convert::Infallible;
+
+    fn set(&mut self, _bytes: usize) -> std::result::Result<(), Self::Err> {
+        Ok(())
+    }
+
+    fn free(&self) -> usize {
+        usize::MAX
+    }
+}
+
+/// Heap bytes of a hash table with room for `items` entries of type `T`.
+fn ct_hash_table_bytes<T>(items: usize) -> usize {
+    let buckets = match items {
+        0 => return 0,
+        1..=3 => 4,
+        4..=7 => 8,
+        n => (n.saturating_mul(8) / 7).next_power_of_two(),
+    };
+    buckets.saturating_mul(std::mem::size_of::<T>() + 1)
+}
+
 /// Read access to the `(key, payload)` entries a join lookup is built from.
 ///
 /// `CtJoinLookup::build_int_entries` visits entries in index order through this trait, so two
@@ -99633,7 +99706,65 @@ impl CtIntLookupEntries for CtIdentityKeyEntries<'_> {
     }
 }
 
+/// Entries `(vals[r], r)` for the listed rows of a key column, read in place.
+struct CtRowKeyEntries<'a> {
+    vals: &'a [i64],
+    rows: &'a [u32],
+}
+
+impl CtIntLookupEntries for CtRowKeyEntries<'_> {
+    #[inline(always)]
+    fn entry_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    #[inline(always)]
+    fn entry_range(&self, s: usize, e: usize) -> impl Iterator<Item = (i64, u32)> + '_ {
+        self.rows[s..e].iter().map(|&r| (self.vals[r as usize], r))
+    }
+}
+
 impl CtJoinLookup {
+    /// Estimate per row for text and two-column keys, whose tables are not metered.
+    const UNMETERED_ROW_BYTES: usize = 48;
+
+    /// Heap bytes of the finished table, without the text of string keys.
+    fn heap_bytes(&self) -> usize {
+        match self {
+            CtJoinLookup::DirectBitset { bits, .. } => bits.capacity() * 8,
+            CtJoinLookup::DirectU8 { slots, .. } => slots.capacity(),
+            CtJoinLookup::DirectU16 { slots, .. } => slots.capacity() * 2,
+            CtJoinLookup::DenseUnique { slots, .. } => slots.capacity() * 4,
+            CtJoinLookup::DenseMulti { starts, rows, .. } => {
+                (starts.capacity() + rows.capacity()) * 4
+            }
+            CtJoinLookup::HashUnique { keys, vals, .. } => {
+                keys.capacity() * 8 + vals.capacity() * 4
+            }
+            CtJoinLookup::HashUniquePartitioned { parts, .. } => parts
+                .iter()
+                .map(|(keys, vals, _)| keys.capacity() * 8 + vals.capacity() * 4)
+                .sum(),
+            CtJoinLookup::HashMulti { map, rows } => {
+                ct_hash_table_bytes::<(i64, (u32, u32))>(map.capacity()) + rows.capacity() * 4
+            }
+            CtJoinLookup::DensePairUnique { starts, keys2, vals, .. } => {
+                (starts.capacity() + vals.capacity()) * 4 + keys2.capacity() * 8
+            }
+            CtJoinLookup::HashPairUnique { keys1, keys2, vals, .. } => {
+                (keys1.capacity() + keys2.capacity()) * 8 + vals.capacity() * 4
+            }
+            CtJoinLookup::HashPairMulti { map, rows } => {
+                ct_hash_table_bytes::<((i64, i64), (u32, u32))>(map.capacity())
+                    + rows.capacity() * 4
+            }
+            CtJoinLookup::StrMulti { map, rows, .. } => {
+                ct_hash_table_bytes::<(String, (u32, u32))>(map.capacity()) + rows.capacity() * 4
+            }
+            CtJoinLookup::Positional { .. } => 0,
+        }
+    }
+
     const MAX_DENSE_SPAN: i128 = 16_000_000;
     const MAX_COMPACT_U16_SPAN: i128 = 32_000_000;
     const MAX_COMPACT_U8_SPAN: i128 = 64_000_000;
@@ -99697,14 +99828,37 @@ impl CtJoinLookup {
         allow_parallel: bool,
         per_partition: bool,
     ) -> Self {
+        let built =
+            Self::build_int_entries_metered(src, allow_parallel, per_partition, &mut CtLookupUnmetered);
+        match built {
+            Ok(lookup) => lookup,
+            Err(never) => match never {},
+        }
+    }
+
+    /// `true` when a direct-indexed structure of `bytes` fits: it is no larger than a hash table
+    /// over the same entries can get, or it leaves at least as much room as it takes.
+    fn direct_fits<M: CtLookupMem>(mem: &M, bytes: usize, entries: usize) -> bool {
+        let free = mem.free();
+        bytes <= free && (bytes <= entries.saturating_mul(48) || bytes <= free / 2)
+    }
+
+    /// Reports every allocation to `mem` first. When a faster structure does not fit, a smaller
+    /// one takes its place, with the same payloads and the same per-key match order.
+    fn build_int_entries_metered<E: CtIntLookupEntries + ?Sized, M: CtLookupMem>(
+        src: &E,
+        allow_parallel: bool,
+        per_partition: bool,
+        mem: &mut M,
+    ) -> std::result::Result<Self, M::Err> {
         use crate::storage::custom_tables::{ct_mul_hash_u64, ct_worker_count};
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering as AO};
         let n_entries = src.entry_count();
         if n_entries == 0 {
-            return CtJoinLookup::DenseUnique {
+            return Ok(CtJoinLookup::DenseUnique {
                 min: 0,
                 slots: Vec::new(),
-            };
+            });
         }
         let workers = if allow_parallel && n_entries >= Self::PARALLEL_BUILD_THRESHOLD {
             ct_worker_count().clamp(1, 16)
@@ -99771,7 +99925,11 @@ impl CtJoinLookup {
         let sized_ok = |bits_per_slot: i128| -> bool {
             !per_partition || Self::per_partition_direct_ok(span, bits_per_slot, n_entries)
         };
-        let build_dense_multi = |span_u: usize| -> Self {
+        let dense_multi_bytes = |span: i128| -> usize {
+            (span as usize).saturating_mul(12).saturating_add((n_entries + 1).saturating_mul(4))
+        };
+        let build_dense_multi = |span_u: usize, mem: &mut M| -> std::result::Result<Self, M::Err> {
+            mem.set(dense_multi_bytes(span_u as i128))?;
             let mut counts = vec![0u32; span_u];
             for (k, _) in src.entry_range(0, n_entries) {
                 let idx = ((k as i128) - (min as i128)) as usize;
@@ -99792,7 +99950,10 @@ impl CtJoinLookup {
                 rows[pos] = val;
                 cursor[idx] += 1;
             }
-            CtJoinLookup::DenseMulti { min, starts, rows }
+            drop((counts, cursor));
+            let built = CtJoinLookup::DenseMulti { min, starts, rows };
+            mem.set(built.heap_bytes())?;
+            Ok(built)
         };
 
         // 1-bit/key DirectBitset (when every key maps to slot 0, e.g. existence-only / 1-slot dim!).
@@ -99801,9 +99962,11 @@ impl CtJoinLookup {
             && span <= Self::MAX_COMPACT_U8_SPAN
             && (span <= 8_000_000 || span <= (n_entries as i128).saturating_mul(64))
             && sized_ok(Self::DIRECT_BITSET_BITS_PER_SLOT)
+            && Self::direct_fits(mem, (span as usize).div_ceil(64) * 8, n_entries)
         {
             let span_u = span as usize;
             let words = span_u.div_ceil(64);
+            mem.set(words * 8)?;
             let mut bits = vec![0u64; words];
             let mut has_dup = false;
             for (k, _) in src.entry_range(0, n_entries) {
@@ -99817,10 +99980,14 @@ impl CtJoinLookup {
                 bits[w] |= m;
             }
             if !has_dup {
-                return CtJoinLookup::DirectBitset { min, max, bits };
+                return Ok(CtJoinLookup::DirectBitset { min, max, bits });
             }
-            if span <= Self::MAX_DENSE_SPAN && sized_ok(Self::DENSE_MULTI_BUILD_BITS_PER_SLOT) {
-                return build_dense_multi(span_u);
+            drop(bits);
+            if span <= Self::MAX_DENSE_SPAN
+                && sized_ok(Self::DENSE_MULTI_BUILD_BITS_PER_SLOT)
+                && Self::direct_fits(mem, dense_multi_bytes(span), n_entries)
+            {
+                return build_dense_multi(span_u, mem);
             }
         }
 
@@ -99830,8 +99997,10 @@ impl CtJoinLookup {
             && span <= Self::MAX_COMPACT_U8_SPAN
             && (span <= 8_000_000 || span <= (n_entries as i128).saturating_mul(16))
             && sized_ok(Self::DIRECT_U8_BITS_PER_SLOT)
+            && Self::direct_fits(mem, span as usize, n_entries)
         {
             let span_u = span as usize;
+            mem.set(span_u)?;
             let mut slots = vec![u8::MAX; span_u];
             let mut has_dup = false;
             for (k, val) in src.entry_range(0, n_entries) {
@@ -99843,10 +100012,14 @@ impl CtJoinLookup {
                 slots[idx] = val as u8;
             }
             if !has_dup {
-                return CtJoinLookup::DirectU8 { min, slots };
+                return Ok(CtJoinLookup::DirectU8 { min, slots });
             }
-            if span <= Self::MAX_DENSE_SPAN && sized_ok(Self::DENSE_MULTI_BUILD_BITS_PER_SLOT) {
-                return build_dense_multi(span_u);
+            drop(slots);
+            if span <= Self::MAX_DENSE_SPAN
+                && sized_ok(Self::DENSE_MULTI_BUILD_BITS_PER_SLOT)
+                && Self::direct_fits(mem, dense_multi_bytes(span), n_entries)
+            {
+                return build_dense_multi(span_u, mem);
             }
         }
 
@@ -99856,8 +100029,10 @@ impl CtJoinLookup {
             && span <= Self::MAX_COMPACT_U16_SPAN
             && (span <= 8_000_000 || span <= (n_entries as i128).saturating_mul(8))
             && sized_ok(Self::DIRECT_U16_BITS_PER_SLOT)
+            && Self::direct_fits(mem, (span as usize) * 2, n_entries)
         {
             let span_u = span as usize;
+            mem.set(span_u * 2)?;
             let mut slots = vec![u16::MAX; span_u];
             let mut has_dup = false;
             for (k, val) in src.entry_range(0, n_entries) {
@@ -99869,19 +100044,25 @@ impl CtJoinLookup {
                 slots[idx] = val as u16;
             }
             if !has_dup {
-                return CtJoinLookup::DirectU16 { min, slots };
+                return Ok(CtJoinLookup::DirectU16 { min, slots });
             }
-            if span <= Self::MAX_DENSE_SPAN && sized_ok(Self::DENSE_MULTI_BUILD_BITS_PER_SLOT) {
-                return build_dense_multi(span_u);
+            drop(slots);
+            if span <= Self::MAX_DENSE_SPAN
+                && sized_ok(Self::DENSE_MULTI_BUILD_BITS_PER_SLOT)
+                && Self::direct_fits(mem, dense_multi_bytes(span), n_entries)
+            {
+                return build_dense_multi(span_u, mem);
             }
         }
 
         let dense_ok = span > 0
             && (span <= 4_000_000
                 || (span <= Self::MAX_DENSE_SPAN && span <= (n_entries as i128).saturating_mul(8)))
-            && sized_ok(Self::DENSE_UNIQUE_BITS_PER_SLOT);
+            && sized_ok(Self::DENSE_UNIQUE_BITS_PER_SLOT)
+            && Self::direct_fits(mem, (span as usize) * 4, n_entries);
         if dense_ok {
             let span_u = span as usize;
+            mem.set(span_u * 4)?;
             let slots: Vec<AtomicU32> = (0..span_u).map(|_| AtomicU32::new(u32::MAX)).collect();
             let has_dup = AtomicBool::new(false);
             if workers > 1 {
@@ -99919,17 +100100,22 @@ impl CtJoinLookup {
                 }
             }
             if !has_dup.load(AO::Relaxed) {
-                return CtJoinLookup::DenseUnique { min, slots };
+                return Ok(CtJoinLookup::DenseUnique { min, slots });
             }
             drop(slots);
-            if sized_ok(Self::DENSE_MULTI_BUILD_BITS_PER_SLOT) {
-                return build_dense_multi(span_u);
+            if sized_ok(Self::DENSE_MULTI_BUILD_BITS_PER_SLOT)
+                && Self::direct_fits(mem, dense_multi_bytes(span), n_entries)
+            {
+                return build_dense_multi(span_u, mem);
             }
-            // Per-partition rule: sparse duplicate keys go to the hash variants below.
+            // Per-partition or memory rule: duplicate keys go to the hash variants below.
         }
 
-        // Parallel 16-way partitioned HashUnique build for `>= 100_000` sparse keys!
-        if workers > 1 {
+        // Parallel 16-way partitioned HashUnique build for `>= 100_000` sparse keys! It holds a
+        // second copy of the entries, so it needs room for that and for the largest tables.
+        let partitioned_max = n_entries.saturating_mul(24 + 48).saturating_add(1 << 16);
+        if workers > 1 && partitioned_max <= mem.free() {
+            mem.set(partitioned_max)?;
             const N_PARTS: usize = 16;
             const PART_SHIFT: u32 = 60;
             const PART_MASK: usize = N_PARTS - 1;
@@ -99983,17 +100169,21 @@ impl CtJoinLookup {
                     Some((keys, vals, mask))
                 });
             if built_parts.iter().all(Option::is_some) {
-                return CtJoinLookup::HashUniquePartitioned {
+                drop(per_worker_buckets);
+                let built = CtJoinLookup::HashUniquePartitioned {
                     parts: built_parts.into_iter().map(Option::unwrap).collect(),
                     part_shift: PART_SHIFT,
                     part_mask: PART_MASK,
                 };
+                mem.set(built.heap_bytes())?;
+                return Ok(built);
             }
         }
 
         // Sparse int keys: try open-addressed HashUnique first (12 bytes/slot!).
         let cap = (n_entries.saturating_mul(2)).max(16).next_power_of_two();
         let mask = cap - 1;
+        mem.set(cap.saturating_mul(12))?;
         let mut keys = vec![0i64; cap];
         let mut vals = vec![0u32; cap];
         let mut has_dup = false;
@@ -100020,25 +100210,34 @@ impl CtJoinLookup {
             }
         }
         if !has_dup {
-            return CtJoinLookup::HashUnique { keys, vals, mask };
+            return Ok(CtJoinLookup::HashUnique { keys, vals, mask });
         }
+        drop((keys, vals));
 
-        // Sparse duplicate keys -> HashMulti CSR.
-        let mut grouped: HashMap<i64, Vec<u32>, FastBuildHasher> =
-            HashMap::with_capacity_and_hasher(n_entries, FastBuildHasher::new());
-        for (k, val) in src.entry_range(0, n_entries) {
-            grouped.entry(k).or_default().push(val);
-        }
+        // Sparse duplicate keys -> HashMulti CSR: count each key, give it a range of `rows`, and
+        // fill the ranges in entry order.
+        mem.set(
+            ct_hash_table_bytes::<(i64, (u32, u32))>(n_entries)
+                .saturating_add(n_entries.saturating_mul(4)),
+        )?;
         let mut map: HashMap<i64, (u32, u32), FastBuildHasher> =
-            HashMap::with_capacity_and_hasher(grouped.len(), FastBuildHasher::new());
-        let mut rows = Vec::with_capacity(n_entries);
-        for (k, list) in grouped {
-            let start = rows.len() as u32;
-            let len = list.len() as u32;
-            rows.extend_from_slice(&list);
-            map.insert(k, (start, len));
+            HashMap::with_capacity_and_hasher(n_entries, FastBuildHasher::new());
+        for (k, _) in src.entry_range(0, n_entries) {
+            map.entry(k).or_insert((0, 0)).1 += 1;
         }
-        CtJoinLookup::HashMulti { map, rows }
+        let mut next = 0u32;
+        for (start, len) in map.values_mut() {
+            *start = next;
+            next += std::mem::take(len);
+        }
+        let mut rows = vec![0u32; n_entries];
+        for (k, val) in src.entry_range(0, n_entries) {
+            if let Some((start, len)) = map.get_mut(&k) {
+                rows[(*start + *len) as usize] = val;
+                *len += 1;
+            }
+        }
+        Ok(CtJoinLookup::HashMulti { map, rows })
     }
 
     fn build_int_pair_keys(pairs: &[(i64, i64, u32)]) -> Self {
@@ -100169,25 +100368,82 @@ impl CtJoinLookup {
         CtJoinLookup::HashPairMulti { map, rows }
     }
 
+    /// `mem` ends up with the size of the table that was built.
     fn build_from_key(
         tbl: &crate::storage::custom_tables::CtTypedColumnarTable,
         key: VjJoinKey,
         active_rows: &[u32],
-    ) -> Option<Self> {
-        Self::build_from_key_opts(tbl, key, active_rows, true)
+        mem: &mut VjHold<'_, '_>,
+    ) -> Result<Option<Self>> {
+        use crate::storage::custom_tables::CtTypedCol;
+        if let VjJoinKey::Single(cr) = key
+            && let CtTypedCol::Int64 { vals, nulls } = &tbl.cols[cr.col]
+        {
+            // The rows without a null key are listed first.
+            let mut row_mem = VjHold::new(mem.budget);
+            if nulls.is_some() {
+                row_mem.set(active_rows.len().saturating_mul(4))?;
+            }
+            return Self::build_from_int_col(vals, nulls.as_deref(), active_rows, true, mem).map(Some);
+        }
+        let estimate = active_rows.len().saturating_mul(Self::UNMETERED_ROW_BYTES);
+        mem.set(estimate)?;
+        let built = Self::build_from_other_key(tbl, key, active_rows);
+        mem.set(built.as_ref().map_or(0, |b| b.heap_bytes().min(estimate)))?;
+        Ok(built)
     }
 
-    fn build_from_key_opts(
-        tbl: &crate::storage::custom_tables::CtTypedColumnarTable,
-        key: VjJoinKey,
+    #[cfg(test)]
+    fn build_from_col_opts(
+        col: &crate::storage::custom_tables::CtTypedCol,
         active_rows: &[u32],
         allow_parallel: bool,
     ) -> Option<Self> {
+        let crate::storage::custom_tables::CtTypedCol::Int64 { vals, nulls } = col else {
+            return Self::build_from_text_col(col, active_rows);
+        };
+        let mem = &mut CtLookupUnmetered;
+        Self::build_from_int_col(vals, nulls.as_deref(), active_rows, allow_parallel, mem).ok()
+    }
+
+    fn build_from_int_col<M: CtLookupMem>(
+        vals: &[i64],
+        nulls: Option<&[u8]>,
+        active_rows: &[u32],
+        allow_parallel: bool,
+        mem: &mut M,
+    ) -> std::result::Result<Self, M::Err> {
+        let Some(bitmap) = nulls else {
+            // Every row active and no null bitmap: use `Positional` when the keys are
+            // `vals[0], vals[0] + 1, ...` in row order, else build from the column in place. A
+            // present null bitmap, even with no null set, keeps the general path.
+            let (all_rows, positional) = Self::classify_all_rows(vals, active_rows, allow_parallel);
+            if positional {
+                mem.set(0)?;
+                return Ok(CtJoinLookup::Positional { min: vals[0], len: vals.len() });
+            }
+            if all_rows {
+                let entries = CtIdentityKeyEntries(vals);
+                return Self::build_int_entries_metered(&entries, allow_parallel, false, mem);
+            }
+            let entries = CtRowKeyEntries { vals, rows: active_rows };
+            return Self::build_int_entries_metered(&entries, allow_parallel, false, mem);
+        };
+        let has_key = |r: u32| (bitmap[r as usize >> 3] & (1u8 << (r & 7))) == 0;
+        let mut rows = Vec::with_capacity(active_rows.len());
+        rows.extend(active_rows.iter().copied().filter(|&r| has_key(r)));
+        let entries = CtRowKeyEntries { vals, rows: &rows };
+        Self::build_int_entries_metered(&entries, allow_parallel, false, mem)
+    }
+
+    fn build_from_other_key(
+        tbl: &crate::storage::custom_tables::CtTypedColumnarTable,
+        key: VjJoinKey,
+        active_rows: &[u32],
+    ) -> Option<Self> {
         use crate::storage::custom_tables::CtTypedCol;
         match key {
-            VjJoinKey::Single(cr) => {
-                Self::build_from_col_opts(&tbl.cols[cr.col], active_rows, allow_parallel)
-            }
+            VjJoinKey::Single(cr) => Self::build_from_text_col(&tbl.cols[cr.col], active_rows),
             VjJoinKey::PairInt(c1, c2) => {
                 let (
                     CtTypedCol::Int64 {
@@ -100217,49 +100473,12 @@ impl CtJoinLookup {
         }
     }
 
-    fn build_from_col_opts(
+    fn build_from_text_col(
         col: &crate::storage::custom_tables::CtTypedCol,
         active_rows: &[u32],
-        allow_parallel: bool,
     ) -> Option<Self> {
         use crate::storage::custom_tables::CtTypedCol;
         match col {
-            CtTypedCol::Int64 { vals, nulls } => {
-                // Every row active and no null bitmap: build from the column in place, and use
-                // `Positional` when the keys are `vals[0], vals[0] + 1, ...` in row order. A
-                // present null bitmap, even with no null set, keeps the general path.
-                if nulls.is_none() && active_rows.len() == vals.len() {
-                    let (all_rows, positional) =
-                        Self::classify_all_rows(vals, active_rows, allow_parallel);
-                    if positional {
-                        return Some(CtJoinLookup::Positional {
-                            min: vals[0],
-                            len: vals.len(),
-                        });
-                    }
-                    if all_rows {
-                        return Some(Self::build_int_entries(
-                            &CtIdentityKeyEntries(vals.as_slice()),
-                            allow_parallel,
-                            false,
-                        ));
-                    }
-                }
-                let mut pairs: Vec<(i64, u32)> = Vec::with_capacity(active_rows.len());
-                if let Some(nbm) = nulls {
-                    for &r in active_rows {
-                        let ru = r as usize;
-                        if (nbm[ru >> 3] & (1u8 << (ru & 7))) == 0 {
-                            pairs.push((vals[ru], r));
-                        }
-                    }
-                } else {
-                    for &r in active_rows {
-                        pairs.push((vals[r as usize], r));
-                    }
-                }
-                Some(Self::build_int_pairs_opts(&pairs, allow_parallel))
-            }
             CtTypedCol::DictStr { .. } | CtTypedCol::PlainStr { .. } => {
                 let mut grouped: HashMap<String, Vec<u32>, FastBuildHasher> =
                     HashMap::with_capacity_and_hasher(active_rows.len(), FastBuildHasher::new());
@@ -101284,6 +101503,222 @@ impl VjCompactSlotAssigner {
     }
 }
 
+/// Merge the text extremum of another worker. Each worker charged its own text, so the one that
+/// is dropped gives its bytes back.
+fn merge_text_extremum(a: &mut Option<String>, b: Option<String>, max: bool, budget: &VjBudget<'_>) {
+    let wins = match (a.as_deref(), b.as_deref()) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(cur), Some(new)) => if max { new > cur } else { new < cur },
+    };
+    let dropped = if wins { std::mem::replace(a, b) } else { b };
+    budget.release(dropped.map_or(0, |text| text.len()));
+}
+
+/// Aggregate state of a vectorized left join.
+#[derive(Clone)]
+enum LjAcc {
+    Count(u64),
+    Sum {
+        int_sum: i128,
+        float_sum: f64,
+        has_float: bool,
+        overflowed: bool,
+        wide_mode: VjSumWideMode,
+        any: bool,
+    },
+    Avg {
+        int_sum: i128,
+        float_sum: f64,
+        has_float: bool,
+        overflowed: bool,
+        count: u64,
+    },
+    MinInt(Option<i64>),
+    MaxInt(Option<i64>),
+    MinFloat(Option<f64>),
+    MaxFloat(Option<f64>),
+    MinBool(Option<bool>),
+    MaxBool(Option<bool>),
+    MinStr(Option<String>),
+    MaxStr(Option<String>),
+}
+
+
+impl LjAcc {
+    fn merge(&mut self, other: Self, budget: &VjBudget<'_>) -> Result<()> {
+        match (self, other) {
+            (Self::Count(a), Self::Count(b)) => *a += b,
+            (
+                Self::Sum {
+                    int_sum: ia,
+                    float_sum: fa,
+                    has_float: hfa,
+                    overflowed: oa,
+                    any: aa,
+                    ..
+                },
+                Self::Sum {
+                    int_sum: ib,
+                    float_sum: fb,
+                    has_float: hfb,
+                    overflowed: ob,
+                    any: ab,
+                    ..
+                },
+            ) => {
+                if ab {
+                    if *hfa || hfb || *oa || ob {
+                        let av = if *hfa || *oa { *fa } else { *ia as f64 };
+                        let bv = if hfb || ob { fb } else { ib as f64 };
+                        *fa = av + bv;
+                        *hfa |= hfb;
+                        *oa |= ob;
+                    } else if let Some(s) = ia.checked_add(ib) {
+                        *ia = s;
+                    } else {
+                        *fa = (*ia as f64) + (ib as f64);
+                        *oa = true;
+                    }
+                    *aa = true;
+                }
+            }
+            (
+                Self::Avg {
+                    int_sum: ia,
+                    float_sum: fa,
+                    has_float: hfa,
+                    overflowed: oa,
+                    count: ca,
+                },
+                Self::Avg {
+                    int_sum: ib,
+                    float_sum: fb,
+                    has_float: hfb,
+                    overflowed: ob,
+                    count: cb,
+                },
+            ) => {
+                if cb > 0 {
+                    if *hfa || hfb || *oa || ob {
+                        let av = if *hfa || *oa { *fa } else { *ia as f64 };
+                        let bv = if hfb || ob { fb } else { ib as f64 };
+                        *fa = av + bv;
+                        *hfa |= hfb;
+                        *oa |= ob;
+                    } else if let Some(s) = ia.checked_add(ib) {
+                        *ia = s;
+                    } else {
+                        *fa = (*ia as f64) + (ib as f64);
+                        *oa = true;
+                    }
+                    *ca += cb;
+                }
+            }
+            (Self::MinInt(a), Self::MinInt(Some(b))) => {
+                if a.is_none_or(|c| b < c) {
+                    *a = Some(b);
+                }
+            }
+            (Self::MaxInt(a), Self::MaxInt(Some(b))) => {
+                if a.is_none_or(|c| b > c) {
+                    *a = Some(b);
+                }
+            }
+            (Self::MinFloat(a), Self::MinFloat(Some(b))) => {
+                let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
+                if !(skip_nan && b.is_nan())
+                    && a.is_none_or(|c| f64_replaces_extremum(b, c, false, skip_nan))
+                {
+                    *a = Some(b);
+                }
+            }
+            (Self::MaxFloat(a), Self::MaxFloat(Some(b))) => {
+                let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
+                if !(skip_nan && b.is_nan())
+                    && a.is_none_or(|c| f64_replaces_extremum(b, c, true, skip_nan))
+                {
+                    *a = Some(b);
+                }
+            }
+            (Self::MinBool(a), Self::MinBool(Some(b))) => {
+                if a.is_none_or(|c| !b && c) {
+                    *a = Some(b);
+                }
+            }
+            (Self::MaxBool(a), Self::MaxBool(Some(b))) => {
+                if a.is_none_or(|c| b && !c) {
+                    *a = Some(b);
+                }
+            }
+            (Self::MinStr(a), Self::MinStr(b)) => {
+                merge_text_extremum(a, b, false, budget);
+            }
+            (Self::MaxStr(a), Self::MaxStr(b)) => {
+                merge_text_extremum(a, b, true, budget);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn finalize(&self, exact_int_agg: bool) -> JsonValue {
+        match self {
+            Self::Count(c) => JsonValue::Int(*c as i64),
+            Self::Sum {
+                int_sum,
+                float_sum,
+                has_float,
+                overflowed,
+                wide_mode,
+                any,
+            } => {
+                if !*any {
+                    JsonValue::Null
+                } else if *has_float || *overflowed {
+                    JsonValue::Float(*float_sum)
+                } else if let Ok(v) = i64::try_from(*int_sum) {
+                    JsonValue::Int(v)
+                } else if exact_int_agg
+                    && (matches!(wide_mode, VjSumWideMode::Int128 | VjSumWideMode::UInt128)
+                        || (matches!(wide_mode, VjSumWideMode::UInt64)
+                            && *int_sum >= 0
+                            && *int_sum <= u64::MAX as i128))
+                {
+                    JsonValue::String(int_sum.to_string())
+                } else {
+                    JsonValue::Float(*int_sum as f64)
+                }
+            }
+            Self::Avg {
+                int_sum,
+                float_sum,
+                has_float,
+                overflowed,
+                count,
+            } => {
+                if *count == 0 {
+                    JsonValue::Null
+                } else if *has_float || *overflowed {
+                    JsonValue::Float(*float_sum / (*count as f64))
+                } else if exact_int_agg {
+                    JsonValue::Float(exact_i128_div_to_f64(*int_sum, *count))
+                } else {
+                    JsonValue::Float((*int_sum as f64) / (*count as f64))
+                }
+            }
+            Self::MinInt(v) | Self::MaxInt(v) => v.map_or(JsonValue::Null, JsonValue::Int),
+            Self::MinFloat(v) | Self::MaxFloat(v) => {
+                v.map_or(JsonValue::Null, JsonValue::Float)
+            }
+            Self::MinBool(v) | Self::MaxBool(v) => v.map_or(JsonValue::Null, JsonValue::Bool),
+            Self::MinStr(v) | Self::MaxStr(v) => {
+                v.as_ref().map_or(JsonValue::Null, |s| JsonValue::String(s.clone()))
+            }
+        }
+    }
+}
+
 /// All workers share one reservation for the typed dimensions, group state and
 /// retained output. A returned column charge is transferred here exactly once.
 struct VjBudget<'a> {
@@ -101324,15 +101759,13 @@ impl<'a> VjBudget<'a> {
         if new.len() >= old {
             return self.reserve(new.len() - old);
         }
-        if !self.exempt && self.ctx.max_memory_bytes > 0 {
-            self.held.fetch_sub(old - new.len(), AtomicOrdering::Relaxed);
-            self.ctx.release_memory(old - new.len());
-        }
+        self.release(old - new.len());
         Ok(())
     }
 
+    /// Give back `bytes` that `reserve` took on this budget.
     #[inline]
-    fn release_text(&self, bytes: usize) {
+    fn release(&self, bytes: usize) {
         if bytes == 0 || self.exempt || self.ctx.max_memory_bytes == 0 {
             return;
         }
@@ -101380,6 +101813,92 @@ impl Drop for VjBudget<'_> {
         self.ctx.release_memory(*self.held.get_mut());
     }
 }
+
+/// Working memory of one step on a [`VjBudget`]. `set` makes the charge follow what the step
+/// holds now, and the end of the scope gives it back, also when another plan takes over.
+/// Declare it before the tables it covers, so that they are dropped first.
+struct VjHold<'b, 'a> {
+    budget: &'b VjBudget<'a>,
+    /// Part of `bytes` that `set` leaves alone.
+    pinned: usize,
+    bytes: usize,
+}
+
+impl<'b, 'a> VjHold<'b, 'a> {
+    fn new(budget: &'b VjBudget<'a>) -> Self {
+        Self { budget, pinned: 0, bytes: 0 }
+    }
+
+    fn set(&mut self, bytes: usize) -> Result<()> {
+        let next = self.pinned.saturating_add(bytes);
+        if next > self.bytes {
+            self.budget.reserve(next - self.bytes)?;
+        } else {
+            self.budget.release(self.bytes - next);
+        }
+        self.bytes = next;
+        Ok(())
+    }
+
+    /// Like `set`, but `false` when the budget has no room: the caller then takes another plan.
+    fn try_set(&mut self, bytes: usize) -> Result<bool> {
+        match self.set(bytes) {
+            Ok(()) => Ok(true),
+            Err(DbError::ResourceExhausted(_)) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Lookup over the folded `key -> slot` pairs, or `None` when the budget has no room.
+    fn try_fold_lookup(&mut self, pairs: &[(i64, u32)]) -> Result<Option<CtJoinLookup>> {
+        match CtJoinLookup::build_int_entries_metered(pairs, true, false, self) {
+            Ok(lookup) => Ok(Some(lookup)),
+            Err(DbError::ResourceExhausted(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// The step has dropped its temporary buffers and keeps tables of `bytes`.
+    fn settle(&mut self, bytes: usize) -> Result<()> {
+        self.pinned = 0;
+        self.set(bytes)
+    }
+
+    /// Keep the current charge under later calls of `set`.
+    fn pin(&mut self) {
+        self.pinned = self.bytes;
+    }
+
+    /// Leave the charge with the budget, for tables that live as long as the query.
+    fn keep(mut self) {
+        self.bytes = 0;
+    }
+}
+
+impl Drop for VjHold<'_, '_> {
+    fn drop(&mut self) {
+        self.budget.release(self.bytes);
+    }
+}
+
+impl CtLookupMem for VjHold<'_, '_> {
+    type Err = DbError;
+
+    fn set(&mut self, bytes: usize) -> Result<()> {
+        VjHold::set(self, bytes)
+    }
+
+    fn free(&self) -> usize {
+        let ctx = self.budget.ctx;
+        if self.budget.exempt || ctx.max_memory_bytes == 0 {
+            return usize::MAX;
+        }
+        ctx.max_memory_bytes
+            .saturating_sub(ctx.used_bytes.load(AtomicOrdering::Relaxed))
+            .saturating_add(self.bytes - self.pinned)
+    }
+}
+
 /// Late Dimension Materialization descriptor ( and general PK-FD Top-K queries!):
 /// defers loading heavy non-filter/non-sort payload columns (e.g. `c_name, c_address, c_phone,
 /// c_comment`) on a unique-PK dimension `dim_rel` until AFTER Top-K selects ONLY the K winning PKs!
@@ -101666,6 +102185,7 @@ fn try_execute_copart_ctseg_join_agg(
         stride: usize,
         est_active: usize,
     }
+    let mut branch_mem = VjHold::new(budget);
     let mut sibling_branches: Vec<SiblingBranch<'_>> = Vec::new();
     for &root_dim in &children[probe_rel] {
         if root_dim == copart_dim {
@@ -101696,7 +102216,8 @@ fn try_execute_copart_ctseg_join_agg(
             continue;
         }
         let root_tbl = global_dims[root_dim].unwrap();
-        budget.reserve(active_rows[root_dim].len().saturating_mul(32usize.saturating_add(stride.saturating_mul(4))))?;
+        branch_mem.pin();
+        branch_mem.set(active_rows[root_dim].len().saturating_mul(32usize.saturating_add(stride.saturating_mul(4))))?;
         let mut tuple_rows: Vec<u32> = Vec::with_capacity(active_rows[root_dim].len() * stride);
         let mut int_pairs: Vec<(i64, u32)> = Vec::new();
         let mut pair_int_keys: Vec<(i64, i64, u32)> = Vec::new();
@@ -103598,7 +104119,11 @@ fn try_stream_probe_ctseg_join_rows(
         let can_fold_int_key = matches!(root_tbl.cols[dim_kcol.col], CtTypedCol::Int64 { .. })
             && probe_col_kinds.get(probe_kcol.col).copied() == Some(1);
 
-        if can_fold_int_key {
+        // Folding is a shortcut. Without room for its tables, the plans below take over.
+        'fold: {
+            if !can_fold_int_key {
+                break 'fold;
+            }
             let mut subtree_nodes: Vec<usize> = Vec::new();
             fn collect_subtree_s1(u: usize, children: &[Vec<usize>], out: &mut Vec<usize>) {
                 for &c in &children[u] {
@@ -103637,12 +104162,29 @@ fn try_stream_probe_ctseg_join_rows(
                 }
             }
 
-            budget.reserve(active_rows[root_dim].len().saturating_mul(48usize.saturating_add(n_rels.saturating_mul(4))))?;
+            let slot_map_rows = match fd_pk_dim {
+                Some(d) if d != root_dim => dims[d].as_ref().unwrap().row_count,
+                _ => 0,
+            };
+            // Pairs, one representative row per slot, and the rows that already have a slot.
+            let fold_bytes = active_rows[root_dim]
+                .len()
+                .saturating_mul(n_rels.saturating_mul(4).saturating_add(16))
+                .saturating_add(slot_map_rows.saturating_mul(4));
+            let group_key_bytes = if fd_pk_dim.is_none() {
+                effective_group_exprs.len().saturating_mul(48).saturating_add(64)
+            } else {
+                0
+            };
+            let mut fold_mem = VjHold::new(budget);
+            if !fold_mem.try_set(fold_bytes)? {
+                break 'fold;
+            }
             let mut slot_rep_flat: Vec<u32> = Vec::new();
             let mut key_to_slot_pairs: Vec<(i64, u32)> =
                 Vec::with_capacity(active_rows[root_dim].len());
             let mut dim_row_to_slot: Vec<u32> = match fd_pk_dim {
-                Some(d) if d != root_dim => vec![u32::MAX; dims[d].as_ref().unwrap().row_count],
+                Some(d) if d != root_dim => vec![u32::MAX; slot_map_rows],
                 _ => Vec::new(),
             };
             let can_compact_gkey = fd_pk_dim.is_none()
@@ -103679,7 +104221,13 @@ fn try_stream_probe_ctseg_join_rows(
 
             let mut cur_rows = vec![0usize; n_rels];
             for (i, &r_root) in active_rows[root_dim].iter().enumerate() {
-                if i & 1023 == 0 { budget.check()?; }
+                if i & 1023 == 0 {
+                    budget.check()?;
+                    let slots = slot_rep_flat.len() / n_rels;
+                    if !fold_mem.try_set(fold_bytes.saturating_add(slots.saturating_mul(group_key_bytes)))? {
+                        break 'fold;
+                    }
+                }
                 let ru = r_root as usize;
                 let Some(pk_val) = root_tbl.cols[dim_kcol.col].int_at(ru) else {
                     continue;
@@ -103784,7 +104332,14 @@ fn try_stream_probe_ctseg_join_rows(
                 drop(guard_opt.take());
                 return Ok(Some((Vec::new(), true)));
             }
-            let folded_lookup = CtJoinLookup::build_int_pairs(&key_to_slot_pairs);
+            drop((gkey_to_slot, compact_slots, dim_row_to_slot));
+            slot_rep_flat.shrink_to_fit();
+            fold_mem.pin();
+            let Some(folded_lookup) = fold_mem.try_fold_lookup(&key_to_slot_pairs)? else {
+                break 'fold;
+            };
+            drop(key_to_slot_pairs);
+            fold_mem.settle((slot_rep_flat.capacity() * 4).saturating_add(folded_lookup.heap_bytes()))?;
 
             // S1-A: Single probe-only `SUM(expr)` up to `2_000_000` slots!
             if num_slots <= MAX_S1_SLOTS
@@ -104773,6 +105328,7 @@ fn try_stream_probe_ctseg_join_rows(
         est_active: usize,
     }
 
+    let mut branch_mem = VjHold::new(budget);
     let mut branches: Vec<StreamFoldedBranch<'_>> = Vec::with_capacity(children[probe_rel].len());
     for &root_dim in &children[probe_rel] {
         let mut branch_rels: Vec<usize> = vec![root_dim];
@@ -104807,7 +105363,8 @@ fn try_stream_probe_ctseg_join_rows(
             continue;
         }
         let root_tbl = dims[root_dim].as_ref().unwrap();
-        budget.reserve(active_rows[root_dim].len().saturating_mul(32usize.saturating_add(stride.saturating_mul(4))))?;
+        branch_mem.pin();
+        branch_mem.set(active_rows[root_dim].len().saturating_mul(32usize.saturating_add(stride.saturating_mul(4))))?;
         let mut tuple_rows: Vec<u32> = Vec::with_capacity(active_rows[root_dim].len() * stride);
         let mut int_pairs: Vec<(i64, u32)> = Vec::new();
         let mut pair_int_keys: Vec<(i64, i64, u32)> = Vec::new();
@@ -105741,7 +106298,8 @@ fn try_stream_probe_ctseg_join_rows(
                     let (seg_idx, seg_min, seg_max) = ranges_ref[si];
                     let span = ((seg_max as i128) - (seg_min as i128) + 1) as usize;
                     let sw = span.div_ceil(64);
-                    budget.reserve(span.saturating_mul(9))?;
+                    let mut seg_mem = VjHold::new(budget);
+                    seg_mem.set(span.saturating_mul(9))?;
                     let st_cell = Mutex::new((
                         vec![0.0f64; span],
                         vec![0u64; sw],
@@ -109540,11 +110098,13 @@ fn try_execute_vectorized_ctseg_join_agg(
         }
 
         // Build `CtJoinLookup` on `u`'s parent-facing join key (single OR composite 2-int pair)!
-        budget.reserve(surviving.len().saturating_mul(48))?;
         let my_k = my_key_col[u].unwrap();
-        let Some(lkp) = CtJoinLookup::build_from_key(tbl_ref, my_k, &surviving) else {
+        let mut lkp_mem = VjHold::new(&budget);
+        let Some(lkp) = CtJoinLookup::build_from_key(tbl_ref, my_k, &surviving, &mut lkp_mem)?
+        else {
             return Ok(None);
         };
+        lkp_mem.keep();
         let lkp_is_unique = lkp.is_unique();
         lookups[u] = Some(lkp);
 
@@ -110051,7 +110611,7 @@ fn try_execute_vectorized_ctseg_join_agg(
         let c_rc = c_tbl.row_count;
         tables_opt[c] = Some(c_tbl);
         let c_ref = tables_opt[c].as_ref().unwrap();
-        budget.reserve(c_rc.saturating_mul(52))?;
+        budget.reserve(c_rc.saturating_mul(4))?;
         let mut c_surv: Vec<u32> = Vec::with_capacity(c_rc);
         for r in 0..c_rc {
             if r & 1023 == 0 { budget.check()?; }
@@ -110088,10 +110648,13 @@ fn try_execute_vectorized_ctseg_join_agg(
                 having_pred.as_ref(),
             )));
         }
-        let Some(c_lkp) = CtJoinLookup::build_from_key(c_ref, my_key_col[c].unwrap(), &c_surv)
+        let mut lkp_mem = VjHold::new(&budget);
+        let Some(c_lkp) =
+            CtJoinLookup::build_from_key(c_ref, my_key_col[c].unwrap(), &c_surv, &mut lkp_mem)?
         else {
             return Ok(None);
         };
+        lkp_mem.keep();
         lookups[c] = Some(c_lkp);
         if c_surv.len() <= MAX_BLOOM_PUSH_KEYS
             && (c_surv.len() <= 1_000 || c_surv.len().saturating_mul(4) < rels[c].base_rows.saturating_mul(3))
@@ -110503,9 +111066,18 @@ fn try_execute_vectorized_ctseg_join_agg(
         let can_fold_int_key = matches!(tables[root_dim].cols[dim_kcol.col], CtTypedCol::Int64 { .. })
             && matches!(tables[probe_rel].cols[probe_kcol.col], CtTypedCol::Int64 { .. });
 
-        if can_fold_int_key {
+        // Folding is a shortcut. Without room for its tables, mode J2 takes over.
+        'fold: {
+            if !can_fold_int_key {
+                break 'fold;
+            }
+            // Pairs, and one representative row per slot.
+            let rep_bytes = n_rels.saturating_mul(8).saturating_add(24);
+            let mut fold_mem = VjHold::new(&budget);
+            if !fold_mem.try_set(active_rows[root_dim].len().saturating_mul(rep_bytes.saturating_add(16)))? {
+                break 'fold;
+            }
             let mut slot_rep_rows: Vec<Vec<usize>> = Vec::new();
-            budget.reserve(active_rows[root_dim].len().saturating_mul(48usize.saturating_add(n_rels.saturating_mul(8))))?;
             let mut key_to_slot_pairs: Vec<(i64, u32)> =
                 Vec::with_capacity(active_rows[root_dim].len());
             let mut gkey_to_slot: HashMap<Vec<VjGroupKey>, u32, FastBuildHasher> =
@@ -110584,7 +111156,15 @@ fn try_execute_vectorized_ctseg_join_agg(
                     having_pred.as_ref(),
                 )));
             }
-            let folded_lookup = CtJoinLookup::build_int_pairs(&key_to_slot_pairs);
+            drop(gkey_to_slot);
+            fold_mem.pin();
+            let Some(folded_lookup) = fold_mem.try_fold_lookup(&key_to_slot_pairs)? else {
+                break 'fold;
+            };
+            drop(key_to_slot_pairs);
+            fold_mem.settle(
+                num_slots.saturating_mul(rep_bytes).saturating_add(folded_lookup.heap_bytes()),
+            )?;
 
             if num_slots <= 65_536
                 && agg_specs.len() == 1
@@ -112149,6 +112729,7 @@ fn compute_ctseg_left_join_key_counts(
     // Step 1: Parallel `.ctseg` scan of `left_tbl.[left_k_col]` -> `(min_k, max_k, chunks, has_null)`.
     type LeftChunk = (i64, i64, Vec<i64>, bool);
     let left_pool: Mutex<Vec<LeftChunk>> = Mutex::new(Vec::new());
+    let left_key_bytes = AtomicUsize::new(0);
     let left_streamed = db.custom_tables().scan_segment_tiles_for_join(
         &left_actual,
         left_apply_final,
@@ -112159,6 +112740,7 @@ fn compute_ctseg_left_join_key_counts(
                 return Ok(());
             }
             mem.reserve(tile.row_count.saturating_mul(8))?;
+            left_key_bytes.fetch_add(tile.row_count.saturating_mul(8), AtomicOrdering::Relaxed);
             let (mut lmin, mut lmax, mut keys, mut has_null) = {
                 let mut g = left_pool
                     .lock()
@@ -112268,6 +112850,7 @@ fn compute_ctseg_left_join_key_counts(
                     left_mult[idx] = left_mult[idx].saturating_add(1);
                 }
             }
+            mem.release(left_key_bytes.into_inner());
 
             // Push exact f64-representable zone-map bounds on `right_k_col` when `left_preds` narrowed the range!
             if !left_preds.is_empty()
@@ -112422,6 +113005,7 @@ fn compute_ctseg_left_join_key_counts(
             *left_mult.entry(k).or_insert(0) += 1;
         }
     }
+    mem.release(left_key_bytes.into_inner());
     let left_mult_ref = &left_mult;
     let rpool: Mutex<Vec<FastHashMap<i64, u32>>> = Mutex::new(Vec::new());
     let streamed = db.custom_tables().scan_segment_tiles_for_join(
@@ -114122,488 +114706,272 @@ fn try_execute_vectorized_ctseg_left_join_agg(
         MinCol(VjColRef, u8),
         MaxCol(VjColRef, u8),
     }
-    #[derive(Clone)]
-    enum LjAcc {
-        Count(u64),
-        Sum {
-            int_sum: i128,
-            float_sum: f64,
-            has_float: bool,
-            overflowed: bool,
-            wide_mode: VjSumWideMode,
-            any: bool,
-        },
-        Avg {
-            int_sum: i128,
-            float_sum: f64,
-            has_float: bool,
-            overflowed: bool,
-            count: u64,
-        },
-        MinInt(Option<i64>),
-        MaxInt(Option<i64>),
-        MinFloat(Option<f64>),
-        MaxFloat(Option<f64>),
-        MinBool(Option<bool>),
-        MaxBool(Option<bool>),
-        MinStr(Option<String>),
-        MaxStr(Option<String>),
+    fn new_lj_acc(spec: &LjAggSpec) -> LjAcc {
+        match spec {
+            LjAggSpec::CountStar | LjAggSpec::CountCol(_) => LjAcc::Count(0),
+            LjAggSpec::SumIntCol { wide_mode, .. } => LjAcc::Sum {
+                int_sum: 0,
+                float_sum: 0.0,
+                has_float: false,
+                overflowed: false,
+                wide_mode: *wide_mode,
+                any: false,
+            },
+            LjAggSpec::SumNumExpr(_) => LjAcc::Sum {
+                int_sum: 0,
+                float_sum: 0.0,
+                has_float: false,
+                overflowed: false,
+                wide_mode: VjSumWideMode::None,
+                any: false,
+            },
+            LjAggSpec::AvgIntCol(_) | LjAggSpec::AvgNumExpr(_) => LjAcc::Avg {
+                int_sum: 0,
+                float_sum: 0.0,
+                has_float: false,
+                overflowed: false,
+                count: 0,
+            },
+            LjAggSpec::MinCol(_, 1) => LjAcc::MinInt(None),
+            LjAggSpec::MaxCol(_, 1) => LjAcc::MaxInt(None),
+            LjAggSpec::MinCol(_, 2) => LjAcc::MinFloat(None),
+            LjAggSpec::MaxCol(_, 2) => LjAcc::MaxFloat(None),
+            LjAggSpec::MinCol(_, 3) => LjAcc::MinBool(None),
+            LjAggSpec::MaxCol(_, 3) => LjAcc::MaxBool(None),
+            LjAggSpec::MinCol(_, _) => LjAcc::MinStr(None),
+            LjAggSpec::MaxCol(_, _) => LjAcc::MaxStr(None),
+        }
     }
 
-    impl LjAcc {
-        fn new_for(spec: &LjAggSpec) -> Self {
-            match spec {
-                LjAggSpec::CountStar | LjAggSpec::CountCol(_) => Self::Count(0),
-                LjAggSpec::SumIntCol { wide_mode, .. } => Self::Sum {
-                    int_sum: 0,
-                    float_sum: 0.0,
-                    has_float: false,
-                    overflowed: false,
-                    wide_mode: *wide_mode,
-                    any: false,
-                },
-                LjAggSpec::SumNumExpr(_) => Self::Sum {
-                    int_sum: 0,
-                    float_sum: 0.0,
-                    has_float: false,
-                    overflowed: false,
-                    wide_mode: VjSumWideMode::None,
-                    any: false,
-                },
-                LjAggSpec::AvgIntCol(_) | LjAggSpec::AvgNumExpr(_) => Self::Avg {
-                    int_sum: 0,
-                    float_sum: 0.0,
-                    has_float: false,
-                    overflowed: false,
-                    count: 0,
-                },
-                LjAggSpec::MinCol(_, 1) => Self::MinInt(None),
-                LjAggSpec::MaxCol(_, 1) => Self::MaxInt(None),
-                LjAggSpec::MinCol(_, 2) => Self::MinFloat(None),
-                LjAggSpec::MaxCol(_, 2) => Self::MaxFloat(None),
-                LjAggSpec::MinCol(_, 3) => Self::MinBool(None),
-                LjAggSpec::MaxCol(_, 3) => Self::MaxBool(None),
-                LjAggSpec::MinCol(_, _) => Self::MinStr(None),
-                LjAggSpec::MaxCol(_, _) => Self::MaxStr(None),
+    #[inline(always)]
+    fn add_lj_row(
+        acc: &mut LjAcc,
+        spec: &LjAggSpec,
+        tile: &CtJoinTileBatch<'_>,
+        lr: usize,
+        rtbl: &CtTypedColumnarTable,
+        rr: Option<usize>,
+        budget: &VjBudget<'_>,
+    ) -> Result<()> {
+        match (acc, spec) {
+            (LjAcc::Count(c), LjAggSpec::CountStar) => *c += 1,
+            (LjAcc::Count(c), LjAggSpec::CountCol(col)) => {
+                let non_null = if col.rel == 0 {
+                    !tile.cols[col.col].is_null(lr)
+                } else {
+                    rr.is_some_and(|dr| !rtbl.cols[col.col].is_null(dr))
+                };
+                if non_null {
+                    *c += 1;
+                }
             }
-        }
-
-        #[inline(always)]
-        fn add_row(
-            &mut self,
-            spec: &LjAggSpec,
-            tile: &CtJoinTileBatch<'_>,
-            lr: usize,
-            rtbl: &CtTypedColumnarTable,
-            rr: Option<usize>,
-            budget: &VjBudget<'_>,
-        ) -> Result<()> {
-            match (self, spec) {
-                (Self::Count(c), LjAggSpec::CountStar) => *c += 1,
-                (Self::Count(c), LjAggSpec::CountCol(col)) => {
-                    let non_null = if col.rel == 0 {
-                        !tile.cols[col.col].is_null(lr)
-                    } else {
-                        rr.is_some_and(|dr| !rtbl.cols[col.col].is_null(dr))
-                    };
-                    if non_null {
-                        *c += 1;
-                    }
-                }
-                (
-                    Self::Sum {
-                        int_sum,
-                        float_sum,
-                        has_float,
-                        overflowed,
-                        any,
-                        ..
-                    },
-                    LjAggSpec::SumIntCol { col, .. },
-                ) => {
-                    let v_opt = if col.rel == 0 {
-                        tile.cols[col.col].i64_at(lr)
-                    } else {
-                        rr.and_then(|dr| rtbl.cols[col.col].int_at(dr))
-                    };
-                    if let Some(v) = v_opt {
-                        if *has_float || *overflowed {
-                            *float_sum += v as f64;
-                        } else if let Some(s) = int_sum.checked_add(i128::from(v)) {
-                            *int_sum = s;
-                        } else {
-                            *float_sum = (*int_sum as f64) + (v as f64);
-                            *overflowed = true;
-                        }
-                        *any = true;
-                    }
-                }
-                (
-                    Self::Sum {
-                        int_sum,
-                        float_sum,
-                        has_float,
-                        overflowed,
-                        any,
-                        ..
-                    },
-                    LjAggSpec::SumNumExpr(expr),
-                ) => {
-                    if let Some(v) = expr.eval(tile, lr, rtbl, rr) {
-                        if !*has_float {
-                            if !*overflowed {
-                                *float_sum = *int_sum as f64;
-                            }
-                            *has_float = true;
-                        }
-                        *float_sum += v;
-                        *any = true;
-                    }
-                }
-                (
-                    Self::Avg {
-                        int_sum,
-                        float_sum,
-                        has_float,
-                        overflowed,
-                        count,
-                    },
-                    LjAggSpec::AvgIntCol(col),
-                ) => {
-                    let v_opt = if col.rel == 0 {
-                        tile.cols[col.col].i64_at(lr)
-                    } else {
-                        rr.and_then(|dr| rtbl.cols[col.col].int_at(dr))
-                    };
-                    if let Some(v) = v_opt {
-                        if *has_float || *overflowed {
-                            *float_sum += v as f64;
-                        } else if let Some(s) = int_sum.checked_add(i128::from(v)) {
-                            *int_sum = s;
-                        } else {
-                            *float_sum = (*int_sum as f64) + (v as f64);
-                            *overflowed = true;
-                        }
-                        *count += 1;
-                    }
-                }
-                (
-                    Self::Avg {
-                        int_sum,
-                        float_sum,
-                        has_float,
-                        overflowed,
-                        count,
-                    },
-                    LjAggSpec::AvgNumExpr(expr),
-                ) => {
-                    if let Some(v) = expr.eval(tile, lr, rtbl, rr) {
-                        if !*has_float {
-                            if !*overflowed {
-                                *float_sum = *int_sum as f64;
-                            }
-                            *has_float = true;
-                        }
-                        *float_sum += v;
-                        *count += 1;
-                    }
-                }
-                (Self::MinInt(cur), LjAggSpec::MinCol(col, _)) => {
-                    let v_opt = if col.rel == 0 {
-                        tile.cols[col.col].i64_at(lr)
-                    } else {
-                        rr.and_then(|dr| rtbl.cols[col.col].int_at(dr))
-                    };
-                    if let Some(v) = v_opt
-                        && cur.is_none_or(|c| v < c)
-                    {
-                        *cur = Some(v);
-                    }
-                }
-                (Self::MaxInt(cur), LjAggSpec::MaxCol(col, _)) => {
-                    let v_opt = if col.rel == 0 {
-                        tile.cols[col.col].i64_at(lr)
-                    } else {
-                        rr.and_then(|dr| rtbl.cols[col.col].int_at(dr))
-                    };
-                    if let Some(v) = v_opt
-                        && cur.is_none_or(|c| v > c)
-                    {
-                        *cur = Some(v);
-                    }
-                }
-                (Self::MinFloat(cur), LjAggSpec::MinCol(col, _)) => {
-                    let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
-                    let v_opt = if col.rel == 0 {
-                        tile.cols[col.col].f64_at(lr)
-                    } else {
-                        rr.and_then(|dr| rtbl.cols[col.col].f64_at(dr))
-                    };
-                    if let Some(v) = v_opt
-                        && !(skip_nan && v.is_nan())
-                        && cur.is_none_or(|c| f64_replaces_extremum(v, c, false, skip_nan))
-                    {
-                        *cur = Some(v);
-                    }
-                }
-                (Self::MaxFloat(cur), LjAggSpec::MaxCol(col, _)) => {
-                    let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
-                    let v_opt = if col.rel == 0 {
-                        tile.cols[col.col].f64_at(lr)
-                    } else {
-                        rr.and_then(|dr| rtbl.cols[col.col].f64_at(dr))
-                    };
-                    if let Some(v) = v_opt
-                        && !(skip_nan && v.is_nan())
-                        && cur.is_none_or(|c| f64_replaces_extremum(v, c, true, skip_nan))
-                    {
-                        *cur = Some(v);
-                    }
-                }
-                (Self::MinBool(cur), LjAggSpec::MinCol(col, _)) => {
-                    let v_opt = if col.rel == 0 {
-                        tile.cols[col.col].bool_at(lr)
-                    } else {
-                        rr.and_then(|dr| rtbl.cols[col.col].bool_at(dr))
-                    };
-                    if let Some(v) = v_opt
-                        && cur.is_none_or(|c| !v && c)
-                    {
-                        *cur = Some(v);
-                    }
-                }
-                (Self::MaxBool(cur), LjAggSpec::MaxCol(col, _)) => {
-                    let v_opt = if col.rel == 0 {
-                        tile.cols[col.col].bool_at(lr)
-                    } else {
-                        rr.and_then(|dr| rtbl.cols[col.col].bool_at(dr))
-                    };
-                    if let Some(v) = v_opt
-                        && cur.is_none_or(|c| v && !c)
-                    {
-                        *cur = Some(v);
-                    }
-                }
-                (Self::MinStr(cur), LjAggSpec::MinCol(col, _)) => {
-                    let s_opt = if col.rel == 0 {
-                        tile.cols[col.col]
-                            .bytes_at(lr)
-                            .and_then(|b| std::str::from_utf8(b).ok())
-                    } else {
-                        rr.and_then(|dr| rtbl.cols[col.col].str_at(dr))
-                    };
-                    if let Some(s) = s_opt
-                        && cur.as_deref().is_none_or(|c| s < c)
-                    {
-                        budget.replace_text(cur.as_deref(), s)?;
-                        *cur = Some(s.to_string());
-                    }
-                }
-                (Self::MaxStr(cur), LjAggSpec::MaxCol(col, _)) => {
-                    let s_opt = if col.rel == 0 {
-                        tile.cols[col.col]
-                            .bytes_at(lr)
-                            .and_then(|b| std::str::from_utf8(b).ok())
-                    } else {
-                        rr.and_then(|dr| rtbl.cols[col.col].str_at(dr))
-                    };
-                    if let Some(s) = s_opt
-                        && cur.as_deref().is_none_or(|c| s > c)
-                    {
-                        budget.replace_text(cur.as_deref(), s)?;
-                        *cur = Some(s.to_string());
-                    }
-                }
-                _ => {}
-            }
-            Ok(())
-        }
-
-        fn merge(&mut self, other: Self, budget: &VjBudget<'_>) -> Result<()> {
-            match (self, other) {
-                (Self::Count(a), Self::Count(b)) => *a += b,
-                (
-                    Self::Sum {
-                        int_sum: ia,
-                        float_sum: fa,
-                        has_float: hfa,
-                        overflowed: oa,
-                        any: aa,
-                        ..
-                    },
-                    Self::Sum {
-                        int_sum: ib,
-                        float_sum: fb,
-                        has_float: hfb,
-                        overflowed: ob,
-                        any: ab,
-                        ..
-                    },
-                ) => {
-                    if ab {
-                        if *hfa || hfb || *oa || ob {
-                            let av = if *hfa || *oa { *fa } else { *ia as f64 };
-                            let bv = if hfb || ob { fb } else { ib as f64 };
-                            *fa = av + bv;
-                            *hfa |= hfb;
-                            *oa |= ob;
-                        } else if let Some(s) = ia.checked_add(ib) {
-                            *ia = s;
-                        } else {
-                            *fa = (*ia as f64) + (ib as f64);
-                            *oa = true;
-                        }
-                        *aa = true;
-                    }
-                }
-                (
-                    Self::Avg {
-                        int_sum: ia,
-                        float_sum: fa,
-                        has_float: hfa,
-                        overflowed: oa,
-                        count: ca,
-                    },
-                    Self::Avg {
-                        int_sum: ib,
-                        float_sum: fb,
-                        has_float: hfb,
-                        overflowed: ob,
-                        count: cb,
-                    },
-                ) => {
-                    if cb > 0 {
-                        if *hfa || hfb || *oa || ob {
-                            let av = if *hfa || *oa { *fa } else { *ia as f64 };
-                            let bv = if hfb || ob { fb } else { ib as f64 };
-                            *fa = av + bv;
-                            *hfa |= hfb;
-                            *oa |= ob;
-                        } else if let Some(s) = ia.checked_add(ib) {
-                            *ia = s;
-                        } else {
-                            *fa = (*ia as f64) + (ib as f64);
-                            *oa = true;
-                        }
-                        *ca += cb;
-                    }
-                }
-                (Self::MinInt(a), Self::MinInt(Some(b))) => {
-                    if a.is_none_or(|c| b < c) {
-                        *a = Some(b);
-                    }
-                }
-                (Self::MaxInt(a), Self::MaxInt(Some(b))) => {
-                    if a.is_none_or(|c| b > c) {
-                        *a = Some(b);
-                    }
-                }
-                (Self::MinFloat(a), Self::MinFloat(Some(b))) => {
-                    let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
-                    if !(skip_nan && b.is_nan())
-                        && a.is_none_or(|c| f64_replaces_extremum(b, c, false, skip_nan))
-                    {
-                        *a = Some(b);
-                    }
-                }
-                (Self::MaxFloat(a), Self::MaxFloat(Some(b))) => {
-                    let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
-                    if !(skip_nan && b.is_nan())
-                        && a.is_none_or(|c| f64_replaces_extremum(b, c, true, skip_nan))
-                    {
-                        *a = Some(b);
-                    }
-                }
-                (Self::MinBool(a), Self::MinBool(Some(b))) => {
-                    if a.is_none_or(|c| !b && c) {
-                        *a = Some(b);
-                    }
-                }
-                (Self::MaxBool(a), Self::MaxBool(Some(b))) => {
-                    if a.is_none_or(|c| b && !c) {
-                        *a = Some(b);
-                    }
-                }
-                (Self::MinStr(a), Self::MinStr(b)) => {
-                    let b_len = b.as_ref().map_or(0, String::len);
-                    if b.as_deref().is_some_and(|b| a.as_deref().is_none_or(|cur| b < cur)) {
-                        let old_len = a.as_ref().map_or(0, String::len);
-                        *a = b;
-                        budget.release_text(old_len);
-                    } else {
-                        budget.release_text(b_len);
-                    }
-                }
-                (Self::MaxStr(a), Self::MaxStr(b)) => {
-                    let b_len = b.as_ref().map_or(0, String::len);
-                    if b.as_deref().is_some_and(|b| a.as_deref().is_none_or(|cur| b > cur)) {
-                        let old_len = a.as_ref().map_or(0, String::len);
-                        *a = b;
-                        budget.release_text(old_len);
-                    } else {
-                        budget.release_text(b_len);
-                    }
-                }
-                _ => {}
-            }
-            Ok(())
-        }
-
-        fn finalize(&self, exact_int_agg: bool) -> JsonValue {
-            match self {
-                Self::Count(c) => JsonValue::Int(*c as i64),
-                Self::Sum {
+            (
+                LjAcc::Sum {
                     int_sum,
                     float_sum,
                     has_float,
                     overflowed,
-                    wide_mode,
                     any,
-                } => {
-                    if !*any {
-                        JsonValue::Null
-                    } else if *has_float || *overflowed {
-                        JsonValue::Float(*float_sum)
-                    } else if let Ok(v) = i64::try_from(*int_sum) {
-                        JsonValue::Int(v)
-                    } else if exact_int_agg
-                        && (matches!(wide_mode, VjSumWideMode::Int128 | VjSumWideMode::UInt128)
-                            || (matches!(wide_mode, VjSumWideMode::UInt64)
-                                && *int_sum >= 0
-                                && *int_sum <= u64::MAX as i128))
-                    {
-                        JsonValue::String(int_sum.to_string())
+                    ..
+                },
+                LjAggSpec::SumIntCol { col, .. },
+            ) => {
+                let v_opt = if col.rel == 0 {
+                    tile.cols[col.col].i64_at(lr)
+                } else {
+                    rr.and_then(|dr| rtbl.cols[col.col].int_at(dr))
+                };
+                if let Some(v) = v_opt {
+                    if *has_float || *overflowed {
+                        *float_sum += v as f64;
+                    } else if let Some(s) = int_sum.checked_add(i128::from(v)) {
+                        *int_sum = s;
                     } else {
-                        JsonValue::Float(*int_sum as f64)
+                        *float_sum = (*int_sum as f64) + (v as f64);
+                        *overflowed = true;
                     }
+                    *any = true;
                 }
-                Self::Avg {
+            }
+            (
+                LjAcc::Sum {
+                    int_sum,
+                    float_sum,
+                    has_float,
+                    overflowed,
+                    any,
+                    ..
+                },
+                LjAggSpec::SumNumExpr(expr),
+            ) => {
+                if let Some(v) = expr.eval(tile, lr, rtbl, rr) {
+                    if !*has_float {
+                        if !*overflowed {
+                            *float_sum = *int_sum as f64;
+                        }
+                        *has_float = true;
+                    }
+                    *float_sum += v;
+                    *any = true;
+                }
+            }
+            (
+                LjAcc::Avg {
                     int_sum,
                     float_sum,
                     has_float,
                     overflowed,
                     count,
-                } => {
-                    if *count == 0 {
-                        JsonValue::Null
-                    } else if *has_float || *overflowed {
-                        JsonValue::Float(*float_sum / (*count as f64))
-                    } else if exact_int_agg {
-                        JsonValue::Float(exact_i128_div_to_f64(*int_sum, *count))
+                },
+                LjAggSpec::AvgIntCol(col),
+            ) => {
+                let v_opt = if col.rel == 0 {
+                    tile.cols[col.col].i64_at(lr)
+                } else {
+                    rr.and_then(|dr| rtbl.cols[col.col].int_at(dr))
+                };
+                if let Some(v) = v_opt {
+                    if *has_float || *overflowed {
+                        *float_sum += v as f64;
+                    } else if let Some(s) = int_sum.checked_add(i128::from(v)) {
+                        *int_sum = s;
                     } else {
-                        JsonValue::Float((*int_sum as f64) / (*count as f64))
+                        *float_sum = (*int_sum as f64) + (v as f64);
+                        *overflowed = true;
                     }
-                }
-                Self::MinInt(v) | Self::MaxInt(v) => v.map_or(JsonValue::Null, JsonValue::Int),
-                Self::MinFloat(v) | Self::MaxFloat(v) => {
-                    v.map_or(JsonValue::Null, JsonValue::Float)
-                }
-                Self::MinBool(v) | Self::MaxBool(v) => v.map_or(JsonValue::Null, JsonValue::Bool),
-                Self::MinStr(v) | Self::MaxStr(v) => {
-                    v.as_ref().map_or(JsonValue::Null, |s| JsonValue::String(s.clone()))
+                    *count += 1;
                 }
             }
+            (
+                LjAcc::Avg {
+                    int_sum,
+                    float_sum,
+                    has_float,
+                    overflowed,
+                    count,
+                },
+                LjAggSpec::AvgNumExpr(expr),
+            ) => {
+                if let Some(v) = expr.eval(tile, lr, rtbl, rr) {
+                    if !*has_float {
+                        if !*overflowed {
+                            *float_sum = *int_sum as f64;
+                        }
+                        *has_float = true;
+                    }
+                    *float_sum += v;
+                    *count += 1;
+                }
+            }
+            (LjAcc::MinInt(cur), LjAggSpec::MinCol(col, _)) => {
+                let v_opt = if col.rel == 0 {
+                    tile.cols[col.col].i64_at(lr)
+                } else {
+                    rr.and_then(|dr| rtbl.cols[col.col].int_at(dr))
+                };
+                if let Some(v) = v_opt
+                    && cur.is_none_or(|c| v < c)
+                {
+                    *cur = Some(v);
+                }
+            }
+            (LjAcc::MaxInt(cur), LjAggSpec::MaxCol(col, _)) => {
+                let v_opt = if col.rel == 0 {
+                    tile.cols[col.col].i64_at(lr)
+                } else {
+                    rr.and_then(|dr| rtbl.cols[col.col].int_at(dr))
+                };
+                if let Some(v) = v_opt
+                    && cur.is_none_or(|c| v > c)
+                {
+                    *cur = Some(v);
+                }
+            }
+            (LjAcc::MinFloat(cur), LjAggSpec::MinCol(col, _)) => {
+                let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
+                let v_opt = if col.rel == 0 {
+                    tile.cols[col.col].f64_at(lr)
+                } else {
+                    rr.and_then(|dr| rtbl.cols[col.col].f64_at(dr))
+                };
+                if let Some(v) = v_opt
+                    && !(skip_nan && v.is_nan())
+                    && cur.is_none_or(|c| f64_replaces_extremum(v, c, false, skip_nan))
+                {
+                    *cur = Some(v);
+                }
+            }
+            (LjAcc::MaxFloat(cur), LjAggSpec::MaxCol(col, _)) => {
+                let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
+                let v_opt = if col.rel == 0 {
+                    tile.cols[col.col].f64_at(lr)
+                } else {
+                    rr.and_then(|dr| rtbl.cols[col.col].f64_at(dr))
+                };
+                if let Some(v) = v_opt
+                    && !(skip_nan && v.is_nan())
+                    && cur.is_none_or(|c| f64_replaces_extremum(v, c, true, skip_nan))
+                {
+                    *cur = Some(v);
+                }
+            }
+            (LjAcc::MinBool(cur), LjAggSpec::MinCol(col, _)) => {
+                let v_opt = if col.rel == 0 {
+                    tile.cols[col.col].bool_at(lr)
+                } else {
+                    rr.and_then(|dr| rtbl.cols[col.col].bool_at(dr))
+                };
+                if let Some(v) = v_opt
+                    && cur.is_none_or(|c| !v && c)
+                {
+                    *cur = Some(v);
+                }
+            }
+            (LjAcc::MaxBool(cur), LjAggSpec::MaxCol(col, _)) => {
+                let v_opt = if col.rel == 0 {
+                    tile.cols[col.col].bool_at(lr)
+                } else {
+                    rr.and_then(|dr| rtbl.cols[col.col].bool_at(dr))
+                };
+                if let Some(v) = v_opt
+                    && cur.is_none_or(|c| v && !c)
+                {
+                    *cur = Some(v);
+                }
+            }
+            (LjAcc::MinStr(cur), LjAggSpec::MinCol(col, _)) => {
+                let s_opt = if col.rel == 0 {
+                    tile.cols[col.col]
+                        .bytes_at(lr)
+                        .and_then(|b| std::str::from_utf8(b).ok())
+                } else {
+                    rr.and_then(|dr| rtbl.cols[col.col].str_at(dr))
+                };
+                if let Some(s) = s_opt
+                    && cur.as_deref().is_none_or(|c| s < c)
+                {
+                    budget.replace_text(cur.as_deref(), s)?;
+                    *cur = Some(s.to_string());
+                }
+            }
+            (LjAcc::MaxStr(cur), LjAggSpec::MaxCol(col, _)) => {
+                let s_opt = if col.rel == 0 {
+                    tile.cols[col.col]
+                        .bytes_at(lr)
+                        .and_then(|b| std::str::from_utf8(b).ok())
+                } else {
+                    rr.and_then(|dr| rtbl.cols[col.col].str_at(dr))
+                };
+                if let Some(s) = s_opt
+                    && cur.as_deref().is_none_or(|c| s > c)
+                {
+                    budget.replace_text(cur.as_deref(), s)?;
+                    *cur = Some(s.to_string());
+                }
+            }
+            _ => {}
         }
+        Ok(())
     }
 
     let mut agg_specs: Vec<LjAggSpec> = Vec::new();
@@ -114954,7 +115322,6 @@ fn try_execute_vectorized_ctseg_left_join_agg(
         return Ok(None);
     };
 
-    budget.reserve(right_tbl.row_count.saturating_mul(48))?;
     for &ci in &num_cmp_right_cols {
         let has_non_null_text = match &right_tbl.cols[ci] {
             CtTypedCol::DictStr { codes, .. } => codes.iter().any(|&c| c != u32::MAX),
@@ -115011,6 +115378,8 @@ fn try_execute_vectorized_ctseg_left_join_agg(
     let right_lookup: Option<CtJoinLookup> = if right_tbl.row_count == 0 {
         None
     } else {
+        let mut active_mem = VjHold::new(&budget);
+        active_mem.set(right_tbl.row_count.saturating_mul(4))?;
         let mut active_r: Vec<u32> = Vec::with_capacity(right_tbl.row_count);
         if on_right_residuals.is_empty() {
             for r in 0..right_tbl.row_count {
@@ -115035,11 +115404,17 @@ fn try_execute_vectorized_ctseg_left_join_agg(
         if active_r.is_empty() {
             None
         } else {
-            let Some(lkp) =
-                CtJoinLookup::build_from_key(&right_tbl, VjJoinKey::Single(rk_ref), &active_r)
+            let mut lkp_mem = VjHold::new(&budget);
+            let Some(lkp) = CtJoinLookup::build_from_key(
+                &right_tbl,
+                VjJoinKey::Single(rk_ref),
+                &active_r,
+                &mut lkp_mem,
+            )?
             else {
                 return Ok(None);
             };
+            lkp_mem.keep();
             Some(lkp)
         }
     };
@@ -115141,7 +115516,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                 g.pop().unwrap_or_else(|| {
                     if is_ungrouped {
                         LjWorkerState::Ungrouped(
-                            agg_specs_ref.iter().map(LjAcc::new_for).collect(),
+                            agg_specs_ref.iter().map(new_lj_acc).collect(),
                         )
                     } else {
                         LjWorkerState::Grouped(HashMap::with_hasher(FastBuildHasher::new()))
@@ -115165,7 +115540,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                 match &mut state {
                     LjWorkerState::Ungrouped(accs) => {
                         for (acc, spec) in accs.iter_mut().zip(agg_specs_ref) {
-                            acc.add_row(spec, &tile, lr, right_tbl_ref, rr, &budget)?;
+                            add_lj_row(acc, spec, &tile, lr, right_tbl_ref, rr, &budget)?;
                         }
                     }
                     LjWorkerState::Grouped(map) => {
@@ -115212,10 +115587,10 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                             budget.reserve_group(&gkey_buf, 0)?;
                             budget.reserve(agg_specs_ref.len().saturating_mul(std::mem::size_of::<LjAcc>()))?;
                             map.entry(gkey_buf.clone())
-                                .or_insert_with(|| agg_specs_ref.iter().map(LjAcc::new_for).collect())
+                                .or_insert_with(|| agg_specs_ref.iter().map(new_lj_acc).collect())
                         };
                         for (acc, spec) in accs.iter_mut().zip(agg_specs_ref) {
-                            acc.add_row(spec, &tile, lr, right_tbl_ref, rr, &budget)?;
+                            add_lj_row(acc, spec, &tile, lr, right_tbl_ref, rr, &budget)?;
                         }
                     }
                 }
@@ -115284,6 +115659,8 @@ fn try_execute_vectorized_ctseg_left_join_agg(
     ) {
         Ok(s) => s,
         Err(DbError::QueryExec(ref msg)) if msg == LJ_FALLBACK_SENTINEL => return Ok(None),
+        // The generic plan can spill its groups, so it takes over at the memory limit too.
+        Err(DbError::ResourceExhausted(_)) if spill_thresh_opt.is_some() => return Ok(None),
         Err(e) => return Err(e),
     };
     if !streamed || fall_back.load(std::sync::atomic::Ordering::Relaxed) {
@@ -115297,7 +115674,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
     let mut rows: Vec<Vec<JsonValue>> = Vec::new();
     if is_ungrouped {
         drop(guard_opt.take());
-        let mut merged: Vec<LjAcc> = agg_specs.iter().map(LjAcc::new_for).collect();
+        let mut merged: Vec<LjAcc> = agg_specs.iter().map(new_lj_acc).collect();
         for st in states {
             if let LjWorkerState::Ungrouped(accs) = st {
                 for (d, s) in merged.iter_mut().zip(accs) {
@@ -177590,6 +177967,61 @@ SQL: {stmt}"));
         }
     }
 
+    /// The rows of a derived table move into the scan that reads them, and so does their charge.
+    #[test]
+    fn sql_output_memory_derived_rows_give_back_their_charge() {
+        let dir = test_temp_dir("derived_charge");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE wide (id Int64, body String) ENGINE = MergeTree ORDER BY id").unwrap();
+        let rows = (0..100).map(|id| {
+            RowMap::from([
+                ("id".into(), JsonValue::Int(id)),
+                ("body".into(), JsonValue::String("x".repeat(10_000))),
+            ])
+        });
+        db.custom_tables().insert_rows("wide", rows.collect()).unwrap();
+        let run = |sql: &str, limit: usize| {
+            let qctx = QueryExecutionContext::new(None, limit, None);
+            let stmt = crate::query::parser::parse_query(sql).unwrap();
+            let result = execute_statement_with_ctx(&db, stmt, None, "derived_mem", &qctx);
+            assert_eq!(qctx.used_bytes.load(AtomicOrdering::Relaxed), 0);
+            result
+        };
+        // 1 MB of rows and their copies under the alias `d`. Each output row replaces its input.
+        let sql = "SELECT count(), sum(length(body)) FROM (SELECT id, body FROM wide LIMIT 100) AS d \
+                   ARRAY JOIN [1] AS x";
+        assert_eq!(run(sql, 2_700_000).unwrap().rows, vec![vec![JsonValue::Int(100), JsonValue::Int(1_000_000)]]);
+        assert!(matches!(run(sql, 900_000), Err(DbError::ResourceExhausted(_))));
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A function over an aggregate returns the charge of its arguments with each group.
+    #[test]
+    fn sql_output_memory_group_expressions_release_their_arguments() {
+        let sql = "SELECT g, length(hex(hex(hex(hex(hex(max(v))))))) FROM texts GROUP BY g";
+        let Statement::Select(stmt) = crate::query::parser::parse_query(sql).unwrap() else {
+            panic!("expected SELECT");
+        };
+        let rows: Vec<RowMap> = (0..64)
+            .map(|g| {
+                RowMap::from([
+                    ("g".into(), JsonValue::Int(g)),
+                    ("v".into(), JsonValue::String("x".repeat(1_000))),
+                ])
+            })
+            .collect();
+        // The five steps take 62 KB for one group and 4 MB for all of them.
+        let qctx = QueryExecutionContext::new(None, 1 << 20, None);
+        let _scope = ActiveQueryExecCtxGuard::enter(&qctx);
+        let (_, groups) =
+            execute_aggregation(&stmt, &rows, &EvalContext::default(), Some(&qctx)).unwrap();
+        assert_eq!(groups.len(), 64);
+        assert!(groups.iter().all(|(vals, ..)| vals[1] == JsonValue::Int(32_000)));
+        // The numbers that remain need no part of the texts.
+        assert!(eval_thread_charged() < 32_000, "{} bytes", eval_thread_charged());
+    }
+
     /// Earlier releases charge 128 bytes for each row that an array expands to and keep them until
     /// the statement ends. An entry of the log has to reach its limit at the same row everywhere.
     #[test]
@@ -182262,19 +182694,39 @@ SQL: {stmt}"));
         }
         assert_eq!(qc.used_bytes.load(AtomicOrdering::Relaxed), 0);
 
-        let qc = QueryExecutionContext::new(None, 40 * 33, None);
+        // 32 values take 256 bytes, and the hash table behind up to 112 values takes 1,152.
+        let qc = QueryExecutionContext::new(None, 1_152, None);
         {
             let budget = VjBudget::new(&qc);
+            let used = || qc.used_bytes.load(AtomicOrdering::Relaxed);
             let mut acc = VjIntDistinctAcc::new();
-            for v in 0..33 {
+            for v in 0..112 {
                 acc.insert_charged(v, &budget).unwrap();
                 acc.insert_charged(v, &budget).unwrap();
+                assert_eq!(used(), acc.heap_bytes());
+                assert!(v >= 32 || used() == 8 * (v as usize + 1).next_power_of_two().max(4));
             }
             assert!(matches!(
-                acc.insert_charged(33, &budget),
+                acc.insert_charged(112, &budget),
                 Err(DbError::ResourceExhausted(_))
             ));
-            assert_eq!(acc.len(), 33);
+            assert_eq!(acc.len(), 112);
+        }
+        assert_eq!(qc.used_bytes.load(AtomicOrdering::Relaxed), 0);
+        let qc = QueryExecutionContext::new(None, 1 << 20, None);
+        {
+            let budget = VjBudget::new(&qc);
+            let worker = |values: std::ops::Range<i64>| {
+                let mut acc = VjIntDistinctAcc::new();
+                values.for_each(|v| acc.insert_charged(v, &budget).unwrap());
+                acc
+            };
+            let mut merged = worker(0..500);
+            for values in [0..500, 0..20, 400..900] {
+                merged.merge_charged(worker(values), &budget).unwrap();
+                assert_eq!(qc.used_bytes.load(AtomicOrdering::Relaxed), merged.heap_bytes());
+            }
+            assert_eq!(merged.len(), 900);
         }
         assert_eq!(qc.used_bytes.load(AtomicOrdering::Relaxed), 0);
     }
@@ -182367,6 +182819,363 @@ SQL: {stmt}"));
     }
 
 
+    /// Two workers charge their own texts. A merge keeps the charge of the surviving ones only.
+    #[test]
+    fn join_text_extremum_merges_release_the_dropped_text() {
+        let (short, long) = ("a".repeat(1000), "b".repeat(3000));
+        let cases = [
+            (Some(&short), Some(&long)),
+            (Some(&long), Some(&short)),
+            (Some(&long), Some(&long)),
+            (None, Some(&long)),
+            (Some(&short), None),
+            (None, None),
+        ];
+        for (left, right) in cases {
+            for max in [false, true] {
+                let survivor = match (left, right) {
+                    (Some(l), Some(r)) => Some(if max { l.max(r) } else { l.min(r) }),
+                    (l, r) => l.or(r),
+                };
+                let held = survivor.map_or(0, |s| s.len());
+                let qc = QueryExecutionContext::new(None, 1 << 20, None);
+                qc.reserve_memory(17).unwrap();
+                for left_join in [false, true] {
+                    let budget = VjBudget::new(&qc);
+                    let text = |value: Option<&String>| {
+                        budget.replace_text(None, value.map_or("", |s| s.as_str())).unwrap();
+                        value.cloned()
+                    };
+                    let (a, b) = (text(left), text(right));
+                    let merged = if left_join {
+                        let mut acc = if max { LjAcc::MaxStr(a) } else { LjAcc::MinStr(a) };
+                        acc.merge(if max { LjAcc::MaxStr(b) } else { LjAcc::MinStr(b) }, &budget).unwrap();
+                        match acc {
+                            LjAcc::MinStr(s) | LjAcc::MaxStr(s) => s,
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        let mut acc = if max { VjAcc::MaxStr(a) } else { VjAcc::MinStr(a) };
+                        acc.merge(if max { VjAcc::MaxStr(b) } else { VjAcc::MinStr(b) }, &budget).unwrap();
+                        match acc {
+                            VjAcc::MinStr(s) | VjAcc::MaxStr(s) => s,
+                            _ => unreachable!(),
+                        }
+                    };
+                    assert_eq!(merged.as_ref(), survivor, "max={max} left_join={left_join}");
+                    assert_eq!(
+                        qc.used_bytes.load(AtomicOrdering::Relaxed),
+                        17 + held,
+                        "max={max} left_join={left_join} {left:?} {right:?}",
+                    );
+                    drop(budget);
+                    assert_eq!(qc.used_bytes.load(AtomicOrdering::Relaxed), 17);
+                }
+            }
+        }
+    }
+
+    fn int_dim_db(tag: &str, ids: Vec<i64>) -> (std::path::PathBuf, TrajectDb) {
+        use crate::storage::custom_tables::BulkColumnInput;
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_int_dim_{tag}_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let db = TrajectDb::open(crate::DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE dim (id Int64, category Int64) ENGINE = MergeTree() ORDER BY id").unwrap();
+        db.query("CREATE TABLE fact (dim_id Int64, amount Float64) ENGINE = MergeTree() ORDER BY dim_id").unwrap();
+        let ints = |values| BulkColumnInput::Int64 { values, null_bm: None };
+        let rows = ids.len();
+        let category = (0..rows as i64).map(|i| i % 7).collect();
+        // The join streams the table with more rows, so the fact table has to be the larger one.
+        let fact_ids: Vec<i64> =
+            ids.iter().zip(0..).flat_map(|(&id, i)| vec![id; 1 + usize::from(i % 2 == 0)]).collect();
+        for part in fact_ids.chunks(1_000_000) {
+            let amount = BulkColumnInput::Float64 { values: vec![0.5; part.len()], null_bm: None };
+            let columns = vec![("dim_id".into(), ints(part.to_vec())), ("amount".into(), amount)];
+            db.custom_tables().ingest_columnar_segment_no_wal("fact", part.len(), columns).unwrap();
+        }
+        db.custom_tables()
+            .ingest_columnar_segment_no_wal(
+                "dim",
+                rows,
+                vec![("id".into(), ints(ids)), ("category".into(), ints(category))],
+            )
+            .unwrap();
+        (dir, db)
+    }
+
+    /// Sums per category for the fact rows of `int_dim_db`: one per id, two for every other id.
+    fn int_dim_sums(rows: i64) -> Vec<Vec<JsonValue>> {
+        let mut sums = [0.0; 7];
+        (0..rows).for_each(|i| sums[(i % 7) as usize] += if i % 2 == 0 { 1.0 } else { 0.5 });
+        (0..7).map(|c| vec![JsonValue::Int(c), JsonValue::Float(sums[c as usize])]).collect()
+    }
+
+    fn join_dim_within(db: &TrajectDb, limit: usize) -> Result<Vec<Vec<JsonValue>>> {
+        let sql = "SELECT d.category, sum(f.amount) FROM fact f JOIN dim d ON f.dim_id = d.id \
+                   GROUP BY d.category ORDER BY d.category";
+        let Statement::Select(stmt) = crate::query::parser::parse_query(sql).unwrap() else {
+            panic!("expected SELECT");
+        };
+        let qc = QueryExecutionContext::new(None, limit, None);
+        qc.reserve_memory(17).unwrap();
+        let result = try_execute_vectorized_ctseg_join_agg(
+            db, &stmt, "fact", &CteMap::new(), None, true, None, true, &[], &[],
+            &EvalContext::default(), &qc, &mut None, Instant::now(),
+        );
+        assert_eq!(qc.used_bytes.load(AtomicOrdering::Relaxed), 17);
+        result.map(|r| r.expect("expected the vectorized join").rows)
+    }
+
+    /// Integer ids need little or no lookup table. The charge follows that, so a dimension of
+    /// three million rows joins within the default limit.
+    #[test]
+    fn vectorized_join_large_dense_dimension_fits_the_default_limit() {
+        let rows = 3_000_000i64;
+        let (dir, db) = int_dim_db("default", (0..rows).collect());
+        let expected = int_dim_sums(rows);
+        let default_limit = crate::DbConfig::new(&dir).max_query_memory_bytes;
+        assert_eq!(default_limit, 256 << 20);
+        assert_eq!(join_dim_within(&db, default_limit).unwrap(), expected);
+        // 64 bytes for a row of two integers, its row number and the lookups.
+        assert_eq!(join_dim_within(&db, 64 * rows as usize).unwrap(), expected);
+        // The columns alone need more than this.
+        assert!(matches!(join_dim_within(&db, 8 * rows as usize), Err(DbError::ResourceExhausted(_))));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Other key shapes stay within the same bound. When the folded tables do not fit, the join
+    /// gives their charge back and runs the plan without them.
+    #[test]
+    fn vectorized_join_folds_only_when_the_tables_fit() {
+        let rows = 200_000i64;
+        for (tag, step, per_row) in [("dense", 3, 64), ("sparse", 1_000_003, 88)] {
+            let ids: Vec<i64> = (0..rows).map(|i| i * step).collect();
+            let (dir, db) = int_dim_db(tag, ids);
+            let got = join_dim_within(&db, per_row * rows as usize + (1 << 20));
+            assert_eq!(got.unwrap(), int_dim_sums(rows), "{tag}");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Every lookup is charged at its real size, and a structure that does not fit gives way to
+    /// a smaller one with the same matches.
+    #[test]
+    fn join_lookup_charge_is_the_size_of_the_table_built() {
+        let keys: Vec<(&str, Vec<i64>)> = vec![
+            ("dense", (0..100_000).map(|i| (i * 7) % 100_000).collect()),
+            ("duplicates", (0..100_000).map(|i| i % 30_000).collect()),
+            ("sparse", (0..100_000).map(|i| i * 1_000_003).collect()),
+            ("sparse duplicates", (0..100_000).map(|i| (i % 30_000) * 1_000_003).collect()),
+            ("two far apart", vec![5, 4_000_000]),
+        ];
+        for (tag, keys) in keys {
+            let pairs: Vec<(i64, u32)> = keys.iter().copied().zip(0..).collect();
+            let plain = CtJoinLookup::build_int_pairs(&pairs);
+            for limit in [64 << 20, 6 << 20] {
+                let qc = QueryExecutionContext::new(None, limit, None);
+                let budget = VjBudget::new(&qc);
+                let mut mem = VjHold::new(&budget);
+                let built =
+                    CtJoinLookup::build_int_entries_metered(pairs.as_slice(), true, false, &mut mem).unwrap();
+                let used = qc.used_bytes.load(AtomicOrdering::Relaxed);
+                assert_eq!(used, built.heap_bytes(), "{tag} within {limit}");
+                assert_eq!(built.is_unique(), plain.is_unique(), "{tag}");
+                let (mut one, mut two) = ([0u32; 1], [0u32; 1]);
+                for key in keys.iter().take(500).copied().chain([-1, 3, i64::MAX]) {
+                    assert_eq!(
+                        built.probe_slice_int(key, &mut one),
+                        plain.probe_slice_int(key, &mut two),
+                        "{tag} key {key}"
+                    );
+                }
+                drop(mem);
+                assert_eq!(qc.used_bytes.load(AtomicOrdering::Relaxed), 0);
+            }
+        }
+    }
+
+    /// Both parts of a table bring their own copy of a dictionary. The merged table has one.
+    #[test]
+    fn typed_columns_charge_is_the_size_of_the_merged_table() {
+        let (dir, db) = open_unhooked_test_db("typed_charge");
+        db.query("CREATE TABLE words (k Int64, s String) ENGINE = MergeTree ORDER BY k").unwrap();
+        for part in 0..4 {
+            let rows = (0..2_000).map(|i| {
+                RowMap::from([
+                    ("k".into(), JsonValue::Int(part * 2_000 + i)),
+                    ("s".into(), JsonValue::String(format!("{}{}", i % 8, "w".repeat(4_000)))),
+                ])
+            });
+            db.custom_tables().insert_rows("words", rows.collect()).unwrap();
+            db.custom_tables().flush_table("words").unwrap();
+        }
+        let qc = QueryExecutionContext::new(None, 64 << 20, None);
+        let columns = ["k".to_string(), "s".to_string()];
+        let (table, charged) = db
+            .custom_tables()
+            .load_typed_columns_filtered_ctx("words", false, &[], &columns, Some(&qc))
+            .unwrap()
+            .unwrap();
+        assert_eq!(table.row_count, 8_000);
+        assert_eq!(charged, table.estimated_bytes());
+        assert_eq!(qc.used_bytes.load(AtomicOrdering::Relaxed), charged);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Counting join keys frees the keys of the left side before the right side is read.
+    #[test]
+    fn left_join_key_counts_release_the_left_keys() {
+        use crate::storage::custom_tables::{enter_ct_query_budget, CtAtomicMemGuard};
+        let (dir, db) = open_unhooked_test_db("left_key_counts");
+        db.query("CREATE TABLE kl (k Int64) ENGINE = MergeTree ORDER BY k").unwrap();
+        db.query("CREATE TABLE kr (k Int64, w Int64) ENGINE = MergeTree ORDER BY k").unwrap();
+        for (step, dense) in [(1i64, true), (1_000_000_007, false)] {
+            db.query("TRUNCATE TABLE kl").unwrap();
+            let rows = (0..40_000).map(|i| RowMap::from([("k".into(), JsonValue::Int(i % 10 * step))]));
+            db.custom_tables().insert_rows("kl", rows.collect()).unwrap();
+            db.custom_tables().flush_table("kl").unwrap();
+            let sql = "SELECT a.k, count(b.w) FROM kl a LEFT JOIN kr b ON a.k = b.k GROUP BY a.k";
+            let Statement::Select(stmt) = crate::query::parser::parse_query(sql).unwrap() else {
+                panic!("expected SELECT");
+            };
+            let qc = QueryExecutionContext::new(None, 64 << 20, None);
+            let _budget = enter_ct_query_budget(Some(qc.to_ct_query_budget()));
+            let mem = CtAtomicMemGuard::current();
+            let (counts, _, _) =
+                compute_ctseg_left_join_key_counts(&db, &stmt, None, &CteMap::new(), None, &mem, None)
+                    .unwrap()
+                    .expect("expected the vectorized counts");
+            assert_eq!(matches!(counts, CtLeftJoinCounts::Dense { .. }), dense);
+            let tables = if dense { 10 * 12 } else { 40_000 * 64 };
+            assert!(qc.used_bytes.load(AtomicOrdering::Relaxed) <= tables, "dense={dense}");
+            drop(mem);
+            assert_eq!(qc.used_bytes.load(AtomicOrdering::Relaxed), 0);
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// At the memory limit a grouped left join gives way to the plan that can spill.
+    #[test]
+    fn vectorized_left_join_leaves_the_limit_to_the_spilling_plan() {
+        let (dir, db) = open_unhooked_test_db("left_join_limit");
+        db.query("CREATE TABLE gl (k Int64, g Int64) ENGINE = MergeTree ORDER BY k").unwrap();
+        db.query("CREATE TABLE gr (k Int64, w Int64) ENGINE = MergeTree ORDER BY k").unwrap();
+        let rows = (0..20_000).map(|i| {
+            RowMap::from([("k".into(), JsonValue::Int(i)), ("g".into(), JsonValue::Int(i))])
+        });
+        db.custom_tables().insert_rows("gl", rows.collect()).unwrap();
+        db.custom_tables().flush_table("gl").unwrap();
+        db.query("INSERT INTO gr VALUES (1, 10)").unwrap();
+        db.custom_tables().flush_table("gr").unwrap();
+        let sql = "SELECT a.g, sum(b.w), count(b.w) FROM gl a LEFT JOIN gr b ON a.k = b.k GROUP BY a.g";
+        let Statement::Select(stmt) = crate::query::parser::parse_query(sql).unwrap() else {
+            panic!("expected SELECT");
+        };
+        let run = |spill: bool| {
+            let mut qc = QueryExecutionContext::new(None, 2 << 20, None);
+            qc.spill_dir = spill.then(|| dir.join("spill"));
+            // The own check of the join would only act at 128 bytes for each of 32,768 groups.
+            qc.spill_threshold_bytes = Some(4 << 20);
+            let result = try_execute_vectorized_ctseg_left_join_agg(
+                &db, &stmt, "gl", &CteMap::new(), None, true, None, true, &[], &[],
+                &EvalContext::default(), &qc, &mut None, Instant::now(),
+            );
+            assert_eq!(qc.used_bytes.load(AtomicOrdering::Relaxed), 0);
+            result
+        };
+        assert!(run(true).unwrap().is_none());
+        assert!(matches!(run(false), Err(DbError::ResourceExhausted(_))));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Groups that never cross segments are summed one segment at a time, and so is the charge.
+    #[test]
+    fn vectorized_join_segment_sums_do_not_add_up() {
+        use crate::storage::custom_tables::{with_ct_worker_cap_for_test, BulkColumnInput};
+        let (dir, db) = open_unhooked_test_db("segment_sums");
+        db.query("CREATE TABLE sf (k Int64, d Int64, amount Float64) ENGINE = MergeTree ORDER BY k").unwrap();
+        db.query("CREATE TABLE sd (id Int64, w Int64) ENGINE = MergeTree ORDER BY id").unwrap();
+        db.query("INSERT INTO sd VALUES (1, 10)").unwrap();
+        db.custom_tables().flush_table("sd").unwrap();
+        for segment in 0..24i64 {
+            let first = segment * 100_000;
+            let ints = |values| BulkColumnInput::Int64 { values, null_bm: None };
+            let columns = vec![
+                ("k".into(), ints(vec![first, first + 99_999])),
+                ("d".into(), ints(vec![1, 1])),
+                ("amount".into(), BulkColumnInput::Float64 { values: vec![1.0, 2.0], null_bm: None }),
+            ];
+            db.custom_tables().ingest_columnar_segment_no_wal("sf", 2, columns).unwrap();
+        }
+        let sql = "SELECT f.k, sum(f.amount) FROM sf f JOIN sd d ON f.d = d.id GROUP BY f.k ORDER BY f.k";
+        let Statement::Select(stmt) = crate::query::parser::parse_query(sql).unwrap() else {
+            panic!("expected SELECT");
+        };
+        // One segment takes 900 KB, all of them 21 MB.
+        let qc = QueryExecutionContext::new(None, 4 << 20, None);
+        let result = with_ct_worker_cap_for_test(1, || {
+            try_execute_vectorized_ctseg_join_agg(
+                &db, &stmt, "sf", &CteMap::new(), None, true, None, true, &[], &[],
+                &EvalContext::default(), &qc, &mut None, Instant::now(),
+            )
+        });
+        let rows = result.unwrap().expect("expected the vectorized join").rows;
+        assert_eq!(rows.len(), 48);
+        assert_eq!(rows[1], vec![JsonValue::Int(99_999), JsonValue::Float(2.0)]);
+        assert_eq!(qc.used_bytes.load(AtomicOrdering::Relaxed), 0);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same for a left join, whose workers keep their groups in accumulators of their own.
+    #[test]
+    fn vectorized_left_join_partial_string_merge_releases_budget() {
+        use crate::storage::custom_tables::{with_ct_worker_cap_for_test, BulkColumnInput};
+        let (dir, db) = open_unhooked_test_db("left_join_string_merge");
+        db.query("CREATE TABLE lj_fact (id Int64, g Int64) ENGINE = MergeTree ORDER BY id").unwrap();
+        db.query("CREATE TABLE lj_dim (id Int64, s String) ENGINE = MergeTree ORDER BY id").unwrap();
+        let rows = 16_384usize;
+        for _ in 0..4 {
+            let ints = |v| BulkColumnInput::Int64 { values: vec![v; rows], null_bm: None };
+            let columns = vec![("id".into(), ints(1)), ("g".into(), ints(7))];
+            db.custom_tables().ingest_columnar_segment_no_wal("lj_fact", rows, columns).unwrap();
+        }
+        let text = "s".repeat(256 << 10);
+        db.query(&format!("INSERT INTO lj_dim VALUES (1, '{text}')")).unwrap();
+        db.custom_tables().flush_table("lj_dim").unwrap();
+        let extrema: String = (0..8).map(|i| format!(", min(d.s) AS a{i}, max(d.s) AS b{i}")).collect();
+        let sql = format!("SELECT f.g{extrema} FROM lj_fact f LEFT JOIN lj_dim d ON f.id = d.id GROUP BY f.g");
+        let Statement::Select(stmt) = crate::query::parser::parse_query(&sql).unwrap() else {
+            panic!("expected SELECT");
+        };
+        // The four segments have eight tiles, so at most eight workers hold two texts each, next to
+        // the one of the joined table: 17. The result takes 16 more. That fits into 20 once the
+        // merge has released the other workers. Without that, two workers are already too many.
+        let qc = QueryExecutionContext::new(None, 5 << 20, None);
+        qc.reserve_memory(17).unwrap();
+        let result = with_ct_worker_cap_for_test(4, || {
+            try_execute_vectorized_ctseg_left_join_agg(
+                &db, &stmt, "lj_fact", &CteMap::new(), None, true, None, true, &[], &[],
+                &EvalContext::default(), &qc, &mut None, Instant::now(),
+            )
+        });
+        assert_eq!(qc.used_bytes.load(AtomicOrdering::Relaxed), 17);
+        let text = JsonValue::String(text);
+        let mut expected = vec![vec![text; 17]];
+        expected[0][0] = JsonValue::Int(7);
+        assert_eq!(result.unwrap().expect("expected the vectorized left join").rows, expected);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn vectorized_grouped_join_partial_string_merge_releases_budget() {
         use crate::storage::custom_tables::{with_ct_worker_cap_for_test, BulkColumnInput};
@@ -182438,9 +183247,9 @@ SQL: {stmt}"));
             )
             .unwrap();
 
-        let Statement::Select(stmt) = crate::query::parser::parse_query(
-            "SELECT f.g, min(d.s), max(d.s) FROM gj_fact f              INNER JOIN gj_dim d ON f.id = d.id GROUP BY f.g",
-        )
+        let extrema: String = (0..8).map(|i| format!(", min(d.s) AS a{i}, max(d.s) AS b{i}")).collect();
+        let sql = format!("SELECT f.g{extrema} FROM gj_fact f INNER JOIN gj_dim d ON f.id = d.id GROUP BY f.g");
+        let Statement::Select(stmt) = crate::query::parser::parse_query(&sql)
         .unwrap() else {
             panic!("expected SELECT");
         };
@@ -182470,19 +183279,16 @@ SQL: {stmt}"));
         };
 
         let roomy = run(64 << 20).unwrap().expect("expected vectorized grouped join");
-        assert_eq!(
-            roomy.rows,
-            vec![vec![
-                JsonValue::Int(7),
-                JsonValue::String(text.clone()),
-                JsonValue::String(text.clone()),
-            ]]
-        );
+        let mut expected = vec![vec![JsonValue::String(text.clone()); 17]];
+        expected[0][0] = JsonValue::Int(7);
+        assert_eq!(roomy.rows, expected);
 
-        // The limit covers the final live extrema and the fixed join state. A lower limit fails,
-        // and both paths return the caller's pre-existing reservation exactly.
-        let success = run(4 << 20).unwrap().expect("final live strings should fit");
-        assert_eq!(success.rows.len(), 1);
+        // The four segments have eight tiles, so at most eight workers hold two texts each, next to
+        // the one of the joined table: 17. The result takes 16 more. That fits into 20 once the
+        // merge has released the other workers. Without that, two workers are already too many.
+        // Both outcomes return the caller's earlier reservation exactly.
+        let success = run(5 << 20).unwrap().expect("final live strings should fit");
+        assert_eq!(success.rows, expected);
         assert!(matches!(
             run(256 << 10),
             Err(DbError::ResourceExhausted(_))
