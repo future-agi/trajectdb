@@ -68279,6 +68279,12 @@ impl Drop for QueryScratch<'_> {
 /// cancellation of the query. Helpers that take a [`QueryExecutionContext`] need no bookkeeping.
 struct QueryScratchGuard(QueryExecutionContext);
 
+#[cfg(test)]
+thread_local! {
+    /// What the last operator that ended on this thread still held at its end.
+    static LAST_OPERATOR_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl QueryScratchGuard {
     fn new(query: &QueryExecutionContext) -> Self {
         let mut ctx = query.clone();
@@ -68300,7 +68306,10 @@ impl std::ops::Deref for QueryScratchGuard {
 impl Drop for QueryScratchGuard {
     fn drop(&mut self) {
         if let Some(held) = self.0.operator_bytes.take() {
-            self.0.release_memory(held.load(AtomicOrdering::Relaxed));
+            let held = held.load(AtomicOrdering::Relaxed);
+            #[cfg(test)]
+            LAST_OPERATOR_BYTES.set(held);
+            self.0.release_memory(held);
         }
     }
 }
@@ -127582,6 +127591,8 @@ fn try_vectorized_span_aggregation(
     let int_sum = move |sum: u128| -> f64 {
         if keep_earlier_sql { sum as u64 as f64 } else { sum as f64 }
     };
+    // Read on the statement thread; the segment workers only see the copy.
+    let direct = direct_sql_rules_active();
     use crate::query::simd::{
         simd_agg_f64_masked, simd_bitmask_and, simd_bitmask_popcnt, simd_min_max_f64, simd_sum_f64,
     };
@@ -128781,6 +128792,14 @@ fn try_vectorized_span_aggregation(
     // their keys and the samples inside the accumulators each charge a different amount.
     let agg_memory = QueryScratchGuard::new(qctx);
     let qctx: &QueryExecutionContext = &agg_memory;
+    // Return a segment's scratch charge once its buffers are merged. Replicated entries keep the
+    // earlier charge until the statement ends, so an entry fits its budget on every replica or on
+    // none.
+    let release_scratch = |bytes: usize| {
+        if direct {
+            qctx.release_memory(bytes);
+        }
+    };
     let per_slot_struct_bytes = std::mem::size_of::<Vec<Acc>>()
         + leaves
             .len()
@@ -128832,6 +128851,16 @@ fn try_vectorized_span_aggregation(
                 _ => 24,
             })
             .sum()
+    };
+    // Bytes charged for the key of a group that enters a worker's map. The merge of two workers'
+    // maps returns `group_key_bytes` for a shared group, so a smaller charge here would leave live
+    // groups uncharged. Replicated entries keep `earlier`.
+    let new_key_bytes = |key: &[TypedGroupKey], earlier: usize| {
+        if direct {
+            group_key_bytes(key)
+        } else {
+            earlier
+        }
     };
 
     let make_accs = || -> Vec<Acc> {
@@ -136065,12 +136094,15 @@ fn try_vectorized_span_aggregation(
                     (selected_cnt as usize).min(4_096),
                     FastBuildHasher::new(),
                 );
+                let mut scratch_bytes = 0usize;
                 let mut handle_b = |i: usize| -> Result<()> {
                     let b = bucket_of(i)?;
                     let accs = if let Some(existing) = by_b.get_mut(&b) {
                         existing
                     } else {
-                        qctx.reserve_memory(per_group_acc_bytes + 24)?;
+                        let entry_bytes = per_group_acc_bytes + 24;
+                        qctx.reserve_memory(entry_bytes)?;
+                        scratch_bytes = scratch_bytes.saturating_add(entry_bytes);
                         by_b.entry(b).or_insert_with(&make_accs)
                     };
                     update_row_accs(accs, &proj, &shredded, &cond_masks, i)
@@ -136104,10 +136136,11 @@ fn try_vectorized_span_aggregation(
                     if let Some(existing) = local.get_mut(&key) {
                         merge_accs(existing, accs)?;
                     } else {
-                        qctx.reserve_memory(per_group_acc_bytes + 16)?;
+                        qctx.reserve_memory(per_group_acc_bytes + new_key_bytes(&key, 16))?;
                         local.insert(key, accs);
                     }
                 }
+                release_scratch(scratch_bytes);
                 return Ok(());
             }
         }

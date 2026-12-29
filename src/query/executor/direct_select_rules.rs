@@ -715,3 +715,89 @@ fn span_joins_read_the_stored_text_of_an_added_column() {
     // The same column name on the other table keeps the fast join.
     assert!(!reads(&format!("SELECT c.observation_type {on}"), true));
 }
+
+/// Bytes still charged when the `GROUP BY` of `sql` ends. A direct statement gives them back at
+/// that point, a replicated entry only when the statement ends.
+fn charged(db: &TrajectDb, sql: &str, level: Option<u32>) -> usize {
+    let qctx = QueryExecutionContext::new(None, 1 << 30, None);
+    let stmt = parse_query(sql).unwrap();
+    LAST_OPERATOR_BYTES.set(0);
+    let res = at_level(level, || {
+        execute_statement_with_ctx(db, stmt, None, "", &qctx)
+    });
+    assert!(!res.unwrap().rows.is_empty(), "{sql}");
+    qctx.used_bytes.load(AtomicOrdering::Relaxed) + LAST_OPERATOR_BYTES.get()
+}
+
+/// Assert that the charge of a direct `sql` does not grow with the number of segments `segment`
+/// has filled and still covers its `groups`, and that replicated entries keep the earlier charge,
+/// at least `scratch_bytes` for each segment.
+fn check_charge(
+    tag: &str,
+    sqls: &[&str],
+    groups: usize,
+    scratch_bytes: usize,
+    segment: impl Fn(u64) -> Vec<Span>,
+) {
+    let db = open(tag);
+    let mut few = Vec::new();
+    for n in 0..40 {
+        db.ingest_spans(segment(n)).unwrap();
+        db.flush().unwrap();
+        if n == 9 {
+            for sql in sqls {
+                few.push((
+                    charged(&db, sql, None),
+                    LEVELS.map(|l| charged(&db, sql, Some(l))),
+                ));
+            }
+        }
+    }
+    for (sql, (direct_10, levels_10)) in sqls.iter().zip(few) {
+        // The charge varies a little with how the segments fall to the workers. Half of what 30
+        // more segments leaked before separates the two rules.
+        let leak = 15 * scratch_bytes;
+        let direct_40 = charged(&db, sql, None);
+        assert!(
+            direct_40 <= direct_10 + leak,
+            "{sql}: {direct_10} bytes after 10 segments, {direct_40} after 40"
+        );
+        assert!(
+            direct_40 >= groups * 128,
+            "{sql}: {direct_40} bytes do not cover {groups} groups"
+        );
+        for (level, before) in LEVELS.into_iter().zip(levels_10) {
+            let after = charged(&db, sql, Some(level));
+            assert!(
+                after > before + leak,
+                "level {level} {sql}: {before} bytes after 10 segments, {after} after 40"
+            );
+        }
+    }
+}
+
+#[test]
+fn time_bucket_group_by_releases_its_segment_scratch() {
+    let minutes = |n: u64| {
+        (0..60)
+            .map(|m| {
+                let mut span = trace_span(TraceId([1; 16]), n * 60 + m);
+                span.start_ns = 1_700_000_040_000_000_000 + m * 60_000_000_000;
+                span.end_ns = span.start_ns + 1;
+                span
+            })
+            .collect()
+    };
+    let bucket =
+        "SELECT toStartOfInterval(start_time, INTERVAL 1 MINUTE) AS m, uniq(name) FROM spans";
+    check_charge(
+        "bucket_scratch",
+        &[
+            &format!("{bucket} GROUP BY m"),
+            &format!("{bucket} WHERE name != 'none' GROUP BY m"),
+        ],
+        60,
+        60 * 8_192,
+        minutes,
+    );
+}
