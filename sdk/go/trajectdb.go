@@ -26,6 +26,7 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"os"
+	"regexp"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -52,8 +53,66 @@ type HTTPError struct {
 	Path   string
 }
 
+var flattenedAmbiguousRe = regexp.MustCompile(`"(?:ambiguous|outcome_unknown)"\s*:\s*true\b`)
+
+func sanitizeErrorText(text string, maxLen int) string {
+	if text == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	prevSpace := false
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if c < 0x20 || c == 0x7f {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		b.WriteByte(c)
+		prevSpace = false
+	}
+	cleaned := strings.TrimSpace(b.String())
+	if maxLen > 0 && len(cleaned) > maxLen {
+		return cleaned[:maxLen] + "... [truncated]"
+	}
+	return cleaned
+}
+
+func sanitizeURLForError(raw string) string {
+	cleaned := sanitizeErrorText(raw, 512)
+	if cleaned == "" {
+		return ""
+	}
+	u, err := url.Parse(cleaned)
+	if err != nil {
+		idx := strings.IndexAny(cleaned, "?#")
+		if idx >= 0 {
+			cleaned = cleaned[:idx]
+		}
+		return sanitizeErrorText(cleaned, 256)
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	return sanitizeErrorText(u.String(), 256)
+}
+
+func redactIdempotencyKeyForError(key string) string {
+	clean := sanitizeErrorText(key, 256)
+	if clean == "" {
+		return ""
+	}
+	if len(clean) <= 8 {
+		return fmt.Sprintf("<%d chars>", len(clean))
+	}
+	return clean[:4] + "..." + clean[len(clean)-4:]
+}
+
 func (e *HTTPError) Error() string {
-	return fmt.Sprintf("trajectdb HTTP %d on %s: %s", e.Status, e.Path, e.Body)
+	return fmt.Sprintf("trajectdb HTTP %d on %s: %s", e.Status, sanitizeURLForError(e.Path), sanitizeErrorText(e.Body, 256))
 }
 
 // AmbiguousWriteError indicates that a keyed mutating request may have
@@ -70,15 +129,17 @@ type AmbiguousWriteError struct {
 }
 
 func (e *AmbiguousWriteError) Error() string {
+	safePath := sanitizeURLForError(e.Path)
+	redactedKey := redactIdempotencyKeyForError(e.IdempotencyKey)
 	if e.Status != 0 {
 		return fmt.Sprintf(
 			"trajectdb write outcome unknown on %s (HTTP %d, Idempotency-Key=%s): %s",
-			e.Path, e.Status, e.IdempotencyKey, e.Body,
+			safePath, e.Status, redactedKey, sanitizeErrorText(e.Body, 256),
 		)
 	}
 	return fmt.Sprintf(
-		"trajectdb write outcome unknown on %s (Idempotency-Key=%s): %v",
-		e.Path, e.IdempotencyKey, e.Err,
+		"trajectdb write outcome unknown on %s (Idempotency-Key=%s): %s",
+		safePath, redactedKey, sanitizeErrorText(fmt.Sprint(e.Err), 256),
 	)
 }
 
@@ -123,11 +184,15 @@ type ClientConfig struct {
 	// BackoffMax caps both exponential backoff and server Retry-After delays.
 	// Zero defaults to DefaultBackoffMax (10s).
 	BackoffMax         time.Duration
-	CACertPath         string
-	ClientCertPath     string
-	ClientKeyPath      string
-	InsecureSkip       bool
-	BatchExport        bool
+	CACertPath             string
+	ClientCertPath         string
+	ClientKeyPath          string
+	InsecureSkip           bool
+	// TrustedRedirectOrigins lists additional normalized origins (scheme://host[:port])
+	// allowed for 307/308 credentialed redirects beyond the exact request origin.
+	// HTTPS-to-HTTP downgrades and userinfo are always refused.
+	TrustedRedirectOrigins []string
+	BatchExport            bool
 	BatchSize          int
 	BatchFlushInterval time.Duration
 	MaxQueueSize       int
@@ -145,13 +210,14 @@ type ClientConfig struct {
 
 // Client is a goroutine-safe, pooled HTTP/HTTPS client for TrajectDB.
 type Client struct {
-	baseURL        string
-	apiKey         string
-	maxRetries     int
-	backoffBase    time.Duration
-	backoffMax     time.Duration
-	httpClient     *http.Client
-	BatchProcessor *BatchSpanProcessor
+	baseURL                string
+	apiKey                 string
+	maxRetries             int
+	backoffBase            time.Duration
+	backoffMax             time.Duration
+	trustedRedirectOrigins map[string]struct{}
+	httpClient             *http.Client
+	BatchProcessor         *BatchSpanProcessor
 }
 
 // QueryResponse represents the JSON result of `/api/v1/query`.
@@ -166,7 +232,11 @@ type Client struct {
 // repeats, Rows is nil, so a lookup by name can never return one column's value for another;
 // read Values instead. JSON numbers decode as json.Number in both fields so 64-bit timestamps,
 // Int64, and UInt64 values round-trip without float64 precision loss.
+// Text and Detail carry optional rendered and structured command output.
+// Numbers nested in Detail are also decoded as json.Number.
 type QueryResponse struct {
+	Text     string           `json:"text,omitempty"`
+	Detail   any              `json:"detail,omitempty"`
 	Columns  []string         `json:"columns"`
 	Rows     []map[string]any `json:"rows"`
 	Values   [][]any          `json:"-"`
@@ -199,15 +269,20 @@ func unmarshalJSONLossless(data []byte, dst any) error {
 // UnmarshalJSON decodes both row shapes that `/api/v1/query` sends (see QueryResponse).
 func (q *QueryResponse) UnmarshalJSON(data []byte) error {
 	var wire struct {
+		Text     string            `json:"text"`
+		Detail   any               `json:"detail"`
 		Columns  []string          `json:"columns"`
 		Rows     []json.RawMessage `json:"rows"`
 		RowCount int               `json:"row_count"`
 		Elapsed  float64           `json:"elapsed_ms"`
 	}
-	if err := json.Unmarshal(data, &wire); err != nil {
+	if err := unmarshalJSONLossless(data, &wire); err != nil {
 		return err
 	}
-	out := QueryResponse{Columns: wire.Columns, RowCount: wire.RowCount, Elapsed: wire.Elapsed}
+	out := QueryResponse{
+		Columns: wire.Columns, RowCount: wire.RowCount, Elapsed: wire.Elapsed,
+		Text: wire.Text, Detail: wire.Detail,
+	}
 	dup := hasDuplicateLabel(wire.Columns)
 	if wire.Rows != nil {
 		out.Values = make([][]any, 0, len(wire.Rows))
@@ -305,12 +380,21 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		MaxIdleConnsPerHost: 16,
 		IdleConnTimeout:     25 * time.Second,
 	}
+	trustedOrigins := make(map[string]struct{}, len(cfg.TrustedRedirectOrigins))
+	for _, rawOrigin := range cfg.TrustedRedirectOrigins {
+		if parsed, err := url.Parse(strings.TrimSpace(rawOrigin)); err == nil {
+			if key, ok := normalizedOriginKey(parsed); ok {
+				trustedOrigins[key] = struct{}{}
+			}
+		}
+	}
 	cli := &Client{
-		baseURL:     strings.TrimRight(cfg.BaseURL, "/"),
-		apiKey:      cfg.APIKey,
-		maxRetries:  maxRetries,
-		backoffBase: cfg.BackoffBase,
-		backoffMax:  cfg.BackoffMax,
+		baseURL:                strings.TrimRight(cfg.BaseURL, "/"),
+		apiKey:                 cfg.APIKey,
+		maxRetries:             maxRetries,
+		backoffBase:            cfg.BackoffBase,
+		backoffMax:             cfg.BackoffMax,
+		trustedRedirectOrigins: trustedOrigins,
 		httpClient: &http.Client{
 			Transport: tr,
 			Timeout:   cfg.Timeout,
@@ -442,6 +526,7 @@ func NewBatchSpanProcessor(client *Client, cfg BatchSpanProcessorConfig) *BatchS
 	if maxBatch <= 0 {
 		maxBatch = 256
 	}
+	maxBatch = min(maxBatch, 10_000)
 	interval := cfg.FlushInterval
 	if interval <= 0 {
 		interval = 2 * time.Second
@@ -697,6 +782,22 @@ func (p *BatchSpanProcessor) decodeSpanForDrop(raw json.RawMessage, fallback map
 		return m
 	}
 	return fallback
+}
+
+const maxSpanBatchBytes = 96 * 1024 * 1024
+
+func spanBatchFits(items []json.RawMessage, limit int) bool {
+	remaining := limit - len(`{"spans":[]}`)
+	for i, item := range items {
+		if i != 0 {
+			remaining-- // comma
+		}
+		if len(item) > remaining {
+			return false
+		}
+		remaining -= len(item)
+	}
+	return true
 }
 
 func buildRawSpansBatchPayload(items []json.RawMessage) []byte {
@@ -1189,9 +1290,32 @@ func (p *BatchSpanProcessor) drainAllRemaining() []json.RawMessage {
 	}
 }
 
+// Each half has a different body and needs its own receipt. Keep both
+// ahead of newer items, including any siblings of an earlier split.
+func (p *BatchSpanProcessor) splitBatch(items []json.RawMessage, retainedAt time.Time, err error) {
+	if retainedAt.IsZero() {
+		retainedAt = time.Now()
+	}
+	mid := len(items) / 2
+	p.pendingBatches = append([]*pendingBatchState{
+		{items: items[:mid], idempKey: NewTraceID(), retainedAt: retainedAt, lastErr: err},
+		{items: items[mid:], idempKey: NewTraceID(), retainedAt: retainedAt, lastErr: err},
+	}, p.pendingBatches...)
+}
+
 // exportBatch returns (keepDraining, outagePaused).
 func (p *BatchSpanProcessor) exportBatch(items []json.RawMessage, idempKey string, retainedAt time.Time, timeoutHits int, allowRequeue bool) (bool, bool) {
 	if len(items) == 0 {
+		return true, false
+	}
+	if !spanBatchFits(items, maxSpanBatchBytes) {
+		err := errors.New("trajectdb span batch exceeds the HTTP request size limit")
+		if len(items) > 1 {
+			p.splitBatch(items, retainedAt, err)
+		} else {
+			p.failedSpans.Add(1)
+			p.notifyExportErrorRaw(items, err)
+		}
 		return true, false
 	}
 	if idempKey == "" {
@@ -1215,6 +1339,11 @@ func (p *BatchSpanProcessor) exportBatch(items []json.RawMessage, idempKey strin
 		}
 	}
 	if err != nil {
+		var httpErr *HTTPError
+		if len(items) > 1 && errors.As(err, &httpErr) && httpErr.Status == http.StatusRequestEntityTooLarge {
+			p.splitBatch(items, retainedAt, err)
+			return true, false
+		}
 		if allowRequeue && p.client.maxRetries > 0 && !p.isClosed() && ctx.Err() == nil && p.rootCtx.Err() == nil && isRetryableOutageErr(err) {
 			now := time.Now()
 			if retainedAt.IsZero() {
@@ -1225,22 +1354,7 @@ func (p *BatchSpanProcessor) exportBatch(items []json.RawMessage, idempKey strin
 					timeoutHits++
 				}
 				if timeoutHits >= 2 && len(items) > 1 {
-					mid := len(items) / 2
-					left := &pendingBatchState{
-						items:       append([]json.RawMessage(nil), items[:mid]...),
-						idempKey:    NewTraceID(),
-						retainedAt:  retainedAt,
-						lastErr:     err,
-						timeoutHits: 0,
-					}
-					right := &pendingBatchState{
-						items:       append([]json.RawMessage(nil), items[mid:]...),
-						idempKey:    NewTraceID(),
-						retainedAt:  retainedAt,
-						lastErr:     err,
-						timeoutHits: 0,
-					}
-					p.pendingBatches = append([]*pendingBatchState{left, right}, p.pendingBatches...)
+					p.splitBatch(items, retainedAt, err)
 				} else {
 					pb := &pendingBatchState{
 						items:       items,
@@ -1368,6 +1482,9 @@ func (p *BatchSpanProcessor) run() {
 			if !ok || paused {
 				return false
 			}
+			if ok, paused := flushPending(allowRequeue, respectErrBackpressure); !ok || paused {
+				return false
+			}
 		}
 	}
 
@@ -1418,6 +1535,9 @@ func (p *BatchSpanProcessor) run() {
 						break
 					}
 					if keepGoing, _ := p.exportBatch(batch, "", time.Time{}, 0, false); !keepGoing {
+						break
+					}
+					if ok, _ := flushPending(false, false); !ok {
 						break
 					}
 				}
@@ -1495,49 +1615,374 @@ var readOnlyPostPaths = map[string]struct{}{
 }
 
 var idempotentMutatingPostPaths = map[string]struct{}{
-	"/v1/traces":                             {},
-	"/api/v1/spans":                          {},
-	"/api/v1/spans/batch":                    {},
-	"/api/v1/scores":                         {},
-	"/api/v1/annotations":                    {},
-	"/api/v1/memories":                       {},
-	"/api/v1/blobs":                          {},
-	"/api/v1/media":                          {},
-	"/api/v1/media/image":                    {},
-	"/api/v1/computer-use":                   {},
-	"/api/v1/voice/sessions":                 {},
-	"/api/v1/voice/turns":                    {},
-	"/api/v1/robotics/frames":                {},
-	"/api/v1/robotics/plans":                 {},
-	"/api/v1/robotics/mcap":                  {},
-	"/api/v1/robotics/video/ingest":          {},
-	"/api/v1/robotics/spatial/ingest":        {},
+	"/v1/traces":                              {},
+	"/api/v1/spans":                           {},
+	"/api/v1/spans/batch":                     {},
+	"/api/v1/scores":                          {},
+	"/api/v1/annotations":                     {},
+	"/api/v1/memories":                        {},
+	"/api/v1/blobs":                           {},
+	"/api/v1/media":                           {},
+	"/api/v1/media/image":                     {},
+	"/api/v1/computer-use":                    {},
+	"/api/v1/voice/sessions":                  {},
+	"/api/v1/voice/turns":                     {},
+	"/api/v1/robotics/frames":                 {},
+	"/api/v1/robotics/plans":                  {},
+	"/api/v1/robotics/mcap":                   {},
+	"/api/v1/robotics/video/ingest":           {},
+	"/api/v1/robotics/spatial/ingest":         {},
 	"/api/v1/robotics/flight-recorder/policy": {},
-	"/api/v1/training/per/priorities":        {},
-	"/api/v1/training/dlpack/export":         {},
-	"/api/v1/rl/generations":                 {},
-	"/api/v1/rl/signals":                     {},
-	"/api/v1/datasets":                       {},
-	"/api/v1/datasets/promote":               {},
-	"/api/v1/experiments":                    {},
-	"/api/v1/edge/sync":                      {},
-	"/api/v1/compaction/record":              {},
-	"/api/v1/branches":                       {},
-	"/api/v1/branches/merge":                 {},
-	"/api/v1/branches/drop":                  {},
-	"/api/v1/alerts":                         {},
-	"/api/v1/alerts/drop":                    {},
-	"/api/v1/streaming/rollups":              {},
-	"/api/v1/streaming/sources":              {},
-	"/api/v1/streaming/cdc-sinks":            {},
-	"/api/v1/cluster/geo/policies":           {},
-	"/api/v1/lake/external-tables":           {},
-	"/api/v1/vectors/build":                  {},
-	"/api/v1/admin/flush":                    {},
-	"/api/v1/admin/compact":                  {},
-	"/api/v1/admin/vacuum":                   {},
-	"/api/v1/admin/scrub":                    {},
-	"/mcp":                                   {},
+	"/api/v1/training/per/priorities":         {},
+	"/api/v1/training/dlpack/export":          {},
+	"/api/v1/rl/generations":                  {},
+	"/api/v1/rl/signals":                      {},
+	"/api/v1/datasets":                        {},
+	"/api/v1/datasets/promote":                {},
+	"/api/v1/experiments":                     {},
+	"/api/v1/edge/sync":                       {},
+	"/api/v1/compaction/record":               {},
+	"/api/v1/branches":                        {},
+	"/api/v1/branches/merge":                  {},
+	"/api/v1/branches/drop":                   {},
+	"/api/v1/alerts":                          {},
+	"/api/v1/alerts/drop":                     {},
+	"/api/v1/streaming/rollups":               {},
+	"/api/v1/streaming/sources":               {},
+	"/api/v1/streaming/cdc-sinks":             {},
+	"/api/v1/cluster/geo/policies":            {},
+	"/api/v1/lake/external-tables":            {},
+	"/api/v1/vectors/build":                   {},
+	"/api/v1/admin/flush":                     {},
+	"/api/v1/admin/compact":                   {},
+	"/api/v1/admin/vacuum":                    {},
+	"/api/v1/admin/scrub":                     {},
+	"/mcp":                                    {},
+}
+
+type sqlTokKind int
+
+const (
+	sqlTokWord sqlTokKind = iota
+	sqlTokLParen
+	sqlTokRParen
+	sqlTokSemi
+	sqlTokComma
+	sqlTokOther
+)
+
+type sqlTok struct {
+	kind sqlTokKind
+	val  string
+}
+
+var readOnlySQLStartWords = map[string]struct{}{
+	"SELECT":    {},
+	"SHOW":      {},
+	"DESCRIBE":  {},
+	"DESC":      {},
+	"STATS":     {},
+	"MINE":      {},
+	"RECALL":    {},
+	"HYBRID":    {},
+	"VERIFY":    {},
+	"PROVE":     {},
+	"DIFF":      {},
+	"CLUSTER":   {},
+	"DETECT":    {},
+	"SCAN":      {},
+	"SEARCH":    {},
+	"DISCOVER":  {},
+	"SIMULATE":  {},
+	"SYNC":      {},
+	"SLICE":     {},
+	"REHYDRATE": {},
+	"CHECK":     {},
+}
+
+var readOnlyAnalyzeTargets = map[string]struct{}{
+	"CACHE":       {},
+	"VOICE":       {},
+	"KV":          {},
+	"COHORT":      {},
+	"DRIFT":       {},
+	"CORRELATION": {},
+	"COMPACTION":  {},
+}
+
+func isSQLIdentStart(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+func isSQLIdentPart(b byte) bool {
+	return isSQLIdentStart(b) || (b >= '0' && b <= '9')
+}
+
+func tokenizeSQL(sql string) ([]sqlTok, bool) {
+	var tokens []sqlTok
+	n := len(sql)
+	for i := 0; i < n; {
+		ch := sql[i]
+		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == '\v' {
+			i++
+			continue
+		}
+		if ch == '-' && i+1 < n && sql[i+1] == '-' {
+			if nl := strings.IndexByte(sql[i+2:], '\n'); nl >= 0 {
+				i = i + 2 + nl + 1
+			} else {
+				i = n
+			}
+			continue
+		}
+		if ch == '/' && i+1 < n && sql[i+1] == '*' {
+			end := strings.Index(sql[i+2:], "*/")
+			if end < 0 {
+				return nil, false
+			}
+			i = i + 2 + end + 2
+			continue
+		}
+		if (ch == 'E' || ch == 'e') && i+1 < n && sql[i+1] == '\'' {
+			// PostgreSQL E'...' / e'...' escape string literal (matches src/query/lexer.rs).
+			i += 2
+			closed := false
+			for i < n {
+				if sql[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if sql[i] == '\'' {
+					if i+1 < n && sql[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return nil, false
+			}
+			tokens = append(tokens, sqlTok{kind: sqlTokOther, val: "'"})
+			continue
+		}
+		if ch == '\'' || ch == '"' || ch == '`' {
+			quote := ch
+			i++
+			closed := false
+			for i < n {
+				if sql[i] == quote {
+					if i+1 < n && sql[i+1] == quote {
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return nil, false
+			}
+			tokens = append(tokens, sqlTok{kind: sqlTokOther, val: string(quote)})
+			continue
+		}
+		if ch == '$' {
+			j := i + 1
+			for j < n && isSQLIdentPart(sql[j]) {
+				j++
+			}
+			if j < n && sql[j] == '$' {
+				tag := sql[i : j+1]
+				end := strings.Index(sql[j+1:], tag)
+				if end < 0 {
+					return nil, false
+				}
+				i = j + 1 + end + len(tag)
+				tokens = append(tokens, sqlTok{kind: sqlTokOther, val: "$"})
+				continue
+			}
+			i++
+			tokens = append(tokens, sqlTok{kind: sqlTokOther, val: "$"})
+			continue
+		}
+		switch ch {
+		case '(':
+			tokens = append(tokens, sqlTok{kind: sqlTokLParen, val: "("})
+			i++
+		case ')':
+			tokens = append(tokens, sqlTok{kind: sqlTokRParen, val: ")"})
+			i++
+		case ';':
+			tokens = append(tokens, sqlTok{kind: sqlTokSemi, val: ";"})
+			i++
+		case ',':
+			tokens = append(tokens, sqlTok{kind: sqlTokComma, val: ","})
+			i++
+		default:
+			if isSQLIdentStart(ch) {
+				j := i + 1
+				for j < n && isSQLIdentPart(sql[j]) {
+					j++
+				}
+				tokens = append(tokens, sqlTok{kind: sqlTokWord, val: strings.ToUpper(sql[i:j])})
+				i = j
+			} else {
+				j := i + 1
+				for j < n && sql[j] != ' ' && sql[j] != '\t' && sql[j] != '\n' && sql[j] != '\r' &&
+					!strings.ContainsRune("();,'\"`$-/", rune(sql[j])) {
+					j++
+				}
+				tokens = append(tokens, sqlTok{kind: sqlTokOther, val: sql[i:j]})
+				i = j
+			}
+		}
+	}
+	return tokens, true
+}
+
+func findMatchingSQLRParen(tokens []sqlTok, openIdx int) int {
+	depth := 0
+	for idx := openIdx; idx < len(tokens); idx++ {
+		if tokens[idx].kind == sqlTokLParen {
+			depth++
+		} else if tokens[idx].kind == sqlTokRParen {
+			depth--
+			if depth == 0 {
+				return idx
+			}
+		}
+	}
+	return -1
+}
+
+func isReadOnlySQLStmtTokens(tokens []sqlTok, depth int) bool {
+	if len(tokens) == 0 || depth > 16 {
+		return false
+	}
+	first := tokens[0]
+	if first.kind == sqlTokLParen {
+		closeIdx := findMatchingSQLRParen(tokens, 0)
+		if closeIdx < 0 {
+			return false
+		}
+		if !isReadOnlySQLStmtTokens(tokens[1:closeIdx], depth+1) {
+			return false
+		}
+		rest := tokens[closeIdx+1:]
+		if len(rest) == 0 {
+			return true
+		}
+		if rest[0].kind == sqlTokWord && (rest[0].val == "UNION" || rest[0].val == "INTERSECT" || rest[0].val == "EXCEPT") {
+			j := 1
+			if j < len(rest) && rest[j].kind == sqlTokWord && (rest[j].val == "ALL" || rest[j].val == "DISTINCT") {
+				j++
+			}
+			return isReadOnlySQLStmtTokens(rest[j:], depth+1)
+		}
+		return rest[0].kind == sqlTokWord && (rest[0].val == "ORDER" || rest[0].val == "LIMIT" || rest[0].val == "OFFSET" || rest[0].val == "FETCH")
+	}
+	if first.kind != sqlTokWord {
+		return false
+	}
+	if _, ok := readOnlySQLStartWords[first.val]; ok {
+		return true
+	}
+	if first.val == "ANALYZE" {
+		if len(tokens) < 2 || tokens[1].kind != sqlTokWord {
+			return false
+		}
+		_, ok := readOnlyAnalyzeTargets[tokens[1].val]
+		return ok
+	}
+	if first.val == "EXPLAIN" {
+		if len(tokens) < 2 {
+			return false
+		}
+		next := tokens[1]
+		if next.kind == sqlTokLParen {
+			closeIdx := findMatchingSQLRParen(tokens, 1)
+			if closeIdx < 0 {
+				return false
+			}
+			hasAnalyze := false
+			for _, t := range tokens[2:closeIdx] {
+				if t.kind == sqlTokWord && t.val == "ANALYZE" {
+					hasAnalyze = true
+					break
+				}
+			}
+			rest := tokens[closeIdx+1:]
+			if len(rest) == 0 {
+				return false
+			}
+			if hasAnalyze {
+				return isReadOnlySQLStmtTokens(rest, depth+1)
+			}
+			return true
+		}
+		if next.kind == sqlTokWord && next.val == "ANALYZE" {
+			return isReadOnlySQLStmtTokens(tokens[2:], depth+1)
+		}
+		return true
+	}
+	if first.val == "WITH" {
+		i := 1
+		n := len(tokens)
+		if i < n && tokens[i].kind == sqlTokWord && tokens[i].val == "RECURSIVE" {
+			i++
+		}
+		sawCTE := false
+		for i < n {
+			if tokens[i].kind != sqlTokWord && tokens[i].kind != sqlTokOther {
+				return false
+			}
+			i++
+			if i < n && tokens[i].kind == sqlTokLParen {
+				colEnd := findMatchingSQLRParen(tokens, i)
+				if colEnd < 0 {
+					return false
+				}
+				i = colEnd + 1
+			}
+			if i >= n || tokens[i].kind != sqlTokWord || tokens[i].val != "AS" {
+				return false
+			}
+			i++
+			if i < n && tokens[i].kind == sqlTokWord && tokens[i].val == "NOT" {
+				i++
+			}
+			if i < n && tokens[i].kind == sqlTokWord && tokens[i].val == "MATERIALIZED" {
+				i++
+			}
+			if i >= n || tokens[i].kind != sqlTokLParen {
+				return false
+			}
+			bodyEnd := findMatchingSQLRParen(tokens, i)
+			if bodyEnd < 0 {
+				return false
+			}
+			if !isReadOnlySQLStmtTokens(tokens[i+1:bodyEnd], depth+1) {
+				return false
+			}
+			sawCTE = true
+			i = bodyEnd + 1
+			if i < n && tokens[i].kind == sqlTokComma {
+				i++
+				continue
+			}
+			break
+		}
+		if !sawCTE || i >= n {
+			return false
+		}
+		return isReadOnlySQLStmtTokens(tokens[i:], depth+1)
+	}
+	return false
 }
 
 func isReadOnlySQLPayload(payload []byte) bool {
@@ -1555,32 +2000,48 @@ func isReadOnlySQLPayload(payload []byte) bool {
 	} else {
 		sql = string(payload)
 	}
-	s := strings.TrimSpace(sql)
-	for strings.HasPrefix(s, "--") || strings.HasPrefix(s, "/*") {
-		if strings.HasPrefix(s, "--") {
-			if idx := strings.IndexByte(s, '\n'); idx >= 0 {
-				s = strings.TrimSpace(s[idx+1:])
-			} else {
-				s = ""
+	tokens, ok := tokenizeSQL(sql)
+	if !ok || len(tokens) == 0 {
+		return false
+	}
+	var stmts [][]sqlTok
+	var cur []sqlTok
+	parenDepth := 0
+	for _, tok := range tokens {
+		switch tok.kind {
+		case sqlTokLParen:
+			parenDepth++
+			cur = append(cur, tok)
+		case sqlTokRParen:
+			if parenDepth > 0 {
+				parenDepth--
 			}
-		} else {
-			if idx := strings.Index(s, "*/"); idx >= 0 {
-				s = strings.TrimSpace(s[idx+2:])
+			cur = append(cur, tok)
+		case sqlTokSemi:
+			if parenDepth == 0 {
+				if len(cur) > 0 {
+					stmts = append(stmts, cur)
+					cur = nil
+				}
 			} else {
-				s = ""
+				cur = append(cur, tok)
 			}
+		default:
+			cur = append(cur, tok)
 		}
 	}
-	fields := strings.Fields(s)
-	if len(fields) == 0 {
+	if len(cur) > 0 {
+		stmts = append(stmts, cur)
+	}
+	if len(stmts) == 0 {
 		return false
 	}
-	switch strings.ToUpper(fields[0]) {
-	case "SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN":
-		return true
-	default:
-		return false
+	for _, stmt := range stmts {
+		if !isReadOnlySQLStmtTokens(stmt, 0) {
+			return false
+		}
 	}
+	return true
 }
 
 func classifyPostRoute(path string, payload []byte) (mutating, serverDeduped, autoRetryable bool) {
@@ -1639,7 +2100,33 @@ func ParseRetryAfter(value string, maxDelay time.Duration, now time.Time) (time.
 	return 0, false
 }
 
-func resolveAllowedRedirect(currentRawURL string, status int, location string) (string, bool) {
+func normalizedOriginKey(u *url.URL) (string, bool) {
+	if u == nil {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return "", false
+	}
+	port := u.Port()
+	if port == "" {
+		if scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	return scheme + "://" + host + ":" + port, true
+}
+
+func resolveAllowedRedirect(currentRawURL string, status int, location string, trustedOrigins map[string]struct{}) (string, bool) {
 	if status != http.StatusTemporaryRedirect && status != http.StatusPermanentRedirect {
 		return "", false
 	}
@@ -1659,20 +2146,70 @@ func resolveAllowedRedirect(currentRawURL string, status int, location string) (
 	if nextURL.User != nil {
 		return "", false
 	}
-	curScheme := strings.ToLower(curURL.Scheme)
-	nextScheme := strings.ToLower(nextURL.Scheme)
-	if nextScheme != "http" && nextScheme != "https" {
+	curOrigin, curOK := normalizedOriginKey(curURL)
+	nextOrigin, nextOK := normalizedOriginKey(nextURL)
+	if !curOK || !nextOK {
 		return "", false
 	}
-	if curScheme == "https" && nextScheme != "https" {
+	if strings.EqualFold(curURL.Scheme, "https") && !strings.EqualFold(nextURL.Scheme, "https") {
 		return "", false
 	}
-	curHost := curURL.Hostname()
-	nextHost := nextURL.Hostname()
-	if curHost == "" || nextHost == "" || !strings.EqualFold(curHost, nextHost) {
-		return "", false
+	if curOrigin == nextOrigin {
+		return nextURL.String(), true
 	}
-	return nextURL.String(), true
+	if len(trustedOrigins) > 0 {
+		if _, allowed := trustedOrigins[nextOrigin]; allowed {
+			return nextURL.String(), true
+		}
+	}
+	return "", false
+}
+
+func strIndicatesAmbiguousWrite(s string) bool {
+	return strings.Contains(s, "SQLSTATE 40003") || flattenedAmbiguousRe.MatchString(s)
+}
+
+func jsonIndicatesAmbiguousWrite(v any, depth int) bool {
+	if depth > 6 || v == nil {
+		return false
+	}
+	switch x := v.(type) {
+	case string:
+		return strIndicatesAmbiguousWrite(x)
+	case map[string]any:
+		if amb, ok := x["ambiguous"].(bool); ok && amb {
+			return true
+		}
+		if unk, ok := x["outcome_unknown"].(bool); ok && unk {
+			return true
+		}
+		for _, val := range x {
+			if jsonIndicatesAmbiguousWrite(val, depth+1) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range x {
+			if jsonIndicatesAmbiguousWrite(item, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func responseIndicatesAmbiguousWrite(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	if strIndicatesAmbiguousWrite(string(body)) {
+		return true
+	}
+	var parsed any
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return false
+	}
+	return jsonIndicatesAmbiguousWrite(parsed, 0)
 }
 
 func (c *Client) doRaw(ctx context.Context, method, path string, payload []byte) ([]byte, error) {
@@ -1694,10 +2231,12 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 	}
 	var lastErr error
 	outcomeAmbiguous := false
+	serverReportedAmbiguous := false
+	deleteSentAmbiguous := false
 	const maxRedirects = 10
 	for attempt := 0; attempt <= c.maxRetries; attempt++ {
 		if err := ctx.Err(); err != nil {
-			if outcomeAmbiguous && idempKey != "" {
+			if outcomeAmbiguous && (idempKey != "" || serverReportedAmbiguous || deleteSentAmbiguous) {
 				return nil, &AmbiguousWriteError{IdempotencyKey: idempKey, Path: path, Err: err}
 			}
 			return nil, err
@@ -1748,7 +2287,7 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 				break
 			}
 			if (resp.StatusCode == http.StatusTemporaryRedirect || resp.StatusCode == http.StatusPermanentRedirect) && redirects < maxRedirects {
-				if nextURL, ok := resolveAllowedRedirect(currentURL, resp.StatusCode, resp.Header.Get("Location")); ok {
+				if nextURL, ok := resolveAllowedRedirect(currentURL, resp.StatusCode, resp.Header.Get("Location"), c.trustedRedirectOrigins); ok {
 					currentURL = nextURL
 					continue
 				}
@@ -1760,8 +2299,16 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 		}
 		if reqErr != nil {
 			lastErr = reqErr
-			if sent && mutating && idempKey != "" {
-				outcomeAmbiguous = true
+			if sent && !mutating && errors.Is(reqErr, context.DeadlineExceeded) {
+				return nil, reqErr
+			}
+			if sent && mutating {
+				if idempKey != "" {
+					outcomeAmbiguous = true
+				} else if method == http.MethodDelete {
+					outcomeAmbiguous = true
+					deleteSentAmbiguous = true
+				}
 			}
 			mayRetry := ((!sent) || canRetryAfterSend) && isRetryableRequestTransportErr(reqErr)
 			if mayRetry && attempt < c.maxRetries && ctx.Err() == nil {
@@ -1769,22 +2316,30 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 					continue
 				}
 			}
-			if outcomeAmbiguous && idempKey != "" {
+			if outcomeAmbiguous && (idempKey != "" || serverReportedAmbiguous || deleteSentAmbiguous) {
 				return nil, &AmbiguousWriteError{IdempotencyKey: idempKey, Path: path, Err: reqErr}
 			}
 			return nil, reqErr
 		}
 		if readErr != nil {
 			lastErr = readErr
-			if mutating && idempKey != "" {
-				outcomeAmbiguous = true
+			if !mutating && errors.Is(readErr, context.DeadlineExceeded) {
+				return nil, readErr
+			}
+			if mutating {
+				if idempKey != "" {
+					outcomeAmbiguous = true
+				} else if method == http.MethodDelete {
+					outcomeAmbiguous = true
+					deleteSentAmbiguous = true
+				}
 			}
 			if canRetryAfterSend && isRetryableRequestTransportErr(readErr) && attempt < c.maxRetries && ctx.Err() == nil {
 				if c.sleepBackoff(ctx, attempt, "") {
 					continue
 				}
 			}
-			if outcomeAmbiguous && idempKey != "" {
+			if outcomeAmbiguous && (idempKey != "" || serverReportedAmbiguous || deleteSentAmbiguous) {
 				return nil, &AmbiguousWriteError{IdempotencyKey: idempKey, Path: path, Err: readErr}
 			}
 			return nil, readErr
@@ -1794,6 +2349,9 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 		isInflight409 := resp.StatusCode == http.StatusConflict && idempKey != "" && retryAfter != ""
 		if isInflight409 {
 			outcomeAmbiguous = true
+			if mutating && responseIndicatesAmbiguousWrite(data) {
+				serverReportedAmbiguous = true
+			}
 			if attempt < c.maxRetries && ctx.Err() == nil {
 				if c.sleepBackoff(ctx, attempt, retryAfter) {
 					continue
@@ -1808,16 +2366,30 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 		}
 
 		isRetryableStatus := resp.StatusCode == 429 || resp.StatusCode == 502 || resp.StatusCode == 503 || resp.StatusCode == 504
+		if !mutating && (resp.StatusCode == http.StatusGatewayTimeout || resp.StatusCode == http.StatusTooManyRequests) {
+			switch strings.ToLower(strings.TrimSpace(resp.Header.Get("X-TrajectDB-Error-Class"))) {
+			case "timeout", "resource_exhausted":
+				isRetryableStatus = false
+			}
+		}
 		if isRetryableStatus && canRetryAfterSend && attempt < c.maxRetries && ctx.Err() == nil {
+			if mutating && responseIndicatesAmbiguousWrite(data) {
+				outcomeAmbiguous = true
+				serverReportedAmbiguous = true
+			}
 			if c.sleepBackoff(ctx, attempt, retryAfter) {
 				continue
 			}
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			bodyStr := string(data)
+			if mutating && responseIndicatesAmbiguousWrite(data) {
+				outcomeAmbiguous = true
+				serverReportedAmbiguous = true
+			}
 			if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 				if loc := strings.TrimSpace(resp.Header.Get("Location")); loc != "" {
-					prefix := fmt.Sprintf("Unexpected HTTP %d redirect to %s", resp.StatusCode, loc)
+					prefix := fmt.Sprintf("Unexpected HTTP %d redirect to %s", resp.StatusCode, sanitizeURLForError(loc))
 					if bodyStr != "" {
 						bodyStr = prefix + ": " + bodyStr
 					} else {
@@ -1825,7 +2397,15 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 					}
 				}
 			}
-			if isRetryableStatus && outcomeAmbiguous && idempKey != "" {
+			if method == http.MethodDelete && resp.StatusCode == http.StatusNotFound && deleteSentAmbiguous {
+				return nil, &AmbiguousWriteError{
+					IdempotencyKey: idempKey,
+					Path:           path,
+					Status:         resp.StatusCode,
+					Body:           bodyStr,
+				}
+			}
+			if mutating && (serverReportedAmbiguous || (isRetryableStatus && outcomeAmbiguous && (idempKey != "" || deleteSentAmbiguous))) {
 				return nil, &AmbiguousWriteError{
 					IdempotencyKey: idempKey,
 					Path:           path,
@@ -1837,7 +2417,7 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 		}
 		return data, nil
 	}
-	if outcomeAmbiguous && idempKey != "" {
+	if outcomeAmbiguous && (idempKey != "" || serverReportedAmbiguous || deleteSentAmbiguous) {
 		return nil, &AmbiguousWriteError{IdempotencyKey: idempKey, Path: path, Err: lastErr}
 	}
 	return nil, lastErr
@@ -1873,6 +2453,9 @@ func (c *Client) sleepBackoff(ctx context.Context, attempt int, retryAfter strin
 }
 
 func (c *Client) IngestSpan(ctx context.Context, span map[string]any) (map[string]any, error) {
+	if span == nil {
+		return nil, fmt.Errorf("trajectdb: span must not be nil")
+	}
 	b, err := json.Marshal(span)
 	if err != nil {
 		return nil, err
@@ -1886,6 +2469,9 @@ func (c *Client) IngestSpan(ctx context.Context, span map[string]any) (map[strin
 }
 
 func (c *Client) IngestSpans(ctx context.Context, spans []map[string]any) (map[string]any, error) {
+	if spans == nil {
+		spans = []map[string]any{}
+	}
 	b, err := json.Marshal(map[string]any{"spans": spans})
 	if err != nil {
 		return nil, err

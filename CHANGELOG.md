@@ -4,6 +4,47 @@ All notable changes to TrajectDB are documented in this file.
 
 ## [Unreleased]
 
+## [1.14.2] - 2026-12-29
+
+A patch release for the client SDKs and SQL functions. The replicated apply
+level stays at 3, so no level change is needed when upgrading from 1.14.1.
+
+### Changed
+
+- **Names of constant result columns:** An unaliased constant expression is named after the written
+  expression instead of its value: `SELECT 1+1` returns the column `1 + 1`, `SELECT now()` returns
+  `NOW()`, and an unaliased scalar subquery returns `subquery`. Columns of existing views keep their
+  names. Clients that look such a column up by its value need an alias.
+- **Errors instead of unexpected results:** `arrayMap` and the other lambda array functions refuse arrays
+  of different lengths, `AS OF` is refused on tables without snapshots, `SYSTEM COMPACT` returns
+  `NotFound` for an unknown table, and expressions beyond the depth limit are refused.
+- **Audit actor:** Key, compliance and residency records name the caller. Check rules that match the
+  actor `system` or `ingest`; see `docs/operations/enterprise-security.md`.
+- **SDK redirects and tenants:** The SDK clients follow redirects only within the same origin. The
+  Python trainer client requires a configured tenant to be named in the reply to a priority update.
+
+### Fixed
+
+- **SQL functions:** `abs()` and `%` are exact for the smallest `Int64`, `positionCaseInsensitive`
+  counts in the original text, `parseDateTimeBestEffort` returns whole seconds, and hash joins match
+  equal arrays.
+- **SQL types and names:** Views, aliases and `db.table` references carry their own column types, and
+  JSON functions read a custom table's own columns.
+- **Listings:** `SHOW TABLES`, `SHOW VIEWS` and the system catalogs no longer copy table rows.
+- **Replicated statements:** `INSERT` and other statements that store something each time they run are
+  sent to a shard once when they are replicated as SQL and the outcome of the first attempt is unknown.
+  A coordinator reads comments and quoted names in a statement the same way as a shard.
+- **SDK batches and retries:** The Python, TypeScript and Go clients split large batches, report writes
+  with an unknown outcome as such, and do not repeat them.
+- **Edge SDKs:** The WASM, C++, Swift, Kotlin and ROS 2 packages keep the write-ahead log and the
+  snapshot together when a key changes or an open is interrupted, and retry clips that were not
+  confirmed.
+
+### Added
+
+- **Rollup views by tenant:** `rollup('<name>', '<tenant>')`, and `rollup('<name>')` for an admin role
+  without row-level security policies.
+
 ## [1.14.1] - 2026-12-29
 
 A patch release with coordinator, process control and deployment fixes. The replicated apply

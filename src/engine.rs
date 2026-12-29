@@ -169,7 +169,7 @@ use crate::storage::object_store::ObjectStore;
 use crate::storage::relations::{
     ColumnDef, ColumnStat, LiveUserTable, PkKey, SecondaryIndexDef, StagedBuiltinWrite,
     StagedTableOverlay, TransactionState, TxDeleteEntry, TxDelta, TxInsertEntry, TxRowKey,
-    TxUpdateEntry, UserTable, UserTableDeltaOp, UserTableWalRecord,
+    TxUpdateEntry, UserTable, UserTableDeltaOp, UserTableHeader, UserTableWalRecord,
 };
 use crate::storage::scrubber::{scrub_directory_with_keyring_cancellable_until, ScrubReport};
 use crate::storage::stateless_ingest::{StatelessS3Config, StatelessS3ServerEngine};
@@ -27387,12 +27387,14 @@ impl TrajectDb {
                 )));
             }
         }
+        let body_scope = crate::query::executor::UnlabelledScope::enter();
         let res = if is_ch {
             let (clean_sql, _) = crate::query::executor::strip_view_dialect_prefix(query_sql);
             self.query_as_role_clickhouse_dialect(clean_sql, role)?
         } else {
             self.query_as_role(query_sql, role)?
         };
+        drop(body_scope);
         let now = now_unix_nanos();
         // Level-2+ semantics: only superusers (or unauthenticated admin calls) omit `owner_role`;
         // a non-superuser `can_admin` role still had its MV body filtered by its own RLS policies
@@ -27567,6 +27569,7 @@ impl TrajectDb {
         let run_as_non_owner = existing.owner_role != caller_low;
         let _clear_any_policy = run_as_non_owner
             .then(|| crate::cluster::multi_raft::ScopedRaftApplyAnyPolicy::enter(None));
+        let body_scope = crate::query::executor::UnlabelledScope::enter();
         let res = if is_ch {
             let (clean_sql, _) =
                 crate::query::executor::strip_view_dialect_prefix(&existing.query_sql);
@@ -27574,6 +27577,7 @@ impl TrajectDb {
         } else {
             self.query_as_role(&existing.query_sql, existing.owner_role.as_deref())?
         };
+        drop(body_scope);
         drop(_clear_any_policy);
         let mv = MaterializedView {
             name: existing.name,
@@ -27661,6 +27665,16 @@ impl TrajectDb {
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         db.eval_lsm.all_materialized_views()
+    }
+
+    /// The views of [`Self::list_materialized_views`] with `rows` left empty, each with the
+    /// number of rows it holds, for callers that do not read the rows.
+    pub(crate) fn list_materialized_view_headers(&self) -> Result<Vec<(MaterializedView, usize)>> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.eval_lsm.all_materialized_view_headers()
     }
 
     /// Hot consistent snapshot backup with BLAKE3 per-file manifest across ALL stores
@@ -31255,9 +31269,9 @@ impl TrajectDb {
             return Vec::new();
         };
         db.eval_lsm
-            .all_user_tables()
+            .all_user_table_headers()
             .unwrap_or_default()
-            .into_iter()
+            .into_values()
             .map(|t| {
                 let mut pks = Vec::new();
                 let mut cols = Vec::with_capacity(t.columns.len());
@@ -34738,6 +34752,36 @@ impl TrajectDb {
 
     pub fn list_user_tables(&self) -> Result<Vec<UserTable>> {
         self.list_user_tables_in(DEFAULT_TX_SESSION)
+    }
+
+    /// Headers of the tables [`Self::list_user_tables`] returns, in the same order, without
+    /// cloning any row.
+    pub(crate) fn list_user_table_headers(&self) -> Result<Vec<UserTableHeader>> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut map = db.eval_lsm.all_user_table_headers()?;
+        if let Some(tx) = db.active_txs.get(DEFAULT_TX_SESSION) {
+            for (k, ov) in tx.overlays.iter() {
+                let stored;
+                let live = if let Some(live) = db.eval_lsm.get_cached_live_user_table(k) {
+                    Some(live)
+                } else {
+                    stored = db.eval_lsm.get_user_table(k)?.map(LiveUserTable::from_user_table);
+                    stored.as_ref()
+                };
+                match ov.effective_header(live) {
+                    Some(header) => {
+                        map.insert(k.clone(), header);
+                    }
+                    None => {
+                        map.remove(k);
+                    }
+                }
+            }
+        }
+        Ok(map.into_values().collect())
     }
 
     pub fn list_user_tables_in(&self, session_id: &str) -> Result<Vec<UserTable>> {
@@ -42970,6 +43014,9 @@ impl TrajectDb {
                     && !crate::cluster::apply_level::capture_apply_context().is_active()
                     && !crate::cluster::apply_level::legacy_span_path_top_n_active()
                     && !crate::query::executor::similar_to_partial_scope_active()
+                    // The body of a view gives its columns other names than the same statement
+                    // gives them on its own.
+                    && !crate::query::executor::in_unlabelled_scope()
                     && exclude_migrated_ring.is_none()
                     && cache_enabled
                     && start_quiescent
@@ -44923,7 +44970,7 @@ impl TrajectDb {
             let voice_sessions_cnt = db.eval_lsm.all_voice_sessions()?.len();
             let voice_turns_cnt = db.eval_lsm.all_voice_turns()?.len();
             let media_tracks_cnt = media_tracks.len();
-            let mat_views_cnt = db.eval_lsm.all_materialized_views()?.len();
+            let mat_views_cnt = db.eval_lsm.all_materialized_view_headers()?.len();
 
             let mut unique_traces = HashSet::new();
             let mut unique_users = HashSet::new();
@@ -74183,9 +74230,10 @@ impl TrajectDb {
         };
 
         let bundle = sign_compliance_evidence_bundle(post_report, posture, &pq_sk)?;
+        let (actor, role) = audit::event_caller(("system", "superuser"));
         let _ = self.audit_logger.log_event(
-            "system",
-            "superuser",
+            actor,
+            role,
             "*",
             "compliance.verify",
             format!("bundle_id={}", bundle.bundle_id),
@@ -77351,17 +77399,22 @@ impl TrajectDb {
             .geo_residency
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        // The record keeps the refused tenant, not the tenant scope of the caller.
+        let audit_deny = |tenant: &str| {
+            let (actor, role) = audit::event_caller(("ingest", "writer"));
+            let _ = self.audit_logger.log_event(
+                actor,
+                role,
+                tenant,
+                "geo.residency.write",
+                format!("region={local_region}"),
+                "deny",
+            );
+        };
         if tenants.is_empty() {
-            return reg.authorize_write("", local_region).inspect_err(|_| {
-                let _ = self.audit_logger.log_event(
-                    "ingest",
-                    "writer",
-                    "",
-                    "geo.residency.write",
-                    format!("region={local_region}"),
-                    "deny",
-                );
-            });
+            return reg
+                .authorize_write("", local_region)
+                .inspect_err(|_| audit_deny(""));
         }
         let mut checked_ok: HashSet<String> = HashSet::new();
         for raw in tenants {
@@ -77371,14 +77424,7 @@ impl TrajectDb {
                 continue;
             }
             if let Err(e) = reg.authorize_write(&canon, local_region) {
-                let _ = self.audit_logger.log_event(
-                    "ingest",
-                    "writer",
-                    &canon,
-                    "geo.residency.write",
-                    format!("region={local_region}"),
-                    "deny",
-                );
+                audit_deny(&canon);
                 return Err(e);
             }
             // Defensively enforce exact-case policy if a legacy TGEO01 file stored mixed case.
@@ -77387,14 +77433,7 @@ impl TrajectDb {
                 && reg.get_policy(trimmed)?.is_some()
                 && let Err(e) = reg.authorize_write(trimmed, local_region)
             {
-                let _ = self.audit_logger.log_event(
-                    "ingest",
-                    "writer",
-                    trimmed,
-                    "geo.residency.write",
-                    format!("region={local_region}"),
-                    "deny",
-                );
+                audit_deny(trimmed);
                 return Err(e);
             }
         }

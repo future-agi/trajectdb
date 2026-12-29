@@ -10,7 +10,7 @@ import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(__file__))
-from trajectdb import ReplayCassettePlayer, TorchTrajectoryDataset, TrajectClient, TrajectHttpError
+from trajectdb import AmbiguousWriteError, ReplayCassettePlayer, TorchTrajectoryDataset, TrajectClient, TrajectHttpError
 
 
 def free_port() -> int:
@@ -50,7 +50,7 @@ def check_lost_reply_retry(port: int) -> None:
             body = self.rfile.read(int(self.headers["Content-Length"]))
             status, headers, data = forward(self.path, body, key)
             self.server.seen.append((key, status, headers.get("x-idempotency-replayed")))
-            if len(self.server.seen) == 1:
+            if len(self.server.seen) in (1, 3):
                 # The write committed upstream; drop the reply so the SDK retries.
                 self.close_connection = True
                 return
@@ -71,16 +71,32 @@ def check_lost_reply_retry(port: int) -> None:
         retrying = TrajectClient(f"http://127.0.0.1:{proxy.server_port}")
         try:
             retrying.query("INSERT INTO delivery_log VALUES (7)")
+            manual = TrajectClient(f"http://127.0.0.1:{proxy.server_port}", max_retries=0)
+            try:
+                insert = "INSERT INTO delivery_log VALUES (8)"
+                try:
+                    manual.query(insert)
+                except AmbiguousWriteError as exc:
+                    manual.query(insert, idempotency_key=exc.idempotency_key)
+                else:
+                    raise AssertionError("expected an uncertain write after the lost response")
+            finally:
+                manual.close()
         finally:
             retrying.close()
             proxy.shutdown()
             thread.join()
         seen = list(proxy.seen)
-    assert len(seen) == 2 and seen[0][0] and seen[0][0] == seen[1][0], seen
+    assert len(seen) == 4 and seen[2][0] and seen[2][0] == seen[3][0], seen
+    assert seen[2][1:] == (200, None) and seen[3][1:] == (200, "true"), seen
+    assert seen[0][0] != seen[2][0], seen
+    assert seen[0][0] and seen[0][0] == seen[1][0], seen
     assert seen[0][1:] == (200, None) and seen[1][1:] == (200, "true"), seen
     status, _, body = forward("/api/v1/query", sql("SELECT count(*) AS n FROM delivery_log WHERE id = 7"))
     assert status == 200 and json.loads(body)["rows"][0]["n"] == 1, body
-    print("Python SDK lost-reply retry was replayed once")
+    status, _, body = forward("/api/v1/query", sql("SELECT count(*) AS n FROM delivery_log WHERE id = 8"))
+    assert status == 200 and json.loads(body)["rows"][0]["n"] == 1, body
+    print("Python SDK automatic and manual retries were each replayed once")
 
 
 def main() -> None:
@@ -487,11 +503,13 @@ if __name__ == "__main__":
     main()
     import unittest
     import test_retry_and_batch_safety
+    import test_sdk_delivery
     import test_sdk_hardening
     import test_trajectory_paging
     suite = unittest.TestSuite([
         unittest.defaultTestLoader.loadTestsFromModule(test_trajectory_paging),
         unittest.defaultTestLoader.loadTestsFromModule(test_retry_and_batch_safety),
+        unittest.defaultTestLoader.loadTestsFromModule(test_sdk_delivery),
         unittest.defaultTestLoader.loadTestsFromModule(test_sdk_hardening),
     ])
     if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():

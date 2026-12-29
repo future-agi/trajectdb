@@ -75,6 +75,13 @@ pub fn parse_query(sql: &str) -> Result<Statement> {
     parse_query_with_dialect(sql, SqlDialect::Standard)
 }
 
+/// Parse a statement of a schema migration before any statement of the migration runs. Its
+/// statements run by the rules of replicated apply, so they are parsed by those rules here too.
+/// Otherwise a statement that they refuse would fail only after the ones before it have run.
+pub(crate) fn parse_migration_query(sql: &str) -> Result<Statement> {
+    crate::storage::custom_tables::with_ct_int_expr_legacy(true, || parse_query(sql))
+}
+
 pub fn parse_query_with_dialect(sql: &str, dialect: SqlDialect) -> Result<Statement> {
     parse_query_in_database(sql, dialect, None)
 }
@@ -6642,13 +6649,23 @@ impl Parser<'_> {
             }
             "rollup" if matches!(self.peek(), Token::LParen) => {
                 self.advance();
-                let view_name = self.expect_str_or_ident()?;
+                let name = self.expect_str_or_ident()?;
+                // A replicated entry must parse the same way on every build that applies it, and
+                // earlier builds refuse the second argument here.
+                let tenant = if matches!(self.peek(), Token::Comma)
+                    && !crate::query::executor::keeps_replicated_rules()
+                {
+                    self.advance();
+                    Some(self.expect_str_or_ident()?)
+                } else {
+                    None
+                };
                 if !matches!(self.advance(), Token::RParen) {
                     return Err(DbError::QueryParse(
                         "expected ')' closing rollup('<name>') table function".into(),
                     ));
                 }
-                return Ok((TableRef::RollupView { name: view_name }, None));
+                return Ok((TableRef::RollupView { name, tenant }, None));
             }
             other => builtin_table_ref_for_lower(other)
                 .unwrap_or(TableRef::MaterializedView(bare_name)),

@@ -5580,8 +5580,7 @@ impl MultiRaftCmd {
     /// - `ApplyLocalHttpWrite` (all requests, with or without `Idempotency-Key`, because apply
     ///   has no durable replicated HTTP idempotency table);
     /// - `DeleteByFilter`;
-    /// - `ExecuteDdl` row/data mutations (`UPDATE`, `DELETE FROM`, `TRUNCATE TABLE`,
-    ///   `DELETE USER`, `PURGE TRACE`, and `ALTER TABLE ... UPDATE / DELETE / CLEAR COLUMN`).
+    /// - `ExecuteDdl` statements that `statement_is_non_idempotent_mutation` lists.
     pub fn retry_after_ambiguous(&self) -> bool {
         match self {
             Self::ApplyLocalHttpWrite { .. } | Self::DeleteByFilter { .. } => false,
@@ -32404,20 +32403,39 @@ fn no_registered_replicas_error(shard_id: u32) -> DbError {
     DbError::Http(format!("no replicas registered for shard {shard_id}"))
 }
 
-/// `true` when `stmt` mutates or erases rows in place (`UPDATE`, `DELETE FROM`, `TRUNCATE TABLE`,
-/// `DELETE USER`, `PURGE TRACE`, or `ALTER TABLE ... UPDATE / DELETE / CLEAR COLUMN`). Resending
-/// such a statement after an ambiguous propose attempt can apply it twice or erase rows written
-/// in between if the earlier attempt also commits.
+/// `true` when running `stmt` a second time can store something twice, or undo what was written in
+/// between: it appends rows (`INSERT INTO`, `COPY ... FROM`), changes or erases them in place, or
+/// writes a new record or an older state (`NOTIFY`, `REPLAY`, `UPDATE TRAINING PRIORITY`, triggers,
+/// branches, key rotation, archives and restores, `CREATE OR REPLACE MATERIALIZED VIEW`). Such a
+/// statement is not resent after an ambiguous propose attempt, because the earlier attempt may
+/// also commit.
+///
+/// Every statement is listed, so that a new one has to be classified here.
 fn statement_is_non_idempotent_mutation(stmt: &crate::query::ast::Statement) -> bool {
     use crate::query::ast::{AlterTableAction, Statement};
     match stmt {
-        Statement::UpdateTable { .. }
+        Statement::InsertInto { .. }
+        | Statement::CopyFrom { .. }
+        | Statement::UpdateTable { .. }
         | Statement::DeleteFrom { .. }
         | Statement::TruncateTable { .. }
         | Statement::DeleteUser { .. }
         | Statement::PurgeTrace { .. }
         | Statement::PromoteDataset { .. }
-        | Statement::ExecutePrepared { .. } => true,
+        | Statement::ExecutePrepared { .. }
+        | Statement::Notify { .. }
+        | Statement::Replay { .. }
+        | Statement::UpdateTrainingPriority { .. }
+        | Statement::CreateTrigger { .. }
+        | Statement::CreateBranch { .. }
+        | Statement::MergeBranch { .. }
+        | Statement::DropBranch { .. }
+        | Statement::RotateEncryptionKey { .. }
+        | Statement::ArchiveToTape { .. }
+        | Statement::RestoreFromTape { .. }
+        | Statement::RestorePitr { .. } => true,
+        // A second `OR REPLACE` creates the view again without the rows it has collected.
+        Statement::CreateClickHouseMv { or_replace, .. } => *or_replace,
         Statement::ExplainAnalyze(inner) => statement_is_non_idempotent_mutation(inner),
         Statement::AlterTable { actions, .. } => actions.iter().any(|a| {
             matches!(
@@ -32427,7 +32445,129 @@ fn statement_is_non_idempotent_mutation(stmt: &crate::query::ast::Statement) -> 
                     | AlterTableAction::ClearColumn { .. }
             )
         }),
-        _ => false,
+        // Schema, access and maintenance statements that reach the same state again, and reads.
+        Statement::Select(_)
+        | Statement::SetOp { .. }
+        | Statement::BeginTx { .. }
+        | Statement::CommitTx { .. }
+        | Statement::RollbackTx { .. }
+        | Statement::Savepoint { .. }
+        | Statement::ReleaseSavepoint { .. }
+        | Statement::RollbackToSavepoint { .. }
+        | Statement::CreateTable { .. }
+        | Statement::CreateCustomTable { .. }
+        | Statement::RenameTable { .. }
+        | Statement::DropTable { .. }
+        | Statement::CreateIndex { .. }
+        | Statement::DropIndex { .. }
+        | Statement::ShowIndexes
+        | Statement::AnalyzeTable { .. }
+        | Statement::CreateRole { .. }
+        | Statement::DropRole { .. }
+        | Statement::GrantRole { .. }
+        | Statement::RevokeRole { .. }
+        | Statement::ShowRoles
+        | Statement::SetRole { .. }
+        | Statement::CreatePolicy { .. }
+        | Statement::DropPolicy { .. }
+        | Statement::ShowPolicies
+        | Statement::CreateEncryptionKey { .. }
+        | Statement::ShredEncryptionKey { .. }
+        | Statement::ShowEncryptionKeys
+        | Statement::ShowEncryptionStatus
+        | Statement::PrepareStmt { .. }
+        | Statement::DeallocatePrepared { .. }
+        | Statement::CopyTo { .. }
+        | Statement::Listen { .. }
+        | Statement::DropTrigger { .. }
+        | Statement::ShowTriggers
+        | Statement::ShowTree { .. }
+        | Statement::ShowLineage
+        | Statement::ShowTimeline { .. }
+        | Statement::ShowTables
+        | Statement::ShowViews
+        | Statement::ShowTiers
+        | Statement::ShowQueries { .. }
+        | Statement::DescribeTable { .. }
+        | Statement::CreateView { .. }
+        | Statement::CreateMaterializedView { .. }
+        | Statement::RefreshMaterializedView { .. }
+        | Statement::DropMaterializedView { .. }
+        | Statement::CreateDictionary { .. }
+        | Statement::DropDictionary { .. }
+        | Statement::ReloadDictionary { .. }
+        | Statement::ShowDictionaries
+        | Statement::ApplyRetention
+        | Statement::BackupTo { .. }
+        | Statement::Vacuum
+        | Statement::VacuumTable { .. }
+        | Statement::OptimizeTable { .. }
+        | Statement::CheckTable { .. }
+        | Statement::ShowCreate { .. }
+        | Statement::CreateDatabase { .. }
+        | Statement::DropDatabase { .. }
+        | Statement::ShowDatabases
+        | Statement::UseDatabase { .. }
+        | Statement::ShowProcesses
+        | Statement::KillQuery { .. }
+        | Statement::SystemCmd(_)
+        | Statement::AnalyzeCache { .. }
+        | Statement::AnalyzeVoice { .. }
+        | Statement::SyncMultimodal { .. }
+        | Statement::DiffExperiments { .. }
+        | Statement::DiffTrajectories { .. }
+        | Statement::DiffTrajectoryFailureCluster { .. }
+        | Statement::AnalyzeKvCache { .. }
+        | Statement::DetectAgentLoops { .. }
+        | Statement::ScanMerklePii { .. }
+        | Statement::ScanMerklePatterns { .. }
+        | Statement::SearchMerkleBm25 { .. }
+        | Statement::DiscoverCausalForks { .. }
+        | Statement::SimulateKvRouting { .. }
+        | Statement::AnalyzeCohortRetention { .. }
+        | Statement::AnalyzeDrift { .. }
+        | Statement::DetectChangepoints { .. }
+        | Statement::AnalyzeCorrelation { .. }
+        | Statement::CreateExternalTable { .. }
+        | Statement::DropExternalTable { .. }
+        | Statement::ShowExternalTables
+        | Statement::ClusterFailures { .. }
+        | Statement::HybridSearch { .. }
+        | Statement::MineDpo { .. }
+        | Statement::MineGrpo { .. }
+        | Statement::RecallMemory { .. }
+        | Statement::ExportLeRobot { .. }
+        | Statement::RehydrateTrajectory { .. }
+        | Statement::AnalyzeCompaction { .. }
+        | Statement::ProveTrace { .. }
+        | Statement::ProveErasure { .. }
+        | Statement::VerifyProof { .. }
+        | Statement::ShowAttestationPublicKey
+        | Statement::SliceVideo { .. }
+        | Statement::ShowTrainingStreamStats { .. }
+        | Statement::ShowBranches { .. }
+        | Statement::DiffBranch { .. }
+        | Statement::CreateContinuousAlert { .. }
+        | Statement::ShowContinuousAlerts { .. }
+        | Statement::DropContinuousAlert { .. }
+        | Statement::ShowAlertHistory { .. }
+        | Statement::MineScenarios { .. }
+        | Statement::VerifyIntegrity
+        | Statement::VerifyCompliance
+        | Statement::CreateRollupView { .. }
+        | Statement::ShowRollupViews { .. }
+        | Statement::DropRollupView { .. }
+        | Statement::ShowStreamSources { .. }
+        | Statement::ShowCdcSinks { .. }
+        | Statement::SetGeoResidencyPolicy { .. }
+        | Statement::DropGeoResidencyPolicy { .. }
+        | Statement::ShowGeoResidencyPolicies
+        | Statement::ShowReplicationStatus
+        | Statement::Explain(_)
+        | Statement::ExplainEstimate(_)
+        | Statement::Stats
+        | Statement::Flush
+        | Statement::Compact => false,
     }
 }
 
@@ -103947,15 +104087,14 @@ mod tests {
                 .is_err(),
             "the first attempt committed and dropped the table"
         );
-        // An INSERT cannot remove its own target, so a missing table stays a definite answer even
-        // when the first attempt's reply is lost.
+        // An INSERT is sent once, so nothing explains a lost reply: the outcome is unknown.
         let leader = leader_pos().expect("a leader must be elected");
         nodes[leader].set_test_drop_next_propose_reply(true);
         let err = ddl("INSERT INTO never_created_tbl (id) VALUES (1)", Duration::from_secs(20))
             .expect_err("an INSERT into a missing table must fail");
         assert!(
-            matches!(&err, DbError::NotFound(_)),
-            "an INSERT into a missing table is a definite NotFound after a lost reply, got {err:?}"
+            ShardLeaderRouter::is_propose_outcome_unknown(&err),
+            "an INSERT whose reply is lost has an unknown outcome, got {err:?}"
         );
 
         // A bare 404 (this node does not host shard 7) is not a definite answer: the router
@@ -129147,6 +129286,21 @@ mod routed_replication_tests {
             "DELETE USER 'u1'",
             "PURGE TRACE '00000000000000000000000000000001'",
             "ALTER TABLE mvm_rows ADD COLUMN c Int64, UPDATE label = 'x' WHERE id = 16",
+            "INSERT INTO mvm_rows (id, label) VALUES (1, 'a')",
+            "/* comment */ INSERT INTO mvm_rows VALUES (1, 'a')",
+            "COPY mvm_rows FROM 'rows.jsonl' FORMAT JSONL",
+            "NOTIFY ops 'done'",
+            "REPLAY '00000000000000000000000000000001' FROM STEP 0",
+            "UPDATE TRAINING PRIORITY 'rl_g0_c0' = 100.0",
+            "CREATE TRIGGER err_alert ON spans WHEN status = 'ERROR' NOTIFY error_alerts",
+            "CREATE BRANCH 'exp-a' DESCRIPTION 'sweep'",
+            "MERGE BRANCH 'exp-a' INTO 'main'",
+            "DROP BRANCH 'exp-a'",
+            "ROTATE ENCRYPTION KEY 'k1'",
+            "ARCHIVE TO TAPE 'spans.ttape'",
+            "RESTORE FROM TAPE 'spans.ttape'",
+            "RESTORE PITR 'a' TO 'b' LSN 1",
+            "CREATE OR REPLACE MATERIALIZED VIEW m TO m_t AS SELECT model, countState() AS c FROM spans GROUP BY model",
         ] {
             let cmd = MultiRaftCmd::execute_ddl(0, sql.into(), None);
             assert!(
@@ -129158,6 +129312,8 @@ mod routed_replication_tests {
             "CREATE TABLE mvm_rows (id Int64, label String) ENGINE = MergeTree ORDER BY id",
             "DROP TABLE mvm_rows",
             "ALTER TABLE mvm_rows ADD COLUMN extra String",
+            "CREATE MATERIALIZED VIEW IF NOT EXISTS m TO m_t AS SELECT model, countState() AS c FROM spans GROUP BY model",
+            "OPTIMIZE TABLE mvm_rows",
         ] {
             let cmd = MultiRaftCmd::execute_ddl(0, sql.into(), None);
             assert!(
@@ -129327,6 +129483,31 @@ mod routed_replication_tests {
         assert!(ShardLeaderRouter::is_propose_outcome_unknown(&err), "{err:?}");
         assert_eq!(a_rpcs.load(Ordering::SeqCst), 4);
         assert_eq!(b_rpcs.load(Ordering::SeqCst), 0);
+
+        // ExecuteDdl statements that store something each time they run are sent once as well.
+        for (sql, sent) in [
+            "INSERT INTO mvm_rows (id, label) VALUES (1, '1')",
+            "COPY mvm_rows FROM 'rows.jsonl' FORMAT JSONL",
+            "NOTIFY ops 'done'",
+            "REPLAY '00000000000000000000000000000001' FROM STEP 0",
+            "UPDATE TRAINING PRIORITY 'rl_g0_c0' = 100.0",
+            "CREATE TRIGGER err_alert ON spans WHEN status = 'ERROR' NOTIFY error_alerts",
+            "CREATE BRANCH 'exp-a' DESCRIPTION 'sweep'",
+            "MERGE BRANCH 'exp-a' INTO 'main'",
+        ]
+        .into_iter()
+        .zip(5..)
+        {
+            let cmd = MultiRaftCmd::execute_ddl(0, sql.into(), None);
+            router.tracker().record_success(&a);
+            router.tracker().update_leader(0, 1, &a, 1);
+            let err = router
+                .propose_cmd_with_failover(0, &cmd, None, Duration::from_secs(5))
+                .unwrap_err();
+            assert!(ShardLeaderRouter::is_propose_outcome_unknown(&err), "{sql}: {err:?}");
+            assert_eq!(a_rpcs.load(Ordering::SeqCst), sent, "{sql}");
+            assert_eq!(b_rpcs.load(Ordering::SeqCst), 0, "{sql}");
+        }
 
         // 4. Positive controls: op_id-deduplicated InsertCustomRows and schema ExecuteDdl
         // (`CREATE TABLE`) still fail over to replica b after an ambiguous attempt on replica a.

@@ -33422,6 +33422,37 @@ impl CustomTableStore {
                 preds,
                 col_names,
                 None,
+                None,
+                probe_fn,
+            )
+        })
+    }
+
+    /// [`Self::scan_segment_tiles_for_join`] for a caller that may give up on the whole scan.
+    /// Once `probe_fn` sets `stop`, every worker leaves at its next segment or tile instead of
+    /// reading and unpacking the rest. `stop` is a flag and not an error value, so a real error
+    /// from any worker is still returned. A stopped scan returns `Ok(false)`: the table was not
+    /// streamed completely.
+    pub(crate) fn scan_segment_tiles_for_join_until<F>(
+        &self,
+        table: &str,
+        apply_final: bool,
+        preds: &[CtColPred],
+        col_names: &[&str],
+        stop: &AtomicBool,
+        probe_fn: F,
+    ) -> Result<bool>
+    where
+        F: Fn(CtJoinTileBatch<'_>) -> Result<()> + Sync,
+    {
+        self.run_with_heavy_scan_gate_for_preds_res(table, preds, false, || {
+            self.scan_segment_tiles_for_join_impl(
+                table,
+                apply_final,
+                preds,
+                col_names,
+                None,
+                Some(stop),
                 probe_fn,
             )
         })
@@ -33448,10 +33479,12 @@ impl CustomTableStore {
             preds,
             col_names,
             Some(seg_indices),
+            None,
             probe_fn,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn scan_segment_tiles_for_join_impl<F>(
         &self,
         table: &str,
@@ -33459,6 +33492,7 @@ impl CustomTableStore {
         preds: &[CtColPred],
         col_names: &[&str],
         seg_indices: Option<&[usize]>,
+        stop: Option<&AtomicBool>,
         probe_fn: F,
     ) -> Result<bool>
     where
@@ -33652,6 +33686,7 @@ impl CustomTableStore {
         }
 
         let mut pgm_tiles_skipped = 0u64;
+        let stopped = || stop.is_some_and(|s| s.load(AtomicOrdering::Relaxed));
         let bc = Some(self.block_cache.as_ref());
         let max_workers = if seg_indices.is_some() {
             1
@@ -34296,7 +34331,7 @@ impl CustomTableStore {
                 let mut sel_buf: Vec<u16> = Vec::new();
                 let mut scratches: Vec<JoinColScratch> = Vec::new();
                 loop {
-                    if fb_ref.load(AtomicOrdering::Relaxed) {
+                    if fb_ref.load(AtomicOrdering::Relaxed) || stopped() {
                         break;
                     }
                     let idx = next_ref.fetch_add(1, AtomicOrdering::Relaxed);
@@ -34553,6 +34588,9 @@ impl CustomTableStore {
                         .map(|_| CtTileStrCursor::new_empty())
                         .collect();
                     for t in tile_start..tile_end {
+                        if stopped() {
+                            break;
+                        }
                         stream_one_join_tile(
                             idx as u32,
                             t,
@@ -34614,6 +34652,9 @@ impl CustomTableStore {
 
             let wave_chunk = max_workers.max(8);
             for (wave_idx, wave) in active_segs.chunks(wave_chunk).enumerate() {
+                if stopped() {
+                    break;
+                }
                 let wave_base = wave_idx * wave_chunk;
                 let mut wave_segs: Vec<(usize, WaveSegRaw)> = Vec::with_capacity(wave.len());
                 if use_late_mat {
@@ -35042,7 +35083,7 @@ impl CustomTableStore {
                     let mut scratches: Vec<JoinColScratch> = Vec::new();
                     loop {
                         let idx = next_task_ref.fetch_add(1, AtomicOrdering::Relaxed);
-                        if idx >= tasks_ref.len() {
+                        if idx >= tasks_ref.len() || stopped() {
                             break;
                         }
                         let (pi, t) = tasks_ref[idx];
@@ -35089,6 +35130,9 @@ impl CustomTableStore {
                 .then(|| SegLookaheadHints::new(&active_segs, lookahead_cids, 1, bc));
             let p2_gate = Phase2HintGate::new();
             for (seg_pos, seg) in active_segs.iter().enumerate() {
+                if stopped() {
+                    break;
+                }
                 if let Some(la) = &lookahead {
                     la.on_claim(
                         seg_pos,
@@ -35378,7 +35422,7 @@ impl CustomTableStore {
                         .collect();
                     loop {
                         let t = next_ref.fetch_add(1, AtomicOrdering::Relaxed);
-                        if t >= tile_end {
+                        if t >= tile_end || stopped() {
                             break;
                         }
                         stream_one_join_tile(
@@ -35409,7 +35453,9 @@ impl CustomTableStore {
         }
 
         // Stream any pre-validated memtable rows as a final tile batch!
-        if let Some(mem_tbl) = prepared_mem_tbl {
+        if let Some(mem_tbl) = prepared_mem_tbl
+            && !stopped()
+        {
             // Convert `CtTypedCol` slices into borrowed `CtJoinTileCol`s.
             let mut dict_slice_owners: Vec<Vec<&[u8]>> = Vec::new();
             let mut bytes_off_owners: Vec<Vec<u32>> = Vec::new();
@@ -35491,7 +35537,7 @@ impl CustomTableStore {
                     .fetch_add(pgm_tiles_skipped, AtomicOrdering::Relaxed);
             }
         }
-        Ok(true)
+        Ok(!stopped())
     }
 
     // =========================================================================
@@ -149842,6 +149888,55 @@ mod scan_perf_tests {
         let d = ct_worker_count();
         assert!((1..=CT_MAX_WORKERS).contains(&d));
         assert_eq!(unpack_join_scan_fanout(pack_join_scan_fanout(2, 16, 9)), (2, 16, 9));
+    }
+
+    /// A stop flag ends the join-tile scan at the next segment or tile in every scan mode, and
+    /// never replaces a real error of the callback.
+    #[test]
+    fn stopped_join_tile_scan_leaves_early_and_keeps_errors() {
+        let dir = tdir("stop_flag");
+        let store = CustomTableStore::open(&dir).unwrap();
+        build_kfv(&store, "many", 12, 10);
+        build_kfv(&store, "wide", 2, 3 * CT_TILE_ROWS);
+        // Runs one scan whose callback sets the stop flag from its `stop_at`-th call on, and
+        // then fails as well if `fail` is set. Returns the result and the number of calls.
+        let scan = |cap: usize, table: &str, stop_at: usize, fail: bool| {
+            let stop = AtomicBool::new(false);
+            let calls = AtomicUsize::new(0);
+            let res = with_ct_worker_cap_for_test(cap, || {
+                store.scan_segment_tiles_for_join_until(table, false, &[], &["k"], &stop, |_| {
+                    if calls.fetch_add(1, AtomicOrdering::SeqCst) + 1 >= stop_at {
+                        stop.store(true, AtomicOrdering::SeqCst);
+                        if fail {
+                            return Err(DbError::QueryExec("real error".into()));
+                        }
+                    }
+                    Ok(())
+                })
+            });
+            (res, calls.load(AtomicOrdering::SeqCst))
+        };
+        // Worker cap, table, scan mode it selects, and batches of a complete scan.
+        for (cap, table, mode, batches) in
+            [(1, "many", 3u8, 12), (1, "wide", 3, 6), (4, "many", 1, 12), (2, "wide", 2, 6)]
+        {
+            let (res, calls) = scan(cap, table, usize::MAX, false);
+            assert_eq!(store.last_join_scan_fanout(table).unwrap().0, mode, "{table}, cap {cap}");
+            assert!(res.unwrap(), "{table}, cap {cap}: nothing stopped this scan");
+            assert_eq!(calls, batches, "{table}, cap {cap}");
+
+            // The first call stops the scan. Each other worker can finish at most the batch it
+            // had already taken.
+            let (res, calls) = scan(cap, table, 1, false);
+            assert!(!res.unwrap(), "{table}, cap {cap}: a stopped scan is not a complete one");
+            assert!(calls <= cap, "{table}, cap {cap}: {calls} batches after the stop");
+
+            let (res, _) = scan(cap, table, 1, true);
+            let err = res.expect_err("a stop must not hide a real error").to_string();
+            assert!(err.contains("real error"), "{table}, cap {cap}: {err}");
+        }
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

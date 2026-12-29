@@ -1337,6 +1337,21 @@ fn user_relation_exists_for_bare_pg_locked(
     false
 }
 
+/// `true` when `name` is a built-in table, a relational table or a view. Their rows live in the
+/// span and score stores of the database, so compacting one of them compacts those stores.
+fn relation_uses_shared_stores(db: &TrajectDb, name: &str) -> Result<bool> {
+    let low = name.trim().to_ascii_lowercase();
+    let bare = low.strip_prefix("default.").unwrap_or(&low);
+    if crate::engine::is_builtin_table_name(bare) || bare == "tracer_observation_span_v2" {
+        return Ok(true);
+    }
+    let guard = db
+        .inner
+        .read()
+        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    Ok(user_relation_exists_for_bare_pg_locked(db, &guard, bare))
+}
+
 fn is_pg_catalog_cast_type(target_type: &str) -> bool {
     let t = target_type.trim();
     let base = t
@@ -3477,6 +3492,52 @@ impl ResolvedSourceSchema {
             unresolved_wildcard_from: h.unresolved_wildcard_from,
         }
     }
+
+    /// Apply a declared column list (`CREATE VIEW v (a, b)`, `FROM t AS x (a, b)`). Execution
+    /// renames the columns by position, so each type moves with its position and no type may stay
+    /// under its old name. A position behind an unexpanded `*` is not certain, and a repeated
+    /// name does not say which column it reads: those get no type here, so the returned values
+    /// decide it.
+    fn renamed(self, names: &[String]) -> Self {
+        if names.is_empty() {
+            return self;
+        }
+        let known = match self.unresolved_wildcard_from {
+            Some(from) => from.min(self.ordered.len()),
+            None if self.ordered.len() == names.len() => names.len(),
+            None => 0,
+        };
+        let mut name_counts: HashMap<String, usize> = HashMap::with_capacity(names.len());
+        for name in names {
+            *name_counts.entry(name.to_ascii_lowercase()).or_insert(0) += 1;
+        }
+        let mut out = Self::default();
+        for (i, name) in names.iter().enumerate() {
+            let low = name.to_ascii_lowercase();
+            if i >= known || name_counts.get(&low).copied().unwrap_or(0) > 1 {
+                out.ordered.push((name.clone(), None, false));
+                continue;
+            }
+            let (_, ty_opt, is_computed) = &self.ordered[i];
+            out.ordered.push((name.clone(), ty_opt.clone(), *is_computed));
+            if self.null_lit_positional.contains(&i) {
+                out.null_lit_positional.insert(i);
+            }
+            if let Some(ty) = ty_opt {
+                out.map.insert(name.clone(), ty.clone());
+                out.map.insert(low, ty.clone());
+            } else if let Some(az) = self.array_zip_positional.get(&i) {
+                out.array_zip_positional.insert(i, az.clone());
+                out.array_zip_by_name.insert(name.clone(), az.clone());
+                out.array_zip_by_name.insert(low, az.clone());
+            } else if let Some(tup) = self.tuple_positional.get(&i) {
+                out.tuple_positional.insert(i, tup.clone());
+                out.tuple_by_name.insert(name.clone(), tup.clone());
+                out.tuple_by_name.insert(low, tup.clone());
+            }
+        }
+        out
+    }
 }
 
 fn lookup_table_schema_columns(
@@ -3560,22 +3621,37 @@ fn lookup_table_schema_columns(
         out.unresolved_wildcard_from = Some(0);
         return out;
     }
-    if let Some(view) = db
-        .list_materialized_views()
-        .ok()
-        .and_then(|vs| vs.into_iter().find(|m| m.name.eq_ignore_ascii_case(table_name)))
+    // System tables, and the built-in names that CREATE VIEW refuses, are never views. Any other
+    // name is one point lookup: a list of all views decodes the stored rows of every snapshot
+    // view, and this runs after each typed query.
+    let low = table_name.to_ascii_lowercase();
+    let view = if low.starts_with("system.") || crate::engine::is_builtin_table_name(&low) {
+        None
+    } else {
+        db.inner
+            .read()
+            .ok()
+            .and_then(|guard| guard.eval_lsm.get_materialized_view(&low).ok().flatten())
+    };
+    // Reading a snapshot view does not run its body, so its body may name the view itself or
+    // form a cycle. Follow stored bodies only as deep as live views may nest.
+    if let Some(view) = view
+        && let Ok(_nested) = LiveViewDepthGuard::enter(&low)
     {
-        let raw = view
-            .query_sql
-            .strip_prefix(LIVE_VIEW_PREFIX)
-            .unwrap_or(&view.query_sql);
-        let (clean, _) = strip_view_dialect_prefix(raw);
+        let live_body = view.query_sql.strip_prefix(LIVE_VIEW_PREFIX);
+        let (clean, _) = strip_view_dialect_prefix(live_body.unwrap_or(&view.query_sql));
         let vhints = extract_sql_column_type_hints_with_db(Some(db), Some(clean));
         let mut res = ResolvedSourceSchema::from_hints(&vhints);
         if res.ordered.is_empty() {
             res.unresolved_wildcard_from = Some(0);
         }
-        return res;
+        // Only a live view has a declared list. A snapshot view records the names that its body
+        // returned, which are the names already found here.
+        return if live_body.is_some() {
+            res.renamed(&view.columns)
+        } else {
+            res
+        };
     }
     out.unresolved_wildcard_from = Some(0);
     out
@@ -3752,6 +3828,19 @@ fn resolve_physical_table_name(from_raw_name: Option<&str>, from: &TableRef) -> 
         })
 }
 
+/// Only a bare name can refer to a CTE, as in [`crate::query::namespace::references_cte`]:
+/// `default.orders` reads the stored table although the statement defines `WITH orders AS`.
+fn referenced_cte_hints<'a>(
+    raw_name: Option<&str>,
+    name: &str,
+    ctes: &'a HashMap<String, SqlColumnTypeHints>,
+) -> Option<&'a SqlColumnTypeHints> {
+    if raw_name.is_some_and(|raw| raw.contains('.')) {
+        return None;
+    }
+    ctes.get(&name.to_ascii_lowercase())
+}
+
 fn extract_select_column_type_hints(
     sel: &SelectStmt,
     db: Option<&TrajectDb>,
@@ -3791,7 +3880,8 @@ fn extract_select_column_type_hints(
         } else {
             let th = resolve_physical_table_name(sel.from_raw_name.as_deref(), &sel.from);
             if let Some(ref name) = th
-                && let Some(cte_hints) = visible_ctes.get(&name.to_ascii_lowercase())
+                && let Some(cte_hints) =
+                    referenced_cte_hints(sel.from_raw_name.as_deref(), name, &visible_ctes)
             {
                 (None, ResolvedSourceSchema::from_hints(cte_hints))
             } else if let Some(ref name) = th {
@@ -3809,6 +3899,11 @@ fn extract_select_column_type_hints(
                 )
             }
         };
+    // Some built-in tables ignore a column list (`FROM users AS u (a, b)`), so they keep the types
+    // of their own names.
+    if !table_hint.as_deref().is_some_and(is_known_builtin_table) {
+        source = source.renamed(&sel.from_column_aliases);
+    }
 
     // Also index columns from JOINed tables so qualified/unqualified source column references work,
     // and track per-relation qualified maps so `b.col` never inherits `a.col`'s type when both
@@ -3825,7 +3920,11 @@ fn extract_select_column_type_hints(
     if let Some(ref alias) = sel.from_alias {
         register_qual_map(alias, &source.map);
     }
-    if let Some(ref th) = table_hint {
+    // When a CTE has the same name, `name.col` belongs to the CTE if it is joined below.
+    // Otherwise it still finds this table's columns, which are searched first.
+    if let Some(ref th) = table_hint
+        && !visible_ctes.contains_key(&th.to_ascii_lowercase())
+    {
         register_qual_map(th, &source.map);
         if let Some((_, bare_th)) = th.rsplit_once('.') {
             register_qual_map(bare_th, &source.map);
@@ -3843,10 +3942,11 @@ fn extract_select_column_type_hints(
                 &visible_ctes,
                 depth + 1,
             );
+            let jh = ResolvedSourceSchema::from_hints(&jh).renamed(&j.column_aliases);
             if let Some(ref alias) = j.alias {
-                register_qual_map(alias, &jh.expr_types);
+                register_qual_map(alias, &jh.map);
             }
-            for (k, v) in jh.expr_types {
+            for (k, v) in jh.map {
                 join_map.entry(k).or_insert(v);
             }
             for (k, v) in jh.array_zip_by_name {
@@ -3857,12 +3957,16 @@ fn extract_select_column_type_hints(
             }
         } else if let Some(jtbl) = resolve_physical_table_name(j.table_raw_name.as_deref(), &j.table) {
             let jlow = jtbl.to_ascii_lowercase();
-            if let Some(cte_hints) = visible_ctes.get(&jlow) {
+            if let Some(cte_hints) =
+                referenced_cte_hints(j.table_raw_name.as_deref(), &jtbl, &visible_ctes)
+            {
+                let cte_hints =
+                    ResolvedSourceSchema::from_hints(cte_hints).renamed(&j.column_aliases);
                 if let Some(ref alias) = j.alias {
-                    register_qual_map(alias, &cte_hints.expr_types);
+                    register_qual_map(alias, &cte_hints.map);
                 }
-                register_qual_map(&jtbl, &cte_hints.expr_types);
-                for (k, v) in &cte_hints.expr_types {
+                register_qual_map(&jtbl, &cte_hints.map);
+                for (k, v) in &cte_hints.map {
                     join_map.entry(k.clone()).or_insert_with(|| v.clone());
                 }
                 for (k, v) in &cte_hints.array_zip_by_name {
@@ -3872,13 +3976,17 @@ fn extract_select_column_type_hints(
                     join_tup_map.entry(k.clone()).or_insert_with(|| v.clone());
                 }
             } else {
-                let jschema = lookup_table_schema_columns(db, schema_override, &jtbl);
+                let jschema = lookup_table_schema_columns(db, schema_override, &jtbl)
+                    .renamed(&j.column_aliases);
                 if let Some(ref alias) = j.alias {
                     register_qual_map(alias, &jschema.map);
                 }
-                register_qual_map(&jtbl, &jschema.map);
-                if let Some((_, bare_jtbl)) = jtbl.rsplit_once('.') {
-                    register_qual_map(bare_jtbl, &jschema.map);
+                // Under an alias, the table's own name can only mean a CTE that has the same name.
+                if j.alias.is_none() || !visible_ctes.contains_key(&jlow) {
+                    register_qual_map(&jtbl, &jschema.map);
+                    if let Some((_, bare_jtbl)) = jtbl.rsplit_once('.') {
+                        register_qual_map(bare_jtbl, &jschema.map);
+                    }
                 }
                 for (k, v) in jschema.map {
                     join_map.entry(k).or_insert(v);
@@ -10667,12 +10775,18 @@ fn enforce_explain_table_access_inner(
     let role_name_owned = role.role_name.clone();
     drop(guard);
 
+    // An object without an owner is readable with a table grant, which was checked above.
+    // `check_owner_access` refuses it to every non-admin, because it is also the rule for
+    // changing the object, so ask it only about objects that have an owner, as SELECT does.
+    // Replicated apply keeps the earlier refusal.
+    let check_unowned = keeps_replicated_rules();
     for candidate in [raw_name, Some(table_lower.as_str())]
         .into_iter()
         .flatten()
     {
         if let Some(actual) = resolve_custom_table_name(db, candidate)
             && let Ok(ct) = db.custom_tables().describe_table(&actual)
+            && (check_unowned || ct.owner_role.is_some() || ct.tenant_scope.is_some())
         {
             ct.check_owner_access(
                 Some(role_name_owned.as_str()),
@@ -10680,7 +10794,9 @@ fn enforce_explain_table_access_inner(
                 caller_tenant.as_deref(),
             )?;
         }
-        if let Some(mv) = db.mv_catalog().get_mv(candidate)? {
+        if let Some(mv) = db.mv_catalog().get_mv(candidate)?
+            && (check_unowned || mv.owner_role.is_some() || mv.tenant_scope.is_some())
+        {
             mv.check_owner_access(
                 Some(role_name_owned.as_str()),
                 is_admin,
@@ -12522,10 +12638,16 @@ pub(crate) fn execute_statement_inner(
     binding: BindMode,
 ) -> Result<QueryResult> {
     let _regex_abort_guard = regex_abort_scope_from_qctx(qctx);
-    let res = execute_statement_inner_body(db, stmt, active_role, session_id, qctx, binding)?;
+    let labels = WrittenLabels::of_statement(&stmt);
+    // `ORDER BY` of a set operation refers to the columns of its first branch by name, so the
+    // branches run without labels and the result gets them at the end.
+    let branch_scope = matches!(stmt, Statement::SetOp { .. }).then(UnlabelledScope::enter);
+    let mut res = execute_statement_inner_body(db, stmt, active_role, session_id, qctx, binding)?;
+    drop(branch_scope);
     if _regex_abort_guard.as_ref().is_some_and(|g| g.tripped()) {
         return Err(regex_abort_error(qctx));
     }
+    labels.apply(&mut res.columns);
     Ok(res)
 }
 
@@ -15558,7 +15680,7 @@ fn execute_statement_inner_body(
             let role_scope = active_role.and_then(|r| db.role_table_scope(r).ok().flatten());
             let caller_low = active_role.map(|r| r.to_ascii_lowercase());
             let is_priv = role_scope.as_ref().map(|(adm, _)| *adm).unwrap_or(true);
-            let mvs = db.list_materialized_views()?;
+            let mvs = db.list_materialized_view_headers()?;
             let idxs = db.list_indexes()?;
             let rows = idxs
                 .into_iter()
@@ -15571,7 +15693,9 @@ fn execute_statement_inner_body(
                         if !allowed.contains("*") && !allowed.contains(&low) {
                             return false;
                         }
-                        if let Some(mv) = mvs.iter().find(|m| m.name.eq_ignore_ascii_case(&low)) {
+                        if let Some((mv, _)) =
+                            mvs.iter().find(|(m, _)| m.name.eq_ignore_ascii_case(&low))
+                        {
                             return mv.owner_role == caller_low || allowed.contains(&low);
                         }
                     }
@@ -15733,10 +15857,11 @@ fn execute_statement_inner_body(
             let res = db.create_named_encryption_key_with_kdf(&clean, key_bytes, suite, kdf);
             crate::crypto::aead::zeroize_bytes(&mut key_bytes);
             let kid = res?;
-            let actor = active_role.unwrap_or("system");
+            let role = active_role.unwrap_or("system");
+            let (actor, actor_role) = crate::engine::audit::event_caller((role, role));
             let _ = db.audit_logger().log_event(
                 actor,
-                actor,
+                actor_role,
                 "*",
                 "kms.create_key",
                 format!(
@@ -15773,10 +15898,11 @@ fn execute_statement_inner_body(
             let res = db.rotate_named_encryption_key_with_kdf(&clean, key_bytes, kdf);
             crate::crypto::aead::zeroize_bytes(&mut key_bytes);
             let kid = res?;
-            let actor = active_role.unwrap_or("system");
+            let role = active_role.unwrap_or("system");
+            let (actor, actor_role) = crate::engine::audit::event_caller((role, role));
             let _ = db.audit_logger().log_event(
                 actor,
-                actor,
+                actor_role,
                 "*",
                 "kms.rotate_key",
                 format!(
@@ -15808,10 +15934,11 @@ fn execute_statement_inner_body(
                     "encryption key '{clean}' not found"
                 )));
             }
-            let actor = active_role.unwrap_or("system");
+            let role = active_role.unwrap_or("system");
+            let (actor, actor_role) = crate::engine::audit::event_caller((role, role));
             let _ = db.audit_logger().log_event(
                 actor,
-                actor,
+                actor_role,
                 "*",
                 "kms.shred_key",
                 format!("key={clean},removed={removed}"),
@@ -16504,7 +16631,7 @@ fn execute_statement_inner_body(
                     }
                 }
             }
-            for mv in db.list_materialized_views()? {
+            for (mv, _) in db.list_materialized_view_headers()? {
                 let low = mv.name.to_ascii_lowercase();
                 let explicit_grant = role_scope
                     .as_ref()
@@ -16519,13 +16646,13 @@ fn execute_statement_inner_body(
                     ]);
                 }
             }
-            for ut in db.list_user_tables()? {
+            for ut in db.list_user_table_headers()? {
                 let low = ut.name.to_ascii_lowercase();
                 if (is_priv || table_visible(&low)) && seen_names.insert(low) {
                     rows.push(vec![
                         JsonValue::String(ut.name),
                         JsonValue::String("USER_TABLE".into()),
-                        JsonValue::String(format!("{} cols, {} rows", ut.columns.len(), ut.rows.len())),
+                        JsonValue::String(format!("{} cols, {} rows", ut.columns.len(), ut.row_count)),
                     ]);
                 }
             }
@@ -16544,17 +16671,17 @@ fn execute_statement_inner_body(
             let role_scope = active_role.and_then(|r| db.role_table_scope(r).ok().flatten());
             let caller_low = active_role.map(|r| r.to_ascii_lowercase());
             let is_priv = role_scope.as_ref().map(|(adm, _)| *adm).unwrap_or(true);
-            let views = db.list_materialized_views()?;
+            let views = db.list_materialized_view_headers()?;
             let mut rows: Vec<Vec<JsonValue>> = views
                 .iter()
-                .filter(|mv| {
+                .filter(|(mv, _)| {
                     let low = mv.name.to_ascii_lowercase();
                     let explicit_grant = role_scope
                         .as_ref()
                         .is_some_and(|(_, allowed)| allowed.contains(&low));
                     is_priv || mv.owner_role == caller_low || explicit_grant
                 })
-                .map(|mv| {
+                .map(|(mv, row_count)| {
                     let display_sql = strip_view_dialect_prefix(
                         mv.query_sql
                             .strip_prefix(LIVE_VIEW_PREFIX)
@@ -16564,7 +16691,7 @@ fn execute_statement_inner_body(
                     .to_string();
                     vec![
                         JsonValue::String(mv.name.clone()),
-                        JsonValue::Int(mv.rows.len() as i64),
+                        JsonValue::Int(*row_count as i64),
                         JsonValue::Int(mv.last_refreshed_ns as i64),
                         JsonValue::String(display_sql),
                     ]
@@ -16586,12 +16713,11 @@ fn execute_statement_inner_body(
                 if is_priv || owner_ok || (mv.owner_role.is_none() && mv.tenant_scope.is_none() && explicit_grant) {
                     let row_cnt = db
                         .mv_catalog()
-                        .query_mv_rows_scoped(
+                        .count_mv_rows_scoped(
                             &mv.name,
                             caller.tenant_scope.as_deref(),
                             caller.is_admin,
                         )
-                        .map(|r| r.len())
                         .unwrap_or(0);
                     let mut desc = format!(
                         "AggregatingMergeTree FROM {} ({} aggs)",
@@ -19482,6 +19608,14 @@ fn execute_statement_inner_body(
                             compacted = rep.rows_after as i64;
                             custom_report = Some(custom_table_compaction_report_json(&rep));
                         } else {
+                            // Replicated apply keeps compacting for any name, so an entry has one
+                            // outcome on every build.
+                            if !keeps_replicated_rules()
+                                && !relation_uses_shared_stores(db, &tbl)?
+                            {
+                                db.custom_tables().ensure_not_unavailable(&tbl, "SYSTEM COMPACT")?;
+                                return Err(DbError::NotFound(format!("table '{tbl}' not found")));
+                            }
                             let (segs, _) = db.compact()?;
                             compacted = segs as i64;
                         }
@@ -20331,22 +20465,23 @@ fn execute_statement_inner_body(
                 offset: 0,
                 set_ops: Vec::new(),
             };
-            let src = run_analytics_select(db, sel, start, active_role, session_id, qctx)?;
-            let mut entity_ids: Vec<u64> = Vec::with_capacity(src.rows.len());
-            let mut buckets: Vec<u8> = Vec::with_capacity(src.rows.len());
+            let mut entity_ids: Vec<u64> = Vec::new();
+            let mut buckets: Vec<u8> = Vec::new();
             let mut max_valid_bucket: usize = 0;
-            for row in &src.rows {
+            let mut keep = |row: &[JsonValue]| -> usize {
                 let (Some(ev), Some(bv)) = (row.first(), row.get(1)) else {
-                    continue;
+                    return 0;
                 };
-                if let (Some(eid), Some(b)) = (json_to_entity_u64(ev), json_to_bucket_u8(bv)) {
-                    if (b as usize) < 64 && (b as usize) > max_valid_bucket {
-                        max_valid_bucket = b as usize;
-                    }
-                    entity_ids.push(eid);
-                    buckets.push(b);
+                let (Some(eid), Some(b)) = (json_to_entity_u64(ev), json_to_bucket_u8(bv)) else {
+                    return 0;
+                };
+                if (b as usize) < 64 && (b as usize) > max_valid_bucket {
+                    max_valid_bucket = b as usize;
                 }
-            }
+                push_grown(&mut entity_ids, eid) + push_grown(&mut buckets, b)
+            };
+            let src =
+                run_analytics_select(db, sel, start, active_role, session_id, qctx, &mut keep)?;
             let rep = crate::query::analytics::compute_cohort_retention_u64(&entity_ids, &buckets);
             let mut rows = Vec::new();
             for birth in 0..64usize {
@@ -20430,31 +20565,34 @@ fn execute_statement_inner_body(
                 offset: 0,
                 set_ops: Vec::new(),
             };
-            let src = run_analytics_select(db, sel, start, active_role, session_id, qctx)?;
             let mut baseline: Vec<f64> = Vec::new();
             let mut current: Vec<f64> = Vec::new();
-            for row in &src.rows {
+            let mut keep = |row: &[JsonValue]| -> usize {
                 let (Some(vv), Some(sv)) = (row.first(), row.get(1)) else {
-                    continue;
+                    return 0;
                 };
                 if matches!(sv, JsonValue::Null) {
-                    continue;
+                    return 0;
                 }
                 let tag = format_cell(sv);
                 let is_base = tag == baseline_value;
                 let is_curr = tag == current_value;
                 if !is_base && !is_curr {
-                    continue;
+                    return 0;
                 }
+                let mut grown = 0;
                 if let Some(x) = json_to_f64_opt(vv) {
                     if is_base {
-                        baseline.push(x);
+                        grown += push_grown(&mut baseline, x);
                     }
                     if is_curr {
-                        current.push(x);
+                        grown += push_grown(&mut current, x);
                     }
                 }
-            }
+                grown
+            };
+            let src =
+                run_analytics_select(db, sel, start, active_role, session_id, qctx, &mut keep)?;
             let rep = crate::query::analytics::compute_distribution_drift(&baseline, &current, bins);
             let row = vec![
                 JsonValue::Int(rep.baseline_count as i64),
@@ -20566,12 +20704,13 @@ fn execute_statement_inner_body(
                 offset: 0,
                 set_ops: Vec::new(),
             };
-            let src = run_analytics_select(db, sel, start, active_role, session_id, qctx)?;
-            let values: Vec<f64> = src
-                .rows
-                .iter()
-                .map(|r| r.first().and_then(json_to_f64_opt).unwrap_or(f64::NAN))
-                .collect();
+            let mut values: Vec<f64> = Vec::new();
+            let mut keep = |row: &[JsonValue]| -> usize {
+                let v = row.first().and_then(json_to_f64_opt).unwrap_or(f64::NAN);
+                push_grown(&mut values, v)
+            };
+            let src =
+                run_analytics_select(db, sel, start, active_role, session_id, qctx, &mut keep)?;
             let cusum =
                 crate::query::analytics::detect_cusum_changepoints(&values, drift_k, threshold_h);
             let mad_opt = if mad_window.is_some() || mad_z.is_some() {
@@ -20703,14 +20842,17 @@ fn execute_statement_inner_body(
                 offset: 0,
                 set_ops: Vec::new(),
             };
-            let src = run_analytics_select(db, sel, start, active_role, session_id, qctx)?;
-            let mut col_vecs: Vec<Vec<f64>> = vec![Vec::with_capacity(src.rows.len()); k];
-            for row in &src.rows {
+            let mut col_vecs: Vec<Vec<f64>> = vec![Vec::new(); k];
+            let mut keep = |row: &[JsonValue]| -> usize {
+                let mut grown = 0;
                 for (ci, vec) in col_vecs.iter_mut().enumerate() {
                     let v = row.get(ci).and_then(json_to_f64_opt).unwrap_or(f64::NAN);
-                    vec.push(v);
+                    grown += push_grown(vec, v);
                 }
-            }
+                grown
+            };
+            let src =
+                run_analytics_select(db, sel, start, active_role, session_id, qctx, &mut keep)?;
             let slices: Vec<&[f64]> = col_vecs.iter().map(Vec::as_slice).collect();
             let corr = crate::query::analytics::correlation_matrix_simd(&slices);
             let mut rows = Vec::with_capacity(k * (k - 1) / 2);
@@ -26193,6 +26335,95 @@ fn json_to_bucket_u8(v: &JsonValue) -> Option<u8> {
     }
 }
 
+/// Takes the rows of an analytics statement while the columnar `spans` scan reads them, so the
+/// statement holds the few numbers it computes on instead of a whole result row per span.
+struct AnalyticsSink<'a> {
+    /// Keeps what the statement needs of one row and returns the bytes its buffers grew by.
+    keep: &'a mut dyn FnMut(&[JsonValue]) -> usize,
+    /// Resolves offloaded attribute values, as the caller of the scan does in returned rows.
+    merkle: Option<crate::storage::merkle_dag::MerkleReadHandle>,
+    /// Rows taken from the scan. The scan's `QueryResult` does not list them.
+    streamed: u64,
+    /// `[value, ORDER BY column]` rows of an ordered statement, one word per number, until
+    /// [`Self::finish_sorted`] hands them to `keep` in order.
+    unsorted: Option<Vec<[u64; 2]>>,
+}
+
+impl AnalyticsSink<'_> {
+    fn push(&mut self, row: &mut [JsonValue], qctx: &QueryExecutionContext) -> Result<()> {
+        if let Some(handle) = &self.merkle {
+            for cell in row.iter_mut() {
+                crate::engine::hydrate_attr_value(cell, handle)?;
+            }
+        }
+        let row: &[JsonValue] = row;
+        let word = |cell: Option<&JsonValue>| match cell {
+            Some(JsonValue::Int(i)) => *i as u64,
+            Some(JsonValue::Float(f)) => f.to_bits(),
+            _ => 0,
+        };
+        let grown = match &mut self.unsorted {
+            Some(rows) => push_grown(rows, [word(row.first()), word(row.get(1))]),
+            None => (self.keep)(row),
+        };
+        self.streamed += 1;
+        // `reserve_memory` also checks for cancellation and the deadline.
+        if grown > 0 || self.streamed.is_multiple_of(1024) {
+            qctx.reserve_memory(grown)?;
+        }
+        Ok(())
+    }
+
+    /// Sorts the rows with the comparator of [`sort_projected_rows`], which is stable, so ties
+    /// keep the scan order. `floats` tells for each of the two columns whether it is a `Float`
+    /// or an `Int` column.
+    fn finish_sorted(
+        &mut self,
+        stmt: &SelectStmt,
+        floats: [bool; 2],
+        ctx: &EvalContext,
+        qctx: &QueryExecutionContext,
+    ) -> Result<()> {
+        let Some(mut rows) = self.unsorted.take() else {
+            return Ok(());
+        };
+        let cell = |row: &[u64; 2], col: usize| {
+            if floats[col] {
+                JsonValue::Float(f64::from_bits(row[col]))
+            } else {
+                JsonValue::Int(row[col] as i64)
+            }
+        };
+        let temporal = compute_order_by_temporal_flags(&stmt.order_by, &stmt.projections, ctx);
+        rows.sort_by(|a, b| {
+            compare_order_by_key_slices(
+                &[cell(a, 1)],
+                &[cell(b, 1)],
+                &stmt.order_by,
+                &temporal,
+                &[None],
+            )
+        });
+        for (idx, row) in rows.iter().enumerate() {
+            let grown = (self.keep)(&[cell(row, 0), cell(row, 1)]);
+            if grown > 0 || idx.is_multiple_of(1024) {
+                qctx.reserve_memory(grown)?;
+            }
+        }
+        qctx.release_memory(rows.capacity().saturating_mul(std::mem::size_of::<[u64; 2]>()));
+        Ok(())
+    }
+}
+
+/// Appends `item` and returns the bytes the buffer grew by.
+fn push_grown<T>(buf: &mut Vec<T>, item: T) -> usize {
+    let before = buf.capacity();
+    buf.push(item);
+    (buf.capacity() - before).saturating_mul(std::mem::size_of::<T>())
+}
+
+/// Runs the `SELECT` of an analytics statement and passes each row to `keep` in result order.
+/// The returned result has no rows.
 fn run_analytics_select(
     db: &TrajectDb,
     sel: SelectStmt,
@@ -26200,13 +26431,29 @@ fn run_analytics_select(
     active_role: Option<&str>,
     session_id: &str,
     qctx: &QueryExecutionContext,
+    keep: &mut dyn FnMut(&[JsonValue]) -> usize,
 ) -> Result<QueryResult> {
-    execute_select(db, sel, start, active_role, session_id, qctx).map_err(|e| match e {
-        DbError::InvalidArgument(msg) if crate::error::is_rights_refusal_text(&msg) => {
-            DbError::PermissionDenied(msg)
-        }
-        other => other,
-    })
+    let mut sink = AnalyticsSink {
+        keep,
+        merkle: None,
+        streamed: 0,
+        unsorted: None,
+    };
+    // `EXECUTE` of a prepared statement can come from the replicated log. There the statement
+    // keeps the charge of earlier builds, so that it succeeds or fails alike on every replica.
+    let scan_sink = (!QueryExecutionContext::scan_budget_exempt()).then_some(&mut sink);
+    let mut res = execute_select_into(db, sel, start, active_role, session_id, qctx, scan_sink)
+        .map_err(|e| match e {
+            DbError::InvalidArgument(msg) if crate::error::is_rights_refusal_text(&msg) => {
+                DbError::PermissionDenied(msg)
+            }
+            other => other,
+        })?;
+    // Every path other than the columnar scan returns its rows, already charged.
+    for row in std::mem::take(&mut res.rows) {
+        (sink.keep)(row.as_slice());
+    }
+    Ok(res)
 }
 
 pub(crate) fn expr_is_dynamic_default(expr: &Expr) -> bool {
@@ -26350,9 +26597,68 @@ pub(crate) fn expr_to_sql(expr: &Expr) -> String {
                 BinOp::Mod => "%",
                 BinOp::Concat => "||",
             };
-            format!("({} {sym} {})", expr_to_sql(left), expr_to_sql(right))
+            format!("({} {sym} {})", operand_to_sql(left), operand_to_sql(right))
         }
+        // `default_expr_name` makes a column label, not SQL: it prints `expr` for a list or a
+        // lambda and leaves out the parentheses of a negated condition. Every replica has to store
+        // the same text, so replicated apply keeps the label.
+        other if keeps_replicated_rules() => default_expr_name(other),
+        Expr::Not(e) => format!("(NOT {})", expr_to_sql(e)),
+        Expr::InList { expr: e, list } => in_list_to_sql(e, "IN", list),
+        Expr::NotInList { expr: e, list } => in_list_to_sql(e, "NOT IN", list),
+        Expr::Between {
+            expr: e,
+            low,
+            high,
+            negated,
+        } => format!(
+            "({} {} {} AND {})",
+            operand_to_sql(e),
+            if *negated { "NOT BETWEEN" } else { "BETWEEN" },
+            operand_to_sql(low),
+            operand_to_sql(high)
+        ),
+        // A view evaluates `column IS NULL` from this text and expects the bare column name that
+        // the label has.
+        Expr::IsNull { expr: e, negated }
+            if !matches!(**e, Expr::Column(_) | Expr::JsonExtract { .. }) =>
+        {
+            format!(
+                "({} IS {})",
+                operand_to_sql(e),
+                if *negated { "NOT NULL" } else { "NULL" }
+            )
+        }
+        Expr::Lambda { params, body } => match params.as_slice() {
+            [p] => format!("{p} -> {}", expr_to_sql(body)),
+            many => format!("({}) -> {}", many.join(", "), expr_to_sql(body)),
+        },
         other => default_expr_name(other),
+    }
+}
+
+/// `(expr IN (a, b))`. An empty list is written `[]`, because `IN ()` does not parse.
+fn in_list_to_sql(expr: &Expr, op: &str, list: &[Literal]) -> String {
+    let items: Vec<String> = list
+        .iter()
+        .map(|l| expr_to_sql(&Expr::Literal(l.clone())))
+        .collect();
+    let (open, close) = if items.is_empty() { ('[', ']') } else { ('(', ')') };
+    format!("({} {op} {open}{}{close})", operand_to_sql(expr), items.join(", "))
+}
+
+/// [`expr_to_sql`] for one side of an operator. A NULL test on a column is written without
+/// parentheses, so next to an operator it needs them: `a + b IS NULL` reads as `(a + b) IS NULL`.
+fn operand_to_sql(expr: &Expr) -> String {
+    let sql = expr_to_sql(expr);
+    match expr {
+        Expr::IsNull { expr: e, .. }
+            if matches!(**e, Expr::Column(_) | Expr::JsonExtract { .. })
+                && !keeps_replicated_rules() =>
+        {
+            format!("({sql})")
+        }
+        _ => sql,
     }
 }
 
@@ -27072,7 +27378,7 @@ impl<'a> JshredResolver<'a> {
                     "JSONEXTRACTBOOL" | "SIMPLEJSONEXTRACTBOOL" => Some((CustomColType::Bool, true)),
                     _ => None,
                 }?;
-                let Expr::Column(ref doc_col) = args[0] else {
+                let Expr::Column(doc_col) = own_column_arg(&args[0]).unwrap_or(&args[0]) else {
                     return None;
                 };
                 let pdef = self.find_json_parent(doc_col)?;
@@ -32589,7 +32895,9 @@ fn reduce_plan_hints(
         || !new_hints.upper_any_text_trigram_needles.is_empty();
     plan.uses_zonemap = new_hints.model.is_some()
         || new_hints.min_start_ns.is_some()
-        || new_hints.max_start_ns.is_some();
+        || new_hints.max_start_ns.is_some()
+        || new_hints.truncated_min_start_ns.is_some()
+        || new_hints.truncated_max_start_ns.is_some();
     plan.hints = new_hints;
     plan.segments_total = total;
     plan.segments_scanned = scanned;
@@ -34601,9 +34909,10 @@ fn infer_select_subscript_types(
 }
 
 /// One `FROM` or `JOIN` source of a statement for map-subscript binding: the lowercase names a
-/// qualifier may use for it, and its column types (`None` for a built-in table such as `spans`,
-/// whose `attributes` a subscript keeps reading).
-type MapSubscriptSource = (Vec<String>, Option<HashMap<String, CustomColType>>);
+/// qualifier may use for it, its column types (`None` for a built-in table such as `spans`,
+/// whose `attributes` a subscript keeps reading), and whether it is a custom table itself, so
+/// that those types are declared ones rather than inferred through a CTE, view or derived table.
+type MapSubscriptSource = (Vec<String>, Option<HashMap<String, CustomColType>>, bool);
 
 /// Whether map subscripts stay span attribute lookups because a replicated or Multi-Raft log
 /// entry is being applied on this thread. Such an entry then applies the way it did when an
@@ -34615,14 +34924,20 @@ fn custom_map_subscript_binding_skipped() -> bool {
 
 /// Whether `expr`, outside any subquery, holds a map subscript or `mapContains` the parser read
 /// as a span attribute lookup and that records its written column name
-/// ([`crate::query::ast::SubscriptSource`]), or a `mapKeys`, `mapValues` or `mapContains` call
-/// on a column named like a span attribute map ([`span_map_function_column`]).
+/// ([`crate::query::ast::SubscriptSource`]), or a `mapKeys`, `mapValues`, `mapContains` or JSON
+/// function call on a column named like a span attribute map ([`span_map_function_column`],
+/// [`span_json_doc_column`]).
 fn expr_has_written_map_subscript(expr: &Expr) -> bool {
     match expr {
         Expr::JsonExtract { source_column, .. } => {
             source_column.0.is_some() && source_column.1 != SubscriptForm::Arrow
         }
-        Expr::Function { name, args } if span_map_function_column(name, args).is_some() => true,
+        Expr::Function { name, args }
+            if span_map_function_column(name, args).is_some()
+                || span_json_doc_column(name, args).is_some() =>
+        {
+            true
+        }
         Expr::Function { args, .. } => args.iter().any(expr_has_written_map_subscript),
         Expr::Window {
             args,
@@ -34704,14 +35019,14 @@ fn resolve_map_subscript_column(
     match qualifier {
         Some(q) => {
             let q_low = q.to_ascii_lowercase();
-            let (_, types) = sources.iter().find(|(names, _)| names.contains(&q_low))?;
+            let (_, types, _) = sources.iter().find(|(names, ..)| names.contains(&q_low))?;
             takes(types).then(|| format!("{q}.{written}"))
         }
         None => {
-            if sources.iter().any(|(_, types)| types.is_none()) {
+            if sources.iter().any(|(_, types, _)| types.is_none()) {
                 return None;
             }
-            let binding = sources.iter().filter(|(_, types)| takes(types)).count();
+            let binding = sources.iter().filter(|(_, types, _)| takes(types)).count();
             (binding == 1).then(|| written.to_string())
         }
     }
@@ -34791,6 +35106,73 @@ fn bind_map_function_call(expr: &Expr, sources: &[MapSubscriptSource]) -> Option
     }
 }
 
+/// The document column of a JSON function call when it is named like a span attribute map other
+/// than `attributes` itself. [`eval_json_doc_arg`] reads the `attributes` column by those names.
+fn span_json_doc_column<'a>(name: &str, args: &'a [Expr]) -> Option<&'a str> {
+    let json_fn = matches!(name, "JSONHAS" | "JSONLENGTH" | "JSONTYPE")
+        || name.starts_with("JSONEXTRACT")
+        || name.starts_with("SIMPLEJSON");
+    let col = match args.first() {
+        Some(Expr::Column(col)) if json_fn => col,
+        _ => return None,
+    };
+    let base = col.rsplit('.').next().unwrap_or(col).to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "attrs_string" | "attrs_number" | "attrs_bool" | "attributes_extra"
+    )
+    .then_some(col.as_str())
+}
+
+/// Whether `col`, the document column of a JSON function ([`span_json_doc_column`]), names a
+/// column of a custom source in `sources`. Unlike a subscript it may have any type, as a JSON
+/// document is often a `String`. A qualified name binds to the source with that name or alias,
+/// an unqualified one only when no source is a built-in table. A statement applied from a
+/// replicated log keeps the span attribute lookup, as its map subscripts do.
+fn json_doc_column_is_custom(sources: &[MapSubscriptSource], col: &str) -> bool {
+    if keeps_replicated_rules() {
+        return false;
+    }
+    let low = col.to_ascii_lowercase();
+    let (qualifier, name) = match low.rsplit_once('.') {
+        Some((q, n)) => (Some(q.to_string()), n),
+        None => (None, low.as_str()),
+    };
+    let has_column = |(_, types, is_table): &MapSubscriptSource| {
+        types.as_ref().and_then(|t| t.get(name)).is_some_and(|ty| {
+            // A CTE, view or derived table over `spans` reports `attrs_string` and its siblings
+            // as maps with nullable values, while the values themselves stay in `attributes`.
+            *is_table
+                || !matches!(
+                    unwrap_custom_col_type(ty),
+                    CustomColType::Map(_, value) if matches!(**value, CustomColType::Nullable(_))
+                )
+        })
+    };
+    match qualifier {
+        Some(q) => sources
+            .iter()
+            .find(|(names, ..)| names.contains(&q))
+            .is_some_and(has_column),
+        None => {
+            sources.iter().all(|(_, types, _)| types.is_some()) && sources.iter().any(has_column)
+        }
+    }
+}
+
+/// Internal function that binding puts around the document column of a JSON function when a
+/// custom source has that column ([`json_doc_column_is_custom`]). It returns the column's own
+/// value, so [`eval_json_doc_arg`] does no span attribute lookup by name.
+const OWN_COLUMN_FN: &str = "OWN_COLUMN";
+
+/// The column inside [`OWN_COLUMN_FN`], if `expr` is a call to it.
+fn own_column_arg(expr: &Expr) -> Option<&Expr> {
+    match expr {
+        Expr::Function { name, args } if name == OWN_COLUMN_FN => args.first(),
+        _ => None,
+    }
+}
+
 /// The entries of a `Map` value: an object, or a JSON object held as a string.
 fn map_value_entries(value: JsonValue) -> Option<BTreeMap<String, JsonValue>> {
     match value {
@@ -34808,7 +35190,8 @@ fn map_value_entries(value: JsonValue) -> Option<BTreeMap<String, JsonValue>> {
 /// source in `sources` ([`resolve_map_subscript_column`]). `arrayElement` returns the declared
 /// value type's default for a missing key, as ClickHouse does for `m[k]`. `mapContains`,
 /// `mapKeys` and `mapValues` on such a column bind to calls that read it
-/// ([`bind_map_function_call`]). Subqueries are left alone; each binds against its own sources
+/// ([`bind_map_function_call`]), and a JSON function on a custom column of any type reads that
+/// column ([`OWN_COLUMN_FN`]). Subqueries are left alone; each binds against its own sources
 /// when it runs. Returns whether anything changed.
 fn bind_map_subscripts_in_expr(expr: &mut Expr, sources: &[MapSubscriptSource]) -> bool {
     if let Some(bound) = bind_map_function_call(expr, sources) {
@@ -34844,7 +35227,17 @@ fn bind_map_subscripts_in_expr(expr: &mut Expr, sources: &[MapSubscriptSource]) 
         _ => {
             let mut changed = false;
             match expr {
-                Expr::Function { args, .. } => {
+                Expr::Function { name, args } => {
+                    if span_json_doc_column(name, args)
+                        .is_some_and(|col| json_doc_column_is_custom(sources, col))
+                    {
+                        let doc = std::mem::replace(&mut args[0], Expr::Literal(Literal::Null));
+                        args[0] = Expr::Function {
+                            name: OWN_COLUMN_FN.into(),
+                            args: vec![doc],
+                        };
+                        changed = true;
+                    }
                     for a in args {
                         changed |= bind_map_subscripts_in_expr(a, sources);
                     }
@@ -34965,8 +35358,14 @@ fn select_map_subscript_source(
         }
     }
     if is_builtin_subscript_source(table) {
-        return (names, None);
+        return (names, None, false);
     }
+    let is_table = matches!(
+        table,
+        TableRef::MaterializedView(name)
+            if !ctes.contains_key(&name.to_ascii_lowercase())
+                && resolve_custom_table_name(db, name).is_some()
+    );
     let mut probe = stmt.clone();
     probe.ctes = Vec::new();
     probe.set_ops = Vec::new();
@@ -34976,7 +35375,7 @@ fn select_map_subscript_source(
     probe.from_alias = None;
     probe.from_column_aliases = col_aliases.to_vec();
     probe.joins = Vec::new();
-    (names, Some(infer_select_subscript_types(db, &probe, ctes, 0)))
+    (names, Some(infer_select_subscript_types(db, &probe, ctes, 0)), is_table)
 }
 
 fn select_level_has_written_map_subscript(stmt: &SelectStmt) -> bool {
@@ -35026,7 +35425,7 @@ fn bind_select_map_subscripts(db: &TrajectDb, stmt: &mut SelectStmt, ctes: &CteM
             ),
         ));
     }
-    if sources.iter().all(|(_, types)| types.is_none()) {
+    if sources.iter().all(|(_, types, _)| types.is_none()) {
         // Only built-in tables such as `spans`: every subscript stays the span lookup.
         return;
     }
@@ -35084,7 +35483,7 @@ fn bind_custom_table_map_subscripts<'a>(
         .iter()
         .map(|c| (c.name.to_ascii_lowercase(), c.col_type.clone()))
         .collect();
-    let sources = [(qualifiers, Some(types))];
+    let sources = [(qualifiers, Some(types), true)];
     for e in exprs {
         bind_map_subscripts_in_expr(e, &sources);
     }
@@ -35303,6 +35702,19 @@ fn execute_select(
     session_id: &str,
     qctx: &QueryExecutionContext,
 ) -> Result<QueryResult> {
+    execute_select_into(db, stmt, start, active_role, session_id, qctx, None)
+}
+
+/// [`execute_select`] with an optional `sink` for the rows of the columnar `spans` scan.
+fn execute_select_into(
+    db: &TrajectDb,
+    stmt: SelectStmt,
+    start: Instant,
+    active_role: Option<&str>,
+    session_id: &str,
+    qctx: &QueryExecutionContext,
+    mut sink: Option<&mut AnalyticsSink<'_>>,
+) -> Result<QueryResult> {
     validate_select_functions(&stmt)?;
     validate_constant_regexes_in_select(&stmt)?;
     let is_agg_or_window = !stmt.group_by.is_empty()
@@ -35334,7 +35746,7 @@ fn execute_select(
         None
     };
     let ctes = CteMap::new();
-    let boxed = execute_select_with_ctes_depth(
+    let boxed = execute_select_with_ctes_depth_into(
         db,
         Box::new(stmt),
         &ctes,
@@ -35343,11 +35755,175 @@ fn execute_select(
         session_id,
         qctx,
         0,
+        sink.as_deref_mut(),
     )?;
     if let Some((tbl, sig, input_rows)) = feedback_target {
-        global_plan_feedback().record(&tbl, &sig, input_rows, boxed.rows.len() as u64);
+        let streamed = sink.map_or(0, |s| s.streamed);
+        global_plan_feedback().record(&tbl, &sig, input_rows, boxed.rows.len() as u64 + streamed);
     }
     Ok(*boxed)
+}
+
+thread_local! {
+    static UNLABELLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs statements on this thread without [`WrittenLabels`]. It is for the body of a view and the
+/// branches of a set operation: other parts of SQL refer to their columns by name. They keep the
+/// names they have always had, and two joined views never get one name for different columns.
+#[must_use]
+pub(crate) struct UnlabelledScope {
+    prev: bool,
+}
+
+impl UnlabelledScope {
+    pub(crate) fn enter() -> Self {
+        Self {
+            prev: UNLABELLED.replace(true),
+        }
+    }
+}
+
+impl Drop for UnlabelledScope {
+    fn drop(&mut self) {
+        UNLABELLED.set(self.prev);
+    }
+}
+
+pub(crate) fn in_unlabelled_scope() -> bool {
+    UNLABELLED.get()
+}
+
+/// Labels for the unaliased result columns of a statement whose expression is replaced by its
+/// value before it runs.
+///
+/// An unaliased column is named after its expression. Folding leaves a literal behind, and the
+/// column is then named after that value: a different name on every run for `now()`. These labels
+/// name it after the expression as written. They are put on the finished result only, so no name
+/// inside the statement can start to mean this column.
+struct WrittenLabels {
+    projections: usize,
+    /// Positions of the first and the last `*` or `t.*`, which stand for any number of columns.
+    wildcards: Option<(usize, usize)>,
+    /// `(position, expression as written, label)`.
+    labels: Vec<(usize, Expr, String)>,
+}
+
+impl WrittenLabels {
+    /// The labels of a query. A set operation takes the names of its first branch.
+    fn of_statement(stmt: &Statement) -> Self {
+        match stmt {
+            Statement::Select(sel) => Self::of(sel),
+            Statement::SetOp { left, .. } => Self::of_statement(left),
+            _ => Self {
+                projections: 0,
+                wildcards: None,
+                labels: Vec::new(),
+            },
+        }
+    }
+
+    fn of(stmt: &SelectStmt) -> Self {
+        let mut out = Self {
+            projections: stmt.projections.len(),
+            wildcards: None,
+            labels: Vec::new(),
+        };
+        if keeps_replicated_rules() || in_unlabelled_scope() {
+            return out;
+        }
+        for (pos, p) in stmt.projections.iter().enumerate() {
+            match p {
+                SelectItem::Expr { expr, .. } if is_wildcard_expr(expr) => {
+                    out.wildcards = Some((out.wildcards.map_or(pos, |(first, _)| first), pos));
+                }
+                SelectItem::Wildcard => {
+                    out.wildcards = Some((out.wildcards.map_or(pos, |(first, _)| first), pos));
+                }
+                SelectItem::Expr { expr, alias: None } => {
+                    let expr = crate::query::planner::without_mark(expr);
+                    if named_after_its_value(expr) {
+                        out.labels.push((pos, expr.clone(), default_expr_name(expr)));
+                    }
+                }
+                SelectItem::Expr { .. } => {}
+            }
+        }
+        out
+    }
+
+    /// Different expressions can have one label, because a label leaves out parentheses. The
+    /// second one gets a number, so that formats which need unique names can still write them.
+    fn apply(self, columns: &mut [String]) {
+        if self.labels.is_empty() {
+            return;
+        }
+        // Columns before the first wildcard count from the start, those after the last one from
+        // the end. What stands between two wildcards has no certain position.
+        let total = columns.len();
+        let column_of = |pos: usize| match self.wildcards {
+            None => (total == self.projections).then_some(pos),
+            Some((first, _)) if pos < first => Some(pos),
+            Some((_, last)) if pos > last => total.checked_sub(self.projections - pos),
+            Some(_) => None,
+        };
+        let relabel: Vec<(usize, Expr, String)> = self
+            .labels
+            .into_iter()
+            .filter_map(|(pos, expr, label)| {
+                let col = column_of(pos).filter(|c| *c < total)?;
+                (columns[col] != label).then_some((col, expr, label))
+            })
+            .collect();
+        let mut uses: HashMap<String, usize> = HashMap::new();
+        for (.., label) in &relabel {
+            *uses.entry(label.clone()).or_insert(0) += 1;
+        }
+        let renamed: HashSet<usize> = relabel.iter().map(|(col, ..)| *col).collect();
+        let mut used: HashSet<String> = columns
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !renamed.contains(i))
+            .map(|(_, c)| c.clone())
+            .collect();
+        let mut given: HashMap<String, String> = HashMap::new();
+        let mut next_number: HashMap<String, usize> = HashMap::new();
+        for (col, expr, label) in relabel {
+            // The text that tells expressions with one label apart. Few statements need it.
+            let key = (uses[&label] > 1).then(|| format!("{expr:?}"));
+            if let Some(name) = key.as_ref().and_then(|k| given.get(k)) {
+                columns[col].clone_from(name);
+                continue;
+            }
+            let mut name = label.clone();
+            let n = next_number.entry(label.clone()).or_insert(2);
+            while used.contains(&name) {
+                name = format!("{label}_{n}");
+                *n += 1;
+            }
+            used.insert(name.clone());
+            columns[col].clone_from(&name);
+            if let Some(key) = key {
+                given.insert(key, name);
+            }
+        }
+    }
+}
+
+/// Whether folding gives `expr` another name than the one it is written with. The passes are the
+/// ones `execute_select_leaf_inner` runs on its projections. A subquery that does not depend on
+/// the row is replaced by its value as well, which is not known yet.
+fn named_after_its_value(expr: &Expr) -> bool {
+    if matches!(expr, Expr::Column(_) | Expr::Literal(_)) {
+        return false;
+    }
+    if expr_has_dml_subquery(expr) {
+        return true;
+    }
+    let folded = crate::query::planner::fold_constant_expr(fold_const_vec_casts_and_dt(
+        fold_query_clock_consts(expr.clone(), 0),
+    ));
+    folded != *expr && default_expr_name(&folded) != default_expr_name(expr)
 }
 
 fn table_ref_is_builtin_otel(t: &TableRef) -> bool {
@@ -43777,11 +44353,151 @@ fn stmt_has_unrewritable_derived_ref(stmt: &SelectStmt, dsubst: &DerivedSubst<'_
         })
 }
 
+/// How many levels of [`eval_expr`] calls `expr` takes, counted as
+/// [`validate_expr_functions_depth`] counts them and cut off at `cap`, which also bounds the
+/// recursion here.
+fn expr_eval_height(expr: &Expr, cap: usize) -> usize {
+    let Some(below) = cap.checked_sub(1) else {
+        return 0;
+    };
+    let height = |e: &Expr| expr_eval_height(e, below);
+    let children = match expr {
+        Expr::Literal(_)
+        | Expr::Ordinal(_)
+        | Expr::Column(_)
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => 0,
+        // Binding may still turn a subscript into `arrayElement(<column>, '<key>')`.
+        Expr::JsonExtract { .. } => below.min(1),
+        Expr::Function { args, .. } => args.iter().map(height).max().unwrap_or(0),
+        Expr::Binary { left, right, .. } => height(left).max(height(right)),
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::CountDistinct(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::Lambda { body: e, .. } => height(e),
+        Expr::Between {
+            expr: e, low, high, ..
+        } => height(e).max(height(low)).max(height(high)),
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            let mut tallest = operand.as_deref().map_or(0, height);
+            for (cond, value) in branches {
+                tallest = tallest.max(height(cond)).max(height(value));
+            }
+            tallest.max(else_expr.as_deref().map_or(0, height))
+        }
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => args
+            .iter()
+            .chain(partition_by_exprs)
+            .chain(order_by.iter().filter_map(|o| o.expr.as_ref()))
+            .map(height)
+            .max()
+            .unwrap_or(0),
+        Expr::InSubquery { expr: e, subquery } | Expr::NotInSubquery { expr: e, subquery } => {
+            height(e).max(select_eval_height(subquery, below))
+        }
+        Expr::Exists(sub) | Expr::ScalarSubquery(sub) => select_eval_height(sub, below),
+    };
+    children + 1
+}
+
+/// The tallest [`expr_eval_height`] among the clauses of one `SELECT` level, without the
+/// derived tables, CTEs and set-operation arms next to it, which run as levels of their own.
+fn select_level_eval_height(stmt: &SelectStmt, cap: usize) -> usize {
+    stmt.projections
+        .iter()
+        .filter_map(|p| match p {
+            SelectItem::Expr { expr, .. } => Some(expr),
+            SelectItem::Wildcard => None,
+        })
+        .chain(&stmt.where_clause)
+        .chain(&stmt.group_by_exprs)
+        .chain(&stmt.having)
+        .chain(stmt.order_by.iter().filter_map(|o| o.expr.as_ref()))
+        .chain(stmt.limit_by.iter().flat_map(|(_, exprs)| exprs))
+        .chain(stmt.joins.iter().filter_map(|j| j.on.as_ref()))
+        .chain(stmt.array_joins.iter().map(|a| &a.expr))
+        .map(|e| expr_eval_height(e, cap))
+        .max()
+        .unwrap_or(0)
+}
+
+/// The tallest [`select_level_eval_height`] in a whole subquery.
+fn select_eval_height(stmt: &SelectStmt, cap: usize) -> usize {
+    let mut tallest = select_level_eval_height(stmt, cap);
+    for table in std::iter::once(&stmt.from).chain(stmt.joins.iter().map(|j| &j.table)) {
+        if let TableRef::Subquery(sub) = table {
+            tallest = tallest.max(select_eval_height(sub, cap));
+        }
+    }
+    for cte in &stmt.ctes {
+        tallest = tallest.max(select_eval_height(&cte.query, cap));
+    }
+    for (_, arm) in &stmt.set_ops {
+        tallest = tallest.max(select_eval_height(arm, cap));
+    }
+    tallest
+}
+
+/// [`merge_derived_from_subquery`], refused when the merged statement would hold an expression
+/// nested deeper than [`eval_expr`] goes. The depth limit is checked for each `SELECT` level on
+/// its own, and a merge puts the expressions of the inner level inside those of the outer one.
+/// Without the merge the derived table runs first, and both levels stay within the limit. An
+/// entry applied from a replicated log merges as before, so that it applies the same way on
+/// every replica and binary version.
+fn try_merge_derived_from_subquery_noting(
+    stmt: &mut SelectStmt,
+    used_exact_dotted: &mut bool,
+    skip_view: &mut bool,
+) -> bool {
+    let TableRef::Subquery(ref inner) = stmt.from else {
+        return false;
+    };
+    if keeps_replicated_rules() {
+        return merge_derived_from_subquery(stmt, used_exact_dotted, skip_view);
+    }
+    // A subquery evaluated inside an outer expression starts at that expression's depth.
+    let limit = MAX_EVAL_DEPTH.saturating_sub(EVAL_EXPR_DEPTH.with(std::cell::Cell::get));
+    let cap = limit + 1;
+    // At worst a merged expression stacks two outer ones (an alias in `GROUP BY` or `ORDER BY`
+    // replaced by its projection) and an inner one. Nearly every statement stays within the
+    // limit by this estimate; only the others need the exact answer.
+    let estimate = 2 * select_level_eval_height(stmt, cap) + select_level_eval_height(inner, cap);
+    if estimate <= limit {
+        return merge_derived_from_subquery(stmt, used_exact_dotted, skip_view);
+    }
+    let mut merged = stmt.clone();
+    let (mut merged_dotted, mut merged_skip_view) = (*used_exact_dotted, *skip_view);
+    if !merge_derived_from_subquery(&mut merged, &mut merged_dotted, &mut merged_skip_view)
+        || select_level_eval_height(&merged, cap) > limit
+    {
+        return false;
+    }
+    *stmt = merged;
+    *used_exact_dotted = merged_dotted;
+    *skip_view = merged_skip_view;
+    true
+}
+
 /// Pass A — Derived-Table Merging:
 /// Flattens `SELECT ... FROM (SELECT ... FROM t1, t2 WHERE ...) AS sub ...` into a single
 /// flat `SelectStmt` whenever `inner` is a pure projection/filter/join (no GROUP BY, aggregates,
 /// DISTINCT, LIMIT/OFFSET, HAVING, window functions, set ops, CTEs, or derived column aliases).
-fn try_merge_derived_from_subquery_noting(
+fn merge_derived_from_subquery(
     stmt: &mut SelectStmt,
     used_exact_dotted: &mut bool,
     skip_view: &mut bool,
@@ -46115,11 +46831,12 @@ fn try_collect_selective_outer_int_keys(
     let total_seen = std::sync::atomic::AtomicUsize::new(0);
     let raw_cap = max_keys.saturating_mul(8).max(max_keys);
     let overflowed = AtomicBool::new(false);
-    let streamed = db.custom_tables().scan_segment_tiles_for_join(
+    let streamed = db.custom_tables().scan_segment_tiles_for_join_until(
         actual_tbl,
         *apply_final,
         &preds,
         &[cdef.name.as_str()],
+        &overflowed,
         |batch| {
             if overflowed.load(std::sync::atomic::Ordering::Relaxed) {
                 return Ok(());
@@ -46325,11 +47042,12 @@ fn try_collect_selective_outer_join_int_keys(
         let total_seen = std::sync::atomic::AtomicUsize::new(0);
         let raw_cap = limit_keys.saturating_mul(8).max(limit_keys);
         let overflowed = AtomicBool::new(false);
-        let streamed = db.custom_tables().scan_segment_tiles_for_join(
+        let streamed = db.custom_tables().scan_segment_tiles_for_join_until(
             actual,
             apply_final,
             preds,
             &[col_name],
+            &overflowed,
             |batch| {
                 if overflowed.load(std::sync::atomic::Ordering::Relaxed) {
                     return Ok(());
@@ -52632,6 +53350,34 @@ fn execute_select_with_ctes_depth(
     qctx: &QueryExecutionContext,
     depth: usize,
 ) -> Result<Box<QueryResult>> {
+    execute_select_with_ctes_depth_into(
+        db,
+        stmt,
+        ctes,
+        start,
+        active_role,
+        session_id,
+        qctx,
+        depth,
+        None,
+    )
+}
+
+/// [`execute_select_with_ctes_depth`] with an optional `sink`. Only the outermost statement gets
+/// it: subqueries, CTEs and derived tables run through the function above.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn execute_select_with_ctes_depth_into(
+    db: &TrajectDb,
+    stmt: Box<SelectStmt>,
+    ctes: &CteMap,
+    start: Instant,
+    active_role: Option<&str>,
+    session_id: &str,
+    qctx: &QueryExecutionContext,
+    depth: usize,
+    sink: Option<&mut AnalyticsSink<'_>>,
+) -> Result<Box<QueryResult>> {
     let saved_names: Option<Vec<String>> = if matches!(stmt.from, TableRef::Subquery(_))
         && !stmt.projections.iter().any(|p| match p {
             SelectItem::Wildcard => true,
@@ -52660,6 +53406,7 @@ fn execute_select_with_ctes_depth(
         session_id,
         qctx,
         depth,
+        sink,
     ) {
         Err(err @ DbError::ResourceExhausted(_)) if role_has_any_rls_policy(db, active_role) => {
             return Err(redact_rls_budget_err(err));
@@ -52687,6 +53434,7 @@ fn execute_select_with_ctes_depth_inner(
     session_id: &str,
     qctx: &QueryExecutionContext,
     depth: usize,
+    sink: Option<&mut AnalyticsSink<'_>>,
 ) -> Result<Box<QueryResult>> {
     qctx.check()?;
     let _ct_budget_guard = if crate::storage::custom_tables::current_ct_query_budget().is_none() {
@@ -52921,6 +53669,7 @@ fn execute_select_with_ctes_depth_inner(
             qctx,
             depth,
             skip_view,
+            None,
         )?;
         for (op, right_sel) in trailing_set_ops {
             let rres = execute_select_with_ctes_depth(
@@ -52947,6 +53696,7 @@ fn execute_select_with_ctes_depth_inner(
         qctx,
         depth,
         skip_view,
+        sink,
     )
 }
 
@@ -52962,6 +53712,7 @@ fn execute_select_leaf_boxed(
     qctx: &QueryExecutionContext,
     depth: usize,
     skip_view: bool,
+    sink: Option<&mut AnalyticsSink<'_>>,
 ) -> Result<Box<QueryResult>> {
     let mut redact_budget_errs = false;
     let res = execute_select_leaf_inner(
@@ -52975,6 +53726,7 @@ fn execute_select_leaf_boxed(
         depth,
         skip_view,
         &mut redact_budget_errs,
+        sink,
     );
     let res = if redact_budget_errs {
         res.map_err(redact_rls_budget_err)
@@ -53406,6 +54158,25 @@ fn prepare_numeric_predicates(stmt: &mut SelectStmt, schema: Option<&CustomTable
     Ok(())
 }
 
+fn time_travel_unsupported() -> DbError {
+    DbError::InvalidArgument(
+        "AS OF SNAPSHOT/VERSION/TIMESTAMP time-travel is only supported on Apache Iceberg v2 external tables".into(),
+    )
+}
+
+/// `true` when `FROM` is a built-in table. Built-in and custom tables keep no older snapshots, so
+/// `AS OF` cannot read them. A custom table is refused after its owner check instead; views, CTEs,
+/// subqueries and external tables are resolved later still.
+fn select_reads_builtin_table(stmt: &SelectStmt) -> bool {
+    !matches!(
+        stmt.from,
+        TableRef::MaterializedView(_)
+            | TableRef::Subquery(_)
+            | TableRef::ExternalParquet { .. }
+            | TableRef::ExternalIceberg { .. }
+    )
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn execute_select_leaf_inner(
@@ -53419,6 +54190,7 @@ fn execute_select_leaf_inner(
     depth: usize,
     skip_view: bool,
     redact_budget_errs: &mut bool,
+    mut sink: Option<&mut AnalyticsSink<'_>>,
 ) -> Result<QueryResult> {
     qctx.check()?;
     // `attrs_string['k']` and the other span attribute subscripts read a custom source's own
@@ -53573,9 +54345,16 @@ fn execute_select_leaf_inner(
         }));
     }
 
+    // The fast paths read the current rows and know nothing about `AS OF`. A statement that has it
+    // skips the ones that run before the access checks of its table and is refused right after
+    // those checks. Replicated apply keeps the earlier behaviour.
+    let refuse_time_travel =
+        stmt.time_travel.is_some() && !keeps_replicated_rules();
+
     // Invention #5b: General `HAVING SUM(e) <op> scale * (SELECT SUM(e) FROM <same tables/WHERE>)`
     // Total-Sum-of-Groups Fusion (`relational — cuts 2 full joins into 1 single vectorized scan!).
     if stmt.having.is_some()
+        && !refuse_time_travel
         && let Some(fused_having_res) = try_execute_having_total_sum_fusion(
             db,
             &stmt,
@@ -53706,18 +54485,33 @@ fn execute_select_leaf_inner(
 
     // Correlated Subquery Single-Pass Engines + General Decorrelator!
     if ctx.has_correlated_subqueries {
-        if let Some(res) =
-            try_execute_copart_exists_agg(db, &stmt, ctes, active_role, &caller_id, start)?
+        if !refuse_time_travel
+            && let Some(res) =
+                try_execute_copart_exists_agg(db, &stmt, ctes, active_role, &caller_id, start)?
         {
             return Ok(res);
         }
-        if let Some(res) =
-            try_execute_copart_self_antimatch_agg(db, &stmt, ctes, active_role, &caller_id, start)?
+        if !refuse_time_travel
+            && let Some(res) = try_execute_copart_self_antimatch_agg(
+                db,
+                &stmt,
+                ctes,
+                active_role,
+                &caller_id,
+                start,
+            )?
         {
             return Ok(res);
         }
-        if let Some(res) =
-            try_execute_fused_self_corr_scalar_agg(db, &stmt, ctes, active_role, &caller_id, start)?
+        if !refuse_time_travel
+            && let Some(res) = try_execute_fused_self_corr_scalar_agg(
+                db,
+                &stmt,
+                ctes,
+                active_role,
+                &caller_id,
+                start,
+            )?
         {
             return Ok(res);
         }
@@ -54074,6 +54868,9 @@ fn execute_select_leaf_inner(
                 role.role_name, table_name_lower
             ))));
         }
+    }
+    if refuse_time_travel && select_reads_builtin_table(&stmt) {
+        return Err(time_travel_unsupported());
     }
 
     let span_extensions = if matches!(stmt.from, TableRef::Spans) {
@@ -54931,6 +55728,7 @@ fn execute_select_leaf_inner(
                 start,
                 qctx,
                 true,
+                None,
             )?
         {
             for row in &mut scan_res.rows {
@@ -55069,6 +55867,9 @@ fn execute_select_leaf_inner(
             });
         } else {
 
+        if let Some(s) = sink.as_deref_mut() {
+            s.merkle = Some(merkle_handle_fast.clone());
+        }
         // ZERO-BTREEMAP LATE-MATERIALIZED COLUMNAR SCAN + SEGMENT-ORDER TOP-K HEAP PUSHDOWN!
         // For paginated UI tables, attribute search, user search, regex & ILIKE queries:
         // 1. Sorts segments by ZoneMap min/max & prunes remaining segments once Top-K heap is unbeatable
@@ -55087,6 +55888,7 @@ fn execute_select_leaf_inner(
                 start,
                 qctx,
                 false,
+                sink,
             )?
         {
             for row in &mut scan_res.rows {
@@ -59757,6 +60559,9 @@ fn execute_select_leaf_inner(
                         caller_id.tenant_scope.as_deref(),
                     )?;
                 }
+                if refuse_time_travel {
+                    return Err(time_travel_unsupported());
+                }
                 #[cfg(test)]
                 fire_custom_table_before_row_read_hook();
                 prepare_numeric_predicates(&mut stmt, Some(&schema))?;
@@ -61653,9 +62458,7 @@ fn execute_select_leaf_inner(
         || lake_external_table_name.is_some()
         || matches!(stmt.from, TableRef::ExternalIceberg { .. });
     if !supports_time_travel && stmt.time_travel.is_some() {
-        return Err(DbError::InvalidArgument(
-            "AS OF SNAPSHOT/VERSION/TIMESTAMP time-travel is only supported on Apache Iceberg v2 external tables".into(),
-        ));
+        return Err(time_travel_unsupported());
     }
     // Same policy set as the lake-table RLS filter applied after the load (below).
     let lake_row_policy: Vec<(String, String)> = if lake_external_table_name.is_some() {
@@ -61743,8 +62546,10 @@ fn execute_select_leaf_inner(
             // Stored views belong to default regardless of the caller's USE/header.
             view_qctx.active_database = None;
             view_qctx.clickhouse_dialect = view_is_ch;
+            let body_scope = UnlabelledScope::enter();
             let mut computed =
                 execute_statement_with_ctx(db, parsed_view, active_role, session_id, &view_qctx)?;
+            drop(body_scope);
             apply_column_aliases_to_result(
                 &mut computed,
                 vcols,
@@ -67739,12 +68544,27 @@ fn eval_subscript(
     }
 }
 
+/// The value of an expression nested deeper than [`MAX_EVAL_DEPTH`]: `NULL`, with an error
+/// recorded so that the statement fails instead of using that `NULL`. An entry applied from a
+/// replicated log keeps the bare `NULL` that earlier versions applied. Out of line, so that it
+/// takes no room in the stack frame of the recursive [`eval_expr`].
+#[cold]
+#[inline(never)]
+fn eval_depth_exceeded(ctx: &EvalContext) -> JsonValue {
+    if !keeps_replicated_rules() {
+        ctx.record_eval_error(DbError::InvalidArgument(format!(
+            "expression exceeds maximum evaluation depth ({MAX_EVAL_DEPTH})"
+        )));
+    }
+    JsonValue::Null
+}
+
 fn eval_expr(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
     if ctx.has_eval_error() {
         return JsonValue::Null;
     }
     let Some(_depth_guard) = EvalDepthGuard::enter() else {
-        return JsonValue::Null;
+        return eval_depth_exceeded(ctx);
     };
     match expr {
         Expr::Literal(l) => match l {
@@ -68536,7 +69356,15 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             "ABS" => args
                 .first()
                 .map(|a| match eval_expr(a, row, ctx) {
-                    JsonValue::Int(i) => JsonValue::Int(i.saturating_abs()),
+                    // PostgreSQL announces `abs(bigint)` as `bigint`, which cannot hold this one.
+                    JsonValue::Int(i64::MIN)
+                        if ctx.extras.as_deref().is_some_and(|e| e.pg_dialect)
+                            && !keeps_replicated_rules() =>
+                    {
+                        ctx.record_eval_error(DbError::InvalidArgument(PG_BIGINT_OUT_OF_RANGE.into()));
+                        JsonValue::Null
+                    }
+                    JsonValue::Int(i) => abs_int(i),
                     JsonValue::Float(f) => JsonValue::Float(f.abs()),
                     _ => JsonValue::Null,
                 })
@@ -69918,7 +70746,15 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 }
                 let a = format_cell(&av);
                 let b = format_cell(&bv);
-                if name == "POSITIONCASEINSENSITIVEUTF8" {
+                if name != "CONTAINS" && !keeps_replicated_rules() {
+                    let found = find_case_insensitive(&a, &b);
+                    let at = if name == "POSITIONCASEINSENSITIVEUTF8" {
+                        found.map(|(_, chars)| chars)
+                    } else {
+                        found.map(|(bytes, _)| bytes)
+                    };
+                    JsonValue::Int(at.map_or(0, |p| p as i64 + 1))
+                } else if name == "POSITIONCASEINSENSITIVEUTF8" {
                     let al = a.to_lowercase();
                     let bl = b.to_lowercase();
                     JsonValue::Int(
@@ -71113,11 +71949,20 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let Some(ns) = ns_opt else {
                     return JsonValue::Null;
                 };
-                let prec = args
-                    .get(1)
-                    .and_then(|p| eval_expr(p, row, ctx).as_i64())
-                    .unwrap_or(9)
-                    .clamp(0, 9) as u32;
+                // The two names without `64` return a `DateTime`, which holds whole seconds, as
+                // `toDateTime` does. Replicated apply keeps the fraction it stored before.
+                let whole_seconds = matches!(
+                    fn_upper.as_str(),
+                    "PARSEDATETIMEBESTEFFORT" | "PARSEDATETIMEBESTEFFORTORNULL"
+                ) && !keeps_replicated_rules();
+                let prec = if whole_seconds {
+                    0u32
+                } else {
+                    args.get(1)
+                        .and_then(|p| eval_expr(p, row, ctx).as_i64())
+                        .unwrap_or(9)
+                        .clamp(0, 9) as u32
+                };
                 let step = 10i64.pow(9 - prec);
                 JsonValue::Int(ns.div_euclid(step).saturating_mul(step))
             }
@@ -71826,20 +72671,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if ctx.has_eval_error() || !ctx.check_limits() {
                     return JsonValue::Null;
                 }
-                let expected_len = arrs[0].len();
-                if !crate::storage::custom_tables::ct_int_expr_legacy()
-                    && let Some((idx, bad)) = arrs
-                        .iter()
-                        .enumerate()
-                        .skip(1)
-                        .find(|(_, a)| a.len() != expected_len)
-                {
-                    ctx.record_eval_error(DbError::InvalidArgument(format!(
-                        "SIZES_OF_ARRAYS_DONT_MATCH: The argument {} of function arrayZip has different array size ({} != {})",
-                        idx + 1,
-                        bad.len(),
-                        expected_len,
-                    )));
+                if !array_sizes_match("arrayZip", 1, &arrs, ctx) {
                     return JsonValue::Array(Vec::new());
                 }
                 let min_len = arrs.iter().map(|a| a.len()).min().unwrap_or(0);
@@ -72307,7 +73139,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     _ => eval_expr(&args[1], row, ctx),
                 }
             }
-            "TONULLABLE" | "ASSUMENOTNULL" | "IDENTITY" | "UNWRITTEN_VALUE" => args
+            "TONULLABLE" | "ASSUMENOTNULL" | "IDENTITY" | "UNWRITTEN_VALUE" | OWN_COLUMN_FN => args
                 .first()
                 .map(|a| eval_expr(a, row, ctx))
                 .unwrap_or(JsonValue::Null),
@@ -74146,6 +74978,116 @@ fn eval_map_filter(args: &[Expr], row: &RowMap, ctx: &EvalContext) -> JsonValue 
     JsonValue::Object(out)
 }
 
+/// `true` while this thread works on a statement of the replicated log: it applies the entry,
+/// checks it before the leader proposes it, or runs a part of either as a pool worker. Also `true`
+/// for a migration statement. The replicas of a shard can run different builds, so a rule that
+/// changes a value, a text or an error that such a statement can store stays off here.
+pub(crate) fn keeps_replicated_rules() -> bool {
+    crate::storage::custom_tables::ct_int_expr_legacy()
+        || crate::cluster::apply_level::forwarded_apply_level().is_some()
+}
+
+/// 0-based `(byte, character)` offset in `hay` of the first match of `needle`, ignoring case.
+///
+/// Lowercasing can change the length of a character (`İ` becomes two characters in three bytes),
+/// so an offset in the lowercased text is not an offset in `hay`. Lowercase the whole text for the
+/// search, as `ILIKE` and the scan filters do, then walk `hay` to the character the match starts
+/// in.
+fn find_case_insensitive(hay: &str, needle: &str) -> Option<(usize, usize)> {
+    let at = hay.to_lowercase().find(&needle.to_lowercase())?;
+    // Lowercasing keeps the length of ASCII text, so up to the first other character the offsets
+    // are the same.
+    if hay.as_bytes().get(..at).is_some_and(<[u8]>::is_ascii) {
+        return Some((at, at));
+    }
+    let ascii = hay.bytes().take_while(u8::is_ascii).count();
+    let mut lowered = ascii;
+    for (chars, (byte, c)) in hay[ascii..].char_indices().enumerate() {
+        lowered += c.to_lowercase().map(char::len_utf8).sum::<usize>();
+        if at < lowered {
+            return Some((ascii + byte, ascii + chars));
+        }
+    }
+    None
+}
+
+/// The function name as ClickHouse writes it, for messages.
+fn array_higher_order_display_name(func: &str) -> &str {
+    match func {
+        "ARRAYMAP" => "arrayMap",
+        "ARRAYEXISTS" => "arrayExists",
+        "ARRAYALL" => "arrayAll",
+        "ARRAYFILTER" => "arrayFilter",
+        "ARRAYFIRST" => "arrayFirst",
+        "ARRAYFIRSTINDEX" => "arrayFirstIndex",
+        "ARRAYLAST" => "arrayLast",
+        "ARRAYLASTINDEX" => "arrayLastIndex",
+        "ARRAYCOUNT" => "arrayCount",
+        "ARRAYSUM" => "arraySum",
+        "ARRAYMIN" => "arrayMin",
+        "ARRAYMAX" => "arrayMax",
+        "ARRAYAVG" => "arrayAvg",
+        "ARRAYSORT" => "arraySort",
+        "ARRAYREVERSESORT" => "arrayReverseSort",
+        "ARRAYSPLIT" => "arraySplit",
+        "ARRAYFOLD" => "arrayFold",
+        other => other,
+    }
+}
+
+/// Refuse arrays of different lengths, as ClickHouse does for functions that walk several arrays
+/// side by side. `first_arg` is the 1-based position of `arrs[0]` in the call. Returns `false`
+/// after recording the error. Replicated apply keeps the earlier rule, which stops at the
+/// shortest array.
+fn array_sizes_match(func: &str, first_arg: usize, arrs: &[Vec<JsonValue>], ctx: &EvalContext) -> bool {
+    let Some(expected) = arrs.first().map(Vec::len) else {
+        return true;
+    };
+    let Some((idx, bad)) = arrs
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, a)| a.len() != expected)
+    else {
+        return true;
+    };
+    if keeps_replicated_rules() {
+        return true;
+    }
+    ctx.record_eval_error(DbError::InvalidArgument(format!(
+        "SIZES_OF_ARRAYS_DONT_MATCH: The argument {} of function {func} has different array size ({} != {expected})",
+        first_arg + idx,
+        bad.len(),
+    )));
+    false
+}
+
+/// Evaluate the array arguments of a lambda function, the first of them at 1-based position
+/// `first_arg`, and check that they have one length. A NULL argument has no length: it counts as
+/// an empty array, and the call has no elements to visit. Returns `None` after an error.
+fn eval_lambda_arrays(
+    func: &str,
+    first_arg: usize,
+    arr_exprs: &[Expr],
+    row: &RowMap,
+    ctx: &EvalContext,
+) -> Option<Vec<Vec<JsonValue>>> {
+    let mut any_null = false;
+    let arrays: Vec<Vec<JsonValue>> = arr_exprs
+        .iter()
+        .map(|a| {
+            let v = eval_expr(a, row, ctx);
+            any_null |= matches!(v, JsonValue::Null);
+            json_to_array_elements(&v)
+        })
+        .collect();
+    if ctx.has_eval_error() {
+        return None;
+    }
+    let func = array_higher_order_display_name(func);
+    (any_null || array_sizes_match(func, first_arg, &arrays, ctx)).then_some(arrays)
+}
+
 fn eval_array_higher_order(
     func: &str,
     args: &[Expr],
@@ -74187,18 +75129,15 @@ fn eval_array_higher_order(
         }
         let arr_exprs = &args[1..args.len() - 1];
         let args_mark = eval_thread_charged();
-        let arrays: Vec<Vec<JsonValue>> = arr_exprs
-            .iter()
-            .map(|a| json_to_array_elements(&eval_expr(a, row, ctx)))
-            .collect();
+        let arrays = eval_lambda_arrays(func, 2, arr_exprs, row, ctx);
         let _release_args = EvalMemReleaseGuard::new(
             ctx,
             eval_thread_charged().saturating_sub(args_mark),
         );
-        if ctx.has_eval_error() {
+        let Some(arrays) = arrays else {
             ctx.release_eval_memory(acc_charged);
             return JsonValue::Null;
-        }
+        };
         let len = arrays.iter().map(|a| a.len()).min().unwrap_or(0);
         let mut acc = init_val;
         for i in 0..len {
@@ -74257,17 +75196,15 @@ fn eval_array_higher_order(
         return empty_default();
     }
     let args_mark = eval_thread_charged();
-    let arrays: Vec<Vec<JsonValue>> = arr_args
-        .iter()
-        .map(|a| json_to_array_elements(&eval_expr(a, row, ctx)))
-        .collect();
+    let first_arr_arg = 1 + usize::from(lambda_opt.is_some());
+    let arrays = eval_lambda_arrays(func, first_arr_arg, arr_args, row, ctx);
     let _release_args = EvalMemReleaseGuard::new(
         ctx,
         eval_thread_charged().saturating_sub(args_mark),
     );
-    if ctx.has_eval_error() {
+    let Some(arrays) = arrays else {
         return empty_default();
-    }
+    };
     let len = arrays.iter().map(|a| a.len()).min().unwrap_or(0);
     let eval_at = |i: usize| -> JsonValue {
         if let Some((params, body)) = lambda_opt {
@@ -77221,6 +78158,9 @@ fn value_to_unix_ns(v: &JsonValue) -> Option<i64> {
 }
 
 fn eval_json_doc_arg(arg: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
+    if let Some(column) = own_column_arg(arg) {
+        return eval_expr(column, row, ctx);
+    }
     if let Expr::Column(c) = arg {
         let base = c.rsplit('.').next().unwrap_or(c).to_ascii_lowercase();
         if base == "attributes_extra" {
@@ -78838,7 +79778,7 @@ pub(crate) fn compare_json_total(a: &JsonValue, b: &JsonValue) -> Ordering {
 /// Calendar units (`week` Monday-start, `month`, `quarter`, `year`) return `None` so callers
 /// always route through calendar-exact [`trunc_ns_by_unit_checked`].
 #[inline]
-fn trunc_ns_fixed_step(unit: &str) -> Option<i64> {
+pub(crate) fn trunc_ns_fixed_step(unit: &str) -> Option<i64> {
     match unit {
         "microsecond" | "microseconds" | "us" => Some(1_000),
         "millisecond" | "milliseconds" | "ms" => Some(1_000_000),
@@ -78936,7 +79876,7 @@ pub(crate) fn validate_new_ttl_where_expr_tz(expr: &Expr) -> Result<()> {
 }
 
 #[inline]
-fn is_utc_timezone_name(tz: &str) -> bool {
+pub(crate) fn is_utc_timezone_name(tz: &str) -> bool {
     matches!(
         tz.trim().to_ascii_uppercase().as_str(),
         "UTC"
@@ -81040,6 +81980,10 @@ pub(crate) fn default_expr_name(expr: &Expr) -> String {
             format!("CAST({} AS {target_type})", default_expr_name(expr))
         }
         Expr::Function { name, args } => {
+            // A bound document column keeps its own name in the JSON function's label.
+            if let Some(column) = own_column_arg(expr) {
+                return default_expr_name(column);
+            }
             let a = args.iter().map(default_expr_name).collect::<Vec<_>>().join(",");
             // A map function bound to a custom column (`bind_map_function_call`) keeps the label
             // it has on any other `Map` column.
@@ -83079,6 +84023,39 @@ fn to_group_key(v: &JsonValue) -> TypedGroupKey {
         } else {
             other.to_canonical_string()
         }),
+    }
+}
+
+/// How a hash join turns the values of one key pair into keys.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JoinKeyForm {
+    /// [`to_group_key`] of the value as it is.
+    Value,
+    /// Trace IDs, which match whatever their letter case is.
+    TraceId,
+    /// Arrays only, on both sides. `=` compares array elements as numbers, so `[1, 2]` equals
+    /// `[1.0, 2.0]` and `[0.0]` equals `[-0.0]`, while their JSON texts differ. The key is the
+    /// text after [`join_key_array`]. A pair that also holds text keeps the plain text of the
+    /// array, because that is what `=` compares a string with.
+    Array,
+}
+
+/// Whether every value of a join key column is an array or NULL. Stops at the first other value.
+fn only_arrays<'v>(mut values: impl Iterator<Item = &'v JsonValue>) -> bool {
+    values.all(|v| matches!(v, JsonValue::Null | JsonValue::Array(_)))
+}
+
+/// `v` with every whole float inside its arrays as an integer, the form [`to_group_key`] gives a
+/// scalar of the same value.
+fn join_key_array(v: &JsonValue) -> JsonValue {
+    match v {
+        JsonValue::Float(f)
+            if f.fract() == 0.0 && *f >= i64::MIN as f64 && *f < 9_223_372_036_854_775_808.0 =>
+        {
+            JsonValue::Int(*f as i64)
+        }
+        JsonValue::Array(items) => JsonValue::Array(items.iter().map(join_key_array).collect()),
+        other => other.clone(),
     }
 }
 
@@ -132170,6 +133147,7 @@ fn try_vectorized_span_scan(
     start: Instant,
     qctx: &QueryExecutionContext,
     raw_id_active: bool,
+    sink: Option<&mut AnalyticsSink<'_>>,
 ) -> Result<Option<QueryResult>> {
     use crate::model::span::{SpanKind, SpanStatus};
     use crate::query::simd::simd_bitmask_popcnt;
@@ -132213,7 +133191,36 @@ fn try_vectorized_span_scan(
         target_k: usize,
     }
 
-    let topk_spec: Option<TopKSpec> = if stmt.order_by.is_empty() {
+    let mut sink = sink.filter(|_| stmt.limit.is_none() && stmt.offset == 0);
+    // An ordered read without LIMIT belongs to the row path, which keeps every row whole. A sink
+    // can sort it here when a row is just the value and the ORDER BY column. The row path reads
+    // small start and end times as epoch seconds or milliseconds in a time filter, the columnar
+    // filter as nanoseconds, so a filter that can meet such a time stays there. The zone maps know
+    // the start times only.
+    let filters_plain_times = |filter: &Expr| {
+        let plain = crate::query::planner::is_plain_time_ns;
+        let (mut cols, mut wildcard) = (Vec::new(), false);
+        expr_collect_col_refs(filter, &mut cols, &mut wildcard);
+        !wildcard
+            && !cols.iter().any(|c| {
+                let bare = c.rsplit('.').next().unwrap_or(c);
+                bare.eq_ignore_ascii_case("end_time") || bare.eq_ignore_ascii_case("end_ns")
+            })
+            && matching_segs
+                .iter()
+                .all(|s| plain(s.zonemap.min_start_ns) && plain(s.zonemap.max_start_ns))
+            && memtable.iter().all(|sp| plain(sp.start_ns))
+    };
+    let sort_for_sink = sink.is_some()
+        && matches!(
+            (stmt.order_by.as_slice(), stmt.projections.as_slice()),
+            (
+                [OrderByItem { expr: Some(key), .. }],
+                [_, SelectItem::Expr { expr, .. }]
+            ) if key == expr
+        )
+        && stmt.where_clause.as_ref().is_none_or(filters_plain_times);
+    let topk_spec: Option<TopKSpec> = if stmt.order_by.is_empty() || sort_for_sink {
         None
     } else if stmt.order_by.len() == 1 || stmt.order_by.len() == 2 {
         let Some(lim) = stmt.limit else {
@@ -132420,6 +133427,30 @@ fn try_vectorized_span_scan(
             extra_json: None,
         }));
     }
+
+    let sort_floats: Option<[bool; 2]> = if sort_for_sink {
+        let is_float = |spec: &ScanOutCol| match spec {
+            ScanOutCol::DurationMs | ScanOutCol::CostUsd => Some(true),
+            ScanOutCol::StartNs
+            | ScanOutCol::EndNs
+            | ScanOutCol::DurationNs
+            | ScanOutCol::InputTokens
+            | ScanOutCol::OutputTokens
+            | ScanOutCol::CacheReadTokens
+            | ScanOutCol::TotalTokens
+            | ScanOutCol::StepIndex => Some(false),
+            _ => None,
+        };
+        let (Some(value), Some(key)) = (is_float(&out_specs[0]), is_float(&out_specs[1])) else {
+            return Ok(None);
+        };
+        if let Some(s) = sink.as_deref_mut() {
+            s.unsorted = Some(Vec::new());
+        }
+        Some([value, key])
+    } else {
+        None
+    };
 
     let materialize_proj_row = |proj: &ProjectedColumns,
                                 shredded: &HashMap<
@@ -133484,6 +134515,10 @@ fn try_vectorized_span_scan(
             read_shredded_attributes_with_defaults(seg, &all_out_attrs, None, true, ctx)?
         };
         for idx in winning_indices {
+            if let Some(s) = sink.as_deref_mut() {
+                s.push(&mut materialize_proj_row(&proj_out, &shredded_out, idx), qctx)?;
+                continue;
+            }
             qctx.reserve_memory(256)?;
             rows.push(materialize_proj_row(&proj_out, &shredded_out, idx));
         }
@@ -133499,6 +134534,10 @@ fn try_vectorized_span_scan(
             {
                 continue;
             }
+            if let Some(s) = sink.as_deref_mut() {
+                s.push(&mut materialize_span_row(sp), qctx)?;
+                continue;
+            }
             qctx.reserve_memory(256)?;
             rows.push(materialize_span_row(sp));
             if let Some(lim) = target_limit
@@ -133507,6 +134546,13 @@ fn try_vectorized_span_scan(
                 break;
             }
         }
+    }
+    if let (Some(s), Some(floats)) = (sink, sort_floats) {
+        // Like the row path, fail on an error the WHERE clause recorded.
+        if let Some(err) = ctx.take_eval_error() {
+            return Err(err);
+        }
+        s.finish_sorted(stmt, floats, ctx, qctx)?;
     }
 
     let final_rows: Vec<Vec<JsonValue>> = rows
@@ -136531,6 +137577,30 @@ pub(crate) fn span_where_needs_payload_hydration(expr: &Expr) -> bool {
     }
 }
 
+/// PostgreSQL's text for an integer result that does not fit `bigint`.
+pub(crate) const PG_BIGINT_OUT_OF_RANGE: &str = "bigint out of range";
+
+/// SQL `abs()` of an Int64. The magnitude of the smallest Int64 is one more than Int64 holds. It is
+/// returned as a Float64, which holds it exactly and is the type `abs()` is announced with.
+/// Replicated apply keeps the earlier clamp to the largest Int64.
+pub(crate) fn abs_int(i: i64) -> JsonValue {
+    match i.checked_abs() {
+        Some(a) => JsonValue::Int(a),
+        None if keeps_replicated_rules() => JsonValue::Int(i64::MAX),
+        None => JsonValue::Float(9_223_372_036_854_775_808.0),
+    }
+}
+
+/// SQL `a % b` of two Int64 values, `None` for NULL. `i64::MIN % -1` is 0: only the division
+/// behind it overflows. Replicated apply keeps the earlier NULL.
+pub(crate) fn rem_int(a: i64, b: i64) -> Option<i64> {
+    if b == 0 {
+        return None;
+    }
+    a.checked_rem(b)
+        .or_else(|| (!keeps_replicated_rules()).then_some(0))
+}
+
 pub(crate) fn eval_arithmetic(lv: &JsonValue, op: BinOp, rv: &JsonValue) -> JsonValue {
     if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
         return JsonValue::Null;
@@ -136547,15 +137617,7 @@ pub(crate) fn eval_arithmetic(lv: &JsonValue, op: BinOp, rv: &JsonValue) -> Json
                     JsonValue::Float(*a as f64 / *b as f64)
                 }
             }
-            BinOp::Mod => {
-                if *b == 0 {
-                    JsonValue::Null
-                } else {
-                    a.checked_rem(*b)
-                        .map(JsonValue::Int)
-                        .unwrap_or(JsonValue::Null)
-                }
-            }
+            BinOp::Mod => rem_int(*a, *b).map_or(JsonValue::Null, JsonValue::Int),
             _ => JsonValue::Null,
         };
     }
@@ -139470,7 +140532,7 @@ fn sparse_row_col_present(vals: &[JsonValue], ncols: usize, ci: usize) -> bool {
 fn execute_grace_hash_join_rowmaps(
     left_rows: Vec<RowMap>,
     right_rows: Vec<RowMap>,
-    oriented: &[(String, String, String, bool)],
+    oriented: &[(String, String, String, JoinKeyForm)],
     residuals: &[Expr],
     grace_kind: crate::query::spill::GraceJoinType,
     left_alias: Option<&str>,
@@ -139508,8 +140570,8 @@ fn execute_grace_hash_join_rowmaps(
         }
     }
 
-    let normalize_key_cell = |v: &JsonValue, is_tid: bool| -> JsonValue {
-        if is_tid && let JsonValue::String(s) = v {
+    let normalize_key_cell = |v: &JsonValue, form: JoinKeyForm| -> JsonValue {
+        if form == JoinKeyForm::TraceId && let JsonValue::String(s) = v {
             if s.len() == 32
                 && s.bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -139519,6 +140581,16 @@ fn execute_grace_hash_join_rowmaps(
             if let Ok(tid) = TraceId::from_hex(s) {
                 return JsonValue::String(tid.to_hex());
             }
+        }
+        if form == JoinKeyForm::Array {
+            return join_key_array(v);
+        }
+        // An array or object equals a string that is its text, and the join in memory matches them.
+        if matches!(v, JsonValue::Array(_) | JsonValue::Object(_))
+            && !keeps_replicated_rules()
+            && let TypedGroupKey::Str(text) = to_group_key(v)
+        {
+            return JsonValue::String(text);
         }
         v.clone()
     };
@@ -139534,11 +140606,11 @@ fn execute_grace_hash_join_rowmaps(
             qctx.check()?;
         }
         let mut key = Vec::with_capacity(oriented.len());
-        for (_, r_col, r_bare, is_tid) in oriented {
+        for (_, r_col, r_bare, form) in oriented {
             let cell = rr
                 .get(r_bare)
                 .or_else(|| rr.get(r_col))
-                .map(|v| normalize_key_cell(v, *is_tid))
+                .map(|v| normalize_key_cell(v, *form))
                 .unwrap_or(JsonValue::Null);
             key.push(cell);
         }
@@ -139551,10 +140623,10 @@ fn execute_grace_hash_join_rowmaps(
             qctx.check()?;
         }
         let mut key = Vec::with_capacity(oriented.len());
-        for (l_col, _, _, is_tid) in oriented {
+        for (l_col, _, _, form) in oriented {
             let cell = lr
                 .get(l_col)
-                .map(|v| normalize_key_cell(v, *is_tid))
+                .map(|v| normalize_key_cell(v, *form))
                 .unwrap_or(JsonValue::Null);
             key.push(cell);
         }
@@ -140572,7 +141644,7 @@ fn execute_join(
             residuals = cross_res;
         }
         if !eq_pairs.is_empty() {
-            let mut oriented: Vec<(String, String, String, bool)> =
+            let mut oriented: Vec<(String, String, String, JoinKeyForm)> =
                 Vec::with_capacity(eq_pairs.len());
             for (l_col, r_col) in eq_pairs {
                 let r_bare = strip_r_pfx(&r_col);
@@ -140583,7 +141655,8 @@ fn execute_join(
                         .unwrap_or(&l_col)
                         .eq_ignore_ascii_case("trace_id")
                         || r_bare.eq_ignore_ascii_case("trace_id"));
-                oriented.push((l_col, r_col, r_bare, is_tid));
+                let form = if is_tid { JoinKeyForm::TraceId } else { JoinKeyForm::Value };
+                oriented.push((l_col, r_col, r_bare, form));
             }
 
             fill_span_attr_join_keys(
@@ -140595,8 +141668,24 @@ fn execute_join(
                 &mem,
             )?;
 
-            let join_key_val = |v: &JsonValue, is_tid: bool| -> TypedGroupKey {
-                if is_tid && let JsonValue::String(s) = v {
+            // Replicated apply joins arrays on their text as it is.
+            if !keeps_replicated_rules() {
+                for (l_col, r_col, r_bare, form) in &mut oriented {
+                    if *form == JoinKeyForm::Value
+                        && only_arrays(left_rows.iter().filter_map(|r| r.get(l_col)))
+                        && only_arrays(
+                            right_rows
+                                .iter()
+                                .filter_map(|r| r.get(r_bare).or_else(|| r.get(r_col))),
+                        )
+                    {
+                        *form = JoinKeyForm::Array;
+                    }
+                }
+            }
+
+            let join_key_val = |v: &JsonValue, form: JoinKeyForm| -> TypedGroupKey {
+                if form == JoinKeyForm::TraceId && let JsonValue::String(s) = v {
                     if s.len() == 32
                         && s.bytes()
                             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -140606,6 +141695,9 @@ fn execute_join(
                     if let Ok(tid) = TraceId::from_hex(s) {
                         return TypedGroupKey::Str(tid.to_hex());
                     }
+                }
+                if form == JoinKeyForm::Array {
+                    return to_group_key(&join_key_array(v));
                 }
                 to_group_key(v)
             };
@@ -140691,11 +141783,11 @@ fn execute_join(
                     }
                     let mut key = Vec::with_capacity(oriented.len());
                     let mut all_non_null = true;
-                    for (_, r_col, r_bare, is_tid) in &oriented {
+                    for (_, r_col, r_bare, form) in &oriented {
                         if let Some(v) = rr.get(r_bare).or_else(|| rr.get(r_col))
                             && !matches!(v, JsonValue::Null)
                         {
-                            key.push(join_key_val(v, *is_tid));
+                            key.push(join_key_val(v, *form));
                         } else {
                             all_non_null = false;
                             break;
@@ -140719,11 +141811,11 @@ fn execute_join(
                     }
                     let mut key = Vec::with_capacity(oriented.len());
                     let mut all_non_null = true;
-                    for (l_col, _, _, is_tid) in &oriented {
+                    for (l_col, _, _, form) in &oriented {
                         if let Some(v) = l.get(l_col)
                             && !matches!(v, JsonValue::Null)
                         {
-                            key.push(join_key_val(v, *is_tid));
+                            key.push(join_key_val(v, *form));
                         } else {
                             all_non_null = false;
                             break;
@@ -140817,7 +141909,7 @@ fn execute_join(
                 )
                 && oriented.len() == 1
                 && residuals.is_empty()
-                && !oriented[0].3
+                && oriented[0].3 != JoinKeyForm::TraceId
             {
                 let (ref l_col, ref r_col, ref r_bare, _) = oriented[0];
                 let mut right_int_map: HashMap<i64, Vec<usize>, FastBuildHasher> =
@@ -140936,11 +142028,11 @@ fn execute_join(
                 }
                 let mut key = Vec::with_capacity(oriented.len());
                 let mut all_non_null = true;
-                for (_, r_col, r_bare, is_tid) in &oriented {
+                for (_, r_col, r_bare, form) in &oriented {
                     if let Some(v) = rr.get(r_bare).or_else(|| rr.get(r_col))
                         && !matches!(v, JsonValue::Null)
                     {
-                        key.push(join_key_val(v, *is_tid));
+                        key.push(join_key_val(v, *form));
                     } else {
                         all_non_null = false;
                         break;
@@ -140976,11 +142068,11 @@ fn execute_join(
                 }
                 lkey_buf.clear();
                 let mut all_non_null = true;
-                for (l_col, _, _, is_tid) in &oriented {
+                for (l_col, _, _, form) in &oriented {
                     if let Some(v) = l.get(l_col)
                         && !matches!(v, JsonValue::Null)
                     {
-                        lkey_buf.push(join_key_val(v, *is_tid));
+                        lkey_buf.push(join_key_val(v, *form));
                     } else {
                         all_non_null = false;
                         break;
@@ -141393,21 +142485,10 @@ fn try_filter_rows_with_expr_vm(
         return Err(rows);
     };
 
-    // Execute over 1,024-row L1 batches and keep rows whose selection bit is 1.
-    let mut kept = Vec::with_capacity(rows.len() / 2 + 16);
-    let mut iter = rows.into_iter();
-    let mut chunk: Vec<RowMap> = Vec::with_capacity(VM_BATCH_SIZE);
-    loop {
-        chunk.clear();
-        for _ in 0..VM_BATCH_SIZE {
-            match iter.next() {
-                Some(r) => chunk.push(r),
-                None => break,
-            }
-        }
-        if chunk.is_empty() {
-            break;
-        }
+    // Execute over 1,024-row L1 batches first, then keep the rows whose selection bit is 1. No row
+    // is dropped before every batch has a mask, because the VM can still hand all of them back.
+    let mut masks: Vec<Vec<u64>> = Vec::with_capacity(rows.len().div_ceil(VM_BATCH_SIZE));
+    for chunk in rows.chunks(VM_BATCH_SIZE) {
         let n = chunk.len();
         let words = n.div_ceil(64);
         let mut batch = VmColumnBatch::new(n);
@@ -141453,11 +142534,22 @@ fn try_filter_rows_with_expr_vm(
                 }
             }
         }
-        let mask = prog.eval_filter(&batch);
-        for (idx, row) in chunk.drain(..).enumerate() {
-            if ((mask[idx >> 6] >> (idx & 63)) & 1) == 1 {
-                kept.push(row);
-            }
+        // The row path also compares integers with floats exactly, which the VM does not, so the
+        // fallback can change the answer for other rows. Replicated apply has none.
+        if keeps_replicated_rules() {
+            masks.push(prog.eval_filter(&batch));
+            continue;
+        }
+        match prog.eval_filter_exact(&batch) {
+            Some(mask) => masks.push(mask),
+            None => return Err(rows),
+        }
+    }
+    let mut kept = Vec::with_capacity(rows.len() / 2 + 16);
+    for (i, row) in rows.into_iter().enumerate() {
+        let idx = i % VM_BATCH_SIZE;
+        if ((masks[i / VM_BATCH_SIZE][idx >> 6] >> (idx & 63)) & 1) == 1 {
+            kept.push(row);
         }
     }
     Ok(kept)
@@ -145978,7 +147070,7 @@ fn build_show_create_ddl(
                 ));
             }
             let caller_low = caller.role_name.as_deref().map(|r| r.to_ascii_lowercase());
-            for legacy in db.list_materialized_views()? {
+            for (legacy, _) in db.list_materialized_view_headers()? {
                 if legacy.name.eq_ignore_ascii_case(name) {
                     if !caller.is_admin && legacy.owner_role != caller_low {
                         return Err(DbError::PermissionDenied(format!(
@@ -146216,12 +147308,11 @@ fn materialize_system_table(
                         .unwrap_or_default();
                     let row_cnt = db
                         .mv_catalog()
-                        .query_mv_rows_scoped(
+                        .count_mv_rows_scoped(
                             &mv.name,
                             caller.tenant_scope.as_deref(),
                             caller.is_admin,
                         )
-                        .map(|v| v.len())
                         .unwrap_or(0);
                     let mut r = BTreeMap::new();
                     r.insert("database".into(), JsonValue::String("default".into()));
@@ -146244,7 +147335,7 @@ fn materialize_system_table(
                 }
             }
             let caller_low = caller.role_name.as_deref().map(|r| r.to_ascii_lowercase());
-            for legacy in db.list_materialized_views()? {
+            for (legacy, row_count) in db.list_materialized_view_headers()? {
                 if !caller.is_admin && legacy.owner_role != caller_low {
                     continue;
                 }
@@ -146259,7 +147350,7 @@ fn materialize_system_table(
                         "engine".into(),
                         JsonValue::String(if is_live_view { "View" } else { "MaterializedView" }.into()),
                     );
-                    r.insert("total_rows".into(), JsonValue::Int(legacy.rows.len() as i64));
+                    r.insert("total_rows".into(), JsonValue::Int(row_count as i64));
                     r.insert("total_bytes".into(), JsonValue::Int(0));
                     r.insert("sorting_key".into(), JsonValue::String(String::new()));
                     r.insert("partition_key".into(), JsonValue::String(String::new()));
@@ -147903,6 +148994,44 @@ fn execute_v111_admin_statement(
     }
 }
 
+/// Owner tenant of the view that `rollup('<name>'[, '<tenant>'])` reads. `role` is `None` for a
+/// superuser or an embedded caller without a role.
+fn resolve_rollup_source_tenant(
+    db: &TrajectDb,
+    name: &str,
+    tenant: Option<&str>,
+    role: Option<&str>,
+) -> Result<String> {
+    // Refuses a tenant outside the role's own scope.
+    let scope = resolve_merkle_tenant_scope(db, tenant, role)?;
+    let Some(role) = role else {
+        return match scope {
+            Some(owner) => Ok(owner),
+            None => db.resolve_rollup_tenant_for_admin(name),
+        };
+    };
+    if let Some(requested) = tenant {
+        // An admin role whose row policies name no tenant passes the scope check with any tenant.
+        // Its policies still limit what it may read, so it cannot pick a tenant here.
+        if db.role_is_rls_bound(role)?
+            && resolve_merkle_tenant_scope(db, None, Some(role))?.is_none()
+        {
+            return Err(DbError::PermissionDenied(format!(
+                "role '{role}' has row-level security policies that name no tenant, so it cannot read rollup view '{name}' of tenant '{requested}'"
+            )));
+        }
+    } else if scope.is_none()
+        // An admin role without any row policy has no tenant of its own and finds the owner by
+        // name, as over REST. A replicated apply keeps the earlier refusal, so that a committed
+        // entry reads the same view on every build.
+        && !keeps_replicated_rules()
+        && db.role_admin_info(Some(role))?.0
+    {
+        return db.resolve_rollup_tenant_for_admin(name);
+    }
+    Ok(scope.unwrap_or_default())
+}
+
 /// Out-of-line v1.11.0 external lakehouse / rollup FROM loader keeping `execute_select_with_ctes`'s
 /// unoptimized debug stack frame compact during nested CTE/subquery recursion.
 #[inline(never)]
@@ -147980,12 +149109,9 @@ fn load_v111_from_source(
         let rows = res.to_row_maps();
         return Ok(Some((res.columns, rows)));
     }
-    if let TableRef::RollupView { ref name } = stmt.from {
-        let eff_tenant = if active_role.is_some() && !caller_is_superuser {
-            resolve_merkle_tenant_scope(db, None, active_role)?.unwrap_or_default()
-        } else {
-            db.resolve_rollup_tenant_for_admin(name)?
-        };
+    if let TableRef::RollupView { ref name, ref tenant } = stmt.from {
+        let role = active_role.filter(|_| !caller_is_superuser);
+        let eff_tenant = resolve_rollup_source_tenant(db, name, tenant.as_deref(), role)?;
         let res = db.query_rollup_view(name, &eff_tenant, None, None)?;
         let rows: Vec<RowMap> = res
             .rows
@@ -153313,6 +154439,122 @@ mod tests {
         assert_eq!(marked("adopted"), vec![1], "an entry at the adopting level");
         mark("direct");
         assert_eq!(marked("direct"), vec![1], "a direct UPDATE");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Both outer-key probes give up once they pass their row cap, and no worker reads another
+    /// segment after that. Counted in column blocks requested from the block cache.
+    #[test]
+    fn outer_key_probes_stop_reading_segments_past_their_row_cap() {
+        let dir = test_temp_dir("outer_key_probe_stop");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        for sql in [
+            "CREATE TABLE fact (k Int64, f Int64) ENGINE = MergeTree ORDER BY k",
+            "CREATE TABLE dim (k Int64, f Int64) ENGINE = MergeTree ORDER BY k",
+            "INSERT INTO dim VALUES (0,1),(1,2),(2,3),(3,4)",
+        ] {
+            db.query(sql).unwrap();
+        }
+        db.custom_tables().flush_table("dim").unwrap();
+        for _ in 0..60 {
+            db.query("INSERT INTO fact VALUES (0,1),(1,2),(2,3),(3,4)").unwrap();
+            db.custom_tables().flush_table("fact").unwrap();
+        }
+        let caller = resolve_caller_identity(&db, None).unwrap();
+        // Keys found and column blocks requested by one probe run. A cap of 1 key allows 8 rows,
+        // so the third segment of 4 rows passes it.
+        let probe = |sql: &str, key: &str, join: bool, workers: usize, max_keys: usize| {
+            let stmt = tra267_select(sql);
+            let outer = build_outer_scope_info(&db, &stmt, &CteMap::new());
+            let conjs = split_and_conjuncts_vec(stmt.where_clause.as_ref().unwrap());
+            let requests = || {
+                let (hits, misses, _, _) = db.custom_tables().block_cache_stats();
+                hits + misses
+            };
+            let before = requests();
+            let keys = crate::storage::custom_tables::with_ct_worker_cap_for_test(workers, || {
+                if join {
+                    try_collect_selective_outer_join_int_keys(
+                        &db,
+                        key,
+                        &conjs,
+                        &outer,
+                        None,
+                        &caller,
+                        None,
+                        max_keys,
+                    )
+                } else {
+                    try_collect_selective_outer_int_keys(
+                        &db,
+                        key,
+                        &conjs,
+                        &outer,
+                        None,
+                        &caller,
+                        None,
+                        max_keys,
+                    )
+                }
+            })
+            .unwrap();
+            (keys, requests() - before)
+        };
+        for (sql, key, join) in [
+            ("SELECT k FROM fact WHERE f >= 1", "k", false),
+            (
+                "SELECT fact.k FROM fact INNER JOIN dim ON fact.k = dim.k \
+                 WHERE fact.k = dim.k AND dim.f >= 1",
+                "fact.k",
+                true,
+            ),
+        ] {
+            for workers in [1, 2] {
+                let (keys, full) = probe(sql, key, join, workers, 1_000);
+                assert_eq!(keys, Some(vec![0, 1, 2, 3]), "{sql}: below the cap");
+                let (keys, capped) = probe(sql, key, join, workers, 1);
+                assert_eq!(keys, None, "{sql}: past the cap");
+                assert!(
+                    capped * 2 < full,
+                    "{sql}, {workers} workers: {capped} of {full} block requests after the cap"
+                );
+            }
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `SHOW TABLES` and the PostgreSQL catalog take a relational table's header from memory. They
+    /// do not read its stored image, which holds every row.
+    #[test]
+    fn listings_do_not_read_the_stored_rows_of_a_relational_table() {
+        use crate::storage::eval_lsm::eval_lsm_sst_block_read_count;
+        let dir = test_temp_dir("listing_reads");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE TABLE notes (id INT PRIMARY KEY, body TEXT)").unwrap();
+        let body = "x".repeat(4_000);
+        let values: Vec<String> = (0..100).map(|i| format!("({i}, '{body}')")).collect();
+        db.query(&format!("INSERT INTO notes (id, body) VALUES {}", values.join(","))).unwrap();
+        db.flush().unwrap();
+
+        let start = eval_lsm_sst_block_read_count();
+        let listed = db.query("SHOW TABLES").unwrap().rows;
+        let schemas = db.list_user_table_schemas_with_pks();
+        assert_eq!(eval_lsm_sst_block_read_count(), start, "a listing read stored rows");
+        assert_eq!(
+            listed.last().unwrap(),
+            &["notes", "USER_TABLE", "2 cols, 100 rows"].map(|s| JsonValue::String(s.into()))
+        );
+        assert_eq!(schemas.len(), 1);
+        assert_eq!(schemas[0].2, vec!["id".to_string()]);
+        // The image is on disk: the listing that returns rows does read it.
+        assert_eq!(db.list_user_tables().unwrap()[0].rows.len(), 100);
+        assert!(eval_lsm_sst_block_read_count() > start);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -168533,6 +169775,56 @@ SQL: {stmt}"));
         let _ = std::fs::remove_dir_all(&spill_base);
     }
 
+    /// A spilled join matches the arrays that the join in memory matches: arrays with equal
+    /// numbers, and an array with its own text.
+    #[test]
+    fn spilled_join_on_arrays_agrees_with_the_join_in_memory() {
+        let spill_base = std::env::temp_dir().join(format!(
+            "tdb_array_grace_join_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let table = |name: &str, key: &str, value: &dyn Fn(i64) -> JsonValue| {
+            let rows: Vec<RowMap> = (0..60)
+                .map(|i| BTreeMap::from([(name.to_string(), JsonValue::Int(i)), (key.to_string(), value(i))]))
+                .collect();
+            (vec![name.to_string(), key.to_string()], rows)
+        };
+        let floats = |i: i64| JsonValue::Array(vec![JsonValue::Float(i as f64), JsonValue::Float(-0.0)]);
+        let ints = |i: i64| JsonValue::Array(vec![JsonValue::Int(i), JsonValue::Int(0)]);
+        let text = |i: i64| JsonValue::String(floats(i).to_canonical_string());
+        let crate::query::ast::Statement::Select(stmt) = crate::query::parser::parse_query(
+            "SELECT m.a, s.b FROM memories m JOIN scores s ON m.k = s.l ORDER BY m.a",
+        )
+        .unwrap() else {
+            panic!("expected SELECT");
+        };
+        type Case<'a> = (&'a str, &'a dyn Fn(i64) -> JsonValue, usize);
+        let left: [Case; 2] = [("ints", &ints, 0), ("text", &text, 60)];
+        for (label, left, replicated) in left {
+            let tables = HashMap::from([
+                ("memories".to_string(), table("a", "k", left)),
+                ("scores".to_string(), table("b", "l", &floats)),
+            ]);
+            let spill = QueryExecutionContext::new(None, 16 * 1024 * 1024, None)
+                .with_spill(spill_base.clone(), 512);
+            let run = |qctx: Option<&QueryExecutionContext>| {
+                execute_select_over_table_rows_with_ctx(stmt.clone(), &tables, Instant::now(), qctx)
+                    .unwrap()
+                    .rows
+            };
+            let in_memory = run(None);
+            assert_eq!(in_memory.len(), 60, "{label}");
+            assert_eq!(run(Some(&spill)), in_memory, "{label}: spilled");
+            // Replicated apply keeps the earlier keys in both forms of the join.
+            crate::storage::custom_tables::with_ct_int_expr_legacy(true, || {
+                assert_eq!(run(None).len(), replicated, "{label}: replicated");
+                assert_eq!(run(Some(&spill)).len(), 0, "{label}: replicated, spilled");
+            });
+        }
+        let _ = std::fs::remove_dir_all(&spill_base);
+    }
+
     #[test]
     fn test_p13_vectorized_groupby_spill_releases_string_key_memory() {
         let ts = crate::model::ids::now_unix_nanos();
@@ -169683,6 +170975,17 @@ SQL: {stmt}"));
                     "1500-deep additive AST must trip MAX_EVAL_DEPTH guard"
                 );
                 assert_eq!(EVAL_EXPR_DEPTH.with(|d| d.get()), 0);
+                assert!(
+                    matches!(
+                        ctx.take_eval_error(),
+                        Some(DbError::InvalidArgument(msg)) if msg.contains("evaluation depth")
+                    ),
+                    "a tripped depth guard must be reported, not only return NULL"
+                );
+                crate::storage::custom_tables::with_ct_int_expr_legacy(true, || {
+                    assert_eq!(eval_expr(&add_expr, &row, &ctx), JsonValue::Null);
+                    assert!(ctx.take_eval_error().is_none(), "replicated apply keeps the NULL");
+                });
 
                 EVAL_DEPTH_EXCEEDED.with(|f| f.set(false));
                 let _ = eval_expr(&and_expr, &row, &ctx);
@@ -175207,6 +176510,57 @@ SQL: {stmt}"));
     }
 
     #[test]
+    fn derived_merge_stops_at_the_evaluation_depth_limit() {
+        fn parse_select(sql: &str) -> SelectStmt {
+            let Statement::Select(sel) = crate::query::parser::parse_query(sql).unwrap() else {
+                panic!("expected SELECT: {sql}");
+            };
+            sel
+        }
+        let nested = |outer: usize, inner: usize| {
+            parse_select(&format!(
+                "SELECT v{} AS w FROM (SELECT name{} AS v FROM spans) t",
+                " || 'b'".repeat(outer),
+                " || 'a'".repeat(inner)
+            ))
+        };
+        // 127 operators above one column are the 128 levels that `eval_expr` goes.
+        let mut fits = nested(57, 70);
+        assert!(try_merge_derived_from_subquery(&mut fits, &mut false));
+        assert_eq!(select_level_eval_height(&fits, usize::MAX), MAX_EVAL_DEPTH);
+
+        let mut deep = nested(58, 70);
+        let written = deep.clone();
+        assert!(!try_merge_derived_from_subquery(&mut deep, &mut false));
+        assert_eq!(deep, written, "a refused merge leaves the statement as written");
+
+        // Inside an outer expression the same statement has less room.
+        let mut inside = nested(57, 70);
+        {
+            let _outer = EvalDepthGuard::enter().unwrap();
+            assert!(!try_merge_derived_from_subquery(&mut inside, &mut false));
+        }
+        assert!(try_merge_derived_from_subquery(&mut inside, &mut false));
+
+        // The `AND` that joins the two WHERE clauses counts too.
+        let filtered = |inner: usize| {
+            parse_select(&format!(
+                "SELECT count() FROM (SELECT start_ns, name FROM spans \
+                 WHERE name{} != 'x' AND start_ns > 0) t WHERE start_ns > 0",
+                " || 'a'".repeat(inner)
+            ))
+        };
+        assert!(try_merge_derived_from_subquery(&mut filtered(124), &mut false));
+        assert!(!try_merge_derived_from_subquery(&mut filtered(125), &mut false));
+
+        // A replicated log entry merges as earlier versions did.
+        crate::storage::custom_tables::with_ct_int_expr_legacy(true, || {
+            assert!(try_merge_derived_from_subquery(&mut deep, &mut false));
+        });
+        assert!(matches!(deep.from, TableRef::Spans));
+    }
+
+    #[test]
     fn derived_spans_alias_attr_map_merge_levels_and_refusals() {
         fn parse_select(sql: &str) -> SelectStmt {
             let Statement::Select(sel) = crate::query::parser::parse_query(sql).unwrap() else {
@@ -177571,6 +178925,39 @@ SQL: {stmt}"));
         let ch_types = res.clickhouse_column_types_with_db(&db, Some(sql));
         assert_eq!(ch_types, vec!["String", "String", "UInt8"]);
 
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The wire type lookup runs after every typed query, so it must not decode the stored rows
+    /// of views that the query does not read.
+    #[test]
+    fn wire_type_lookup_decodes_only_the_views_it_reads() {
+        let dir = test_temp_dir("wire_type_view_lookup");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        for ddl in [
+            "CREATE MATERIALIZED VIEW Snap AS SELECT 1 AS x",
+            "CREATE MATERIALIZED VIEW other AS SELECT 'a' AS y",
+            "CREATE VIEW live AS SELECT x FROM snap",
+        ] {
+            db.query(ddl).unwrap();
+        }
+        for (sql, decoded, first_type) in [
+            ("SELECT trace_id FROM traces", 0, "String"),
+            ("SELECT name FROM system.settings", 0, "String"),
+            ("SELECT x FROM SNAP", 1, "Int64"),
+            ("SELECT x FROM live", 2, "Int64"),
+        ] {
+            let res = db.query(sql).unwrap();
+            let before = crate::storage::backup::DECODED_VIEWS.get();
+            let types = res.clickhouse_column_types_with_db(&db, Some(sql));
+            assert_eq!(
+                crate::storage::backup::DECODED_VIEWS.get() - before,
+                decoded,
+                "views decoded for {sql}"
+            );
+            assert_eq!(types, vec![first_type], "{sql}");
+        }
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -152,22 +152,86 @@ class BuildPyWithNativeMeta(_build_py):
             return
 
         build_lib = Path(self.build_lib)
+        if build_lib.is_symlink():
+            raise RuntimeError(f"Refusing symlinked build_lib directory: {build_lib}")
         build_lib.mkdir(parents=True, exist_ok=True)
+        resolved_build_lib = build_lib.resolve()
         native_dir = build_lib / "_trajectdb_native"
-        # A previous build may have staged a binary in build/lib before the
-        # separate platform build directory was introduced. Never ship it in a pure wheel.
-        if PREBUILT is None and native_dir.is_dir():
-            for old in native_dir.iterdir():
-                if old.is_file() and old.suffix.lower() in {".so", ".dylib", ".dll"}:
-                    old.unlink()
+        if native_dir.is_symlink():
+            raise RuntimeError(f"Refusing symlinked native staging directory: {native_dir}")
+        if native_dir.exists():
+            if not native_dir.is_dir():
+                raise RuntimeError(f"Native staging path is not a directory: {native_dir}")
+            resolved_native = native_dir.resolve()
+            try:
+                resolved_native.relative_to(resolved_build_lib)
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"Native staging directory {native_dir} escapes build root {build_lib}"
+                ) from exc
+
+        def _is_staged_native_artifact(p: Path) -> bool:
+            return (
+                not p.is_dir()
+                and (
+                    p.suffix.lower() in {".so", ".dylib", ".dll"}
+                    or ".so." in p.name.lower()
+                    or ".dylib." in p.name.lower()
+                )
+            )
 
         bundled_name: str | None = None
+        staged_dst: Path | None = None
         if PREBUILT is not None:
             native_dir.mkdir(parents=True, exist_ok=True)
-            dst = native_dir / PREBUILT.name
-            shutil.copy2(PREBUILT, dst)
-            bundled_name = PREBUILT.name
+            resolved_native = native_dir.resolve()
+            try:
+                resolved_native.relative_to(resolved_build_lib)
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"Native staging directory {native_dir} escapes build root {build_lib}"
+                ) from exc
+            canonical_name = _native_lib_names()[0]
+            dst = native_dir / canonical_name
+            if dst.is_symlink():
+                raise RuntimeError(f"Refusing symlinked native destination: {dst}")
+            same_as_dst = False
+            if dst.exists():
+                try:
+                    same_as_dst = os.path.samefile(PREBUILT, dst)
+                except OSError:
+                    same_as_dst = False
+            if not same_as_dst:
+                # Copy into a private temp file inside native_dir first so an overlapping
+                # TRAJECTDB_LIB_PATH or interrupted copy never destroys the source file.
+                fd, tmp_name = tempfile.mkstemp(prefix=".trajectdb_stage_", dir=str(native_dir))
+                os.close(fd)
+                tmp_path = Path(tmp_name)
+                try:
+                    shutil.copy2(PREBUILT, tmp_path)
+                    os.replace(tmp_path, dst)
+                except BaseException:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
+            staged_dst = dst
+            bundled_name = canonical_name
             self._extra_outputs.append(str(dst))
+
+        # Prune stale native library files only after the replacement is safely staged.
+        if native_dir.is_dir() and not native_dir.is_symlink():
+            for old in native_dir.iterdir():
+                if not _is_staged_native_artifact(old):
+                    continue
+                if staged_dst is not None:
+                    try:
+                        if os.path.samefile(old, staged_dst):
+                            continue
+                    except OSError:
+                        pass
+                old.unlink()
 
         meta_path = build_lib / "_trajectdb_build_meta.py"
         persisted_root = (

@@ -1167,6 +1167,8 @@ fn cmp_bool(op: VmCmpOp, a: bool, b: bool) -> bool {
 struct EvalScratch {
     f64_buf: Vec<f64>,
     i64_buf: Vec<i64>,
+    /// Set when `abs()` met the smallest Int64, whose magnitude an Int64 register cannot hold.
+    abs_overflow: bool,
 }
 
 impl EvalScratch {
@@ -1174,6 +1176,7 @@ impl EvalScratch {
         Self {
             f64_buf: vec![0.0; tile_cap],
             i64_buf: vec![0; tile_cap],
+            abs_overflow: false,
         }
     }
 }
@@ -1571,10 +1574,10 @@ impl VmProgram {
                                             scratch.i64_buf[i] = 0;
                                             continue;
                                         }
-                                        match l_data[i].checked_rem(r_data[i]) {
+                                        match crate::query::executor::rem_int(l_data[i], r_data[i]) {
                                             Some(rem) => scratch.i64_buf[i] = rem,
                                             None => {
-                                                // Handles mod-by-0 and i64::MIN % -1 safely!
+                                                // Modulo by 0 is NULL.
                                                 scratch.i64_buf[i] = 0;
                                                 clear_bit(&mut v, i);
                                             }
@@ -1610,8 +1613,11 @@ impl VmProgram {
                 VmOp::AbsI64 { src, dst } => {
                     let s_valid = match &regs[src as usize] {
                         RegSlot::I64 { data, valid } => {
-                            for (dst_v, &src_v) in scratch.i64_buf.iter_mut().zip(data.iter()).take(len) {
+                            for (i, (dst_v, &src_v)) in
+                                scratch.i64_buf.iter_mut().zip(data.iter()).take(len).enumerate()
+                            {
                                 *dst_v = src_v.saturating_abs();
+                                scratch.abs_overflow |= src_v == i64::MIN && is_valid_bit(valid, i);
                             }
                             *valid
                         }
@@ -2025,9 +2031,20 @@ impl VmProgram {
     ///
     /// If `batch.selection` is present, the returned bitmask is intersected with it.
     pub fn eval_filter(&self, batch: &VmColumnBatch) -> Vec<u64> {
+        self.eval_filter_tiles(batch).0
+    }
+
+    /// Like [`Self::eval_filter`], or `None` when `abs()` met the smallest Int64. Its magnitude
+    /// does not fit an Int64 register, so the caller has to evaluate these rows another way.
+    pub fn eval_filter_exact(&self, batch: &VmColumnBatch) -> Option<Vec<u64>> {
+        let (mask, abs_overflow) = self.eval_filter_tiles(batch);
+        (!abs_overflow).then_some(mask)
+    }
+
+    fn eval_filter_tiles(&self, batch: &VmColumnBatch) -> (Vec<u64>, bool) {
         let total = batch.row_count;
         if total == 0 {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         let total_words = total.div_ceil(64);
         let mut out = vec![0u64; total_words];
@@ -2081,7 +2098,7 @@ impl VmProgram {
             }
             offset += len;
         }
-        out
+        (out, scratch.abs_overflow)
     }
 
     /// Evaluate a boolean expression and return `(true_bits, valid_bits)` 3VL packed bitmaps.
@@ -2434,7 +2451,7 @@ mod tests {
         assert!(!bit_at(&fvalid, 4), "7 / 0 must be NULL");
         assert!(bit_at(&fvalid, 5) && (fvals[5] - (-2.25)).abs() < 1e-12);
 
-        // Integer mod-by-zero AND i64::MIN % -1 -> NULL, zero panics!
+        // Integer mod-by-zero is NULL, i64::MIN % -1 is 0, zero panics!
         let mod_i = Expr::Binary {
             left: Box::new(Expr::Column("a".into())),
             op: BinOp::Mod,
@@ -2443,8 +2460,37 @@ mod tests {
         let (mvals, mvalid) = compile_expr(&mod_i, &schema).unwrap().eval_i64(&batch);
         assert!(bit_at(&mvalid, 0) && mvals[0] == 0);
         assert!(!bit_at(&mvalid, 1));
-        assert!(!bit_at(&mvalid, 2));
+        assert!(bit_at(&mvalid, 2) && mvals[2] == 0);
         assert!(bit_at(&mvalid, 5) && mvals[5] == -1);
+        // Replicated apply keeps NULL for i64::MIN % -1.
+        crate::storage::custom_tables::with_ct_int_expr_legacy(true, || {
+            let (_, mvalid) = compile_expr(&mod_i, &schema).unwrap().eval_i64(&batch);
+            assert!(!bit_at(&mvalid, 2));
+            assert!(bit_at(&mvalid, 5));
+        });
+    }
+
+    #[test]
+    fn filter_reports_abs_of_the_smallest_i64() {
+        let expr = Expr::Binary {
+            left: Box::new(Expr::Function {
+                name: "ABS".into(),
+                args: vec![Expr::Column("x".into())],
+            }),
+            op: BinOp::Gt,
+            right: Box::new(Expr::Literal(Literal::Int(4))),
+        };
+        let prog = compile_expr(&expr, &[("x".into(), VmType::I64)]).unwrap();
+        let mut batch = VmColumnBatch::new(3);
+        batch.add_i64_col("x", vec![-5, 4, i64::MAX], None);
+        assert_eq!(prog.eval_filter_exact(&batch), Some(vec![0b101]));
+        // A NULL row holds no value, whatever its slot contains.
+        let mut batch = VmColumnBatch::new(3);
+        batch.add_i64_col("x", vec![-5, i64::MIN, 4], Some(vec![0b101]));
+        assert_eq!(prog.eval_filter_exact(&batch), Some(vec![0b001]));
+        let mut batch = VmColumnBatch::new(3);
+        batch.add_i64_col("x", vec![-5, i64::MIN, 4], None);
+        assert_eq!(prog.eval_filter_exact(&batch), None);
     }
 
     #[test]

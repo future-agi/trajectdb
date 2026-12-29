@@ -815,6 +815,58 @@ fn test_cli_backup_verify_restore_roundtrip_and_engine_maintenance_apis() {
     assert!(is_cluster_broadcast_ddl("SYSTEM START MERGES"));
     assert!(!is_cluster_broadcast_ddl("SELECT * FROM spans LIMIT 10"));
 
+    // Comments are skipped as the SQL parser skips them, so both read the same statement.
+    for (sql, expected) in [
+        ("/* note */ CREATE TABLE t (id Int64) ENGINE = MergeTree ORDER BY id", true),
+        ("-- note\nCREATE /* note */ TABLE t (id Int64) ENGINE = MergeTree ORDER BY id", true),
+        ("/* a /* b */ CREATE TABLE t (id Int64) ENGINE = MergeTree ORDER BY id", true),
+        ("/* CREATE TABLE */ INSERT INTO t VALUES (1)", false),
+        ("-- CREATE TABLE\nINSERT INTO t VALUES (1)", false),
+        ("/* a /* b */ INSERT INTO t VALUES (1)", false),
+    ] {
+        assert_eq!(is_cluster_broadcast_ddl(sql), expected, "{sql}");
+        let stmt = trajectdb::query::parser::parse_query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let creates = matches!(stmt, trajectdb::query::ast::Statement::CreateCustomTable { .. });
+        assert_eq!(creates, expected, "{sql}");
+    }
+
+    // Quoted text is one word, whatever it contains, and a `;` in it does not end the statement.
+    use trajectdb::query::lexer::SqlDialect;
+    use trajectdb::query::parser::parse_query_with_dialect;
+    for (dialect, sql) in [
+        (SqlDialect::Standard, r#"UPDATE "foo--bar" SET x = 1"#),
+        (SqlDialect::Standard, r#"UPDATE "foo/*bar" SET x = 1"#),
+        (SqlDialect::Standard, r#"UPDATE "foo bar" SET x = 1"#),
+        (SqlDialect::ClickHouse, "UPDATE `foo--bar` SET x = 1"),
+        (SqlDialect::ClickHouse, "UPDATE `foo/*bar` SET x = 1"),
+        (SqlDialect::Standard, "DELETE USER 'a--b'"),
+        (SqlDialect::Standard, "DELETE USER 'a/*b'"),
+        (SqlDialect::Standard, "ALTER TABLE t UPDATE s = 'a; b -- c' WHERE id = 1"),
+        (SqlDialect::ClickHouse, r"ALTER TABLE t UPDATE s = 'it\'s; b' WHERE id = 1"),
+        (SqlDialect::Standard, "DROP TABLE t;"),
+        (SqlDialect::Standard, "DROP TABLE t; -- done"),
+    ] {
+        assert!(is_cluster_broadcast_ddl(sql), "{sql}");
+        parse_query_with_dialect(sql, dialect).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+
+    // Several statements in one text, and a comment or quote that does not end, are not broadcast.
+    // The parser refuses them too.
+    for sql in [
+        "CREATE TABLE t /* note",
+        "DROP TABLE t; /* note",
+        "DROP TABLE t /*/",
+        "/* note",
+        "ALTER TABLE t UPDATE s = 'a WHERE id = 1",
+        r#"DROP TABLE "t"#,
+        "CREATE TABLE t (id Int64) ENGINE = MergeTree ORDER BY id; INSERT INTO t VALUES (1)",
+        "INSERT INTO t VALUES (1); CREATE TABLE t (id Int64) ENGINE = MergeTree ORDER BY id",
+        "DROP TABLE t; /* note */ DROP TABLE u",
+    ] {
+        assert!(!is_cluster_broadcast_ddl(sql), "{sql}");
+        assert!(trajectdb::query::parser::parse_query(sql).is_err(), "{sql}");
+    }
+
     let _ = fs::remove_dir_all(&root);
 }
 

@@ -33,7 +33,7 @@ use crate::storage::bloom::BloomFilter;
 use crate::storage::compactor::ManifestEvalSstEntry;
 use crate::storage::object_store::ObjectStore;
 use crate::storage::relations::{
-    ColumnDef, LiveUserTable, SecondaryIndexDef, UserTable, UserTableDeltaOp,
+    ColumnDef, LiveUserTable, SecondaryIndexDef, UserTable, UserTableDeltaOp, UserTableHeader,
 };
 use crate::streaming::TriggerDef;
 
@@ -4149,6 +4149,69 @@ impl EvalLsmStore {
             .unwrap_or_default())
     }
 
+    /// `summarize` of the newest payload of every live key under `ns`, in key order, for
+    /// listings of records whose payload holds whole tables. Payloads are dropped block by block,
+    /// so the records are never in memory together. Keys that `skip` accepts are left out, and a
+    /// local block with no other key is not read: a payload above [`SST_BLOCK_MAX_RAW_BYTES`]
+    /// always has a block of its own.
+    fn summarize_namespace<T>(
+        &self,
+        ns: LsmNamespace,
+        skip: impl Fn(&str) -> bool,
+        summarize: impl Fn(&[u8]) -> Result<T>,
+    ) -> Result<Vec<(String, T)>> {
+        let prefix = Self::composite_key(ns, "");
+        let key_ring = self.key_ring.as_ref();
+        // The version of each key and its summary, `None` for a delete marker. Same winner as
+        // `merged_prefix`: the newest version, and the later source on a tie.
+        let mut newest: BTreeMap<String, (u64, Option<Result<T>>)> = BTreeMap::new();
+        let mut merge = |k: &str, entry: &LsmEntry| {
+            let Some(name) = k.strip_prefix(prefix.as_str()) else {
+                return;
+            };
+            if skip(name) || newest.get(name).is_some_and(|(ver, _)| *ver > entry.version_ns) {
+                return;
+            }
+            let summary = (!entry.deleted).then(|| summarize(&entry.payload));
+            newest.insert(name.to_string(), (entry.version_ns, summary));
+        };
+        for sst in &self.ssts {
+            if !sst_key_range_overlaps_prefix(sst, &prefix) {
+                continue;
+            }
+            if sst.blocks.is_empty() || !sst.path.exists() {
+                visit_sst_prefix_streaming(sst, &prefix, key_ring, |k, entry| {
+                    merge(&k, &entry);
+                    Ok(true)
+                })?;
+                continue;
+            }
+            let mut file = File::open(&sst.path)?;
+            for (idx, blk) in sst.blocks.iter().enumerate() {
+                let in_prefix = blk.min_key.starts_with(&prefix);
+                if blk.max_key < prefix || (blk.min_key > prefix && !in_prefix) {
+                    continue;
+                }
+                if in_prefix && blk.min_key == blk.max_key && skip(&blk.min_key[prefix.len()..]) {
+                    continue;
+                }
+                for (k, entry) in read_sst_block_from_file(&mut file, sst, idx, key_ring)? {
+                    merge(&k, &entry);
+                }
+            }
+        }
+        for (k, entry) in self.memtable.range(prefix.clone()..) {
+            if !k.starts_with(&prefix) {
+                break;
+            }
+            merge(k, entry);
+        }
+        newest
+            .into_iter()
+            .filter_map(|(name, (_, summary))| Some(summary?.map(|s| (name, s))))
+            .collect()
+    }
+
     // Snapshot imports can assign an LSM version different from event time.
     // Preserve both in the existing purge scan, without point-reading each SST.
     pub(crate) fn media_assets_for_purge(&self) -> Result<Vec<(String, MediaAsset, u64)>> {
@@ -7115,6 +7178,17 @@ impl EvalLsmStore {
             .collect()
     }
 
+    /// Every view of [`Self::all_materialized_views`], in the same order, with `rows` left empty
+    /// and the number of rows it holds next to it.
+    pub(crate) fn all_materialized_view_headers(&self) -> Result<Vec<(MaterializedView, usize)>> {
+        let views = self.summarize_namespace(
+            LsmNamespace::MaterializedView,
+            |_| false,
+            MaterializedView::decode_without_rows,
+        )?;
+        Ok(views.into_iter().map(|(_, view)| view).collect())
+    }
+
     pub fn delete_materialized_view(&mut self, name: &str, version_ns: u64) -> Result<()> {
         self.delete_raw(
             LsmNamespace::MaterializedView,
@@ -7688,16 +7762,40 @@ impl EvalLsmStore {
         Ok(by_name.into_values().collect())
     }
 
-    /// Schema-only listing of all live user tables (never clones rows of cached tables).
+    /// Headers of the stored tables that are not in the live cache, keyed by lowercase name. The
+    /// cache wins over every stored image of a table, so the images of cached tables are left out.
+    fn uncached_user_table_headers(&self) -> Result<BTreeMap<String, UserTableHeader>> {
+        let stored = self.summarize_namespace(
+            LsmNamespace::UserTable,
+            |name| self.user_tables.contains_key(&name.to_ascii_lowercase()),
+            UserTable::decode_header,
+        )?;
+        Ok(stored.into_iter().map(|(k, header)| (k.to_ascii_lowercase(), header)).collect())
+    }
+
+    /// Header of every table of [`Self::all_user_tables`], keyed by lowercase name, without
+    /// cloning or decoding any row.
+    pub(crate) fn all_user_table_headers(&self) -> Result<BTreeMap<String, UserTableHeader>> {
+        let mut by_name = self.uncached_user_table_headers()?;
+        for (low, cached) in &self.user_tables {
+            if let LiveUserTableState::Live(live) = &cached.state {
+                by_name.insert(
+                    low.clone(),
+                    UserTableHeader {
+                        name: live.table.name.clone(),
+                        columns: live.table.columns.clone(),
+                        row_count: live.table.rows.len(),
+                    },
+                );
+            }
+        }
+        Ok(by_name)
+    }
+
+    /// Schema-only listing of all live user tables (never clones or decodes rows).
     pub(crate) fn all_user_table_schemas(&self) -> Result<Vec<UserTableSchemaSummary>> {
         let mut by_name: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-        let rows = self.scan_prefix(LsmNamespace::UserTable, "")?;
-        for (k, b) in rows {
-            let low = k.to_ascii_lowercase();
-            if self.user_tables.contains_key(&low) {
-                continue;
-            }
-            let t = UserTable::decode_bin(&b)?;
+        for (low, t) in self.uncached_user_table_headers()? {
             by_name.insert(
                 low,
                 t.columns.into_iter().map(|c| (c.name, c.col_type)).collect(),
@@ -14670,6 +14768,103 @@ impl ScoreHotIndex {
 mod tests {
     use super::*;
     use crate::model::eval::ScoreSource;
+
+    /// Listing headers say what the full listings say for cached, stored, replaced and dropped
+    /// tables, and the stored image of a cached table, which holds all its rows, is not read.
+    #[test]
+    fn listing_headers_match_the_full_listings_without_reading_cached_tables() {
+        let dir = std::env::temp_dir()
+            .join(format!("listing_headers_{}", SpanId::new_random().to_hex()));
+        let table = |name: &str, rows: usize, text_len: usize| {
+            let col = ColumnDef {
+                name: "v".into(),
+                col_type: "TEXT".into(),
+                primary_key: false,
+                not_null: false,
+            };
+            let mut t = UserTable::new(name.into(), vec![col]);
+            t.rows = (0..rows)
+                .map(|_| BTreeMap::from([("v".into(), JsonValue::String("x".repeat(text_len)))]))
+                .collect();
+            t
+        };
+        // Row count per table, after comparing the headers with the full listing.
+        let counts = |lsm: &EvalLsmStore| -> Vec<(String, usize)> {
+            let headers = lsm.all_user_table_headers().unwrap();
+            let full: BTreeMap<String, UserTableHeader> = lsm
+                .all_user_tables()
+                .unwrap()
+                .into_iter()
+                .map(|t| {
+                    let header = UserTableHeader {
+                        name: t.name.clone(),
+                        columns: t.columns,
+                        row_count: t.rows.len(),
+                    };
+                    (t.name.to_ascii_lowercase(), header)
+                })
+                .collect();
+            assert_eq!(headers, full);
+            let schemas = lsm.all_user_table_schemas().unwrap();
+            assert_eq!(schemas.len(), full.len());
+            headers.into_values().map(|h| (h.name, h.row_count)).collect()
+        };
+
+        let mut lsm = EvalLsmStore::open(&dir, 1 << 30).unwrap();
+        lsm.put_user_table(&table("big", 3, SST_BLOCK_MAX_RAW_BYTES)).unwrap();
+        lsm.flush().unwrap();
+        let before = eval_lsm_sst_block_read_count();
+        assert_eq!(lsm.all_user_table_headers().unwrap()["big"].row_count, 3);
+        assert_eq!(eval_lsm_sst_block_read_count(), before, "a cached table needs no read");
+        assert_eq!(lsm.all_user_tables().unwrap().len(), 1);
+        assert!(eval_lsm_sst_block_read_count() > before, "the full listing reads the image");
+
+        for (name, rows) in [("empty", 0), ("gone", 2), ("small", 5)] {
+            lsm.put_user_table(&table(name, rows, 10)).unwrap();
+        }
+        lsm.flush().unwrap();
+        let version = lsm.next_user_table_version("gone").unwrap();
+        lsm.delete_user_table("gone", version).unwrap();
+        lsm.put_user_table(&table("small", 6, 10)).unwrap();
+        let want: Vec<(String, usize)> =
+            vec![("big".into(), 3), ("empty".into(), 0), ("small".into(), 6)];
+        assert_eq!(counts(&lsm), want);
+        lsm.flush().unwrap();
+        assert_eq!(counts(&lsm), want);
+        drop(lsm);
+
+        // Reopened: no table is in the live cache. Then one of them is again.
+        let mut lsm = EvalLsmStore::open(&dir, 1 << 30).unwrap();
+        assert_eq!(counts(&lsm), want);
+        lsm.ensure_user_table_cached("small").unwrap();
+        assert_eq!(counts(&lsm), want);
+
+        // Snapshot views: the count comes from the stored header, also when the rows are bad.
+        let view = MaterializedView {
+            name: "v".into(),
+            query_sql: "SELECT 1".into(),
+            columns: vec!["x".into()],
+            rows: vec![vec![JsonValue::String("some text".into())]; 7],
+            created_ns: 1,
+            last_refreshed_ns: 2,
+            owner_role: None,
+        };
+        lsm.put_materialized_view(&view).unwrap();
+        let mut cut = view.encode_bin();
+        cut.truncate(cut.len() - 5);
+        lsm.put_raw(LsmNamespace::MaterializedView, "w", 2, cut).unwrap();
+        for flushed in [false, true] {
+            if flushed {
+                lsm.flush().unwrap();
+            }
+            assert!(lsm.all_materialized_views().is_err(), "the cut rows do not decode");
+            let headers = lsm.all_materialized_view_headers().unwrap();
+            let got: Vec<_> = headers.iter().map(|(v, n)| (v.rows.len(), *n)).collect();
+            assert_eq!(got, vec![(0, 7), (0, 7)], "flushed: {flushed}");
+        }
+        drop(lsm);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     /// the budgeted linked-text reader charges every merged row to the query budget,
     /// except while a replicated log entry is applied, so a node-local budget cannot fail a
