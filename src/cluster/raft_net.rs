@@ -500,7 +500,41 @@ impl RaftRuntime {
         } else {
             // Fail closed on disk error during no-op append so leader never serves stale quorum reads!
             self.leader_noop_index = u64::MAX;
+            // With other voters, give up leadership at once so one that can write its log leads.
+            // A node without peers keeps its role: stepping down would only raise its term on
+            // every timeout.
+            if !self.node.peers.is_empty() {
+                self.node.step_down_quorum_lost();
+            }
         }
+    }
+
+    /// Step down after the local Raft log refused an append with an I/O error, when a quorum of
+    /// *other* voters acknowledged recently and one of them holds every committed entry. This
+    /// node cannot store a vote on the failed disk, so it does not count itself.
+    fn retire_after_append_failure(&mut self, err: &DbError, election_timeout_ms: u64) -> bool {
+        if !matches!(err, DbError::Io(_)) || self.node.role != RaftRole::Leader {
+            return false;
+        }
+        let now = Instant::now();
+        let window = Duration::from_millis(election_timeout_ms.saturating_mul(2).max(400));
+        let mut healthy = 0usize;
+        let mut caught_up = false;
+        for (peer_id, acked_at) in &self.peer_last_ack {
+            if now.saturating_duration_since(*acked_at) > window {
+                continue;
+            }
+            healthy += 1;
+            caught_up |= self.node.match_index.get(peer_id).copied().unwrap_or(0)
+                >= self.node.commit_index;
+        }
+        if healthy < self.node.quorum() || !caught_up {
+            return false;
+        }
+        self.node.step_down_quorum_lost();
+        self.election_deadline =
+            now + Duration::from_millis(election_timeout_ms.saturating_mul(3).max(900));
+        true
     }
 
     /// Strict Raft §6.4 lease window: ALWAYS strictly shorter than minimum follower election timeout
@@ -962,6 +996,9 @@ impl NetworkedRaftNode {
                                         && prev_role != RaftRole::Leader
                                     {
                                         rt.on_became_leader();
+                                        if rt.node.role != RaftRole::Leader {
+                                            rt.reset_election_deadline(me_p.election_timeout_ms);
+                                        }
                                         drop(rt);
                                         me_p.wake_peers();
                                         me_p.commit_cv.notify_all();
@@ -1220,7 +1257,11 @@ impl NetworkedRaftNode {
                     .lock()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                 if rt.node.role == RaftRole::Leader {
-                    let idx = rt.node.propose(command.clone())?;
+                    let idx = rt.node.propose(command.clone()).inspect_err(|err| {
+                        if rt.retire_after_append_failure(err, self.election_timeout_ms) {
+                            self.commit_cv.notify_all();
+                        }
+                    })?;
                     let term = rt.node.current_term;
                     if rt.node.quorum() == 1 {
                         rt.apply_committed_and_maybe_compact(self.snapshot_threshold);
@@ -2345,6 +2386,81 @@ mod tests {
             stop_start.elapsed()
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A control-plane leader whose log cannot be written steps down only when the other voters
+    /// are a quorum without it, and a new leader with peers does so at once when its first append
+    /// fails. A node without peers keeps its role.
+    #[test]
+    fn control_plane_leader_steps_down_when_its_log_cannot_be_written() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_raft_net_write_failure_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let io = || DbError::Io(std::io::Error::other("no space left on device"));
+        for (case, peers, acked, steps_down) in [
+            ("both", vec![2u64, 3], vec![2u64, 3], true),
+            ("one_down", vec![2, 3], vec![2], false),
+            ("two_voters", vec![2], vec![2], false),
+        ] {
+            let peers = peers.into_iter().map(|p| (p, "127.0.0.1:1".to_string())).collect();
+            let mut cfg = RaftNetConfig::new(1, "127.0.0.1:0", peers);
+            cfg.election_timeout_ms = 60_000;
+            cfg.persist_dir = Some(dir.join(case));
+            let node = NetworkedRaftNode::spawn(cfg).unwrap();
+            let log = dir.join(case).join("raft_log.bin");
+            {
+                let mut rt = node.runtime.lock().unwrap();
+                rt.node.start_election().unwrap();
+                rt.node.role = RaftRole::Leader;
+                rt.on_became_leader();
+                assert_eq!(rt.node.role, RaftRole::Leader, "{case}");
+                rt.node.commit_index = rt.node.last_log_index();
+                let last = rt.node.last_log_index();
+                for &peer in &acked {
+                    rt.peer_last_ack.insert(peer, Instant::now());
+                    rt.node.match_index.insert(peer, last);
+                }
+                assert!(!rt.retire_after_append_failure(
+                    &DbError::PayloadTooLarge("too large".into()),
+                    60_000
+                ));
+            }
+            std::fs::remove_file(&log).unwrap();
+            std::fs::create_dir(&log).unwrap();
+            let err = node
+                .propose_raw_and_wait(b"cmd".to_vec(), Duration::from_secs(2))
+                .unwrap_err();
+            assert!(matches!(err, DbError::Io(_)), "{case}: {err:?}");
+            {
+                let mut rt = node.runtime.lock().unwrap();
+                let role = if steps_down { RaftRole::Follower } else { RaftRole::Leader };
+                assert_eq!(rt.node.role, role, "{case}");
+                // A leader that cannot even append its first entry never keeps leading.
+                rt.node.role = RaftRole::Leader;
+                rt.on_became_leader();
+                assert_eq!(rt.node.role, RaftRole::Follower, "{case}");
+                assert!(!rt.retire_after_append_failure(&io(), 60_000));
+            }
+            node.stop();
+        }
+
+        let mut cfg = RaftNetConfig::new(1, "127.0.0.1:0", HashMap::new());
+        cfg.election_timeout_ms = 60_000;
+        cfg.persist_dir = Some(dir.join("alone"));
+        let node = NetworkedRaftNode::spawn(cfg).unwrap();
+        {
+            let mut rt = node.runtime.lock().unwrap();
+            let log = dir.join("alone").join("raft_log.bin");
+            let _ = std::fs::remove_file(&log);
+            std::fs::create_dir_all(&log).unwrap();
+            rt.node.role = RaftRole::Leader;
+            rt.on_became_leader();
+            assert_eq!(rt.node.role, RaftRole::Leader);
+            assert_eq!(rt.leader_noop_index, u64::MAX);
+        }
+        node.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

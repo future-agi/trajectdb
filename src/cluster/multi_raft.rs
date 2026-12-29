@@ -9357,6 +9357,9 @@ struct ShardRaftRuntime {
     ownership_pending_through: u64,
     /// Effects of entries that ran here but whose ownership is not published yet, by log index.
     ownership_unpublished: ownership::History,
+    /// Since when every fence or applied-watermark write has failed. `apply_halted` stays unset,
+    /// because followers must not be told the results of entries this replica has not published.
+    metadata_error_since: Option<Instant>,
     /// Per-peer supported `MultiRaftCmd` ops learned from Raft RPC responses.
     peer_supported_ops: HashMap<u64, Vec<String>>,
     /// Per-entry apply outcome digests of this replica and, while leader, the comparison with
@@ -9928,6 +9931,51 @@ impl ShardRaftRuntime {
     fn check_quorum_window(election_timeout_ms: u64) -> Duration {
         let ms = election_timeout_ms.saturating_mul(2).max(400);
         Duration::from_millis(ms)
+    }
+
+    /// Step down after the local Raft log refused an append, when the other replicas can take over.
+    /// Heartbeats need no disk, so a leader whose disk is full or read-only would otherwise keep
+    /// leading and fail every write.
+    ///
+    /// Only an I/O error counts, and only when a quorum of *other* replicas acknowledged recently
+    /// and one of them holds every committed entry. This node cannot store a vote on that disk, so
+    /// the others must be a quorum without it; if they are not, it keeps leading and serves reads.
+    fn retire_after_append_failure(&mut self, err: &DbError, election_timeout_ms: u64) -> bool {
+        if !matches!(err, DbError::Io(_)) || self.node.role != RaftRole::Leader {
+            return false;
+        }
+        let now = Instant::now();
+        let window = Self::check_quorum_window(election_timeout_ms);
+        let mut healthy = 0usize;
+        let mut caught_up = false;
+        for (peer_id, acked_at) in &self.peer_last_ack {
+            if now.saturating_duration_since(*acked_at) > window {
+                continue;
+            }
+            healthy += 1;
+            caught_up |= self.node.match_index.get(peer_id).copied().unwrap_or(0)
+                >= self.node.commit_index;
+        }
+        if healthy < self.node.quorum() || !caught_up {
+            return false;
+        }
+        self.node.step_down_quorum_lost();
+        self.cancel_pre_vote();
+        // As in a leadership transfer: leave the others time to elect a leader first.
+        self.election_deadline =
+            now + Duration::from_millis(election_timeout_ms.saturating_mul(3).max(900));
+        true
+    }
+
+    /// The log index this replica's apply is stuck at, and since when, if a leader in this state
+    /// should hand leadership over: a halted entry, or an applied watermark or fence that cannot
+    /// be written.
+    fn stuck_apply(&self) -> Option<(u64, Instant)> {
+        if self.apply_halted {
+            return Some((self.halted_at_index?, self.apply_halted_since?));
+        }
+        let since = self.metadata_error_since?;
+        Some((self.persisted_applied_index.saturating_add(1), since))
     }
 
     /// Active quorum lease check for rejecting disruptive `RequestVote` / `PreVote` RPCs on a
@@ -12879,6 +12927,7 @@ impl ShardRaftGroup {
             metadata_error_at: None,
             ownership_pending_through,
             ownership_unpublished,
+            metadata_error_since: None,
             peer_supported_ops: HashMap::new(),
             apply_results: ApplyResultsState::new(apply_results_floor),
             active_features,
@@ -13878,7 +13927,7 @@ impl ShardRaftGroup {
                     MultiRaftCmd::RoutedReplicationBarrier.to_log_bytes(current);
                 rt.node
                     .propose(barrier_bytes)
-                    .inspect_err(|_| self.commit_cv.notify_all())?;
+                    .inspect_err(|err| self.on_local_append_failure(&mut rt, err))?;
                 rt.routed_barrier_term = Some(cur_term);
             }
             let adoption_bytes =
@@ -13886,7 +13935,7 @@ impl ShardRaftGroup {
             let idx = rt
                 .node
                 .propose(adoption_bytes)
-                .inspect_err(|_| self.commit_cv.notify_all())?;
+                .inspect_err(|err| self.on_local_append_failure(&mut rt, err))?;
             rt.apply_level_proposed = Some((target, idx, cur_term));
             rt.node.quorum() == 1
         };
@@ -16967,7 +17016,26 @@ impl ShardRaftGroup {
                 self.shard_id, self.node_id
             );
         }
+        rt.metadata_error_since.get_or_insert(now);
         rt.last_apply_error = Some(message);
+        self.commit_cv.notify_all();
+    }
+
+    /// Handle a failed local append: step down if the other replicas can take over
+    /// ([`ShardRaftRuntime::retire_after_append_failure`]), then wake the proposers. After a
+    /// step-down the shard status and `/readyz` name the failed log write until a later entry
+    /// applies on this replica.
+    fn on_local_append_failure(&self, rt: &mut ShardRaftRuntime, err: &DbError) {
+        if rt.retire_after_append_failure(err, self.election_timeout_ms) {
+            let message = format!("Raft log write failed, leadership given up: {err}");
+            eprintln!(
+                "[trajectdb][multi-raft][shard={}][node={}] {message}",
+                self.shard_id, self.node_id
+            );
+            rt.last_apply_error = Some(message);
+            set_db_shard_apply_halted(&self.db, self.shard_id, true);
+            set_db_shard_halt_reason(&self.db, self.shard_id, Some("raft_log_write_failed"));
+        }
         self.commit_cv.notify_all();
     }
 
@@ -17688,6 +17756,7 @@ impl ShardRaftGroup {
                 rt.in_flight_custom_ops.retain(|_, &mut (idx, _)| idx > last_idx);
                 rt.locally_proposed_entries.retain(|&idx, _| idx > last_idx);
                 rt.metadata_error_at = None;
+                rt.metadata_error_since = None;
                 if halted_err.is_none() && !rt.snapshot_install_pending() {
                     rt.last_apply_error = None;
                     rt.apply_halted = false;
@@ -25541,7 +25610,7 @@ impl ShardRaftGroup {
                     MultiRaftCmd::RoutedReplicationBarrier.to_log_bytes(stamp_level);
                 rt.node
                     .propose(barrier_bytes)
-                    .inspect_err(|_| self.commit_cv.notify_all())?;
+                    .inspect_err(|err| self.on_local_append_failure(&mut rt, err))?;
                 rt.routed_barrier_term = Some(cur_term);
             }
             if activate_span_parts {
@@ -25554,7 +25623,7 @@ impl ShardRaftGroup {
                 let activation_idx = rt
                     .node
                     .propose(activation_bytes)
-                    .inspect_err(|_| self.commit_cv.notify_all())?;
+                    .inspect_err(|err| self.on_local_append_failure(&mut rt, err))?;
                 rt.span_parts_proposed = Some((activation_idx, cur_term));
             }
             if activate_non_finite_float {
@@ -25567,15 +25636,16 @@ impl ShardRaftGroup {
                 let activation_idx = rt
                     .node
                     .propose(activation_bytes)
-                    .inspect_err(|_| self.commit_cv.notify_all())?;
+                    .inspect_err(|err| self.on_local_append_failure(&mut rt, err))?;
                 rt.non_finite_float_proposed = Some((activation_idx, cur_term));
             }
-            // A leader whose log is exhausted retires inside `propose`: wake its waiters.
+            // A leader whose log is exhausted retires inside `propose`, and one whose log cannot
+            // be written retires here: wake its waiters.
             *reached_log = true;
             let idx = rt
                 .node
                 .propose(cmd_bytes)
-                .inspect_err(|_| self.commit_cv.notify_all())?;
+                .inspect_err(|err| self.on_local_append_failure(&mut rt, err))?;
             if effect == CatalogEffect::Changes {
                 rt.last_catalog_change_index = idx;
             }
@@ -26274,7 +26344,7 @@ impl ShardRaftGroup {
     }
 
     /// Claim one attempt to hand leadership to another replica while this replica leads the
-    /// shard with its own apply halted. Entries still commit, but no write proposed here can
+    /// shard with its own apply stuck ([`ShardRaftRuntime::stuck_apply`]). Entries still commit, but no write proposed here can
     /// complete until apply resumes. Returns the term, the index apply stopped at and the
     /// followers that acknowledged recently and hold every committed entry, best first. `None`
     /// when this replica does not lead, its apply is running, no such follower exists, the halt
@@ -26283,7 +26353,7 @@ impl ShardRaftGroup {
     fn claim_halted_leader_handoff(&self) -> Option<(u64, u64, Vec<TransferCandidate>)> {
         {
             let rt = self.runtime.lock().ok()?;
-            if rt.node.role != RaftRole::Leader || !rt.apply_halted {
+            if rt.node.role != RaftRole::Leader || rt.stuck_apply().is_none() {
                 return None;
             }
         }
@@ -26293,11 +26363,10 @@ impl ShardRaftGroup {
         }
         let wait = Duration::from_millis(self.election_timeout_ms.max(1));
         let mut rt = self.runtime.lock().ok()?;
-        let halted_at = rt.halted_at_index?;
+        let (halted_at, since) = rt.stuck_apply()?;
         if rt.node.role != RaftRole::Leader
             || rt.node.current_term != term
-            || !rt.apply_halted
-            || rt.apply_halted_since.is_none_or(|since| since.elapsed() < wait)
+            || since.elapsed() < wait
             || rt.halted_handoff_at.is_some_and(|at| at.elapsed() < wait)
         {
             return None;
@@ -31273,7 +31342,7 @@ impl MultiRaftClusterNode {
                 if !stepped_down {
                     // Keep leading if apply resumed, or leadership changed, during the probes.
                     let still_halted_leader = group.runtime.lock().is_ok_and(|rt| {
-                        rt.apply_halted
+                        rt.stuck_apply().is_some()
                             && rt.node.role == RaftRole::Leader
                             && rt.node.current_term == term
                     });
@@ -181778,5 +181847,314 @@ mod snapshot_install_gate_tests {
             drop((group, db));
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+}
+
+/// A leader that cannot write its Raft log or its applied watermark gives leadership to a replica
+/// that can, when one can take it.
+#[cfg(test)]
+mod raft_write_failure_tests {
+    use super::*;
+    use crate::DbConfig;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_raft_write_failure_{label}_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn block_file(path: &Path) {
+        if path.exists() {
+            fs::rename(path, path.with_extension("aside")).unwrap();
+        }
+        fs::create_dir(path).unwrap();
+    }
+
+    fn unblock_file(path: &Path) {
+        fs::remove_dir(path).unwrap();
+        fs::rename(path.with_extension("aside"), path).unwrap();
+    }
+
+    /// Node 1 elected leader of a group with `peers`; those in `acked` acknowledged just now, the
+    /// ones in `caught_up` hold every committed entry.
+    fn leader(
+        dir: &Path,
+        peers: &[u64],
+        acked: &[u64],
+        caught_up: &[u64],
+        election_timeout_ms: u64,
+    ) -> (Arc<ShardRaftGroup>, Arc<TrajectDb>) {
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        let peers = peers.iter().map(|&p| (p, format!("127.0.0.1:{}", 19_900 + p))).collect();
+        let mut cfg = ShardRaftConfig::new(0, 1, "127.0.0.1:0", peers, dir.join("raft"), db.clone());
+        cfg.election_timeout_ms = election_timeout_ms;
+        let group = ShardRaftGroup::open(cfg).unwrap();
+        let vote = group.trigger_election().unwrap().unwrap();
+        let granted = RequestVoteResp {
+            term: vote.term,
+            vote_granted: true,
+        };
+        let voters: Vec<u64> = group.peers().keys().copied().collect();
+        assert!(voters.into_iter().any(|peer| group.on_vote_response(peer, &granted)));
+        {
+            let mut rt = group.runtime.lock().unwrap();
+            let last = rt.node.last_log_index();
+            rt.node.commit_index = last;
+            for &peer in acked {
+                rt.peer_last_ack.insert(peer, Instant::now());
+                rt.node.match_index.insert(peer, if caught_up.contains(&peer) { last } else { 0 });
+            }
+        }
+        group.apply_committed().unwrap();
+        (group, db)
+    }
+
+    #[test]
+    fn leader_steps_down_when_raft_log_append_fails() {
+        /// Peers, those that acknowledged, those caught up, and whether the leader must step down.
+        type Case = (&'static [u64], &'static [u64], &'static [u64], bool);
+        let cases: [Case; 6] = [
+            (&[2, 3], &[2, 3], &[2, 3], true),
+            // One caught-up replica is enough when both can vote.
+            (&[2, 3], &[2, 3], &[2], true),
+            // The remaining peer needs this node's vote, which it cannot store.
+            (&[2, 3], &[2], &[2], false),
+            (&[2], &[2], &[2], false),
+            // Nobody holds every committed entry.
+            (&[2, 3], &[2, 3], &[], false),
+            (&[2, 3, 4, 5], &[2, 3], &[2, 3], false),
+        ];
+        for (i, (peers, acked, caught_up, steps_down)) in cases.into_iter().enumerate() {
+            let dir = temp_dir(&format!("append_{i}"));
+            let (group, db) = leader(&dir, peers, acked, caught_up, 10_000);
+            let term = group.status().unwrap().current_term;
+            let log = group.persist_dir.join("raft_log.bin");
+            block_file(&log);
+            let before = Instant::now();
+            let err = group.propose_cmd_local(MultiRaftCmd::Noop, None).unwrap_err();
+            assert!(matches!(err, DbError::Io(_)), "case {i}: {err:?}");
+            let st = group.status().unwrap();
+            assert_eq!(st.current_term, term, "case {i}");
+            assert_eq!(db.is_multi_raft_apply_halted(), steps_down, "case {i}");
+            if steps_down {
+                assert_eq!(st.role, RaftRole::Follower, "case {i}");
+                assert_eq!(st.leader_id, None, "case {i}");
+                let deadline = group.runtime.lock().unwrap().election_deadline;
+                assert!(deadline >= before + Duration::from_secs(30), "case {i}");
+                assert!(st.last_apply_error.unwrap().contains("Raft log write failed"));
+                assert!(apply_halted_readiness_message(&db).contains("raft_log_write_failed"));
+                assert_eq!(group.apply_halted_index(), None, "apply itself did not halt");
+
+                // Once the disk works and an entry of the new leader applies, the fault is gone.
+                unblock_file(&log);
+                let (last, last_term) = {
+                    let rt = group.runtime.lock().unwrap();
+                    (rt.node.last_log_index(), rt.node.last_log_term())
+                };
+                let resp = group
+                    .handle_append_entries(&AppendEntriesReq {
+                        term: term + 1,
+                        leader_id: 2,
+                        prev_log_index: last,
+                        prev_log_term: last_term,
+                        entries: vec![RaftLogEntry {
+                            index: last + 1,
+                            term: term + 1,
+                            command: MultiRaftCmd::Noop.to_bytes(),
+                        }],
+                        leader_commit: last + 1,
+                    })
+                    .unwrap();
+                assert!(resp.success);
+                group.apply_committed().unwrap();
+                assert!(!db.is_multi_raft_apply_halted());
+                assert!(group.status().unwrap().last_apply_error.is_none());
+            } else {
+                assert_eq!(st.role, RaftRole::Leader, "case {i}");
+                assert!(st.last_apply_error.is_none(), "case {i}");
+            }
+            drop((group, db));
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Only an I/O error gives up leadership, and only acknowledgements inside the quorum window
+    /// count.
+    #[test]
+    fn retirement_needs_an_io_error_and_recent_acknowledgements() {
+        let dir = temp_dir("rules");
+        let (group, db) = leader(&dir, &[2, 3], &[2, 3], &[2, 3], 10_000);
+        let io = || DbError::Io(std::io::Error::other("no space left on device"));
+        let mut rt = group.runtime.lock().unwrap();
+        assert!(!rt.retire_after_append_failure(&DbError::PayloadTooLarge("x".into()), 10_000));
+        let old = Instant::now().checked_sub(Duration::from_secs(21)).unwrap();
+        rt.peer_last_ack.insert(3, old);
+        assert!(!rt.retire_after_append_failure(&io(), 10_000));
+        assert_eq!(rt.node.role, RaftRole::Leader);
+        rt.peer_last_ack.insert(3, Instant::now());
+        assert!(rt.retire_after_append_failure(&io(), 10_000));
+        assert!(!rt.retire_after_append_failure(&io(), 10_000), "a follower has nothing to give up");
+        drop(rt);
+        drop((group, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The entry that raises the apply level is appended without a client, so its failure must
+    /// give up leadership as well.
+    #[test]
+    fn failed_level_adoption_append_gives_up_leadership() {
+        let dir = temp_dir("adoption");
+        let (group, db) = leader(&dir, &[2, 3], &[2, 3], &[2, 3], 10_000);
+        for peer in [2, 3] {
+            group.record_peer_supported_ops(
+                peer,
+                PeerCaps {
+                    ops: Some(advertised_capabilities()),
+                    apply_level_min: crate::cluster::apply_level::APPLY_LEVEL_MIN,
+                    apply_level_max: crate::cluster::apply_level::APPLY_LEVEL_MAX,
+                    apply_halted_index: None,
+                    snapshot_install_pending: false,
+                },
+            );
+        }
+        block_file(&group.persist_dir.join("raft_log.bin"));
+        let err = group.maybe_propose_apply_level_adoption().unwrap_err();
+        assert!(matches!(err, DbError::Io(_)), "{err:?}");
+        assert_eq!(group.status().unwrap().role, RaftRole::Follower);
+        assert!(db.is_multi_raft_apply_halted());
+        drop((group, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_applied_watermark_hands_off_without_marking_apply_halted() {
+        let dir = temp_dir("watermark");
+        let (group, db) = leader(&dir, &[2, 3], &[2], &[2], 300);
+        let applied = group.status().unwrap().last_applied;
+        let watermark = group.persist_dir.join("applied_index.state");
+        let (idx, _, _) = group.propose_cmd_local(MultiRaftCmd::Noop, None).unwrap().unwrap();
+        assert_eq!(idx, applied + 1);
+        block_file(&watermark);
+        let results_before = {
+            let mut rt = group.runtime.lock().unwrap();
+            rt.node.commit_index = idx;
+            rt.node.match_index.insert(2, idx);
+            rt.leader_results_through()
+        };
+        assert!(group.apply_committed().is_err());
+        assert!(group.claim_halted_leader_handoff().is_none(), "one election timeout must pass");
+        thread::sleep(Duration::from_millis(320));
+        assert!(group.apply_committed().is_err());
+        {
+            let mut rt = group.runtime.lock().unwrap();
+            rt.peer_last_ack.insert(2, Instant::now());
+            assert!(!rt.apply_halted);
+            assert_eq!(rt.leader_results_through(), results_before);
+        }
+        let (_, halted_at, targets) = group.claim_halted_leader_handoff().expect("a hand-off");
+        assert_eq!(halted_at, applied + 1);
+        assert_eq!(targets.iter().map(|t| t.0).collect::<Vec<_>>(), vec![2]);
+
+        // The watermark can be written again: nothing is left to hand off.
+        unblock_file(&watermark);
+        group.apply_committed().unwrap();
+        let rt = group.runtime.lock().unwrap();
+        assert!(rt.stuck_apply().is_none());
+        assert_eq!(rt.persisted_applied_index, idx);
+        drop(rt);
+        drop((group, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cluster_moves_leadership_off_a_replica_whose_raft_log_cannot_grow() {
+        let dir = temp_dir("cluster");
+        let nodes: Vec<Arc<MultiRaftClusterNode>> = (1..=3u64)
+            .map(|id| {
+                let mut cfg = MultiRaftNodeConfig::new(id, "127.0.0.1:0", dir.join(format!("n{id}")));
+                cfg.heartbeat_ms = 40;
+                cfg.election_timeout_ms = 500;
+                MultiRaftClusterNode::spawn(cfg).unwrap()
+            })
+            .collect();
+        let mut dbs = Vec::new();
+        for node in &nodes {
+            let peers = nodes
+                .iter()
+                .filter(|o| o.node_id() != node.node_id())
+                .map(|o| (o.node_id(), o.addr().to_string()))
+                .collect();
+            let db = Arc::new(
+                TrajectDb::open(DbConfig::new(dir.join(format!("db{}", node.node_id())))).unwrap(),
+            );
+            node.add_shard(0, peers, db.clone(), None).unwrap();
+            dbs.push(db);
+        }
+        let replicas = nodes
+            .iter()
+            .map(|n| {
+                ShardReplicaEndpoint::new(
+                    n.node_id(),
+                    0,
+                    format!("http://{}", n.addr()),
+                    n.addr().to_string(),
+                )
+            })
+            .collect();
+        let router =
+            ShardLeaderRouter::with_replicas(HashMap::from([(0u32, replicas)]), None, "localhost");
+        let sql = |sql: String| {
+            router.propose_cmd_with_failover(
+                0,
+                &MultiRaftCmd::execute_ddl(0, sql, None),
+                None,
+                Duration::from_secs(3),
+            )
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let first = loop {
+            if let Ok(receipt) = sql("CREATE TABLE IF NOT EXISTS t (id Int64) ENGINE = MergeTree ORDER BY id".into()) {
+                break receipt;
+            }
+            assert!(Instant::now() < deadline, "the cluster never accepted a write");
+        };
+        let old = (first.leader_id - 1) as usize;
+        // Both followers have the table and acknowledged recently.
+        while nodes.iter().any(|n| n.shard_status(0).unwrap().last_applied < first.index) {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(20));
+        }
+        block_file(&nodes[old].shard_group(0).unwrap().persist_dir.join("raft_log.bin"));
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut last = first.clone();
+        for id in 0..10 {
+            last = loop {
+                match sql(format!("INSERT INTO t (id) VALUES ({id})")) {
+                    Ok(receipt) => break receipt,
+                    Err(e) => assert!(Instant::now() < deadline, "row {id}: {e:?}"),
+                }
+            };
+        }
+        assert_ne!(last.leader_id, first.leader_id);
+        assert!(last.term > first.term);
+        for i in (0..3).filter(|&i| i != old) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while nodes[i].shard_status(0).unwrap().last_applied < last.index {
+                assert!(Instant::now() < deadline, "node {i} did not catch up");
+                thread::sleep(Duration::from_millis(20));
+            }
+            let rows = dbs[i].query("SELECT count(DISTINCT id) FROM t").unwrap().rows;
+            assert_eq!(rows, vec![vec![JsonValue::Int(10)]], "node {i}");
+        }
+        for node in &nodes {
+            node.stop();
+        }
+        drop((nodes, dbs, router));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
