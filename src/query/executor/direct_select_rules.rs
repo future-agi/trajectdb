@@ -789,7 +789,7 @@ fn check_charge(
     groups: usize,
     scratch_bytes: usize,
     segment: impl Fn(u64) -> Vec<Span>,
-) {
+) -> TestDb {
     let db = open(tag);
     let mut few = Vec::new();
     for n in 0..40 {
@@ -825,6 +825,7 @@ fn check_charge(
             );
         }
     }
+    db
 }
 
 #[test]
@@ -851,6 +852,62 @@ fn time_bucket_group_by_releases_its_segment_scratch() {
         60 * 8_192,
         minutes,
     );
+}
+
+#[test]
+fn flat_time_bucket_group_by_releases_its_segment_scratch() {
+    // A fixed step and more than 256 rows in a segment select the flat bucket array.
+    let minutes = |n: u64| {
+        (0..300)
+            .map(|i| {
+                let mut span = trace_span(TraceId([1; 16]), n * 300 + i);
+                span.start_ns = 1_700_000_040_000_000_000 + (i % 60) * 60_000_000_000;
+                span.end_ns = span.start_ns + 1;
+                span
+            })
+            .collect()
+    };
+    let bucket = "SELECT DATE_TRUNC('minute', start_time) AS m, uniq(name) FROM spans";
+    let db = check_charge(
+        "flat_bucket_scratch",
+        &[
+            &format!("{bucket} GROUP BY m"),
+            &format!("{bucket} WHERE name != 'none' GROUP BY m"),
+        ],
+        60,
+        60 * 64,
+        minutes,
+    );
+    let counts = rows(
+        &db,
+        "SELECT DATE_TRUNC('minute', start_time) AS m, count(), countIf(name != 'none') \
+         FROM spans GROUP BY m",
+    );
+    assert_eq!(counts.len(), 60);
+    assert!(counts.iter().all(|r| r[1..] == [JsonValue::Int(200), JsonValue::Int(200)]));
+}
+
+#[test]
+fn trace_id_group_by_releases_merged_slots_and_keeps_its_groups_charged() {
+    // Every segment holds the same 40 traces.
+    let traces = |n: u64| {
+        (0..200)
+            .map(|i| trace_span(TraceId([(i / 5) as u8 + 1; 16]), n * 200 + i))
+            .collect()
+    };
+    let uniq = "SELECT trace_id, uniq(name) FROM spans";
+    let sqls = [
+        format!("{uniq} GROUP BY trace_id"),
+        format!("{uniq} WHERE name != 'none' GROUP BY trace_id"),
+    ];
+    let sqls: Vec<&str> = sqls.iter().map(String::as_str).collect();
+    let db = check_charge("trace_scratch", &sqls, 40, 40 * 8_192, traces);
+    // Each group holds a sketch of 8 KiB, and the slot was its only charge.
+    for sql in &sqls {
+        let direct = charged(&db, sql, None);
+        assert!(direct >= 40 * 8_192, "{sql}: {direct}");
+        assert_eq!(rows(&db, sql).len(), 40);
+    }
 }
 
 #[test]

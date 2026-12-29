@@ -134520,6 +134520,7 @@ fn try_vectorized_span_aggregation(
                 Vec::with_capacity(init_cap.min(4_096));
             let mut last_tid: Option<TraceId> = None;
             let mut last_slot: usize = 0;
+            let slot_bytes = per_group_acc_bytes + 48;
             let mut handle_tid_row = |i: usize| -> Result<()> {
                 let tid = tids[i];
                 let slot_idx = if last_tid == Some(tid) {
@@ -134528,7 +134529,7 @@ fn try_vectorized_span_aggregation(
                     let s = if let Some(&idx) = by_tid.get(&tid) {
                         idx
                     } else {
-                        qctx.reserve_memory(per_group_acc_bytes + 48)?;
+                        qctx.reserve_memory(slot_bytes)?;
                         let idx = slots.len();
                         slots.push((tid, i as u32, make_accs()));
                         by_tid.insert(tid, idx);
@@ -134564,6 +134565,9 @@ fn try_vectorized_span_aggregation(
                     }
                 }
             }
+            // A slot's charge moves to the group it becomes. Only a slot merged into a group that
+            // is already charged is scratch.
+            let mut scratch_bytes = 0usize;
             for (tid, first_row, accs) in slots {
                 let disp = if let Some(rc) = raw_tid_col
                     && let Some(JsonValue::String(raw)) = rc.get_row(first_row)
@@ -134576,10 +134580,17 @@ fn try_vectorized_span_aggregation(
                 let key = vec![TypedGroupKey::Str(disp)];
                 if let Some(existing) = local.get_mut(&key) {
                     merge_accs(existing, accs)?;
+                    scratch_bytes = scratch_bytes.saturating_add(slot_bytes);
                 } else {
+                    if direct {
+                        let group_bytes = per_group_acc_bytes + group_key_bytes(&key);
+                        qctx.reserve_memory(group_bytes.saturating_sub(slot_bytes))?;
+                        qctx.release_memory(slot_bytes.saturating_sub(group_bytes));
+                    }
                     local.insert(key, accs);
                 }
             }
+            release_scratch(scratch_bytes);
             return Ok(());
         }
 
@@ -136067,7 +136078,7 @@ fn try_vectorized_span_aggregation(
                         if let Some(existing) = local.get_mut(&key) {
                             merge_accs(existing, accs)?;
                         } else {
-                            qctx.reserve_memory(per_group_acc_bytes + 16)?;
+                            qctx.reserve_memory(per_group_acc_bytes + new_key_bytes(&key, 16))?;
                             local.insert(key, accs);
                         }
                     }
@@ -136076,14 +136087,16 @@ fn try_vectorized_span_aggregation(
                         if let Some(existing) = local.get_mut(&key) {
                             merge_accs(existing, accs)?;
                         } else {
-                            qctx.reserve_memory(per_group_acc_bytes + 16)?;
+                            qctx.reserve_memory(per_group_acc_bytes + new_key_bytes(&key, 16))?;
                             local.insert(key, accs);
                         }
                     }
                     return Ok(());
                 }
 
-                qctx.reserve_memory(span.saturating_mul(std::mem::size_of::<Option<Vec<Acc>>>()))?;
+                let mut scratch_bytes =
+                    span.saturating_mul(std::mem::size_of::<Option<Vec<Acc>>>());
+                qctx.reserve_memory(scratch_bytes)?;
                 let mut flat_accs: Vec<Option<Vec<Acc>>> = (0..span).map(|_| None).collect();
                 let mut overflow_b: FastHashMap<i64, Vec<Acc>> =
                     HashMap::with_hasher(FastBuildHasher::new());
@@ -136110,6 +136123,7 @@ fn try_vectorized_span_aggregation(
                                 existing
                             } else {
                                 qctx.reserve_memory(per_slot_struct_bytes)?;
+                                scratch_bytes = scratch_bytes.saturating_add(per_slot_struct_bytes);
                                 flat_accs[slot].insert(make_accs())
                             };
                             cur_lo = lo;
@@ -136122,7 +136136,9 @@ fn try_vectorized_span_aggregation(
                     let accs = if let Some(existing) = overflow_b.get_mut(&b) {
                         existing
                     } else {
-                        qctx.reserve_memory(per_group_acc_bytes + 16)?;
+                        let entry_bytes = per_group_acc_bytes + 16;
+                        qctx.reserve_memory(entry_bytes)?;
+                        scratch_bytes = scratch_bytes.saturating_add(entry_bytes);
                         overflow_b.entry(b).or_insert_with(&make_accs)
                     };
                     update_row_accs(accs, &proj, &shredded, &cond_masks, i)
@@ -136158,7 +136174,7 @@ fn try_vectorized_span_aggregation(
                         if let Some(existing) = local.get_mut(&key) {
                             merge_accs(existing, accs)?;
                         } else {
-                            qctx.reserve_memory(per_group_acc_bytes + 16)?;
+                            qctx.reserve_memory(per_group_acc_bytes + new_key_bytes(&key, 16))?;
                             local.insert(key, accs);
                         }
                     }
@@ -136168,10 +136184,11 @@ fn try_vectorized_span_aggregation(
                     if let Some(existing) = local.get_mut(&key) {
                         merge_accs(existing, accs)?;
                     } else {
-                        qctx.reserve_memory(per_group_acc_bytes + 16)?;
+                        qctx.reserve_memory(per_group_acc_bytes + new_key_bytes(&key, 16))?;
                         local.insert(key, accs);
                     }
                 }
+                release_scratch(scratch_bytes);
                 return Ok(());
             } else {
                 let mut by_b: FastHashMap<i64, Vec<Acc>> = HashMap::with_capacity_and_hasher(
