@@ -15593,6 +15593,198 @@ fn build_multi_shard_insert_error_response_with_hints(
     )
 }
 
+/// The shard key of one keyed-write item: its `key_field`, or for trace-keyed items without one
+/// the trace ID derived from the session. `None` when the item has neither.
+fn keyed_write_shard_key(v: &JsonValue, key_field: &str) -> Option<String> {
+    let text = |key: &str| v.get(key).and_then(|x| x.as_str());
+    if let Some(key) = text(key_field).filter(|s| !s.is_empty()) {
+        return Some(canonical_shard_key(key));
+    }
+    if key_field != "trace_id" {
+        return None;
+    }
+    v.get("session_id")
+        .or_else(|| v.get("trace_session_id"))
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|session| crate::model::eval::derive_session_trace_id(session).to_hex())
+}
+
+fn keyed_write_send_error(e: &DbError) -> HttpResponse {
+    let msg = e.to_string();
+    let code = if msg.contains("413") { 413 } else { 502 };
+    HttpResponse::error_json(code, &msg)
+}
+
+/// The turns of one shard: its endpoints and each turn with its position in the request.
+type VoiceTurnShardGroup = (Vec<String>, Vec<(usize, JsonValue)>);
+type VoiceTurnShardOutcome = (u32, Vec<usize>, Result<(u16, Vec<u8>)>);
+
+/// Store a JSON array of voice turns, each on the shard that owns its trace. Nothing is sent when
+/// an item is malformed. When every turn belongs to one shard the request goes out like any other
+/// keyed write and that shard's reply is returned unchanged. Otherwise the reply lists the saved
+/// turns in request order, or names the shards that committed and the ones that failed.
+///
+/// `deterministic` pins the turn IDs and timestamps here, before a Raft proposal or a dual write,
+/// so every replica stores the same rows.
+fn route_voice_turn_array(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    fwd_hdrs: &[(String, String)],
+    ring: &ConsistentHashRing,
+    items: &[JsonValue],
+    deterministic: bool,
+) -> HttpResponse {
+    let target_path = full_target_path(req);
+    let mut groups: BTreeMap<u32, VoiceTurnShardGroup> = BTreeMap::new();
+    let mut first_key: Option<String> = None;
+    let mut one_key = true;
+    let mut changed = deterministic;
+    let shared_random_key = TraceId::new_random().to_hex();
+    for (idx, item) in items.iter().enumerate() {
+        if !matches!(item, JsonValue::Object(_)) {
+            return HttpResponse::error_json(400, "voice turn must be a JSON object");
+        }
+        if let Err(e) = crate::multimodal::voice::VoiceTurn::from_json(item) {
+            return HttpResponse::error_json(400, &e.to_string());
+        }
+        let key = keyed_write_shard_key(item, "trace_id")
+            .unwrap_or_else(|| shared_random_key.clone());
+        let mut turn = item.clone();
+        if let JsonValue::Object(ref mut obj) = turn
+            && obj
+                .get("trace_id")
+                .and_then(|v| v.as_str())
+                .is_none_or(str::is_empty)
+        {
+            // Without a trace ID the shard would make up its own, which another shard may own.
+            obj.insert("trace_id".into(), JsonValue::String(key.clone()));
+            changed = true;
+        }
+        if deterministic {
+            // The stamp matches the bare route path, so a query string must not reach it.
+            stamp_deterministic_keyed_write_body(&req.path, &mut turn, &key);
+        }
+        let Some(sg) = ring.route(&key) else {
+            return HttpResponse::error_json(500, "empty shard ring");
+        };
+        groups
+            .entry(sg.shard_id)
+            .or_insert_with(|| (sg.endpoints.clone(), Vec::new()))
+            .1
+            .push((idx, turn));
+        one_key &= first_key.get_or_insert_with(|| key.clone()) == &key;
+    }
+    state.routed_writes.fetch_add(1, Ordering::Relaxed);
+    let array_body = |turns: Vec<(usize, JsonValue)>| {
+        JsonValue::Array(turns.into_iter().map(|(_, turn)| turn).collect())
+            .to_canonical_string()
+            .into_bytes()
+    };
+
+    if groups.len() == 1
+        && let Some((sid, (eps, turns))) = groups.pop_first()
+        && let Some(key) = first_key
+    {
+        let body = if changed { array_body(turns) } else { req.body.clone() };
+        // A stale-route refusal is resent by the new ring only when one key owns every turn.
+        let (_, sent) = send_keyed_write_rerouting_stale(
+            state,
+            &key,
+            sid,
+            &eps,
+            &req.method,
+            &target_path,
+            &body,
+            fwd_hdrs,
+            one_key,
+        );
+        return match sent {
+            Ok((status, body)) => {
+                HttpResponse::bytes(status, "application/json; charset=utf-8", body)
+            }
+            Err(e) => keyed_write_send_error(&e),
+        };
+    }
+
+    let target_path = target_path.as_str();
+    let outcomes: Vec<VoiceTurnShardOutcome> = thread::scope(|scope| {
+        let handles: Vec<_> = groups
+            .into_iter()
+            .map(|(sid, (eps, turns))| {
+                let indices: Vec<usize> = turns.iter().map(|(idx, _)| *idx).collect();
+                let hdrs = derive_shard_headers(fwd_hdrs, sid);
+                let body = array_body(turns);
+                let handle = scope.spawn(move || {
+                    send_shard_write(state, sid, &eps, &req.method, target_path, &body, &hdrs)
+                });
+                (sid, indices, handle)
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|(sid, indices, handle)| {
+                let result = handle.join().unwrap_or_else(|_| {
+                    Err(DbError::Http("voice turn shard worker panicked".into()))
+                });
+                (sid, indices, result)
+            })
+            .collect()
+    });
+    let mut committed = Vec::new();
+    let mut failed: Vec<(u32, String)> = Vec::new();
+    let mut first_code = 502u16;
+    let mut hints = ShardRetryHints::default();
+    let mut saved: Vec<Option<JsonValue>> = vec![None; items.len()];
+    for (sid, indices, result) in outcomes {
+        match result {
+            Ok((200..=299, body)) => {
+                // The rows are stored even if the reply cannot be read.
+                committed.push(sid);
+                let parsed = std::str::from_utf8(&body)
+                    .ok()
+                    .and_then(|s| json::parse(s).ok());
+                match parsed {
+                    Some(JsonValue::Array(rows)) if rows.len() == indices.len() => {
+                        for (idx, row) in indices.into_iter().zip(rows) {
+                            saved[idx] = Some(row);
+                        }
+                    }
+                    _ => failed.push((
+                        sid,
+                        "stored the turns but did not return one row for each".into(),
+                    )),
+                }
+            }
+            Ok((code, body)) => {
+                if failed.is_empty() {
+                    first_code = code;
+                }
+                hints.observe_body(&body);
+                failed.push((sid, format!("HTTP {code}: {}", String::from_utf8_lossy(&body))));
+            }
+            Err(e) => {
+                hints.observe_error(&e);
+                let msg = e.to_string();
+                if failed.is_empty() && msg.contains("413") {
+                    first_code = 413;
+                }
+                failed.push((sid, msg));
+            }
+        }
+    }
+    if !failed.is_empty() {
+        return build_multi_shard_insert_error_response_with_hints(
+            first_code,
+            &committed,
+            &failed,
+            &hints,
+        );
+    }
+    let rows: Vec<JsonValue> = saved.into_iter().flatten().collect();
+    HttpResponse::json(201, JsonValue::Array(rows).to_canonical_string())
+}
+
 fn route_keyed_write(
     state: &CoordinatorState,
     req: &HttpRequest,
@@ -15867,27 +16059,23 @@ fn route_keyed_write(
         }
     }
 
+    if req.path == "/api/v1/voice/turns"
+        && let Some(JsonValue::Array(items)) = parsed_body.as_ref()
+        && !items.is_empty()
+    {
+        return route_voice_turn_array(
+            state,
+            req,
+            fwd_hdrs,
+            &ring,
+            items,
+            state.multi_raft_router.is_some() || dual_write_target.is_some(),
+        );
+    }
+
     let key = parsed_body
         .as_ref()
-        .and_then(|v| {
-            v.get(key_field)
-                .and_then(|x| x.as_str())
-                .filter(|st| !st.is_empty())
-                .map(canonical_shard_key)
-                .or_else(|| {
-                    if key_field == "trace_id" {
-                        v.get("session_id")
-                            .or_else(|| v.get("trace_session_id"))
-                            .and_then(|x| x.as_str())
-                            .filter(|st| !st.is_empty())
-                            .map(|sess| {
-                                crate::model::eval::derive_session_trace_id(sess).to_hex()
-                            })
-                    } else {
-                        None
-                    }
-                })
-        })
+        .and_then(|v| keyed_write_shard_key(v, key_field))
         .unwrap_or_else(|| TraceId::new_random().to_hex());
     let primary_sg = match ring.route(&key) {
         Some(sg) => sg,
@@ -15979,11 +16167,7 @@ fn route_keyed_write(
             }
             HttpResponse::bytes(status, "application/json; charset=utf-8", resp_body)
         }
-        Err(e) => {
-            let msg = e.to_string();
-            let code = if msg.contains("413") { 413 } else { 502 };
-            HttpResponse::error_json(code, &msg)
-        }
+        Err(e) => keyed_write_send_error(&e),
     }
 }
 
@@ -64901,6 +65085,70 @@ mod tests {
         assert_eq!(register_shard_failure_action(true, Some(&omitted), 3), Retry);
         assert_eq!(register_shard_failure_action(true, None, 3), Retry);
         assert_eq!(register_shard_failure_action(false, None, 3), Retry);
+    }
+
+    /// A stale-route refusal of a voice turn array is resent by the new ring when one key owns
+    /// every turn, and goes back to the caller when several do.
+    #[test]
+    fn stale_route_refusal_of_a_voice_turn_array_is_resent_for_one_key_only() {
+        const REFUSAL: &str =
+            r#"{"error":"stale route","error_class":"stale_route","min_route_epoch":5}"#;
+        let writes = Arc::new(AtomicU64::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let shard = listener.local_addr().unwrap().to_string();
+        let counted = Arc::clone(&writes);
+        let _ = thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let _ = s.set_read_timeout(Some(Duration::from_millis(300)));
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = s.read(&mut chunk) {
+                    raw.extend_from_slice(&chunk[..n]);
+                    if n == 0 || raw.ends_with(b"}]") {
+                        break;
+                    }
+                }
+                let (code, body) = if !raw.starts_with(b"POST /api/v1/voice/turns") {
+                    (200, "{}")
+                } else if counted.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
+                    (409, REFUSAL)
+                } else {
+                    (201, r#"[{"turn_id":"resent"}]"#)
+                };
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let ep = format!("http://{shard}");
+        let topology = r#"{"epoch":5,"shards":{}}"#.to_string();
+        let raft = spawn_raft_cp_stub((200, "{}".into()), topology);
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.raft_http_endpoints = vec![format!("http://{raft}")];
+        let coord =
+            spawn_coordinator_with_config(parse_shard_spec(&format!("0={ep}")).unwrap(), cfg)
+                .unwrap();
+        let post = |body: &str| {
+            let req = HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/voice/turns".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: body.as_bytes().to_vec(),
+            };
+            route_keyed_write(coord.state(), &req, "trace_id", &[])
+        };
+        let same = post(r#"[{"session_id":"s","turn_id":"a"},{"session_id":"s","turn_id":"b"}]"#);
+        assert_eq!(same.status, 201, "{}", String::from_utf8_lossy(&same.body));
+        assert_eq!(writes.load(Ordering::SeqCst), 2, "refused once, then resent");
+        let two = post(r#"[{"session_id":"s","turn_id":"a"},{"session_id":"t","turn_id":"b"}]"#);
+        assert_eq!(two.status, 409);
+        assert_eq!(two.body, REFUSAL.as_bytes());
+        assert_eq!(writes.load(Ordering::SeqCst), 3, "not resent");
+        drop(coord);
     }
 
     /// Minimal Raft control-plane stand-in: `POST /propose` answers `propose`, every other
