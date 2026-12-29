@@ -363,3 +363,32 @@ draining smaller clusters (`max(0, raft.replicas - 1)` for 1 or 2 members).
 {{- max 0 (sub $replicas 1) -}}
 {{- end -}}
 {{- end -}}
+
+{{- /*
+Env entry that holds storage formats at the level of the previous release. Every container that opens
+/data has to carry it, because the first start without it cannot be undone. A value that is neither
+true/1 nor false/0/empty fails the render; "off" renders nothing, so a variable that an operator keeps
+in the object-store Secret still applies.
+*/ -}}
+{{- define "trajectdb.preserveDowngradeEnv" -}}
+{{- $v := toString (.Values.shards.preserveDowngrade | default false) | trim | lower -}}
+{{- if or (eq $v "true") (eq $v "1") -}}
+- name: TRAJECTDB_RAFT_PRESERVE_DOWNGRADE
+  value: "1"
+{{- else if not (or (eq $v "false") (eq $v "0") (eq $v "")) -}}
+{{- fail (printf "shards.preserveDowngrade must be true or false, got %q" (toString .Values.shards.preserveDowngrade)) -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+Bytes of a Kubernetes storage quantity (`.value`, named `.name` in errors) as a decimal number.
+*/ -}}
+{{- define "trajectdb.quantityBytes" -}}
+{{- $s := toString .value | trim -}}
+{{- if not (regexMatch "^[0-9]+([.][0-9]+)?(Ki|Mi|Gi|Ti|Pi|k|M|G|T|P)?$" $s) -}}
+{{- fail (printf "%s must be a storage quantity such as 50Gi, got %q" .name $s) -}}
+{{- end -}}
+{{- $unit := regexFind "[A-Za-z]+$" $s -}}
+{{- $factor := get (dict "x" 1 "xKi" 1024 "xMi" 1048576 "xGi" 1073741824 "xTi" 1099511627776 "xPi" 1125899906842624 "xk" 1000 "xM" 1000000 "xG" 1000000000 "xT" 1000000000000 "xP" 1000000000000000) (printf "x%s" $unit) -}}
+{{- printf "%.0f" (mulf (float64 (trimSuffix $unit $s)) (float64 $factor)) -}}
+{{- end -}}

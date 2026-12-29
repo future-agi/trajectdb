@@ -159,6 +159,21 @@ shards:
   # stateless shard restores its roles from the object store at each start, not from /data.
   rolesCheck:
     enabled: false
+  # Opt-in disk cache for object-store reads (--nvme-cache-dir). It has its own generic ephemeral
+  # volume outside /data, because an online backup copies every file below /data. The cache
+  # survives a container restart but not a replaced pod.
+  nvmeCache:
+    enabled: false
+    size: "50Gi"
+    # Empty means shards.storageClassName. If that is empty too, the cluster default class applies.
+    storageClass: ""
+    # Cache capacity in MiB. It must be smaller than size.
+    maxBytesMb: 40960
+  # Sets TRAJECTDB_RAFT_PRESERVE_DOWNGRADE=1 in every shard container that opens /data. Set it in the same
+  # `helm upgrade` that brings the new image, keep it while an in-place rollback must stay possible,
+  # then set it back to false. It does not undo a migration or an adoption that already happened.
+  # Any value except true or false fails the render.
+  preserveDowngrade: false
 
 coordinator:
   # With coordinator.hpa.enabled=true, this is only the start value; tools that render without a cluster should ignore spec.replicas.

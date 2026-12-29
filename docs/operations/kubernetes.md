@@ -89,7 +89,10 @@ helm template trajectdb deploy/helm/trajectdb -n trajectdb \
 | `engine.blockCacheMb`, `engine.maxQueryMs`, `engine.maxQueryMemoryMb`, `engine.rateLimitRps` | Shards and readers |
 | `engine.workers`, `engine.walFsyncEvery`, `engine.piiRedact`, `engine.scrubIntervalSecs` | Shards |
 | `objectStore.publishIntervalMs` | Shards, only with `statelessS3.enabled=false` |
+| `shards.preserveDowngrade`, `shards.nvmeCache` | Shards |
 | `engine.compactIntervalSecs`, `engine.gcGraceSecs`, `engine.keepManifests` | Compactors. With `statelessS3.enabled=true`, `engine.gcGraceSecs` also restarts the shards. |
+
+`shards.preserveDowngrade=true` sets `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE=1` in the shard container and, with `shards.rolesCheck.enabled=true`, in the init container that opens `/data` before it. Read [Helm and Kubernetes manifests](upgrades.md#helm-kubernetes) before you use it.
 
 `objectStore.uri`, `objectStore.endpoint` and `objectStore.region` decide where data is stored. The upgrade restarts no pod for them, except the PostgreSQL mirror for a new `objectStore.uri`. A running pod keeps the old value. A container that starts later, for any reason, and the next garbage collection job use the new one. To move to another bucket:
 

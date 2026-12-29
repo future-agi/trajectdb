@@ -116,7 +116,9 @@ spec:
             - name: health
               containerPort: 8081
           # Guaranteed QoS (requests == limits) prevents CFS throttling on hot ingest paths;
-          # petabyte capacity lives in S3-primary while local NVMe serves hot WAL & LRU cache.
+          # petabyte capacity lives in S3-primary while the local NVMe volume holds the WAL and local
+          # state. Object-store reads are cached in RAM only (TRAJECTDB_BLOCK_CACHE_MB), unless
+          # --nvme-cache-dir names a directory on its own volume, never one under /data.
           resources:
             requests:
               cpu: "4"
