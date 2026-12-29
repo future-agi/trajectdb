@@ -283,6 +283,7 @@ helm upgrade trajectdb deploy/helm/trajectdb -n trajectdb \
 
 - **Raw Kubernetes coordinator manifest (`deploy/kubernetes/coordinator-deployment.yaml`).** When upgrading an existing cluster whose `kubectl.kubernetes.io/last-applied-configuration` annotation still contains `spec.replicas`, remove `spec.replicas` first with `kubectl -n trajectdb apply edit-last-applied deployment/trajectdb-coordinator` and then run a normal `kubectl apply` so the Deployment is not temporarily reset to 1 pod before the HPA scales back up.
 - **Helm Raft PDB default with reused values.** Operators who keep old values (`--reuse-values` or a copied values file) and do not run three Raft members must pass `--set raft.minAvailable=` (empty) to adopt the derived Raft `PodDisruptionBudget` default.
+- **Raw Kubernetes health port and coordinator policy.** Service `trajectdb` now has only port 4318. Scrape the coordinator at `trajectdb-health:8081`. `networkpolicy.yaml` now also selects the coordinator. Port 8081 accepts only the `monitoring` namespace, and egress is limited to shards on 4318, Raft on 7001, DNS and 443. Before you apply it, add a rule if your Prometheus runs in another namespace or your OIDC provider uses another port.
 
 ## Downgrade and rollback {#rollback}
 
