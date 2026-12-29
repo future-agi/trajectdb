@@ -23255,13 +23255,13 @@ fn handle_analytics_kv_cache(
         && ip.is_finite()
         && ip >= 0.0
     {
-        cfg.input_price_per_1m = ip;
+        cfg.input_price_per_1m = Some(ip);
     }
     if let Some(cp) = parse_query_param(&req.query, "cached_price").and_then(|s| s.parse::<f64>().ok())
         && cp.is_finite()
         && cp >= 0.0
     {
-        cfg.cached_price_per_1m = cp;
+        cfg.cached_price_per_1m = Some(cp);
     }
     if let Some(mc) = parse_query_param(&req.query, "limit").and_then(|s| s.parse::<usize>().ok()) {
         cfg.max_cliffs = mc.clamp(1, 500);
