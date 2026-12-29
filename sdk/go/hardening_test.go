@@ -1806,6 +1806,153 @@ func TestQueryResponsePreservesAdditionalOutput(t *testing.T) {
 	}
 }
 
+// scriptedServer answers each request with reply(call, rows); status 0 drops the reply.
+func scriptedServer(t *testing.T, reply func(call int, rows int) (int, string)) (string, *atomic.Int32) {
+	t.Helper()
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body struct {
+			Spans []map[string]any
+		}
+		_ = json.Unmarshal(raw, &body)
+		status, text := reply(int(calls.Add(1)), len(body.Spans))
+		if status == 0 {
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Errorf("hijack: %v", err)
+				return
+			}
+			_ = conn.Close()
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, text)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL, &calls
+}
+
+func TestCommittedBodyAndLostReplyThen500AreAmbiguous(t *testing.T) {
+	newClient := func(t *testing.T, url string, batch bool) *Client {
+		t.Helper()
+		cli, err := NewClient(ClientConfig{
+			BaseURL: url, MaxRetries: 1, BackoffBase: time.Millisecond, BackoffMax: 2 * time.Millisecond,
+			BatchExport: batch, BatchSize: 16, BatchFlushInterval: time.Minute,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(cli.Close)
+		return cli
+	}
+	wantAmbiguous := func(t *testing.T, err error, status int) *AmbiguousWriteError {
+		t.Helper()
+		var amb *AmbiguousWriteError
+		if !errors.As(err, &amb) || amb.Status != status {
+			t.Fatalf("expected AmbiguousWriteError(%d), got %T: %v", status, err, err)
+		}
+		return amb
+	}
+	export := func(t *testing.T, url string, spans int) *BatchSpanProcessor {
+		t.Helper()
+		p := newClient(t, url, true).BatchProcessor
+		for i := 0; i < spans; i++ {
+			if !p.Enqueue(map[string]any{"name": fmt.Sprintf("span-%d", i)}) {
+				t.Fatal("unexpected drop")
+			}
+		}
+		if err := p.Flush(context.Background()); err != nil {
+			t.Fatalf("batch stayed pending: %v", err)
+		}
+		return p
+	}
+	ctx := context.Background()
+
+	t.Run("committed_body", func(t *testing.T) {
+		url, calls := scriptedServer(t, func(int, int) (int, string) {
+			return 500, `{"error":"write committed at raft_index=7","committed":true,"retryable":false}`
+		})
+		_, err := newClient(t, url, false).Query(ctx, "UPDATE t SET x = 1")
+		wantAmbiguous(t, err, 500)
+		if calls.Load() != 1 {
+			t.Fatalf("sent %d requests, want 1", calls.Load())
+		}
+	})
+	t.Run("lost_reply_then_500", func(t *testing.T) {
+		url, calls := scriptedServer(t, func(call, _ int) (int, string) {
+			if call == 1 {
+				return 0, ""
+			}
+			return 500, `{"error":"storage error"}`
+		})
+		_, err := newClient(t, url, false).IngestSpan(ctx, map[string]any{"name": "lost"})
+		if amb := wantAmbiguous(t, err, 500); amb.IdempotencyKey == "" {
+			t.Fatal("the error must carry the idempotency key")
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("sent %d requests, want 2", calls.Load())
+		}
+	})
+	t.Run("definite_errors_stay_definite", func(t *testing.T) {
+		for status, text := range map[int]string{
+			400: `{"error":"bad value {\"committed\": true}"}`,
+			500: `{"error":"storage error"}`,
+		} {
+			url, _ := scriptedServer(t, func(int, int) (int, string) { return status, text })
+			_, err := newClient(t, url, false).Query(ctx, "UPDATE t SET x = 1")
+			var he *HTTPError
+			if !errors.As(err, &he) || he.Status != status {
+				t.Fatalf("expected HTTPError(%d), got %T: %v", status, err, err)
+			}
+		}
+	})
+	t.Run("unkeyed_delete_reported_by_the_server", func(t *testing.T) {
+		url, _ := scriptedServer(t, func(int, int) (int, string) {
+			return 500, `{"error":"wal fsync failed","ambiguous":true}`
+		})
+		_, err := newClient(t, url, false).doRaw(ctx, http.MethodDelete, "/api/v1/streaming/sources/s", nil)
+		wantAmbiguous(t, err, 500)
+	})
+	t.Run("batch_413_after_lost_reply_is_split", func(t *testing.T) {
+		url, _ := scriptedServer(t, func(call, rows int) (int, string) {
+			switch {
+			case call == 1:
+				return 0, ""
+			case rows > 2:
+				return 413, `{"error":"too large"}`
+			}
+			return 200, `{}`
+		})
+		if p := export(t, url, 4); p.ExportedSpans() != 4 || p.FailedSpans() != 0 {
+			t.Fatalf("exported %d, failed %d, want 4 and 0", p.ExportedSpans(), p.FailedSpans())
+		}
+	})
+	t.Run("batch_plain_409_after_lost_reply_fails_at_once", func(t *testing.T) {
+		url, calls := scriptedServer(t, func(call, _ int) (int, string) {
+			if call == 1 {
+				return 0, ""
+			}
+			return 409, `{"error":"conflict"}`
+		})
+		p := export(t, url, 2)
+		if p.FailedSpans() != 2 || calls.Load() != 2 {
+			t.Fatalf("failed %d after %d requests, want 2 and 2", p.FailedSpans(), calls.Load())
+		}
+	})
+	t.Run("batch_413_reported_ambiguous_is_not_split", func(t *testing.T) {
+		url, calls := scriptedServer(t, func(int, int) (int, string) {
+			return 413, `{"error":"unknown","ambiguous":true}`
+		})
+		p := export(t, url, 4)
+		if p.ExportedSpans() != 0 || p.FailedSpans() != 4 || calls.Load() != 1 {
+			t.Fatalf("exported %d, failed %d after %d requests, want 0, 4 and 1",
+				p.ExportedSpans(), p.FailedSpans(), calls.Load())
+		}
+	})
+}
+
 func TestServerReportedAmbiguousWriteReturnsAmbiguousWriteError(t *testing.T) {
 	// 1. HTTP 500 with SQLSTATE 40003 / outcome_unknown=true returns AmbiguousWriteError.
 	t.Run("sqlstate_40003_500", func(t *testing.T) {

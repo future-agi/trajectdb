@@ -2507,6 +2507,151 @@ async function testIngestSpanKeepsCallerEndAliases(): Promise<void> {
   }
 }
 
+async function testAmbiguousWriteOutcomes(): Promise<void> {
+  type Reply = [status: number, body: string] | undefined;
+  for (const [label, ClientCtor, AmbigErrCtor, HttpErrCtor] of [
+    ["src", TrajectClient, AmbiguousWriteError, TrajectHttpError],
+    ["dist", DistTrajectClient, DistAmbiguousWriteError, DistTrajectHttpError],
+  ] as const) {
+    // `answer(call, names)` returns the reply, or undefined to drop it.
+    const serve = async (answer: (call: number, names: string[]) => Reply) => {
+      let calls = 0;
+      const srv = await startServer(async (req, res) => {
+        const raw = (await readBody(req)).toString("utf8");
+        const rows = raw ? ((JSON.parse(raw) as { spans?: Array<{ name: string }> }).spans ?? []) : [];
+        calls += 1;
+        const reply = answer(calls, rows.map((r) => r.name));
+        if (!reply) {
+          req.socket.destroy();
+          return;
+        }
+        const data = Buffer.from(reply[1]);
+        res.writeHead(reply[0], { "Content-Type": "application/json", "Content-Length": data.length });
+        res.end(data);
+      });
+      return { url: srv.url, close: srv.close, calls: () => calls };
+    };
+    type Client = InstanceType<typeof TrajectClient>;
+    const failure = async (
+      answer: (call: number, names: string[]) => Reply,
+      run: (client: Client) => Promise<unknown>
+    ) => {
+      const srv = await serve(answer);
+      const client = new ClientCtor({ baseUrl: srv.url, maxRetries: 1, backoffBaseMs: 5, backoffMaxMs: 10 });
+      try {
+        const err = await run(client as unknown as Client).then(
+          () => assert.fail(`${label}: the write must fail`),
+          (e: unknown) => e
+        );
+        return { err, calls: srv.calls() };
+      } finally {
+        client.close();
+        await srv.close();
+      }
+    };
+    const exported = async (answer: (call: number, names: string[]) => Reply, names: string[]) => {
+      const srv = await serve(answer);
+      const reported: Array<{ names: unknown[]; err: unknown }> = [];
+      const client = new ClientCtor({
+        baseUrl: srv.url,
+        maxRetries: 1,
+        backoffBaseMs: 5,
+        backoffMaxMs: 10,
+        batchExport: true,
+        batchSize: 16,
+        batchFlushMs: 60_000,
+        onExportError: (batch: SpanPayload[], err: unknown) =>
+          void reported.push({ names: batch.map((s) => s.name), err }),
+      });
+      try {
+        for (const name of names) client.enqueueSpan({ trace_id: "d".repeat(32), name });
+        assert.equal(await client.batchProcessor!.flush(5_000), true, `${label}: batch must not stay pending`);
+        return {
+          ok: client.batchProcessor!.exportedSpans,
+          failed: client.failedSpans,
+          calls: srv.calls(),
+          reported,
+        };
+      } finally {
+        await client.closeAsync(1_000);
+        await srv.close();
+      }
+    };
+    const update = (c: Client) => c.query("UPDATE t SET x = 1");
+    const isAmbiguous = (err: unknown, status: number) => {
+      assert.ok(err instanceof AmbigErrCtor, `${label}: expected AmbiguousWriteError, got ${String(err)}`);
+      assert.equal(err.status, status);
+      return err;
+    };
+
+    // The server says that the write is committed.
+    const committed = await failure(
+      () => [500, '{"error":"write committed at raft_index=7","committed":true,"retryable":false}'],
+      update
+    );
+    isAmbiguous(committed.err, 500);
+    assert.equal(committed.calls, 1);
+
+    // A lost reply followed by a definite status leaves the outcome open.
+    const lost = await failure(
+      (call) => (call === 1 ? undefined : [500, '{"error":"storage error"}']),
+      (c) => c.ingestSpan({ trace_id: "d".repeat(32), name: "lost" })
+    );
+    assert.ok(isAmbiguous(lost.err, 500).idempotencyKey.length > 0);
+    assert.equal(lost.calls, 2);
+
+    // An unkeyed write that the server reports as ambiguous is never a definite failure.
+    const unkeyed = await failure(
+      () => [500, '{"error":"wal fsync failed","ambiguous":true}'],
+      (c) => c.dropStreamSource("src")
+    );
+    assert.equal(isAmbiguous(unkeyed.err, 500).idempotencyKey, "");
+    assert.equal(unkeyed.calls, 1);
+
+    // Definite errors stay definite, also when a 4xx text quotes the marker.
+    for (const [status, body] of [
+      [400, JSON.stringify({ error: 'bad value {"committed": true}' })],
+      [500, '{"error":"storage error"}'],
+    ] as const) {
+      for (const run of [update, (c: Client) => c.dropStreamSource("src")]) {
+        const { err } = await failure(() => [status, body], run);
+        assert.ok(err instanceof HttpErrCtor && err.status === status, `${label}: ${String(err)}`);
+      }
+    }
+
+    // Isolation still works after a lost reply.
+    const nine = Array.from({ length: 9 }, (_, i) => `ok${i}`);
+    const isolated = await exported((call, names) => {
+      if (call === 1) return undefined;
+      return names.includes("bad") ? [400, '{"error":"bad row"}'] : [200, "{}"];
+    }, [...nine, "bad"]);
+    assert.deepEqual([isolated.ok, isolated.failed], [9, 1], label);
+    assert.deepEqual(isolated.reported.map((r) => r.names), [["bad"]]);
+
+    // A plain 409 after a lost reply fails at once.
+    const conflict = await exported((call) => (call === 1 ? undefined : [409, '{"error":"conflict"}']), ["a", "b"]);
+    assert.deepEqual([conflict.ok, conflict.failed, conflict.calls], [0, 2, 2], label);
+    assert.equal(conflict.reported.length, 1);
+    isAmbiguous(conflict.reported[0].err, 409);
+
+    // Rows that the server says may be stored are not sent again under new keys.
+    for (const status of [400, 413, 422]) {
+      const refused = await exported(() => [status, '{"error":"unknown","ambiguous":true}'], ["a", "b", "c", "d"]);
+      assert.deepEqual([refused.ok, refused.failed, refused.calls], [0, 4, 1], `${label}: HTTP ${status}`);
+      assert.equal(refused.reported.length, 1);
+    }
+
+    // The callback gets the counts of a partly accepted batch.
+    const partial = await exported(
+      (call) => (call === 1 ? undefined : [400, '{"error":"bad row","ingested":3,"shards_written":1}']),
+      ["a", "b", "c", "d"]
+    );
+    assert.deepEqual([partial.ok, partial.failed, partial.calls], [0, 4, 2], label);
+    const partialErr = isAmbiguous(partial.reported[0].err, 400);
+    assert.deepEqual([partialErr.ingested, partialErr.shardsWritten], [3, 1]);
+  }
+}
+
 export async function runSdkHardeningTests(): Promise<void> {
   await testRedirectRejectedAndParquetPreserved();
   await testExportParquetPreservesFileModeAndFollowsSymlinks();
@@ -2535,6 +2680,7 @@ export async function runSdkHardeningTests(): Promise<void> {
   await testEmbeddedSessionWaitRespectsProcessLivenessAndOptionalTimeout();
   await testTypeScriptSdkHardening();
   await testIngestSpanKeepsCallerEndAliases();
+  await testAmbiguousWriteOutcomes();
 }
 
 const isMain =

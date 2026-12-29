@@ -5183,5 +5183,165 @@ class UploadMediaCaptureTimeTests(unittest.TestCase):
         self.assertEqual(calls, [])
 
 
+class AmbiguousWriteOutcomeTests(unittest.TestCase):
+    """Which failed writes are reported as unknown, and what the batch exporter does with them."""
+
+    BAD_REQUEST = '{"error":"bad row"}'
+
+    def _serve(self, answer):
+        """Serve `answer(call_number, rows)`: `(status, body)`, or None to drop the reply."""
+        calls = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _answer(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                parsed = json.loads(raw) if raw else {}
+                rows = parsed.get("spans", []) if isinstance(parsed, dict) else []
+                calls.append((self.command, self.headers.get("Idempotency-Key"), len(rows)))
+                reply = answer(len(calls), rows)
+                if reply is None:
+                    self.close_connection = True
+                    return
+                status, body = reply
+                data = body.encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_POST = do_DELETE = _answer
+
+        srv, thr, url = _start_server(Handler)
+        self.addCleanup(_stop_server, srv, thr)
+        return url, calls
+
+    def _export(self, answer, names, *, max_retries=1):
+        """Export one batch; return the processor, the calls and the export error callbacks."""
+        url, calls = self._serve(answer)
+        reported = []
+        cli = trajectdb.TrajectClient(
+            url,
+            max_retries=max_retries,
+            backoff_base_secs=0.01,
+            backoff_max_secs=0.02,
+            batch_export=True,
+            batch_flush_secs=60,
+            on_export_error=lambda rows, exc: reported.append(([r["name"] for r in rows], exc)),
+        )
+        self.addCleanup(cli.close)
+        for name in names:
+            cli.batch_processor.enqueue({"trace_id": "ab" * 16, "name": name})
+        cli.batch_processor.flush(timeout=5)
+        return cli.batch_processor, calls, reported
+
+    def test_committed_body_and_lost_reply_then_500_are_ambiguous(self):
+        # (1) The server says that the write is committed.
+        url, calls = self._serve(
+            lambda n, rows: (
+                500,
+                '{"error":"write committed at raft_index=7","committed":true,"retryable":false}',
+            )
+        )
+        with trajectdb.TrajectClient(url, max_retries=1, backoff_base_secs=0.01) as cli:
+            with self.assertRaises(trajectdb.AmbiguousWriteError) as ctx:
+                cli.query("UPDATE t SET x = 1")
+        self.assertEqual((ctx.exception.status, len(calls)), (500, 1))
+
+        # (2) The first reply is lost, so the 500 of the retry does not settle the outcome.
+        url, calls = self._serve(lambda n, rows: None if n == 1 else (500, '{"error":"storage error"}'))
+        with trajectdb.TrajectClient(url, max_retries=1, backoff_base_secs=0.01) as cli:
+            with self.assertRaises(trajectdb.AmbiguousWriteError) as ctx:
+                cli.ingest_span({"name": "lost"})
+        self.assertEqual((ctx.exception.status, len(calls)), (500, 2))
+        self.assertEqual({c[1] for c in calls}, {ctx.exception.idempotency_key})
+
+        # (3) A 4xx text that only quotes the marker stays a definite error.
+        url, _ = self._serve(lambda n, rows: (400, json.dumps({"error": 'bad value {"committed": true}'})))
+        with trajectdb.TrajectClient(url, max_retries=1, backoff_base_secs=0.01) as cli:
+            with self.assertRaises(trajectdb.TrajectHttpError) as ctx:
+                cli.query("UPDATE t SET x = 1")
+        self.assertEqual(ctx.exception.status, 400)
+
+        # A 500 on the only attempt is definite as well.
+        url, _ = self._serve(lambda n, rows: (500, '{"error":"storage error"}'))
+        with trajectdb.TrajectClient(url, max_retries=0) as cli:
+            with self.assertRaises(trajectdb.TrajectHttpError):
+                cli.ingest_span({"name": "refused"})
+
+    def test_unkeyed_delete_that_the_server_reports_as_ambiguous(self):
+        url, calls = self._serve(lambda n, rows: (500, '{"error":"wal fsync failed","ambiguous":true}'))
+        with trajectdb.TrajectClient(url, max_retries=1, backoff_base_secs=0.01) as cli:
+            with self.assertRaises(trajectdb.AmbiguousWriteError) as ctx:
+                cli.drop_stream_source("src")
+        self.assertEqual((ctx.exception.status, ctx.exception.idempotency_key), (500, ""))
+        self.assertEqual(calls, [("DELETE", None, 0)])
+
+    def test_batch_is_still_isolated_after_a_lost_reply(self):
+        for status in (400, 422):
+            with self.subTest(status=status):
+
+                def answer(n, rows):
+                    if n == 1:
+                        return None
+                    if any(r["name"] == "bad" for r in rows):
+                        return status, self.BAD_REQUEST
+                    return 200, "{}"
+
+                names = [f"ok{i}" for i in range(9)] + ["bad"]
+                bp, _, reported = self._export(answer, names)
+                self.assertEqual((bp.exported_spans, bp.failed_spans), (9, 1))
+                self.assertEqual([r[0] for r in reported], [["bad"]])
+
+        def too_large(n, rows):
+            if n == 1:
+                return None
+            return (413, '{"error":"too large"}') if len(rows) > 2 else (200, "{}")
+
+        bp, _, reported = self._export(too_large, ["a", "b", "c", "d"])
+        self.assertEqual((bp.exported_spans, bp.failed_spans, reported), (4, 0, []))
+
+    def test_plain_409_after_a_lost_reply_fails_at_once(self):
+        bp, calls, reported = self._export(
+            lambda n, rows: None if n == 1 else (409, '{"error":"conflict"}'), ["a", "b"]
+        )
+        self.assertEqual((bp.exported_spans, bp.failed_spans, len(calls)), (0, 2, 2))
+        self.assertEqual([r[0] for r in reported], [["a", "b"]])
+        self.assertIsInstance(reported[0][1], trajectdb.AmbiguousWriteError)
+        self.assertEqual(reported[0][1].status, 409)
+        self.assertFalse(bp._is_retryable_outage_error(reported[0][1]))
+        # Without the mark a 409 still means that the first attempt is in flight.
+        in_flight = trajectdb.AmbiguousWriteError("in flight", idempotency_key="k", status=409)
+        self.assertTrue(bp._is_retryable_outage_error(in_flight))
+
+    def test_batch_is_not_split_when_the_server_reports_ambiguity(self):
+        for status in (400, 413, 422):
+            with self.subTest(status=status):
+                bp, calls, reported = self._export(
+                    lambda n, rows: (status, '{"error":"unknown","ambiguous":true}'), ["a", "b", "c", "d"]
+                )
+                self.assertEqual((bp.exported_spans, bp.failed_spans, len(calls)), (0, 4, 1))
+                self.assertEqual([r[0] for r in reported], [["a", "b", "c", "d"]])
+
+        # An earlier attempt that reported the ambiguity counts as well.
+        bp, calls, _ = self._export(
+            lambda n, rows: (503, '{"error":"busy","ambiguous":true}') if n == 1 else (413, "{}"),
+            ["a", "b", "c", "d"],
+        )
+        self.assertEqual((bp.exported_spans, bp.failed_spans, len(calls)), (0, 4, 2))
+
+    def test_partial_acceptance_after_a_lost_reply_is_not_sent_again(self):
+        bp, calls, reported = self._export(
+            lambda n, rows: None if n == 1 else (400, '{"error":"bad row","ingested":3}'),
+            ["a", "b", "c", "d"],
+        )
+        self.assertEqual((bp.exported_spans, bp.failed_spans, len(calls)), (0, 4, 2))
+        self.assertIsInstance(reported[0][1], trajectdb.AmbiguousWriteError)
+        self.assertEqual(reported[0][1].ingested, 3)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -896,6 +896,12 @@ export class AmbiguousWriteError extends Error {
     status;
     body;
     cause;
+    ingested;
+    shardsWritten;
+    /** @internal A reply itself said that the write may be stored. */
+    serverReportedAmbiguous;
+    /** @internal `false` for a 409 without Retry-After, which is a definite conflict. */
+    inFlight409;
     constructor(message, opts) {
         super(message);
         this.idempotencyKey = opts.idempotencyKey;
@@ -904,25 +910,30 @@ export class AmbiguousWriteError extends Error {
         this.status = opts.status;
         this.body = opts.body;
         this.cause = opts.cause;
+        this.ingested = opts.ingested;
+        this.shardsWritten = opts.shardsWritten;
+        this.serverReportedAmbiguous = opts.serverReportedAmbiguous;
+        this.inFlight409 = opts.inFlight409;
         this.name = "AmbiguousWriteError";
     }
 }
 const DEFAULT_MAX_BATCH_AGE_MS = 15 * 60_000;
 const DEFAULT_MAX_BATCH_BYTES = 64 * 1024 * 1024;
 const BATCH_ENVELOPE_OVERHEAD = 12;
-function strIndicatesAmbiguousWrite(text) {
-    return text.includes("SQLSTATE 40003") || FLATTENED_AMBIGUOUS_RE.test(text);
+function strIndicatesAmbiguousWrite(text, status) {
+    return (status !== undefined && status >= 500 && /"committed"\s*:\s*true\b/.test(text)) ||
+        text.includes("SQLSTATE 40003") || FLATTENED_AMBIGUOUS_RE.test(text);
 }
-function jsonIndicatesAmbiguousWrite(val, depth = 0) {
+function jsonIndicatesAmbiguousWrite(val, status, depth = 0) {
     if (depth > 6 || val === null || val === undefined) {
         return false;
     }
     if (typeof val === "string") {
-        return strIndicatesAmbiguousWrite(val);
+        return strIndicatesAmbiguousWrite(val, status);
     }
     if (Array.isArray(val)) {
         for (const item of val) {
-            if (jsonIndicatesAmbiguousWrite(item, depth + 1)) {
+            if (jsonIndicatesAmbiguousWrite(item, status, depth + 1)) {
                 return true;
             }
         }
@@ -930,28 +941,28 @@ function jsonIndicatesAmbiguousWrite(val, depth = 0) {
     }
     if (typeof val === "object") {
         const rec = val;
-        if (rec.ambiguous === true || rec.outcome_unknown === true) {
+        if (rec.ambiguous === true || rec.outcome_unknown === true || (status !== undefined && status >= 500 && rec.committed === true)) {
             return true;
         }
         for (const v of Object.values(rec)) {
-            if (jsonIndicatesAmbiguousWrite(v, depth + 1)) {
+            if (jsonIndicatesAmbiguousWrite(v, status, depth + 1)) {
                 return true;
             }
         }
     }
     return false;
 }
-function responseIndicatesAmbiguousWrite(data) {
+function responseIndicatesAmbiguousWrite(data, status) {
     if (!data || data.length === 0) {
         return false;
     }
     const text = data.toString("utf8");
-    if (strIndicatesAmbiguousWrite(text)) {
+    if (strIndicatesAmbiguousWrite(text, status)) {
         return true;
     }
     try {
         const parsed = JSON.parse(text);
-        return jsonIndicatesAmbiguousWrite(parsed);
+        return jsonIndicatesAmbiguousWrite(parsed, status);
     }
     catch {
         return false;
@@ -978,8 +989,45 @@ function isDnsLookupError(err) {
         return true;
     return typeof e.code === "string" && (e.code === "ENOTFOUND" || e.code.startsWith("EAI_"));
 }
+/**
+ * Whether the reply refused this batch in a way that a smaller batch may avoid. Also true after a
+ * lost reply. False when the server itself said that the rows may be stored, because the parts
+ * would be sent under new idempotency keys.
+ */
+function isSplittableRejection(err) {
+    if (err instanceof AmbiguousWriteError) {
+        if (err.serverReportedAmbiguous)
+            return false;
+    }
+    else if (!(err instanceof TrajectHttpError)) {
+        return false;
+    }
+    return err.status === 400 || err.status === 413 || err.status === 422;
+}
+/** `err` with the row counts of a partly accepted batch, for the export error callback. */
+function withPartialAcceptance(err, counts, idempotencyKey) {
+    if (err instanceof AmbiguousWriteError) {
+        return new AmbiguousWriteError(err.message, {
+            idempotencyKey: err.idempotencyKey,
+            path: err.path,
+            status: err.status,
+            body: err.body,
+            cause: err.cause,
+            ingested: counts.ingested,
+            shardsWritten: counts.shardsWritten,
+            serverReportedAmbiguous: err.serverReportedAmbiguous,
+            inFlight409: err.inFlight409,
+        });
+    }
+    err.ingested = counts.ingested;
+    err.shardsWritten = counts.shardsWritten;
+    err.idempotencyKey = idempotencyKey;
+    return err;
+}
 function isRetryableOutageError(err) {
     if (err instanceof AmbiguousWriteError) {
+        if (err.inFlight409 === false)
+            return false;
         if (err.status !== undefined) {
             return err.status === 409 || RETRYABLE_STATUS.has(err.status);
         }
@@ -1463,16 +1511,12 @@ export class BatchSpanProcessor {
                 catch (err) {
                     const nowMs = Date.now();
                     const batchRetainedAtMs = retainedAtMs ?? nowMs;
-                    if (err instanceof TrajectHttpError &&
-                        (err.status === 400 || err.status === 413 || err.status === 422)) {
-                        const outcome = BatchSpanProcessor.classifyBatch4xx(err.body, err.status);
+                    if (isSplittableRejection(err)) {
+                        const outcome = BatchSpanProcessor.classifyBatch4xx(err.body ?? "", err.status);
                         if (outcome.ingested > 0 || outcome.shardsWritten > 0) {
-                            err.ingested = outcome.ingested;
-                            err.shardsWritten = outcome.shardsWritten;
-                            err.idempotencyKey = idempotencyKey;
                             this.failedSpans += items.length;
                             this.markFinished(items.length);
-                            this.notifyExportErrorRaw(items, err);
+                            this.notifyExportErrorRaw(items, withPartialAcceptance(err, outcome, idempotencyKey));
                             continue;
                         }
                         if (outcome.isRequestLevel) {
@@ -1669,14 +1713,11 @@ export class BatchSpanProcessor {
                 this.markFinished(chunk.items.length);
             }
             catch (subErr) {
-                if (subErr instanceof TrajectHttpError &&
-                    (subErr.status === 400 || subErr.status === 422 || subErr.status === 413)) {
+                if (isSplittableRejection(subErr)) {
                     lastErr = subErr;
-                    const outcome = BatchSpanProcessor.classifyBatch4xx(subErr.body, subErr.status);
+                    const outcome = BatchSpanProcessor.classifyBatch4xx(subErr.body ?? "", subErr.status);
                     if (outcome.ingested > 0 || outcome.shardsWritten > 0) {
-                        subErr.ingested = outcome.ingested;
-                        subErr.shardsWritten = outcome.shardsWritten;
-                        subErr.idempotencyKey = chunk.idempotencyKey;
+                        lastErr = withPartialAcceptance(subErr, outcome, chunk.idempotencyKey);
                         isolatedFailed.push(...chunk.items);
                         continue;
                     }
@@ -2081,7 +2122,7 @@ export class TrajectClient {
                 const abortErr = new Error("TrajectDB request aborted");
                 if (outcomeAmbiguous &&
                     (Boolean(idempotencyKey) || serverReportedAmbiguous || deleteSentAmbiguous)) {
-                    throw new AmbiguousWriteError(`TrajectDB write outcome unknown on ${sanitizeUrlForError(reqPath)} (aborted, Idempotency-Key=${redactIdempotencyKeyForError(idempotencyKey)})`, { idempotencyKey: idempotencyKey ?? "", path: reqPath, cause: abortErr });
+                    throw new AmbiguousWriteError(`TrajectDB write outcome unknown on ${sanitizeUrlForError(reqPath)} (aborted, Idempotency-Key=${redactIdempotencyKeyForError(idempotencyKey)})`, { idempotencyKey: idempotencyKey ?? "", path: reqPath, cause: abortErr, serverReportedAmbiguous });
                 }
                 throw abortErr;
             }
@@ -2196,7 +2237,7 @@ export class TrajectClient {
                 const isInflight409 = !retryOnlyExplicitRetryAfter && res.status === 409 && Boolean(idempotencyKey) && hasRetryAfter;
                 if (isInflight409) {
                     outcomeAmbiguous = true;
-                    if (mutating && responseIndicatesAmbiguousWrite(res.data)) {
+                    if (mutating && responseIndicatesAmbiguousWrite(res.data, res.status)) {
                         serverReportedAmbiguous = true;
                     }
                     if (attempt < this.maxRetries) {
@@ -2211,13 +2252,20 @@ export class TrajectClient {
                     }
                     const bodyStr = res.data.toString("utf8");
                     throw new AmbiguousWriteError(`TrajectDB write outcome unknown after ${attempt + 1} attempts on ${sanitizeUrlForError(reqPath)} ` +
-                        `(HTTP 409 in-flight conflict, Idempotency-Key=${redactIdempotencyKeyForError(idempotencyKey)}): ${sanitizeErrorText(bodyStr)}`, { idempotencyKey: idempotencyKey, path: reqPath, status: 409, body: bodyStr });
+                        `(HTTP 409 in-flight conflict, Idempotency-Key=${redactIdempotencyKeyForError(idempotencyKey)}): ${sanitizeErrorText(bodyStr)}`, {
+                        idempotencyKey: idempotencyKey,
+                        path: reqPath,
+                        status: 409,
+                        body: bodyStr,
+                        serverReportedAmbiguous,
+                        inFlight409: true,
+                    });
                 }
                 const retryableStatusAfterSend = retryOnlyExplicitRetryAfter
                     ? EXPLICIT_RETRY_AFTER_STATUS.has(res.status) && hasRetryAfter
                     : RETRYABLE_STATUS.has(res.status) && canRetryAfterSend;
                 if (retryableStatusAfterSend && attempt < this.maxRetries) {
-                    if (mutating && responseIndicatesAmbiguousWrite(res.data)) {
+                    if (mutating && responseIndicatesAmbiguousWrite(res.data, res.status)) {
                         outcomeAmbiguous = true;
                         serverReportedAmbiguous = true;
                     }
@@ -2232,7 +2280,7 @@ export class TrajectClient {
                 }
                 if (res.status < 200 || res.status >= 300) {
                     let bodyStr = res.data.toString("utf8");
-                    if (mutating && responseIndicatesAmbiguousWrite(res.data)) {
+                    if (mutating && responseIndicatesAmbiguousWrite(res.data, res.status)) {
                         outcomeAmbiguous = true;
                         serverReportedAmbiguous = true;
                     }
@@ -2250,11 +2298,17 @@ export class TrajectClient {
                     }
                     if (mutating &&
                         (serverReportedAmbiguous ||
-                            (RETRYABLE_STATUS.has(res.status) &&
-                                outcomeAmbiguous &&
-                                (Boolean(idempotencyKey) || deleteSentAmbiguous)))) {
+                            (outcomeAmbiguous && (Boolean(idempotencyKey) || deleteSentAmbiguous)))) {
                         throw new AmbiguousWriteError(`TrajectDB write outcome unknown after ${attempt + 1} attempts on ${sanitizeUrlForError(reqPath)} ` +
-                            `(HTTP ${res.status}, Idempotency-Key=${redactIdempotencyKeyForError(idempotencyKey)}): ${sanitizeErrorText(bodyStr)}`, { idempotencyKey: idempotencyKey ?? "", path: reqPath, status: res.status, body: bodyStr });
+                            `(HTTP ${res.status}, Idempotency-Key=${redactIdempotencyKeyForError(idempotencyKey)}): ${sanitizeErrorText(bodyStr)}`, {
+                            idempotencyKey: idempotencyKey ?? "",
+                            path: reqPath,
+                            status: res.status,
+                            body: bodyStr,
+                            serverReportedAmbiguous,
+                            // An in-flight 409 is handled above, so a 409 here is a definite conflict.
+                            inFlight409: res.status === 409 ? false : undefined,
+                        });
                     }
                     throw new TrajectHttpError(res.status, bodyStr, reqPath);
                 }
@@ -2291,7 +2345,7 @@ export class TrajectClient {
                     outcomeAmbiguous &&
                     (Boolean(idempotencyKey) || serverReportedAmbiguous || deleteSentAmbiguous)) {
                     throw new AmbiguousWriteError(`TrajectDB write outcome unknown after ${attempt + 1} attempts on ${sanitizeUrlForError(reqPath)} ` +
-                        `(transport error: ${sanitizeErrorText(err instanceof Error ? err.name : String(err), 64)}, Idempotency-Key=${redactIdempotencyKeyForError(idempotencyKey)})`, { idempotencyKey: idempotencyKey ?? "", path: reqPath, cause: err });
+                        `(transport error: ${sanitizeErrorText(err instanceof Error ? err.name : String(err), 64)}, Idempotency-Key=${redactIdempotencyKeyForError(idempotencyKey)})`, { idempotencyKey: idempotencyKey ?? "", path: reqPath, cause: err, serverReportedAmbiguous });
                 }
                 throw err;
             }
@@ -2299,7 +2353,7 @@ export class TrajectClient {
         if (mutating &&
             outcomeAmbiguous &&
             (Boolean(idempotencyKey) || serverReportedAmbiguous || deleteSentAmbiguous)) {
-            throw new AmbiguousWriteError(`TrajectDB write outcome unknown on ${sanitizeUrlForError(reqPath)} (Idempotency-Key=${redactIdempotencyKeyForError(idempotencyKey)})`, { idempotencyKey: idempotencyKey ?? "", path: reqPath, cause: lastErr });
+            throw new AmbiguousWriteError(`TrajectDB write outcome unknown on ${sanitizeUrlForError(reqPath)} (Idempotency-Key=${redactIdempotencyKeyForError(idempotencyKey)})`, { idempotencyKey: idempotencyKey ?? "", path: reqPath, cause: lastErr, serverReportedAmbiguous });
         }
         throw lastErr instanceof Error ? lastErr : new Error("TrajectDB request retries exhausted");
     }

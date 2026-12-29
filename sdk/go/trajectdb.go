@@ -54,6 +54,7 @@ type HTTPError struct {
 }
 
 var flattenedAmbiguousRe = regexp.MustCompile(`"(?:ambiguous|outcome_unknown)"\s*:\s*true\b`)
+var committedTrueRe = regexp.MustCompile(`"committed"\s*:\s*true\b`)
 
 func sanitizeErrorText(text string, maxLen int) string {
 	if text == "" {
@@ -126,6 +127,11 @@ type AmbiguousWriteError struct {
 	Status         int
 	Body           string
 	Err            error
+
+	// serverReported is set when a reply itself said that the write may be stored.
+	serverReported bool
+	// definiteConflict marks a 409 without Retry-After, which is not worth retrying.
+	definiteConflict bool
 }
 
 func (e *AmbiguousWriteError) Error() string {
@@ -1009,7 +1015,7 @@ func isRetryableOutageErr(err error) bool {
 	var amb *AmbiguousWriteError
 	if errors.As(err, &amb) {
 		if amb.Status != 0 {
-			return amb.Status == http.StatusConflict ||
+			return (amb.Status == http.StatusConflict && !amb.definiteConflict) ||
 				amb.Status == http.StatusTooManyRequests ||
 				amb.Status == http.StatusBadGateway ||
 				amb.Status == http.StatusServiceUnavailable ||
@@ -1303,6 +1309,18 @@ func (p *BatchSpanProcessor) splitBatch(items []json.RawMessage, retainedAt time
 	}, p.pendingBatches...)
 }
 
+// isSplittableRejection reports whether a smaller batch may avoid this refusal. It also holds
+// after a lost reply, but not when the server itself said that the rows may be stored, because
+// each half is sent under a new idempotency key.
+func isSplittableRejection(err error) bool {
+	var amb *AmbiguousWriteError
+	if errors.As(err, &amb) {
+		return amb.Status == http.StatusRequestEntityTooLarge && !amb.serverReported
+	}
+	var httpErr *HTTPError
+	return errors.As(err, &httpErr) && httpErr.Status == http.StatusRequestEntityTooLarge
+}
+
 // exportBatch returns (keepDraining, outagePaused).
 func (p *BatchSpanProcessor) exportBatch(items []json.RawMessage, idempKey string, retainedAt time.Time, timeoutHits int, allowRequeue bool) (bool, bool) {
 	if len(items) == 0 {
@@ -1339,8 +1357,7 @@ func (p *BatchSpanProcessor) exportBatch(items []json.RawMessage, idempKey strin
 		}
 	}
 	if err != nil {
-		var httpErr *HTTPError
-		if len(items) > 1 && errors.As(err, &httpErr) && httpErr.Status == http.StatusRequestEntityTooLarge {
+		if len(items) > 1 && isSplittableRejection(err) {
 			p.splitBatch(items, retainedAt, err)
 			return true, false
 		}
@@ -2165,17 +2182,17 @@ func resolveAllowedRedirect(currentRawURL string, status int, location string, t
 	return "", false
 }
 
-func strIndicatesAmbiguousWrite(s string) bool {
-	return strings.Contains(s, "SQLSTATE 40003") || flattenedAmbiguousRe.MatchString(s)
+func strIndicatesAmbiguousWrite(s string, status int) bool {
+	return (status >= 500 && committedTrueRe.MatchString(s)) || strings.Contains(s, "SQLSTATE 40003") || flattenedAmbiguousRe.MatchString(s)
 }
 
-func jsonIndicatesAmbiguousWrite(v any, depth int) bool {
+func jsonIndicatesAmbiguousWrite(v any, status int, depth int) bool {
 	if depth > 6 || v == nil {
 		return false
 	}
 	switch x := v.(type) {
 	case string:
-		return strIndicatesAmbiguousWrite(x)
+		return strIndicatesAmbiguousWrite(x, status)
 	case map[string]any:
 		if amb, ok := x["ambiguous"].(bool); ok && amb {
 			return true
@@ -2183,14 +2200,19 @@ func jsonIndicatesAmbiguousWrite(v any, depth int) bool {
 		if unk, ok := x["outcome_unknown"].(bool); ok && unk {
 			return true
 		}
+		if status >= 500 {
+			if committed, ok := x["committed"].(bool); ok && committed {
+				return true
+			}
+		}
 		for _, val := range x {
-			if jsonIndicatesAmbiguousWrite(val, depth+1) {
+			if jsonIndicatesAmbiguousWrite(val, status, depth+1) {
 				return true
 			}
 		}
 	case []any:
 		for _, item := range x {
-			if jsonIndicatesAmbiguousWrite(item, depth+1) {
+			if jsonIndicatesAmbiguousWrite(item, status, depth+1) {
 				return true
 			}
 		}
@@ -2198,18 +2220,18 @@ func jsonIndicatesAmbiguousWrite(v any, depth int) bool {
 	return false
 }
 
-func responseIndicatesAmbiguousWrite(body []byte) bool {
+func responseIndicatesAmbiguousWrite(body []byte, status int) bool {
 	if len(body) == 0 {
 		return false
 	}
-	if strIndicatesAmbiguousWrite(string(body)) {
+	if strIndicatesAmbiguousWrite(string(body), status) {
 		return true
 	}
 	var parsed any
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return false
 	}
-	return jsonIndicatesAmbiguousWrite(parsed, 0)
+	return jsonIndicatesAmbiguousWrite(parsed, status, 0)
 }
 
 func (c *Client) doRaw(ctx context.Context, method, path string, payload []byte) ([]byte, error) {
@@ -2237,7 +2259,7 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 	for attempt := 0; attempt <= c.maxRetries; attempt++ {
 		if err := ctx.Err(); err != nil {
 			if outcomeAmbiguous && (idempKey != "" || serverReportedAmbiguous || deleteSentAmbiguous) {
-				return nil, &AmbiguousWriteError{IdempotencyKey: idempKey, Path: path, Err: err}
+				return nil, &AmbiguousWriteError{IdempotencyKey: idempKey, Path: path, Err: err, serverReported: serverReportedAmbiguous}
 			}
 			return nil, err
 		}
@@ -2317,7 +2339,7 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 				}
 			}
 			if outcomeAmbiguous && (idempKey != "" || serverReportedAmbiguous || deleteSentAmbiguous) {
-				return nil, &AmbiguousWriteError{IdempotencyKey: idempKey, Path: path, Err: reqErr}
+				return nil, &AmbiguousWriteError{IdempotencyKey: idempKey, Path: path, Err: reqErr, serverReported: serverReportedAmbiguous}
 			}
 			return nil, reqErr
 		}
@@ -2340,7 +2362,7 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 				}
 			}
 			if outcomeAmbiguous && (idempKey != "" || serverReportedAmbiguous || deleteSentAmbiguous) {
-				return nil, &AmbiguousWriteError{IdempotencyKey: idempKey, Path: path, Err: readErr}
+				return nil, &AmbiguousWriteError{IdempotencyKey: idempKey, Path: path, Err: readErr, serverReported: serverReportedAmbiguous}
 			}
 			return nil, readErr
 		}
@@ -2349,7 +2371,7 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 		isInflight409 := resp.StatusCode == http.StatusConflict && idempKey != "" && retryAfter != ""
 		if isInflight409 {
 			outcomeAmbiguous = true
-			if mutating && responseIndicatesAmbiguousWrite(data) {
+			if mutating && responseIndicatesAmbiguousWrite(data, resp.StatusCode) {
 				serverReportedAmbiguous = true
 			}
 			if attempt < c.maxRetries && ctx.Err() == nil {
@@ -2362,6 +2384,7 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 				Path:           path,
 				Status:         resp.StatusCode,
 				Body:           string(data),
+				serverReported: serverReportedAmbiguous,
 			}
 		}
 
@@ -2373,7 +2396,7 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 			}
 		}
 		if isRetryableStatus && canRetryAfterSend && attempt < c.maxRetries && ctx.Err() == nil {
-			if mutating && responseIndicatesAmbiguousWrite(data) {
+			if mutating && responseIndicatesAmbiguousWrite(data, resp.StatusCode) {
 				outcomeAmbiguous = true
 				serverReportedAmbiguous = true
 			}
@@ -2383,7 +2406,7 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			bodyStr := string(data)
-			if mutating && responseIndicatesAmbiguousWrite(data) {
+			if mutating && responseIndicatesAmbiguousWrite(data, resp.StatusCode) {
 				outcomeAmbiguous = true
 				serverReportedAmbiguous = true
 			}
@@ -2405,12 +2428,15 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 					Body:           bodyStr,
 				}
 			}
-			if mutating && (serverReportedAmbiguous || (isRetryableStatus && outcomeAmbiguous && (idempKey != "" || deleteSentAmbiguous))) {
+			if mutating && (serverReportedAmbiguous || (outcomeAmbiguous && (idempKey != "" || deleteSentAmbiguous))) {
 				return nil, &AmbiguousWriteError{
 					IdempotencyKey: idempKey,
 					Path:           path,
 					Status:         resp.StatusCode,
 					Body:           bodyStr,
+					serverReported: serverReportedAmbiguous,
+					// An in-flight 409 is handled above, so a 409 here is a definite conflict.
+					definiteConflict: resp.StatusCode == http.StatusConflict,
 				}
 			}
 			return nil, &HTTPError{Status: resp.StatusCode, Body: bodyStr, Path: path}
@@ -2418,7 +2444,7 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 		return data, nil
 	}
 	if outcomeAmbiguous && (idempKey != "" || serverReportedAmbiguous || deleteSentAmbiguous) {
-		return nil, &AmbiguousWriteError{IdempotencyKey: idempKey, Path: path, Err: lastErr}
+		return nil, &AmbiguousWriteError{IdempotencyKey: idempKey, Path: path, Err: lastErr, serverReported: serverReportedAmbiguous}
 	}
 	return nil, lastErr
 }

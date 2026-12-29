@@ -414,12 +414,22 @@ export declare class AmbiguousWriteError extends Error {
     readonly status?: number;
     readonly body?: string;
     readonly cause?: unknown;
+    readonly ingested?: number;
+    readonly shardsWritten?: number;
+    /** @internal A reply itself said that the write may be stored. */
+    readonly serverReportedAmbiguous?: boolean;
+    /** @internal `false` for a 409 without Retry-After, which is a definite conflict. */
+    readonly inFlight409?: boolean;
     constructor(message: string, opts: {
         idempotencyKey: string;
         path: string;
         status?: number;
         body?: string;
         cause?: unknown;
+        ingested?: number;
+        shardsWritten?: number;
+        serverReportedAmbiguous?: boolean;
+        inFlight409?: boolean;
     });
 }
 export declare class BatchSpanProcessor {
