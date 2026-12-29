@@ -5720,15 +5720,27 @@ fn probe_busy_503_error() -> (u16, String) {
 }
 
 fn scatter_sql_error_json(code: u16, msg: &str) -> HttpResponse {
-    if code == 503
+    let error_class = if code == 504 {
+        Some("timeout")
+    } else if code == 429 && msg.to_ascii_lowercase().contains("query exceeded ") {
+        Some("resource_exhausted")
+    } else {
+        None
+    };
+    let mut response = if code == 503
         && msg.trim_start().starts_with('{')
         && let Ok(v) = json::parse(msg)
         && let Some(ms) = v.get("retry_after_ms").and_then(|x| x.as_u64())
     {
-        return HttpResponse::json(code, msg.to_string())
-            .with_header("Retry-After", retry_after_secs(ms).to_string());
+        HttpResponse::json(code, msg.to_string())
+            .with_header("Retry-After", retry_after_secs(ms).to_string())
+    } else {
+        HttpResponse::error_json(code, msg)
+    };
+    if let Some(class) = error_class {
+        response = response.with_header("X-TrajectDB-Error-Class", class);
     }
-    HttpResponse::error_json(code, msg)
+    response
 }
 
 #[derive(Clone)]
@@ -27538,7 +27550,7 @@ fn scatter_gather_flight_query(
     for r in shard_streams {
         match r {
             Ok(bytes) => raw_streams.push(bytes),
-            Err((code, msg)) => return HttpResponse::error_json(code, &msg),
+            Err((code, msg)) => return scatter_sql_error_json(code, &msg),
         }
     }
     match stream_merged_arrow_ipc(raw_streams) {
@@ -32716,6 +32728,95 @@ mod overload_503_tests {
         assert!(!is_overload_503(&hdrs), "a drain 503 without the marker still ejects");
         hdrs.insert("x-trajectdb-overloaded".to_string(), "admission".to_string());
         assert!(is_overload_503(&hdrs));
+    }
+
+    #[test]
+    fn scatter_errors_carry_the_query_budget_class() {
+        let cases = [
+            (
+                504,
+                "shard query HTTP 504: {\"error\":\"Timeout exceeded: query exceeded max_query_ms deadline during execution\"}",
+                Some("timeout"),
+            ),
+            (
+                429,
+                "shard query HTTP 429: {\"error\":\"Resource exhausted: query exceeded max_query_memory_bytes budget\"}",
+                Some("resource_exhausted"),
+            ),
+            (
+                429,
+                "query exceeded coordinator_memory_limit_bytes budget (2 > 1 bytes)",
+                Some("resource_exhausted"),
+            ),
+            (
+                429,
+                "shard query HTTP 429: {\"error\":\"Resource exhausted: branch limit reached (1)\"}",
+                None,
+            ),
+            (429, "rate limited", None),
+            (503, "busy", None),
+        ];
+        for (code, msg, expected) in cases {
+            let response = scatter_sql_error_json(code, msg);
+            let actual = response
+                .extra_headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("X-TrajectDB-Error-Class"))
+                .map(|(_, value)| value.as_str());
+            assert_eq!(actual, expected, "unexpected class for {code} {msg}");
+        }
+    }
+
+    /// A plain scan is fanned out as native Arrow IPC without a merge step. A shard that spent
+    /// its query budget there must also reach the client with the error class, so the client
+    /// does not run the scan again. Other errors keep their status and get no class.
+    #[test]
+    fn direct_arrow_scan_errors_carry_the_query_budget_class() {
+        let cases = [
+            (
+                504,
+                r#"{"error":"Timeout exceeded: query exceeded max_query_ms deadline during execution"}"#,
+                Some("timeout"),
+            ),
+            (
+                429,
+                r#"{"error":"Resource exhausted: query exceeded max_query_memory_bytes budget"}"#,
+                Some("resource_exhausted"),
+            ),
+            (
+                429,
+                r#"{"error":"Resource exhausted: branch limit reached (1)"}"#,
+                None,
+            ),
+            (400, r#"{"error":"unknown column"}"#, None),
+        ];
+        for (code, shard_body, expected) in cases {
+            let shard = fake_shard(code, "", shard_body.to_string());
+            let ring = parse_shard_spec(&format!("0={}", shard.endpoint)).unwrap();
+            let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+            cfg.health_probe_interval_ms = 60_000;
+            let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+            let mut headers = HashMap::new();
+            headers.insert("content-type".to_string(), "application/json".to_string());
+            let req = HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/flight/query".into(),
+                query: String::new(),
+                headers,
+                body: br#"{"query":"SELECT trace_id FROM spans"}"#.to_vec(),
+            };
+            let resp = scatter_gather_flight_query(coord.state(), &req, &[]);
+            let text = String::from_utf8_lossy(&resp.body).into_owned();
+            assert!(shard.requests() >= 1, "the scan reached the shard: {text}");
+            assert_eq!(resp.status, code, "{text}");
+            let actual = resp
+                .extra_headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("X-TrajectDB-Error-Class"))
+                .map(|(_, value)| value.as_str());
+            assert_eq!(actual, expected, "unexpected class for {code} {text}");
+            coord.stop();
+        }
     }
 
     #[test]
