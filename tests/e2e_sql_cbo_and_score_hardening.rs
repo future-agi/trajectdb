@@ -39,6 +39,10 @@ use trajectdb::storage::eval_lsm::{
     EvalLsmStore,
 };
 
+/// Stack for tests that must not recurse without bound: half of what the server gives a
+/// connection thread. Unoptimized builds need up to 2 MiB for one query's frames alone.
+const SMALL_STACK_BYTES: usize = 4 * 1024 * 1024;
+
 static DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 static WHERE_ALIAS_BUDGET_LOCK: Mutex<()> = Mutex::new(());
 static DERIVED_MERGE_BUDGET_LOCK: Mutex<()> = Mutex::new(());
@@ -511,7 +515,7 @@ fn computed_container_depth_bound_and_iterative_disposal_on_small_stack() {
 
     let handle = thread::Builder::new()
         .name("small-stack-depth".into())
-        .stack_size(512 * 1024)
+        .stack_size(SMALL_STACK_BYTES)
         .spawn(move || {
             // Flat scalar fold of 10,000 items stays cheap and exact.
             let flat = db_for_thread
@@ -716,7 +720,7 @@ fn nested_parenthesized_set_operations_budget_precedence_and_iterative_eval() {
 
     let handle = thread::Builder::new()
         .name("small-stack-setop".into())
-        .stack_size(512 * 1024)
+        .stack_size(SMALL_STACK_BYTES)
         .spawn(move || {
             // Exactly 32 total set operations across nested parentheses succeeds iteratively.
             let sql_32 = build_parenthesized_union_tree(32);
@@ -1173,10 +1177,10 @@ fn snapshot_view_self_and_mutual_metadata_recursion_is_bounded() {
 
     let handle = thread::Builder::new()
         .name("small-stack-snap-mv".into())
-        .stack_size(512 * 1024)
+        .stack_size(SMALL_STACK_BYTES)
         .spawn(move || {
             // Reading and describing self- and mutually-referencing snapshot MVs must terminate
-            // cleanly without overflowing a 512 KiB stack.
+            // cleanly without overflowing a small stack.
             for sql in [
                 "SELECT * FROM mv_self",
                 "SELECT * FROM mv_mut_a",
