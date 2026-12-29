@@ -222,7 +222,9 @@ type Client struct {
 	backoffBase            time.Duration
 	backoffMax             time.Duration
 	trustedRedirectOrigins map[string]struct{}
+	timeout                time.Duration
 	httpClient             *http.Client
+	downloadClient         *http.Client
 	BatchProcessor         *BatchSpanProcessor
 }
 
@@ -394,6 +396,9 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 			}
 		}
 	}
+	checkRedirect := func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 	cli := &Client{
 		baseURL:                strings.TrimRight(cfg.BaseURL, "/"),
 		apiKey:                 cfg.APIKey,
@@ -401,12 +406,15 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		backoffBase:            cfg.BackoffBase,
 		backoffMax:             cfg.BackoffMax,
 		trustedRedirectOrigins: trustedOrigins,
+		timeout:                cfg.Timeout,
 		httpClient: &http.Client{
-			Transport: tr,
-			Timeout:   cfg.Timeout,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
+			Transport:     tr,
+			Timeout:       cfg.Timeout,
+			CheckRedirect: checkRedirect,
+		},
+		downloadClient: &http.Client{
+			Transport:     tr,
+			CheckRedirect: checkRedirect,
 		},
 	}
 	if cfg.BatchExport {
@@ -428,6 +436,9 @@ func (c *Client) Close() {
 		_ = c.BatchProcessor.Close()
 	}
 	c.httpClient.CloseIdleConnections()
+	if c.downloadClient != nil {
+		c.downloadClient.CloseIdleConnections()
+	}
 }
 
 // EnqueueSpan enqueues a span on the attached BatchSpanProcessor.
@@ -2282,8 +2293,24 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 				WroteHeaders: func() { wroteRequest.Store(true) },
 				WroteRequest: func(httptrace.WroteRequestInfo) { wroteRequest.Store(true) },
 			}
-			req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), method, currentURL, bodyReader)
+			progressLimited := path == "/api/v1/export/parquet" || path == "/api/v1/flight/query"
+			requestCtx := ctx
+			var cancelAttempt context.CancelFunc
+			var progressTimer *time.Timer
+			var timedOut atomic.Bool
+			if progressLimited {
+				requestCtx, cancelAttempt = context.WithCancel(ctx)
+				progressTimer = time.AfterFunc(c.timeout, func() {
+					timedOut.Store(true)
+					cancelAttempt()
+				})
+			}
+			req, err := http.NewRequestWithContext(httptrace.WithClientTrace(requestCtx, trace), method, currentURL, bodyReader)
 			if err != nil {
+				if progressTimer != nil {
+					progressTimer.Stop()
+					cancelAttempt()
+				}
 				reqErr = err
 				fatalReq = true
 				break
@@ -2298,13 +2325,54 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 				req.Header.Set("Idempotency-Key", idempKey)
 			}
 
-			resp, reqErr = c.httpClient.Do(req)
+			client := c.httpClient
+			if progressLimited && c.downloadClient != nil {
+				client = c.downloadClient
+			}
+			resp, reqErr = client.Do(req)
 			sent = wroteRequest.Load()
 			if reqErr != nil {
+				if progressTimer != nil {
+					progressTimer.Stop()
+					cancelAttempt()
+				}
+				if timedOut.Load() && ctx.Err() == nil {
+					reqErr = fmt.Errorf("trajectdb: read timed out after %s: %w", c.timeout, context.DeadlineExceeded)
+				}
 				break
 			}
-			data, readErr = io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
+			if progressLimited {
+				progressTimer.Reset(c.timeout)
+				var buf bytes.Buffer
+				chunk := make([]byte, 32*1024)
+				for {
+					n, err := resp.Body.Read(chunk)
+					if n > 0 {
+						_, _ = buf.Write(chunk[:n])
+						if !timedOut.Load() {
+							progressTimer.Reset(c.timeout)
+						}
+					}
+					if err != nil {
+						if errors.Is(err, io.EOF) {
+							readErr = nil
+						} else {
+							readErr = err
+						}
+						break
+					}
+				}
+				data = buf.Bytes()
+				progressTimer.Stop()
+				cancelAttempt()
+				_ = resp.Body.Close()
+				if timedOut.Load() && ctx.Err() == nil {
+					readErr = fmt.Errorf("trajectdb: read timed out after %s: %w", c.timeout, context.DeadlineExceeded)
+				}
+			} else {
+				data, readErr = io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+			}
 			if readErr != nil {
 				break
 			}

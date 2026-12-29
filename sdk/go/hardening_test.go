@@ -2413,3 +2413,115 @@ func TestSdkHardening(t *testing.T) {
 		}
 	})
 }
+
+func TestExportParquetDownloadLongerThanTimeout(t *testing.T) {
+	var requests atomic.Int32
+	body := []byte("first-" + strings.Repeat("chunk-", 9))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		_, _ = io.WriteString(w, "first-")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		for i := 0; i < 9; i++ {
+			time.Sleep(60 * time.Millisecond)
+			_, _ = io.WriteString(w, "chunk-")
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}))
+	cli, err := NewClient(ClientConfig{BaseURL: server.URL, Timeout: 200 * time.Millisecond, BackoffBase: time.Millisecond})
+	if err != nil {
+		server.Close()
+		t.Fatalf("NewClient: %v", err)
+	}
+	outPath := filepath.Join(t.TempDir(), "long.parquet")
+	got, err := cli.ExportParquet(context.Background(), "SELECT 1", outPath)
+	cli.Close()
+	server.Close()
+	if err != nil {
+		t.Fatalf("steady download should succeed: %v", err)
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("steady download sent %d requests, want 1", requests.Load())
+	}
+	if string(got) != string(body) {
+		t.Fatalf("download body = %q, want %q", got, body)
+	}
+	written, err := os.ReadFile(outPath)
+	if err != nil || string(written) != string(body) {
+		t.Fatalf("written body = %q, err=%v, want %q", written, err, body)
+	}
+
+	var stalledRequests atomic.Int32
+	stalled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stalledRequests.Add(1)
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		_, _ = io.WriteString(w, "first-")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	cli, err = NewClient(ClientConfig{BaseURL: stalled.URL, Timeout: 200 * time.Millisecond, BackoffBase: time.Millisecond})
+	if err != nil {
+		stalled.Close()
+		t.Fatalf("NewClient stalled: %v", err)
+	}
+	started := time.Now()
+	_, err = cli.ExportParquet(context.Background(), "SELECT 1", "")
+	elapsed := time.Since(started)
+	cli.Close()
+	stalled.Close()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("stalled download error = %v, want DeadlineExceeded", err)
+	}
+	if stalledRequests.Load() != 1 {
+		t.Fatalf("stalled download sent %d requests, want 1", stalledRequests.Load())
+	}
+	if elapsed < 150*time.Millisecond || elapsed > 2*time.Second {
+		t.Fatalf("stalled download elapsed %s, want about 200ms", elapsed)
+	}
+
+	var canceledRequests atomic.Int32
+	cancelled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		canceledRequests.Add(1)
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		_, _ = io.WriteString(w, "first-")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	cli, err = NewClient(ClientConfig{BaseURL: cancelled.URL, Timeout: 2 * time.Second, BackoffBase: time.Millisecond})
+	if err != nil {
+		cancelled.Close()
+		t.Fatalf("NewClient canceled: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, callErr := cli.ExportParquet(ctx, "SELECT 1", "")
+		done <- callErr
+	}()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	select {
+	case err = <-done:
+	case <-time.After(2 * time.Second):
+		err = fmt.Errorf("canceled download did not return")
+	}
+	cli.Close()
+	cancelled.Close()
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled download error = %v, want context.Canceled", err)
+	}
+	if canceledRequests.Load() != 1 {
+		t.Fatalf("canceled download sent %d requests, want 1", canceledRequests.Load())
+	}
+}
