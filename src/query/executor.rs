@@ -14134,6 +14134,9 @@ fn execute_statement_inner_body(
                     }
                     Ok(())
                     })();
+                    // An applied action stays applied when it or a later one fails, so drop
+                    // cached SELECT results after every action, whatever its outcome.
+                    db.bump_data_generation();
                     if let Err(err) = action_res {
                         if action_catalog_changed
                             && crate::cluster::multi_raft::migration_alter_error_would_be_recorded(
