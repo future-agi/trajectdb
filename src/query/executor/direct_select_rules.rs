@@ -386,3 +386,119 @@ fn column_alias_list_on_an_external_table() {
         );
     }
 }
+
+const TRACE_HEX: &str = "550e8400e29b41d4a716446655440000";
+const TRACE_DASHED: &str = "550e8400-e29b-41d4-a716-446655440000";
+
+fn trace_span(trace_id: TraceId, n: u64) -> Span {
+    Span {
+        trace_id,
+        span_id: SpanId((n + 1).to_be_bytes()),
+        name: format!("step_{n}"),
+        start_ns: 1_700_000_000_000_000_000 + n * 1_000_000,
+        end_ns: 1_700_000_000_000_500_000 + n * 1_000_000,
+        ..Span::default()
+    }
+}
+
+#[test]
+fn external_join_on_trace_id_accepts_every_spelling() {
+    let db = open("trace_join");
+    db.ingest_span(trace_span(TraceId::from_hex(TRACE_HEX).unwrap(), 0))
+        .unwrap();
+    let upper = TRACE_DASHED.to_ascii_uppercase();
+    let other = "aaaaaaaa-e29b-41d4-a716-446655440000";
+    let uri = parquet_file(
+        &db,
+        "traces",
+        vec![
+            col("trace_id", DataType::Utf8),
+            col("tid", DataType::Utf8),
+            col("score", DataType::Int64),
+        ],
+        vec![
+            texts(&[TRACE_HEX, TRACE_DASHED, &upper, other]),
+            texts(&[TRACE_HEX, TRACE_DASHED, &upper, other]),
+            ints(&[1, 2, 3, 4]),
+        ],
+    );
+    // The earlier filter keeps only the exact text, whichever side is called `trace_id`.
+    for key in ["trace_id", "tid"] {
+        check(
+            &db,
+            &format!(
+                "SELECT e.score FROM spans AS s JOIN parquet('{uri}') AS e ON s.trace_id = e.{key}"
+            ),
+            &["1", "2", "3"],
+            &["1"],
+        );
+    }
+    let mut forms = trace_id_key_forms(TRACE_DASHED).unwrap();
+    forms.retain(|f| f == TRACE_HEX || f == TRACE_DASHED || *f == upper);
+    assert_eq!(forms.len(), 3);
+    assert_eq!(trace_id_key_forms("order-17"), None);
+
+    // The key limit counts every pushed spelling; past it the join reads the whole file.
+    let sql = format!(
+        "SELECT e.score FROM spans AS s JOIN parquet('{uri}') AS e ON s.trace_id = e.trace_id"
+    );
+    let pushed = |keys: u64| {
+        let key = |n: u64| {
+            JsonValue::String(TraceId((u128::from(n + 1) | (0xabc << 96)).to_be_bytes()).to_hex())
+        };
+        let mut left: Vec<RowMap> = (0..keys)
+            .map(|n| RowMap::from([("s.trace_id".to_string(), key(n))]))
+            .collect();
+        let join = &select(&sql).joins[0];
+        let mut filters = Vec::new();
+        try_push_v111_external_semi_join(
+            &db,
+            join,
+            &mut left,
+            &mut Vec::new(),
+            &mut filters,
+            &mut false,
+        );
+        filters
+            .into_iter()
+            .map(|f| match f {
+                Expr::InList { list, .. } => list.len(),
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(pushed(1_000)[0] <= 4_096);
+    assert!(pushed(1_100).is_empty());
+}
+
+#[test]
+fn external_join_keys_of_another_type_match_nothing() {
+    let db = open("typed_join");
+    db.query("CREATE TABLE hot (k String, n Int64) ENGINE = MergeTree ORDER BY n")
+        .unwrap();
+    db.query("INSERT INTO hot VALUES ('abc', 1), ('def', 2)")
+        .unwrap();
+    let uri = parquet_file(
+        &db,
+        "nums",
+        vec![col("k", DataType::Int64), col("n", DataType::Int64)],
+        vec![ints(&[7, 8]), ints(&[1, 5])],
+    );
+    let on_text = format!("SELECT h.n FROM hot AS h JOIN parquet('{uri}') AS e ON h.k = e.k");
+    assert!(rows(&db, &on_text).is_empty());
+    for level in LEVELS {
+        let err = at_level(Some(level), || db.query(&on_text)).unwrap_err();
+        assert!(err.to_string().contains("22P02"), "level {level}: {err}");
+    }
+    // Keys of the column's own type still narrow the scan and match.
+    check(
+        &db,
+        &format!("SELECT h.n FROM hot AS h JOIN parquet('{uri}') AS e ON h.n = e.n"),
+        &["1"],
+        &["1"],
+    );
+    // An invalid bound the user wrote is still an error.
+    let own =
+        format!("SELECT h.n FROM hot AS h JOIN parquet('{uri}') AS e ON h.k = e.k WHERE e.n = 'x'");
+    assert!(db.query(&own).unwrap_err().to_string().contains("22P02"));
+}

@@ -65931,11 +65931,13 @@ fn execute_select_leaf_inner(
         }
 
         let mut skip_right_exec = false;
+        let mut lake_key_filters: Vec<Expr> = Vec::new();
         let is_external_lake_join = try_push_v111_external_semi_join(
             db,
             jc,
             &mut source_rows,
             &mut right_where_conjuncts,
+            &mut lake_key_filters,
             &mut skip_right_exec,
         );
         if is_external_lake_join {
@@ -66146,9 +66148,10 @@ fn execute_select_leaf_inner(
         } else {
             HashMap::new()
         };
-        let r_res = execute_select_with_ctes_depth(
+        let r_res = execute_right_side_with_lake_keys(
             db,
-            Box::new(sub_sel),
+            sub_sel,
+            lake_key_filters,
             ctes,
             start,
             active_role,
@@ -154910,6 +154913,73 @@ fn load_v111_from_source(
     Ok(None)
 }
 
+/// The texts an external file may store for the trace ID `text`: lower and upper case, plain and
+/// dashed, plus `text` itself. `None` when `text` is not 16 bytes of hex; the join then compares
+/// it exactly.
+fn trace_id_key_forms(text: &str) -> Option<Vec<String>> {
+    let hex = TraceId::from_hex(text).ok()?.to_hex();
+    let dashed = format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    );
+    let mut forms = vec![
+        text.to_string(),
+        hex.to_ascii_uppercase(),
+        dashed.to_ascii_uppercase(),
+        hex,
+        dashed,
+    ];
+    forms.sort();
+    forms.dedup();
+    Some(forms)
+}
+
+/// Run the right side of a join with an external table. `key_filters` only narrow the scan to the
+/// left side's join keys; the join compares the keys itself. When the source cannot compare a key
+/// with its column (a text key and a numeric column, SQLSTATE 22P02), that key matches no row in
+/// the join either, so the scan runs again without `key_filters`.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn execute_right_side_with_lake_keys(
+    db: &TrajectDb,
+    mut right: SelectStmt,
+    key_filters: Vec<Expr>,
+    ctes: &CteMap,
+    start: Instant,
+    active_role: Option<&str>,
+    session_id: &str,
+    qctx: &QueryExecutionContext,
+    depth: usize,
+) -> Result<Box<QueryResult>> {
+    let run = |stmt: SelectStmt| {
+        execute_select_with_ctes_depth(
+            db,
+            Box::new(stmt),
+            ctes,
+            start,
+            active_role,
+            session_id,
+            qctx,
+            depth,
+        )
+    };
+    if key_filters.is_empty() {
+        return run(right);
+    }
+    let unfiltered = right.clone();
+    let mut terms: Vec<Expr> = right.where_clause.take().into_iter().collect();
+    terms.extend(key_filters);
+    right.where_clause = combine_predicates(BinOp::And, terms);
+    match run(right) {
+        Err(DbError::InvalidArgument(msg)) if msg.contains("SQLSTATE 22P02") => run(unfiltered),
+        other => other,
+    }
+}
+
 /// Out-of-line v1.11.0 external lake semi-join pushdown helper keeping `execute_select_with_ctes`'s
 /// unoptimized debug stack frame compact.
 #[inline(never)]
@@ -154918,6 +154988,7 @@ fn try_push_v111_external_semi_join(
     jc: &JoinClause,
     source_rows: &mut Vec<RowMap>,
     right_where_conjuncts: &mut Vec<Expr>,
+    lake_key_filters: &mut Vec<Expr>,
     skip_right_exec: &mut bool,
 ) -> bool {
     let is_external_lake_join = matches!(
@@ -154938,8 +155009,17 @@ fn try_push_v111_external_semi_join(
         && let Some(ref on_expr) = jc.on
         && let Some(ref r_alias) = jc.alias
     {
+        let direct = direct_sql_rules_active();
         let pairs = extract_on_equijoin_pairs(on_expr, r_alias);
         for (l_col, r_bare) in pairs {
+            // `execute_join` compares trace IDs without case or dashes when either column has
+            // this name, so the scan must accept every such form of a key.
+            let is_trace_id = direct
+                && (r_bare.eq_ignore_ascii_case("trace_id")
+                    || l_col
+                        .rsplit('.')
+                        .next()
+                        .is_some_and(|c| c.eq_ignore_ascii_case("trace_id")));
             let mut seen_keys: HashSet<String> = HashSet::new();
             let mut lits: Vec<Literal> = Vec::new();
             let mut saw_l_key = false;
@@ -154952,6 +155032,15 @@ fn try_push_v111_external_semi_join(
                 });
                 if cell_opt.is_some() {
                     saw_l_key = true;
+                }
+                if direct
+                    && let Some(val) = cell_opt
+                    && !matches!(val, JsonValue::Null)
+                    && json_value_to_ast_literal(val).is_none()
+                {
+                    // The join can still match a key that no literal can express.
+                    overflow = true;
+                    break;
                 }
                 if let Some(val) = cell_opt
                     && let Some(lit) = json_value_to_ast_literal(val)
@@ -154974,8 +155063,29 @@ fn try_push_v111_external_semi_join(
                     *skip_right_exec = true;
                     break;
                 }
+                if is_trace_id {
+                    lits = lits
+                        .into_iter()
+                        .flat_map(|lit| match lit {
+                            Literal::Str(text) => trace_id_key_forms(&text)
+                                .unwrap_or_else(|| vec![text])
+                                .into_iter()
+                                .map(Literal::Str)
+                                .collect(),
+                            other => vec![other],
+                        })
+                        .collect();
+                    if lits.len() > crate::storage::external_lake::DEFAULT_MAX_SEMI_JOIN_KEYS {
+                        continue;
+                    }
+                }
                 if !lits.is_empty() {
-                    right_where_conjuncts.push(Expr::InList {
+                    let filters = if direct {
+                        &mut *lake_key_filters
+                    } else {
+                        &mut *right_where_conjuncts
+                    };
+                    filters.push(Expr::InList {
                         expr: Box::new(Expr::Column(r_bare)),
                         list: lits,
                     });
