@@ -2922,6 +2922,17 @@ pub struct NotLeader {
 }
 
 impl NotLeader {
+    /// The reply of a replica that is replaying a snapshot install: it follows a leader it cannot
+    /// name until the replay ends, so the caller tries the shard's other replicas.
+    fn installing(shard_id: u32) -> Self {
+        Self {
+            shard_id,
+            leader_id: None,
+            leader_hint: None,
+            current_term: 0,
+        }
+    }
+
     pub fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         m.insert("committed".into(), JsonValue::Bool(false));
@@ -5367,7 +5378,7 @@ fn prepare_append_for_peer(
         let safe_commit = group.legacy_safe_commit_index(&req, false);
         if req.leader_commit > safe_commit {
             let last_new_index = req.prev_log_index.saturating_add(req.entries.len() as u64);
-            if last_new_index > safe_commit && group.peer_takes_routed_replication(peer_id) {
+            if last_new_index > safe_commit && group.peer_routed_replication(peer_id) == Some(true) {
                 routed = true;
             } else {
                 req.leader_commit = safe_commit;
@@ -12020,6 +12031,57 @@ enum LocalProposeResult {
 
 type LeaderLocalReadTestHook = Arc<dyn Fn(&ShardRaftGroup) + Send + Sync>;
 
+/// Error text of a request refused because its shard group is replaying a snapshot install.
+const SNAPSHOT_INSTALL_BUSY_MSG: &str = "snapshot install in progress";
+
+/// Lets threads that serve several shard groups skip a group while it replays a snapshot install,
+/// which holds the group's runtime lock for the whole replay.
+///
+/// A thread that finds the runtime lock taken counts itself in `runtime_waiters`, then reads
+/// `installing`, and queues on the lock only when no install has started. The installer sets
+/// `installing`, then waits until `runtime_waiters` is 0 before it takes the lock. Both sides use
+/// sequentially consistent operations, so a waiter either sees the install or gets the lock first.
+#[derive(Default)]
+struct SnapshotInstallGate {
+    installing: AtomicBool,
+    runtime_waiters: AtomicUsize,
+}
+
+/// One thread queued on the runtime lock ahead of any later snapshot install.
+struct RuntimeWaiter<'a>(&'a SnapshotInstallGate);
+
+impl Drop for RuntimeWaiter<'_> {
+    fn drop(&mut self) {
+        self.0.runtime_waiters.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Marks the group as installing until dropped. Only the holder of `apply_lock` creates one, so
+/// two installs of the same group never share the mark.
+struct SnapshotInstallMark<'a>(&'a SnapshotInstallGate);
+
+impl Drop for SnapshotInstallMark<'_> {
+    fn drop(&mut self) {
+        self.0.installing.store(false, Ordering::SeqCst);
+    }
+}
+
+fn snapshot_install_busy_error() -> DbError {
+    DbError::ResourceExhausted(SNAPSHOT_INSTALL_BUSY_MSG.into())
+}
+
+/// HTTP reply to a consensus RPC whose handler failed: 503 while the group replays a snapshot
+/// install, 400 for a malformed request, otherwise 500.
+fn consensus_error_response(err: DbError) -> HttpResponse {
+    match err {
+        DbError::InvalidArgument(msg) => HttpResponse::error_json(400, &msg),
+        DbError::ResourceExhausted(msg) if msg == SNAPSHOT_INSTALL_BUSY_MSG => {
+            HttpResponse::error_json(503, SNAPSHOT_INSTALL_BUSY_MSG)
+        }
+        e => HttpResponse::error_json(500, &e.to_string()),
+    }
+}
+
 /// Independent per-shard Raft consensus group backed by durable `RaftNode`, local `TrajectDb`,
 /// and crash-atomic `FencingGuard`.
 pub struct ShardRaftGroup {
@@ -12049,6 +12111,11 @@ pub struct ShardRaftGroup {
     /// drop at most one snapshot in a row.
     dropped_shredded_keys_snapshot_prev: Arc<AtomicBool>,
     runtime: Arc<Mutex<ShardRaftRuntime>>,
+    /// Lets shared threads skip this group while it replays a snapshot install.
+    install_gate: SnapshotInstallGate,
+    /// Peers whose snapshot send ended while this group was replaying an install, with the end
+    /// time. The next holder of the runtime lock records them ([`Self::end_snapshot_send`]).
+    ended_snapshot_sends: Mutex<Vec<(u64, Instant)>>,
     pending_snapshot: Mutex<Option<PendingSnapshotAssembly>>,
     pending_stream_snapshot: Mutex<Option<PendingStreamInstall>>,
     /// Term-scoped proposer-side HTTP `Idempotency-Key` receipt cache (never touched by apply).
@@ -12180,6 +12247,101 @@ fn failed_snapshot_backoff_duration(elapsed: Duration) -> Duration {
 
 /// Public alias matching TiKV/CockroachDB Multi-Raft terminology.
 pub type MultiRaftGroup = ShardRaftGroup;
+
+impl ShardRaftGroup {
+    /// Mark this group as replaying a snapshot install, then let every thread already queued on
+    /// the runtime lock take its turn. The caller holds `apply_lock` and takes the runtime lock
+    /// next; it drops the mark as soon as it has released the runtime lock.
+    fn begin_snapshot_install(
+        &self,
+        _apply_guard: &std::sync::MutexGuard<'_, ()>,
+    ) -> SnapshotInstallMark<'_> {
+        self.install_gate.installing.store(true, Ordering::SeqCst);
+        let mark = SnapshotInstallMark(&self.install_gate);
+        while self.install_gate.runtime_waiters.load(Ordering::SeqCst) != 0 {
+            thread::sleep(Duration::from_micros(200));
+        }
+        mark
+    }
+
+    /// Whether this group is replaying a snapshot install now.
+    fn snapshot_installing(&self) -> bool {
+        self.install_gate.installing.load(Ordering::SeqCst)
+    }
+
+    /// Take the runtime lock, queueing behind its current holder as `lock()` does, but return
+    /// `None` instead of waiting for a snapshot install. `None` also reports a poisoned lock
+    /// ([`Self::skipped_runtime_error`]).
+    fn lock_runtime_unless_installing(
+        &self,
+    ) -> Option<std::sync::MutexGuard<'_, ShardRaftRuntime>> {
+        let mut rt = match self.runtime.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(_)) => return None,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.install_gate.runtime_waiters.fetch_add(1, Ordering::SeqCst);
+                let _waiter = RuntimeWaiter(&self.install_gate);
+                if self.snapshot_installing() {
+                    return None;
+                }
+                self.runtime.lock().ok()?
+            }
+        };
+        if let Ok(mut ended) = self.ended_snapshot_sends.lock() {
+            for (peer_id, at) in ended.drain(..) {
+                rt.snapshot_sending.remove(&peer_id);
+                rt.mark_snapshot_copy_ended(peer_id, at);
+            }
+        }
+        Some(rt)
+    }
+
+    /// The error of a handler that [`Self::lock_runtime_unless_installing`] turned away.
+    fn skipped_runtime_error(&self) -> DbError {
+        if self.runtime.is_poisoned() {
+            DbError::LockPoisoned("multi-raft shard runtime".into())
+        } else {
+            snapshot_install_busy_error()
+        }
+    }
+
+    /// Take `apply_lock`, or return `None` instead of waiting for a snapshot install. A streamed
+    /// install holds `apply_lock` before it sets the installing mark, so a thread must not queue
+    /// here: it checks again every 200 microseconds. Any other holder is applying the same
+    /// committed entries, so a caller that gets the lock late has nothing left to do.
+    fn lock_apply_unless_installing(&self) -> Result<Option<std::sync::MutexGuard<'_, ()>>> {
+        loop {
+            match self.apply_lock.try_lock() {
+                Ok(guard) => return Ok(Some(guard)),
+                Err(std::sync::TryLockError::Poisoned(e)) => {
+                    return Err(DbError::LockPoisoned(e.to_string()));
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if self.snapshot_installing() {
+                        return Ok(None);
+                    }
+                    thread::sleep(Duration::from_micros(200));
+                }
+            }
+        }
+    }
+
+    /// Record that the snapshot send to `peer_id` is over. While this group replays an install
+    /// the record is kept aside for the next holder of the runtime lock, so a send that ends
+    /// during the replay never counts as running afterwards. Returns whether it was recorded now.
+    fn end_snapshot_send(&self, peer_id: u64) -> bool {
+        let now = Instant::now();
+        if let Some(mut rt) = self.lock_runtime_unless_installing() {
+            rt.snapshot_sending.remove(&peer_id);
+            rt.mark_snapshot_copy_ended(peer_id, now);
+            return true;
+        }
+        if let Ok(mut ended) = self.ended_snapshot_sends.lock() {
+            ended.push((peer_id, now));
+        }
+        false
+    }
+}
 
 impl Drop for ShardRaftGroup {
     fn drop(&mut self) {
@@ -12808,6 +12970,8 @@ impl ShardRaftGroup {
             dropped_migration_snapshots: Arc::new(AtomicU64::new(0)),
             dropped_shredded_keys_snapshot_prev: Arc::new(AtomicBool::new(false)),
             runtime: Arc::new(Mutex::new(rt)),
+            install_gate: SnapshotInstallGate::default(),
+            ended_snapshot_sends: Mutex::new(Vec::new()),
             pending_snapshot: Mutex::new(None),
             pending_stream_snapshot: Mutex::new(None),
             proposer_http_idemp: Mutex::new(ProposerHttpIdempCache::default()),
@@ -13011,6 +13175,14 @@ impl ShardRaftGroup {
             .unwrap_or(0)
     }
 
+    /// [`Self::commit_index`] for a fencing record made by a thread that serves other groups too:
+    /// 0 while this group replays a snapshot install. The record keeps the highest index of a term,
+    /// and the next record of that term raises it.
+    fn commit_index_unless_installing(&self) -> u64 {
+        self.lock_runtime_unless_installing()
+            .map_or(0, |rt| rt.node.commit_index)
+    }
+
     pub fn fencing_term(&self) -> u64 {
         let raft_term = self
             .runtime
@@ -13075,6 +13247,24 @@ impl ShardRaftGroup {
     }
 
     pub fn status(&self) -> Result<ShardGroupStatus> {
+        let rt = self
+            .runtime
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(self.status_from(rt))
+    }
+
+    /// [`Self::status`], or `None` instead of waiting while this group replays a snapshot install.
+    fn try_status(&self) -> Result<Option<ShardGroupStatus>> {
+        match self.lock_runtime_unless_installing() {
+            Some(rt) => Ok(Some(self.status_from(rt))),
+            None if self.runtime.is_poisoned() => Err(self.skipped_runtime_error()),
+            None => Ok(None),
+        }
+    }
+
+    /// Read everything the status needs under one hold of the runtime lock, then release it.
+    fn status_from(&self, rt: std::sync::MutexGuard<'_, ShardRaftRuntime>) -> ShardGroupStatus {
         let (
             snap,
             fencing_term,
@@ -13087,11 +13277,9 @@ impl ShardRaftGroup {
             snapshot_install_blocked_reason,
             snapshot_install_refused_count,
             snapshot_send_blocked_reason,
+            apply_level,
+            apply_results_mismatch_peers,
         ) = {
-            let rt = self
-                .runtime
-                .lock()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let send_blocked = if rt.node.role == RaftRole::Leader
                 && !rt.snapshot_send_blocked.is_empty()
             {
@@ -13124,8 +13312,15 @@ impl ShardRaftGroup {
                 install_blocked,
                 rt.snapshot_install_refused_count,
                 send_blocked,
+                rt.active_apply_level,
+                if rt.node.role == RaftRole::Leader {
+                    rt.apply_results.mismatched_peers()
+                } else {
+                    Vec::new()
+                },
             )
         };
+        drop(rt);
         let highest_observed_term = self
             .fencing_guard
             .highest_term(self.shard_id)
@@ -13134,8 +13329,7 @@ impl ShardRaftGroup {
         let total_spans = self.db.stats().map(|s| s.total_spans).unwrap_or(0);
         let fencing_token =
             FencingToken::new(fencing_term, snap.leader_id.unwrap_or(0), snap.commit_index);
-        let apply_results_mismatch_peers = self.apply_results_mismatch_peers();
-        Ok(ShardGroupStatus {
+        ShardGroupStatus {
             shard_id: self.shard_id,
             node_id: self.node_id,
             role: snap.role,
@@ -13157,7 +13351,7 @@ impl ShardRaftGroup {
             supported_ops: advertised_capabilities(),
             term_ceiling,
             admission_anchor_term: anchor_term,
-            apply_level: self.apply_level(),
+            apply_level,
             apply_level_min: crate::cluster::apply_level::APPLY_LEVEL_MIN,
             apply_level_max: self.apply_level_max(),
             active_features,
@@ -13166,7 +13360,7 @@ impl ShardRaftGroup {
             snapshot_install_blocked_reason,
             snapshot_install_refused_count,
             snapshot_send_blocked_reason,
-        })
+        }
     }
 
     /// Apply level recorded for this shard in `apply_level.state`, which the leader stamps on the
@@ -13346,7 +13540,7 @@ impl ShardRaftGroup {
     ) -> bool {
         const AUTO_SNAPSHOT_REPAIR_COOLDOWN: Duration = Duration::from_secs(10);
         let Some(h_idx) = halted_idx else {
-            if let Ok(mut rt) = self.runtime.lock() {
+            if let Some(mut rt) = self.lock_runtime_unless_installing() {
                 rt.peer_apply_halted.remove(&peer_id);
                 rt.peer_snapshot_repair_at.remove(&peer_id);
                 rt.peer_snapshot_repair_wait_logged.remove(&peer_id);
@@ -13358,7 +13552,7 @@ impl ShardRaftGroup {
         let mut initiated_snap_idx: Option<u64> = None;
         let mut wait_log: Option<(&'static str, u64, usize, usize)> = None;
         {
-            let Ok(mut rt) = self.runtime.lock() else {
+            let Some(mut rt) = self.lock_runtime_unless_installing() else {
                 return false;
             };
             if rt.node.role != RaftRole::Leader
@@ -13476,7 +13670,7 @@ impl ShardRaftGroup {
             return;
         };
         let mismatch = {
-            let Ok(mut rt) = self.runtime.lock() else {
+            let Some(mut rt) = self.lock_runtime_unless_installing() else {
                 return;
             };
             if rt.node.role != RaftRole::Leader || !rt.node.peers.contains(&peer_id) {
@@ -13519,7 +13713,9 @@ impl ShardRaftGroup {
 
     /// Return `Some(NotLeader)` if this replica is not currently the shard leader.
     pub fn not_leader_hint_if_not_leader(&self) -> Option<NotLeader> {
-        let rt = self.runtime.lock().ok()?;
+        let Some(rt) = self.lock_runtime_unless_installing() else {
+            return self.snapshot_installing().then(|| NotLeader::installing(self.shard_id));
+        };
         if rt.node.role != RaftRole::Leader {
             Some(NotLeader {
                 shard_id: self.shard_id,
@@ -13535,7 +13731,7 @@ impl ShardRaftGroup {
     /// Record the capabilities `peer_id` listed in a Raft reply: its ops (the legacy op set when
     /// `caps.ops` is `None`) and its apply level range, with the current term.
     fn record_peer_supported_ops(&self, peer_id: u64, caps: PeerCaps) {
-        if let Ok(mut rt) = self.runtime.lock() {
+        if let Some(mut rt) = self.lock_runtime_unless_installing() {
             Self::record_peer_ops_locked(&mut rt, peer_id, caps.ops);
             let term = rt.node.current_term;
             rt.peer_apply_levels
@@ -13548,7 +13744,7 @@ impl ShardRaftGroup {
     /// version 3), also clear any stale recorded apply levels for `peer_id` before clearing
     /// `snapshot_caps_unconfirmed` so a rolled-back voter can never pass the apply-level gate.
     fn record_peer_ops(&self, peer_id: u64, ops: Option<Vec<String>>) {
-        if let Ok(mut rt) = self.runtime.lock() {
+        if let Some(mut rt) = self.lock_runtime_unless_installing() {
             if ops.is_none() {
                 rt.peer_apply_levels.remove(&peer_id);
             }
@@ -13654,10 +13850,9 @@ impl ShardRaftGroup {
         }
         let max_supported = self.apply_level_max();
         let is_single_node = {
-            let mut rt = self
-                .runtime
-                .lock()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let Some(mut rt) = self.lock_runtime_unless_installing() else {
+                return Ok(false);
+            };
             if rt.node.role != RaftRole::Leader || rt.apply_halted {
                 return Ok(false);
             }
@@ -13704,14 +13899,19 @@ impl ShardRaftGroup {
     /// Whether the leader should try the routed replication actions on `peer_id`: `false` only
     /// when the peer's last recorded reply came from a build without them, which is recorded as
     /// exactly the legacy op set. Peers not heard from yet are tried.
-    fn peer_takes_routed_replication(&self, peer_id: u64) -> bool {
-        let Ok(rt) = self.runtime.lock() else {
-            return true;
-        };
-        Self::peer_takes_routed_replication_locked(&rt, peer_id)
+    /// `None` while this group replays a snapshot install: it no longer leads, so the caller
+    /// drops the RPC and records nothing about the peer.
+    fn peer_routed_replication(&self, peer_id: u64) -> Option<bool> {
+        let rt = self.lock_runtime_unless_installing()?;
+        Some(Self::peer_takes_routed_replication_locked(&rt, peer_id))
     }
 
-    /// [`Self::peer_takes_routed_replication`] for a caller that already holds the runtime lock.
+    #[cfg(test)]
+    fn peer_takes_routed_replication(&self, peer_id: u64) -> bool {
+        self.peer_routed_replication(peer_id).unwrap_or(true)
+    }
+
+    /// [`Self::peer_routed_replication`] for a caller that already holds the runtime lock.
     fn peer_takes_routed_replication_locked(rt: &ShardRaftRuntime, peer_id: u64) -> bool {
         match rt.peer_supported_ops.get(&peer_id) {
             None => true,
@@ -13754,7 +13954,7 @@ impl ShardRaftGroup {
     }
 
     fn legacy_safe_commit_index(&self, req: &AppendEntriesReq, is_snapshot_probe: bool) -> u64 {
-        let Ok(mut rt) = self.runtime.lock() else {
+        let Some(mut rt) = self.lock_runtime_unless_installing() else {
             return 0;
         };
         Self::legacy_safe_commit_index_locked(&mut rt, req.leader_commit, is_snapshot_probe)
@@ -13810,7 +14010,7 @@ impl ShardRaftGroup {
     /// Record that `peer_id` no longer advertises [`SNAPSHOT_STREAM_V3_CAPABILITY`], keeping
     /// the rest of its recorded list.
     fn forget_peer_snapshot_parts(&self, peer_id: u64) {
-        if let Ok(mut rt) = self.runtime.lock()
+        if let Some(mut rt) = self.lock_runtime_unless_installing()
             && let Some(ops) = rt.peer_supported_ops.get_mut(&peer_id)
         {
             ops.retain(|s| s != SNAPSHOT_STREAM_V3_CAPABILITY);
@@ -13824,7 +14024,7 @@ impl ShardRaftGroup {
     /// receives the MV catalog and dictionaries joined into one chunk each. A peer below protocol
     /// version 3 receives no snapshot at all (it answers 405 to `install_snapshot_v2`).
     fn peer_accepts_snapshot_parts(&self, peer_id: u64) -> bool {
-        self.runtime.lock().is_ok_and(|rt| {
+        self.lock_runtime_unless_installing().is_some_and(|rt| {
             rt.peer_supported_ops
                 .get(&peer_id)
                 .is_some_and(|ops| ops.iter().any(|s| s == SNAPSHOT_STREAM_V3_CAPABILITY))
@@ -13836,7 +14036,7 @@ impl ShardRaftGroup {
     /// to peers that advertise this capability; any other peer receives the unfiltered version-3
     /// keyed export so it never drops cross-group trace-linked overlays during reconciliation.
     fn peer_accepts_scoped_keyed_snapshots(&self, peer_id: u64) -> bool {
-        self.runtime.lock().is_ok_and(|rt| {
+        self.lock_runtime_unless_installing().is_some_and(|rt| {
             rt.peer_supported_ops
                 .get(&peer_id)
                 .is_some_and(|ops| ops.iter().any(|s| s == SNAPSHOT_SCOPED_KEYED_CAPABILITY))
@@ -13910,7 +14110,7 @@ impl ShardRaftGroup {
             "[trajectdb][multi-raft][shard={}][node={}] peer {peer_id} cannot install snapshot {snapshot_index}: {reason}",
             self.shard_id, self.node_id
         );
-        if let Ok(mut rt) = self.runtime.lock() {
+        if let Some(mut rt) = self.lock_runtime_unless_installing() {
             rt.snapshot_copies.remove(&peer_id);
             let now = Instant::now();
             if rt.peer_apply_halted.contains_key(&peer_id)
@@ -13988,7 +14188,7 @@ impl ShardRaftGroup {
     /// Whether a snapshot send problem for `peer_id` at `snapshot_index` is logged now: at most
     /// once per snapshot index and [`SNAPSHOT_UPGRADE_REQUIRED_RETRY`].
     fn claim_peer_snapshot_log(&self, peer_id: u64, snapshot_index: u64) -> bool {
-        self.runtime.lock().is_ok_and(|mut rt| {
+        self.lock_runtime_unless_installing().is_some_and(|mut rt| {
             let fresh = rt
                 .peer_snapshot_error_logged
                 .get(&peer_id)
@@ -14036,9 +14236,9 @@ impl ShardRaftGroup {
         sent_at: Instant,
         outcome: Result<SnapshotSendOutcome>,
     ) -> SnapshotOfferStep {
-        if let Ok(mut rt) = self.runtime.lock() {
-            rt.snapshot_sending.remove(&peer_id);
-            rt.mark_snapshot_copy_ended(peer_id, Instant::now());
+        if !self.end_snapshot_send(peer_id) {
+            // This replica is installing a snapshot, so it no longer leads: drop the reply.
+            return SnapshotOfferStep::default();
         }
         match outcome {
             Ok(SnapshotSendOutcome::Sent(resp, caps, installed_index)) => {
@@ -14066,7 +14266,7 @@ impl ShardRaftGroup {
                     installed_index,
                 );
                 if !resp.success
-                    && let Ok(mut rt) = self.runtime.lock()
+                    && let Some(mut rt) = self.lock_runtime_unless_installing()
                     && rt.peer_apply_halted.contains_key(&peer_id)
                     && rt.node.restore_peer_next_index_after_repair_pause(peer_id)
                 {
@@ -14103,7 +14303,7 @@ impl ShardRaftGroup {
                 // and listed under `snapshot_held_peers` while it needs the snapshot. The
                 // caller sends that probe, whose reply decides the transport backoff.
                 self.log_peer_snapshot_not_capable(peer_id, snapshot_index);
-                if let Ok(mut rt) = self.runtime.lock() {
+                if let Some(mut rt) = self.lock_runtime_unless_installing() {
                     rt.snapshot_copies.remove(&peer_id);
                 }
                 self.record_peer_ops(peer_id, None);
@@ -14118,7 +14318,7 @@ impl ShardRaftGroup {
                 // keeps committing writes during the retry pause, and retry the repair snapshot
                 // after the cooldown. Otherwise hold back the snapshot for the retry pause.
                 self.unconfirm_peer_snapshot_caps(peer_id);
-                if let Ok(mut rt) = self.runtime.lock()
+                if let Some(mut rt) = self.lock_runtime_unless_installing()
                     && rt.peer_apply_halted.contains_key(&peer_id)
                 {
                     let now = Instant::now();
@@ -14157,7 +14357,7 @@ impl ShardRaftGroup {
         resp: &AppendEntriesResp,
     ) {
         let (role_changed, resp_term_in_window) = {
-            let Ok(mut rt) = self.runtime.lock() else {
+            let Some(mut rt) = self.lock_runtime_unless_installing() else {
                 return;
             };
             // The peer-term admission ceiling `on_append_response` applies to the same reply.
@@ -14196,14 +14396,14 @@ impl ShardRaftGroup {
     /// a reply reports its capabilities again. The op-support gate keeps the recorded set: it
     /// already lets a down minority replica stay unconfirmed.
     fn unconfirm_peer_snapshot_caps(&self, peer_id: u64) {
-        if let Ok(mut rt) = self.runtime.lock() {
+        if let Some(mut rt) = self.lock_runtime_unless_installing() {
             rt.snapshot_caps_unconfirmed.insert(peer_id);
             rt.told_through.remove(&peer_id);
         }
     }
 
     fn clear_peer_told_through(&self, peer_id: u64) {
-        if let Ok(mut rt) = self.runtime.lock() {
+        if let Some(mut rt) = self.lock_runtime_unless_installing() {
             rt.told_through.remove(&peer_id);
         }
     }
@@ -14224,7 +14424,7 @@ impl ShardRaftGroup {
         {
             return None;
         }
-        let rt = self.runtime.lock().ok()?;
+        let rt = self.lock_runtime_unless_installing()?;
         if rt.node.role != RaftRole::Leader || rt.node.current_term != req_term {
             return None;
         }
@@ -14322,10 +14522,9 @@ impl ShardRaftGroup {
     /// Handle Raft §9.6 Pre-Vote RPC: checks leader lease and log freshness WITHOUT modifying
     /// `current_term`, `voted_for`, or stepping down a healthy leader.
     pub fn handle_pre_vote(&self, req: &RequestVoteReq) -> Result<RequestVoteResp> {
-        let rt = self
-            .runtime
-            .lock()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let Some(rt) = self.lock_runtime_unless_installing() else {
+            return Err(self.skipped_runtime_error());
+        };
         let cur_term = rt.node.current_term;
         if rt.has_active_quorum_lease(self.election_timeout_ms)
             || rt.has_recent_leader_contact(self.election_timeout_ms)
@@ -14353,10 +14552,9 @@ impl ShardRaftGroup {
     /// Handle incoming `RequestVote` RPC for this shard group (with Raft §4.2.3 leader-lease guard).
     pub fn handle_request_vote(&self, req: &RequestVoteReq) -> Result<RequestVoteResp> {
         let (resp, observed_term) = {
-            let mut rt = self
-                .runtime
-                .lock()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let Some(mut rt) = self.lock_runtime_unless_installing() else {
+                return Err(self.skipped_runtime_error());
+            };
             if rt.has_active_quorum_lease(self.election_timeout_ms)
                 || rt.has_recent_leader_contact(self.election_timeout_ms)
             {
@@ -14434,10 +14632,9 @@ impl ShardRaftGroup {
         // metadata, read while handling an RPC, never while an entry is applied.
         let received_ns = now_unix_nanos();
         let (resp, should_apply, obs_term, obs_leader, obs_commit) = {
-            let mut rt = self
-                .runtime
-                .lock()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let Some(mut rt) = self.lock_runtime_unless_installing() else {
+                return Err(self.skipped_runtime_error());
+            };
             // A committed `epoch_fence` raises the term when it applies, so its `new_term` gets
             // the same admission ceiling as the RPC term, before the entries are stored.
             if let Some(fence_term) = max_fence_term {
@@ -14562,10 +14759,9 @@ impl ShardRaftGroup {
             Err(StreamChunkDecodeError::Unreadable(e))
                 if offset.saturating_add(req.data.len()) > total_len =>
             {
-                let mut rt = self
-                    .runtime
-                    .lock()
-                    .map_err(|p| DbError::LockPoisoned(p.to_string()))?;
+                let Some(mut rt) = self.lock_runtime_unless_installing() else {
+                    return Err(self.skipped_runtime_error());
+                };
                 // The same peer-term admission ceiling every other InstallSnapshot path applies.
                 rt.node.check_peer_term(req.term, "InstallSnapshot.term")?;
                 let eff = rt
@@ -14598,10 +14794,9 @@ impl ShardRaftGroup {
         }
         // Fail fast on stale terms or oversized declarations BEFORE allocating assembly RAM!
         let (cur_term, term_ok) = {
-            let mut rt = self
-                .runtime
-                .lock()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let Some(mut rt) = self.lock_runtime_unless_installing() else {
+                return Err(self.skipped_runtime_error());
+            };
             // Same peer-term admission ceiling and term order `RaftNode::handle_install_snapshot`
             // applies, checked before `observe_higher_term` or any other state change on this
             // path.
@@ -14715,8 +14910,8 @@ impl ShardRaftGroup {
     /// replica on an older build shows why it does not accept snapshots.
     fn refuse_snapshot_apply_level(&self, err: &DbError) -> InstallSnapshotResp {
         let message = format!("snapshot refused: {err}");
-        let term = match self.runtime.lock() {
-            Ok(mut rt) => {
+        let term = match self.lock_runtime_unless_installing() {
+            Some(mut rt) => {
                 let now = Instant::now();
                 if rt
                     .snapshot_level_refusal_logged_at
@@ -14733,7 +14928,7 @@ impl ShardRaftGroup {
                 }
                 rt.node.current_term
             }
-            Err(_) => 0,
+            None => 0,
         };
         InstallSnapshotResp {
             term,
@@ -14764,11 +14959,12 @@ impl ShardRaftGroup {
                     return Ok((self.refuse_snapshot_apply_level(&e), None));
                 }
                 Err(_) => {
-                    let cur_term = self
-                        .runtime
-                        .lock()
+                    let Some(cur_term) = self
+                        .lock_runtime_unless_installing()
                         .map(|rt| rt.node.current_term)
-                        .unwrap_or(0);
+                    else {
+                        return Err(self.skipped_runtime_error());
+                    };
                     return Ok((
                         InstallSnapshotResp {
                             term: cur_term,
@@ -14781,12 +14977,12 @@ impl ShardRaftGroup {
         // 2. Acquire apply_lock -> runtime lock (strict lock order!) and HOLD `rt` across the
         // term check, DB reconciliation, and `handle_install_snapshot` so NO concurrent higher-term
         // RPC can interleave and leave `self.db` overwritten by a stale snapshot (Audit #6)!
-        let _apply_guard = self
-            .apply_lock
-            .lock()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let Some(apply_guard) = self.lock_apply_unless_installing()? else {
+            return Err(snapshot_install_busy_error());
+        };
 
         let record_applied = self.db.prepare_raft_apply(self.shard_id)?;
+        let install_mark = self.begin_snapshot_install(&apply_guard);
         let (resp, did_install) = {
             let mut rt = self
                 .runtime
@@ -15096,6 +15292,9 @@ impl ShardRaftGroup {
                 }
             }
         };
+        // The runtime lock is free again: other threads stop skipping this group before the
+        // entries behind the snapshot apply.
+        drop(install_mark);
 
         if did_install {
             record_applied(req.last_included_index);
@@ -15104,7 +15303,7 @@ impl ShardRaftGroup {
             // `req.term` for an honest leader, and it has no jump bound.
             self.record_observed_term(req.term, req.leader_id, req.last_included_index);
             self.commit_cv.notify_all();
-            drop(_apply_guard);
+            drop(apply_guard);
             // Apply any committed suffix entries after the snapshot!
             let _ = self.apply_committed();
         } else if resp.success {
@@ -15133,10 +15332,9 @@ impl ShardRaftGroup {
         done: bool,
         installed_index: &mut Option<u64>,
     ) -> Result<InstallSnapshotResp> {
-        let _apply_guard = self
-            .apply_lock
-            .lock()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let Some(apply_guard) = self.lock_apply_unless_installing()? else {
+            return Err(snapshot_install_busy_error());
+        };
 
         // Validate term & fencing BEFORE mutating local DB!
         let (cur_term, skip_resp_opt) = {
@@ -15360,6 +15558,7 @@ impl ShardRaftGroup {
 
         // Final chunk received: reconcile full AND partial-trace deletions strictly within this
         // shard's trace ownership (`owned_traces ∪ seen_traces`), promote staged chunks, and commit Raft state!
+        let install_mark = self.begin_snapshot_install(&apply_guard);
         let (resp, did_install) = {
             let mut rt = self
                 .runtime
@@ -16162,6 +16361,9 @@ impl ShardRaftGroup {
                 }
             }
         };
+        // The runtime lock is free again: other threads stop skipping this group before the
+        // entries behind the snapshot apply.
+        drop(install_mark);
 
         if did_install {
             record_applied(req.last_included_index);
@@ -16169,7 +16371,7 @@ impl ShardRaftGroup {
             // guard, which records only the window-checked RPC term.
             self.record_observed_term(req.term, req.leader_id, req.last_included_index);
             self.commit_cv.notify_all();
-            drop(_apply_guard);
+            drop(apply_guard);
             let _ = self.apply_committed();
             *installed_index = Some(req.last_included_index);
             maybe_trim_snapshot_allocator();
@@ -16936,7 +17138,19 @@ impl ShardRaftGroup {
             .apply_lock
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.apply_committed_locked(apply_guard)
+    }
 
+    /// [`Self::apply_committed`] for the applier thread, which serves every group of the node:
+    /// `None` when this group is replaying a snapshot install, instead of waiting for it.
+    fn try_apply_committed(&self) -> Result<Option<usize>> {
+        let Some(apply_guard) = self.lock_apply_unless_installing()? else {
+            return Ok(None);
+        };
+        self.apply_committed_locked(apply_guard).map(Some)
+    }
+
+    fn apply_committed_locked(&self, apply_guard: std::sync::MutexGuard<'_, ()>) -> Result<usize> {
         let mut total_spans_applied = 0usize;
         let mut did_work = false;
         'collect: loop {
@@ -25955,7 +26169,7 @@ impl ShardRaftGroup {
         }
         drop(rt);
         if became_single_leader {
-            self.record_observed_term(new_term, self.node_id, self.commit_index());
+            self.record_observed_term(new_term, self.node_id, self.commit_index_unless_installing());
             let _ = self.apply_committed();
             self.commit_cv.notify_all();
             Ok(None)
@@ -26150,7 +26364,7 @@ impl ShardRaftGroup {
             (true, rt.node.current_term, rt.node.role, won)
         };
         if became_single_leader {
-            self.record_observed_term(new_term, self.node_id, self.commit_index());
+            self.record_observed_term(new_term, self.node_id, self.commit_index_unless_installing());
             let _ = self.apply_committed();
             self.commit_cv.notify_all();
         } else if accepted && new_term > 0 {
@@ -26182,7 +26396,7 @@ impl ShardRaftGroup {
         let mut became_single_leader_term: Option<u64> = None;
 
         {
-            let Ok(mut rt) = self.runtime.lock() else {
+            let Some(mut rt) = self.lock_runtime_unless_installing() else {
                 return (false, false);
             };
             let now = Instant::now();
@@ -26247,7 +26461,7 @@ impl ShardRaftGroup {
         }
 
         if let Some(term) = became_single_leader_term {
-            self.record_observed_term(term, self.node_id, self.commit_index());
+            self.record_observed_term(term, self.node_id, self.commit_index_unless_installing());
             let _ = self.apply_committed();
         }
         if self.maybe_propose_apply_level_adoption().unwrap_or(false) {
@@ -26261,7 +26475,7 @@ impl ShardRaftGroup {
 
     fn next_peer_rpc(&self, peer_id: u64) -> Option<PeerGroupRpc> {
         let has_geo_state = self.db.has_geo_residency_policies_or_changes();
-        let mut rt = self.runtime.lock().ok()?;
+        let mut rt = self.lock_runtime_unless_installing()?;
         match rt.node.role {
             RaftRole::Leader => {
                 // Once the group has activated any replicated-entry feature (`span_parts_v1`,
@@ -26508,7 +26722,7 @@ impl ShardRaftGroup {
         resp: &RequestVoteResp,
     ) -> bool {
         let (promoted, observed_term, became_leader) = {
-            let Ok(mut rt) = self.runtime.lock() else {
+            let Some(mut rt) = self.lock_runtime_unless_installing() else {
                 return false;
             };
             if rt.node.check_peer_term(resp.term, "PreVoteResp.term").is_err() {
@@ -26557,7 +26771,7 @@ impl ShardRaftGroup {
             }
         };
         if became_leader {
-            self.record_observed_term(observed_term, self.node_id, self.commit_index());
+            self.record_observed_term(observed_term, self.node_id, self.commit_index_unless_installing());
             self.commit_cv.notify_all();
         } else if observed_term > 0 {
             let _ = self
@@ -26569,7 +26783,7 @@ impl ShardRaftGroup {
 
     fn on_vote_response(&self, peer_id: u64, resp: &RequestVoteResp) -> bool {
         let (won_election, won_term, resp_term_in_window) = {
-            let Ok(mut rt) = self.runtime.lock() else {
+            let Some(mut rt) = self.lock_runtime_unless_installing() else {
                 return false;
             };
             let resp_term_in_window = rt.node.admits_peer_term(resp.term);
@@ -26594,7 +26808,7 @@ impl ShardRaftGroup {
             }
         };
         if won_election {
-            self.record_observed_term(won_term, self.node_id, self.commit_index());
+            self.record_observed_term(won_term, self.node_id, self.commit_index_unless_installing());
             self.commit_cv.notify_all();
             true
         } else {
@@ -26671,7 +26885,7 @@ impl ShardRaftGroup {
         resp: &AppendEntriesResp,
     ) -> (bool, bool) {
         let (commit_advanced, role_changed, needs_burst, leader_term, resp_term_in_window) = {
-            let Ok(mut rt) = self.runtime.lock() else {
+            let Some(mut rt) = self.lock_runtime_unless_installing() else {
                 return (false, false);
             };
             let resp_term_in_window = rt.node.admits_peer_term(resp.term);
@@ -26750,7 +26964,7 @@ impl ShardRaftGroup {
                 .observe_leader(self.shard_id, resp.term, 0, 0);
         }
         if commit_advanced {
-            self.record_observed_term(leader_term, self.node_id, self.commit_index());
+            self.record_observed_term(leader_term, self.node_id, self.commit_index_unless_installing());
         }
         if commit_advanced || role_changed {
             self.commit_cv.notify_all();
@@ -26774,7 +26988,7 @@ impl ShardRaftGroup {
         installed_index: Option<u64>,
     ) -> (bool, bool) {
         let (commit_advanced, role_changed, has_tail, resp_term_in_window) = {
-            let Ok(mut rt) = self.runtime.lock() else {
+            let Some(mut rt) = self.lock_runtime_unless_installing() else {
                 return (false, false);
             };
             let resp_term_in_window = rt.node.admits_peer_term(resp.term);
@@ -26984,6 +27198,23 @@ impl MultiRaftManager {
             out.push(g.status()?);
         }
         Ok(out)
+    }
+
+    /// The `shards` list of `GET /raft/status`. A group that is replaying a snapshot install is
+    /// listed as `{"shard_id":N,"snapshot_installing":true}` instead of being waited for.
+    fn all_status_json(&self) -> Result<Vec<JsonValue>> {
+        self.all_groups()
+            .iter()
+            .map(|group| {
+                Ok(match group.try_status()? {
+                    Some(status) => status.to_json(),
+                    None => JsonValue::Object(BTreeMap::from([
+                        ("shard_id".into(), JsonValue::Int(i64::from(group.shard_id))),
+                        ("snapshot_installing".into(), JsonValue::Bool(true)),
+                    ])),
+                })
+            })
+            .collect()
     }
 
     /// Synchronously propose a batch of `Span`s on `shard_id`, replicating via `AppendEntries`
@@ -28685,7 +28916,7 @@ impl MultiRaftTransport {
     /// Server-side HTTP dispatcher routing `/raft/group/{shard_id}/...` to `MultiRaftManager`.
     pub fn dispatch_http_request(manager: &MultiRaftManager, req: &HttpRequest) -> HttpResponse {
         if req.path == "/raft/status" && req.method == "GET" {
-            return match manager.all_statuses() {
+            return match manager.all_status_json() {
                 Ok(list) => {
                     let mut m = BTreeMap::new();
                     m.insert("node_id".into(), JsonValue::Int(manager.node_id as i64));
@@ -28695,7 +28926,7 @@ impl MultiRaftTransport {
                     );
                     m.insert(
                         "shards".into(),
-                        JsonValue::Array(list.iter().map(|s| s.to_json()).collect()),
+                        JsonValue::Array(list),
                     );
                     if let Some(mode) = manager.peer_auth_mode() {
                         m.insert("peer_auth".into(), JsonValue::String(mode.into()));
@@ -28718,6 +28949,16 @@ impl MultiRaftTransport {
                 &format!("shard_id {shard_id} not hosted on node {}", manager.node_id),
             );
         };
+        // Answered at once, so a request for this group never parks a worker that other groups
+        // need. A write gets the redirect every router follows to the next replica.
+        if group.snapshot_installing() {
+            return if action == "propose" {
+                let nl = NotLeader::installing(shard_id);
+                HttpResponse::json(503, nl.to_json().to_canonical_string())
+            } else {
+                HttpResponse::error_json(503, SNAPSHOT_INSTALL_BUSY_MSG)
+            };
+        }
         // Replies advertise, and handlers check, the group's highest apply level.
         let _supported_levels = group.supported_apply_level_scope();
 
@@ -28752,8 +28993,7 @@ impl MultiRaftTransport {
                         Ok(json) => HttpResponse::json(200, json.to_canonical_string()),
                         Err(e) => HttpResponse::error_json(500, &e.to_string()),
                     },
-                    Err(DbError::InvalidArgument(msg)) => HttpResponse::error_json(400, &msg),
-                    Err(e) => HttpResponse::error_json(500, &e.to_string()),
+                    Err(e) => consensus_error_response(e),
                 }
             }
             // The routed action carries batches that hold non-legacy ops. This build decodes and
@@ -28807,8 +29047,7 @@ impl MultiRaftTransport {
                             Err(e) => HttpResponse::error_json(500, &e.to_string()),
                         }
                     }
-                    Err(DbError::InvalidArgument(msg)) => HttpResponse::error_json(400, &msg),
-                    Err(e) => HttpResponse::error_json(500, &e.to_string()),
+                    Err(e) => consensus_error_response(e),
                 }
             }
             ("POST", "install_snapshot" | "install_snapshot_v2") => {
@@ -28856,10 +29095,9 @@ impl MultiRaftTransport {
                         }
                         Err(e) => HttpResponse::error_json(500, &e.to_string()),
                     },
-                    Err(DbError::InvalidArgument(msg)) => HttpResponse::error_json(400, &msg),
                     // A chunk above the raw size limit: the leader stops resending it.
                     Err(DbError::PayloadTooLarge(msg)) => HttpResponse::error_json(413, &msg),
-                    Err(e) => HttpResponse::error_json(500, &e.to_string()),
+                    Err(e) => consensus_error_response(e),
                 }
             }
             ("POST", "propose") => {
@@ -29167,8 +29405,9 @@ impl MultiRaftTransport {
                     Err(e) => HttpResponse::error_json(500, &e.to_string()),
                 }
             }
-            ("GET", "status") => match group.status() {
-                Ok(st) => {
+            ("GET", "status") => match group.try_status() {
+                Ok(None) => HttpResponse::error_json(503, SNAPSHOT_INSTALL_BUSY_MSG),
+                Ok(Some(st)) => {
                     let mut body = st.to_json();
                     if let (Some(mode), JsonValue::Object(m)) = (manager.peer_auth_mode(), &mut body)
                     {
@@ -29771,16 +30010,24 @@ impl MultiRaftClusterNode {
                     if me_apply.shutdown.load(Ordering::SeqCst) {
                         break;
                     }
-                    let apply_res = group.apply_committed();
+                    let apply_res = group.try_apply_committed();
                     if group.take_apply_published_wake() {
                         me_apply.manager.wake_peers();
                     }
-                    if apply_res.is_err() {
-                        // A leader whose own apply halted hands the shard to a replica that can
-                        // apply, so writes do not wait for this replica's repair.
-                        me_apply.hand_off_halted_leadership(&group);
-                    } else if group.maybe_propose_apply_level_adoption().unwrap_or(false) {
-                        me_apply.manager.wake_peers();
+                    match apply_res {
+                        // The group is replaying a snapshot install: it follows a leader, so it
+                        // neither hands off leadership nor proposes a level this round.
+                        Ok(None) => {}
+                        Err(_) => {
+                            // A leader whose own apply halted hands the shard to a replica that
+                            // can apply, so writes do not wait for this replica's repair.
+                            me_apply.hand_off_halted_leadership(&group);
+                        }
+                        Ok(Some(_)) => {
+                            if group.maybe_propose_apply_level_adoption().unwrap_or(false) {
+                                me_apply.manager.wake_peers();
+                            }
+                        }
                     }
                 }
                 me_apply
@@ -30058,9 +30305,15 @@ impl MultiRaftClusterNode {
                                     // A peer whose last reply came from a build without the
                                     // routed action gets only the probe below, so a large
                                     // batch is not sent just to be refused.
-                                    let (delivery, sent_results_through) = if routed
-                                        && !group.peer_takes_routed_replication(peer_id)
-                                    {
+                                    let peer_not_capable = if routed {
+                                        match group.peer_routed_replication(peer_id) {
+                                            Some(takes) => !takes,
+                                            None => break,
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    let (delivery, sent_results_through) = if peer_not_capable {
                                         (Ok(AppendDelivery::PeerNotCapable), None)
                                     } else {
                                         let leader_results =
@@ -30146,7 +30399,12 @@ impl MultiRaftClusterNode {
                                     // routed actions is not sent the snapshot just to be
                                     // refused; it gets the legacy probe below. The send checks
                                     // the chunks' apply level under the group's highest level.
-                                    let outcome = if group.peer_takes_routed_replication(peer_id) {
+                                    let Some(peer_routed) = group.peer_routed_replication(peer_id)
+                                    else {
+                                        group.end_snapshot_send(peer_id);
+                                        break;
+                                    };
+                                    let outcome = if peer_routed {
                                         group.send_snapshot_to_peer(
                                             &me.transport,
                                             peer_id,
@@ -180977,5 +181235,548 @@ mod shared_refusal_tests {
         drop(group);
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// A snapshot install holds its group's runtime lock for the whole replay. Threads that serve
+/// every group of the node must skip that group meanwhile.
+#[cfg(test)]
+mod snapshot_install_gate_tests {
+    use super::*;
+    use crate::DbConfig;
+    use std::sync::mpsc;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_install_gate_{label}_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn open_db(path: PathBuf) -> Arc<TrajectDb> {
+        let mut cfg = DbConfig::new(path);
+        cfg.auto_sketch_embeddings = false;
+        Arc::new(TrajectDb::open(cfg).unwrap())
+    }
+
+    /// Group 0 of node 1 with peers 2 and 3 that nothing listens for.
+    fn lone_group(dir: &Path, election_timeout_ms: u64) -> (Arc<ShardRaftGroup>, Arc<TrajectDb>) {
+        let db = open_db(dir.join("db"));
+        let peers = HashMap::from([
+            (2u64, "127.0.0.1:1".to_string()),
+            (3u64, "127.0.0.1:1".to_string()),
+        ]);
+        let mut cfg = ShardRaftConfig::new(0, 1, "127.0.0.1:0", peers, dir.join("raft"), db.clone());
+        cfg.election_timeout_ms = election_timeout_ms;
+        cfg.snapshot_threshold = 0;
+        (ShardRaftGroup::open(cfg).unwrap(), db)
+    }
+
+    /// A snapshot at `index` of an empty shard, as a one-chunk stream or as one payload, with the
+    /// declared total length its RPC carries. Its apply level makes the install run the hook.
+    fn snapshot_req(streamed: bool, term: u64, index: u64) -> (InstallSnapshotReq, usize) {
+        let tag = if streamed {
+            SNAPSHOT_STREAM_CHUNK_TAG
+        } else {
+            SNAPSHOT_FORMAT_TAG
+        };
+        let data = format!(
+            r#"{{"format":"{tag}","snapshot_format_version":{SNAPSHOT_FORMAT_VERSION},"apply_level":{},"shard_id":0,"chunk_seq":0,"total_chunks":1,"applied_index":{index},"fencing_term":{term},"fencing_leader_id":2,"spans":[]}}"#,
+            crate::cluster::apply_level::LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP,
+        )
+        .into_bytes();
+        let total = if streamed { 1 } else { data.len() };
+        let req = InstallSnapshotReq {
+            term,
+            leader_id: 2,
+            last_included_index: index,
+            last_included_term: term,
+            data,
+        };
+        (req, total)
+    }
+
+    struct HeldInstall {
+        release: mpsc::Sender<()>,
+        worker: thread::JoinHandle<Result<(InstallSnapshotResp, Option<u64>)>>,
+    }
+
+    impl HeldInstall {
+        /// Start the install on its own thread and return once it is inside the replay.
+        fn start(group: &Arc<ShardRaftGroup>, req: InstallSnapshotReq, total: usize) -> Self {
+            let (entered_tx, entered) = mpsc::channel();
+            let (release, released) = mpsc::channel::<()>();
+            let group = Arc::clone(group);
+            let worker = thread::spawn(move || {
+                INSTALL_SNAPSHOT_BEFORE_ACTIVATE_HOOK.with(|cell| {
+                    *cell.borrow_mut() = Some(Box::new(move || {
+                        entered_tx.send(()).unwrap();
+                        let _ = released.recv_timeout(Duration::from_secs(60));
+                    }));
+                });
+                group.handle_install_snapshot_chunk_reporting(&req, 0, total, true)
+            });
+            entered
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the install must reach its replay");
+            Self { release, worker }
+        }
+
+        fn finish(self) -> (InstallSnapshotResp, Option<u64>) {
+            self.release.send(()).unwrap();
+            self.worker.join().unwrap().unwrap()
+        }
+    }
+
+    fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !ok() {
+            assert!(Instant::now() < deadline, "timed out: {what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Three nodes that replicate `shard_id`; `preferred` campaigns first and so leads it.
+    fn spawn_shard(
+        dir: &Path,
+        shard_id: u32,
+        preferred: usize,
+    ) -> (Vec<Arc<MultiRaftClusterNode>>, Vec<Arc<TrajectDb>>) {
+        let nodes: Vec<Arc<MultiRaftClusterNode>> = (1..=3u64)
+            .map(|id| {
+                let cfg = MultiRaftNodeConfig::new(id, "127.0.0.1:0", dir.join(format!("n{id}")));
+                MultiRaftClusterNode::spawn(cfg).unwrap()
+            })
+            .collect();
+        let dbs = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, node)| {
+                let peers = nodes
+                    .iter()
+                    .filter(|o| o.node_id() != node.node_id())
+                    .map(|o| (o.node_id(), o.addr().to_string()))
+                    .collect();
+                let db = open_db(dir.join(format!("db_{}_{shard_id}", node.node_id())));
+                let mut cfg = ShardRaftConfig::new(
+                    shard_id,
+                    node.node_id(),
+                    node.addr(),
+                    peers,
+                    dir.join(format!("n{}_s{shard_id}", node.node_id())),
+                    db.clone(),
+                );
+                cfg.heartbeat_ms = 40;
+                cfg.election_timeout_ms = if i == preferred { 1_000 } else { 6_000 };
+                node.add_shard_with_config(cfg).unwrap();
+                db
+            })
+            .collect();
+        wait_until("the preferred node leads", || {
+            nodes[preferred]
+                .shard_status(shard_id)
+                .is_ok_and(|s| s.role == RaftRole::Leader && s.last_applied == s.commit_index)
+        });
+        (nodes, dbs)
+    }
+
+    fn router_for(nodes: &[Arc<MultiRaftClusterNode>], shard_id: u32) -> ShardLeaderRouter {
+        let replicas = nodes
+            .iter()
+            .map(|n| {
+                ShardReplicaEndpoint::new(
+                    n.node_id(),
+                    shard_id,
+                    format!("http://{}", n.addr()),
+                    n.addr().to_string(),
+                )
+            })
+            .collect();
+        ShardLeaderRouter::with_replicas(HashMap::from([(shard_id, replicas)]), None, "localhost")
+    }
+
+    fn one_span(name: &str) -> Vec<Span> {
+        vec![Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: name.into(),
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_100_000_000,
+            ..Span::default()
+        }]
+    }
+
+    fn rpc(node: &MultiRaftClusterNode, method: &str, path: &str, body: &str) -> (u16, JsonValue) {
+        let (status, bytes) = node
+            .transport
+            .send_http_request(node.addr(), method, path, body.as_bytes(), Duration::from_secs(10))
+            .unwrap();
+        (status, parse_json_bytes(&bytes).unwrap())
+    }
+
+    /// One node leads shard 1 and replays an install of shard 0. Shard 1 keeps its leader and
+    /// commits writes, the node status answers, and shard 0 follows its leader again afterwards.
+    #[test]
+    fn snapshot_install_of_one_shard_does_not_stall_other_shards() {
+        let dir = temp_dir("other_shards");
+        let (nodes, _dbs) = spawn_shard(&dir, 1, 0);
+        // Shard 0 exists on node 1 only: its peers never answer for it, and it never campaigns.
+        let db0 = open_db(dir.join("db_1_0"));
+        let peers = nodes[1..]
+            .iter()
+            .map(|n| (n.node_id(), n.addr().to_string()))
+            .collect();
+        let mut cfg =
+            ShardRaftConfig::new(0, 1, nodes[0].addr(), peers, dir.join("n1_s0"), db0.clone());
+        cfg.election_timeout_ms = 60_000;
+        let shard0 = nodes[0].add_shard_with_config(cfg).unwrap();
+        let term_before = nodes[0].shard_status(1).unwrap().current_term;
+        let router = router_for(&nodes, 1);
+
+        let (req, total) = snapshot_req(true, 2, 10);
+        let held = HeldInstall::start(&shard0, req, total);
+        for i in 0..5 {
+            let begun = Instant::now();
+            let receipt = router
+                .propose_span_batch_quorum(1, one_span(&format!("s{i}")), Duration::from_secs(5))
+                .expect("shard 1 must commit while shard 0 installs");
+            assert_eq!(receipt.leader_id, 1);
+            assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", begun.elapsed());
+        }
+        // Longer than the leader's quorum window: without heartbeats it would step down.
+        let until = Instant::now() + Duration::from_millis(2_500);
+        while Instant::now() < until {
+            let begun = Instant::now();
+            let (status, body) = rpc(&nodes[0], "GET", "/raft/status", "");
+            assert_eq!(status, 200);
+            assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", begun.elapsed());
+            let shards = body.get("shards").and_then(|s| s.as_array()).unwrap();
+            assert_eq!(shards.len(), 2);
+            for shard in shards {
+                let installing = shard.get("snapshot_installing").and_then(|b| b.as_bool());
+                let is_shard0 = shard.get("shard_id").and_then(|x| x.as_u64()) == Some(0);
+                assert_eq!(installing, is_shard0.then_some(true), "{body:?}");
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let shard1 = nodes[0].shard_status(1).unwrap();
+        assert_eq!(shard1.role, RaftRole::Leader);
+        assert_eq!(shard1.current_term, term_before, "shard 1 must not lose its leader");
+
+        let (resp, installed) = held.finish();
+        assert!(resp.success);
+        assert_eq!(installed, Some(10));
+        assert!(!shard0.snapshot_installing());
+        let resp = shard0
+            .handle_append_entries(&AppendEntriesReq {
+                term: 2,
+                leader_id: 2,
+                prev_log_index: 10,
+                prev_log_term: 2,
+                entries: vec![RaftLogEntry {
+                    index: 11,
+                    term: 2,
+                    command: MultiRaftCmd::Noop.to_bytes(),
+                }],
+                leader_commit: 11,
+            })
+            .unwrap();
+        assert!(resp.success);
+        wait_until("shard 0 applies again", || {
+            shard0.status().is_ok_and(|s| s.last_applied == 11)
+        });
+
+        for node in &nodes {
+            node.stop();
+        }
+        drop((shard0, db0, nodes, router));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// More requests than consensus workers reach an installing shard: each is answered at once,
+    /// and a write gets the redirect a router follows.
+    #[test]
+    fn rpcs_for_an_installing_shard_answer_at_once() {
+        let dir = temp_dir("rpcs");
+        let node =
+            MultiRaftClusterNode::spawn(MultiRaftNodeConfig::new(1, "127.0.0.1:0", dir.join("n")))
+                .unwrap();
+        for shard_id in [0u32, 1] {
+            let peers = HashMap::from([(2u64, "127.0.0.1:1".to_string())]);
+            let mut cfg = ShardRaftConfig::new(
+                shard_id,
+                1,
+                node.addr(),
+                peers,
+                dir.join(format!("s{shard_id}")),
+                open_db(dir.join(format!("db{shard_id}"))),
+            );
+            cfg.election_timeout_ms = 60_000;
+            node.add_shard_with_config(cfg).unwrap();
+        }
+        let shard0 = node.shard_group(0).unwrap();
+        for streamed in [true, false] {
+            let index = if streamed { 10 } else { 20 };
+            let (req, total) = snapshot_req(streamed, 2, index);
+            // The second install only runs the hook when it raises the level again.
+            if !streamed {
+                shard0.runtime.lock().unwrap().active_apply_level = 1;
+            }
+            let held = HeldInstall::start(&shard0, req, total);
+            let append = encode_append_entries_req_json(&AppendEntriesReq {
+                term: 2,
+                leader_id: 2,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: Vec::new(),
+                leader_commit: 0,
+            })
+            .to_canonical_string();
+            let vote = encode_request_vote_req_json(&RequestVoteReq {
+                term: 3,
+                candidate_id: 2,
+                last_log_index: 99,
+                last_log_term: 2,
+            })
+            .unwrap()
+            .to_canonical_string();
+            let propose = r#"{"cmd":{"op":"noop"}}"#.to_string();
+            let mut calls = vec![("append_entries", append); 16];
+            calls.extend(vec![("request_vote", vote); 2]);
+            calls.extend(vec![("propose", propose); 2]);
+            thread::scope(|scope| {
+                let handles: Vec<_> = calls
+                    .iter()
+                    .map(|(action, body)| {
+                        let node = &node;
+                        scope.spawn(move || {
+                            let begun = Instant::now();
+                            let path = format!("/raft/group/0/{action}");
+                            let (status, reply) = rpc(node, "POST", &path, body);
+                            (*action, status, reply, begun.elapsed())
+                        })
+                    })
+                    .collect();
+                for handle in handles {
+                    let (action, status, reply, took) = handle.join().unwrap();
+                    assert_eq!(status, 503, "{action}: {reply:?}");
+                    assert!(took < Duration::from_secs(2), "{action} took {took:?}");
+                    if action == "propose" {
+                        assert_eq!(reply, NotLeader::installing(0).to_json());
+                    } else {
+                        let error = reply.get("error").and_then(|e| e.as_str());
+                        assert_eq!(error, Some(SNAPSHOT_INSTALL_BUSY_MSG), "{action}");
+                    }
+                }
+            });
+            let (status, _) = rpc(&node, "GET", "/raft/group/1/status", "");
+            assert_eq!(status, 200);
+            let (status, _) = rpc(&node, "GET", "/raft/group/0/status", "");
+            assert_eq!(status, 503);
+            // Handlers that run after the dispatcher's check refuse too.
+            assert!(shard0.not_leader_hint_if_not_leader().is_some());
+            let (again, total) = snapshot_req(streamed, 2, index);
+            let busy = shard0.handle_install_snapshot_chunk_reporting(&again, 0, total, true);
+            assert!(matches!(busy, Err(DbError::ResourceExhausted(m)) if m == SNAPSHOT_INSTALL_BUSY_MSG));
+            assert!(shard0.snapshot_installing(), "a refused install must not clear the mark");
+            assert_eq!(held.finish().1, Some(index), "streamed={streamed}");
+        }
+        node.stop();
+        drop((shard0, node));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A write whose first candidate is the installing replica is committed by the leader.
+    #[test]
+    fn router_moves_a_write_from_an_installing_replica_to_the_leader() {
+        let dir = temp_dir("router");
+        let (nodes, dbs) = spawn_shard(&dir, 0, 0);
+        let router = router_for(&nodes, 0);
+        let follower = nodes[1].shard_group(0).unwrap();
+        let term = nodes[0].shard_status(0).unwrap().current_term;
+        router.tracker().update_leader(0, 2, nodes[1].addr(), term);
+
+        let apply_guard = follower.apply_lock.lock().unwrap();
+        let mark = follower.begin_snapshot_install(&apply_guard);
+        let receipt = router
+            .propose_span_batch_quorum(0, one_span("moved"), Duration::from_secs(5))
+            .expect("the router must try the next replica");
+        assert_eq!(receipt.leader_id, 1);
+        drop(mark);
+        drop(apply_guard);
+        wait_until("the follower catches up", || {
+            nodes[1].shard_status(0).is_ok_and(|s| s.last_applied >= receipt.index)
+        });
+        assert_eq!(dbs[1].stats().unwrap().total_spans, 1);
+
+        for node in &nodes {
+            node.stop();
+        }
+        drop((follower, nodes, dbs, router));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn short_apply_lock_contention_is_not_skipped() {
+        let dir = temp_dir("short_contention");
+        let (group, db) = lone_group(&dir, 60_000);
+        let resp = group
+            .handle_append_entries_deferred_with_results(
+                &AppendEntriesReq {
+                    term: 1,
+                    leader_id: 2,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: vec![RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::Noop.to_bytes(),
+                    }],
+                    leader_commit: 1,
+                },
+                None,
+            )
+            .unwrap();
+        assert!(resp.0.success);
+        let apply_guard = group.apply_lock.lock().unwrap();
+        thread::scope(|scope| {
+            let applier = scope.spawn(|| group.try_apply_committed());
+            thread::sleep(Duration::from_millis(50));
+            assert!(!applier.is_finished());
+            assert_eq!(group.status().unwrap().last_applied, 0);
+            drop(apply_guard);
+            assert_eq!(applier.join().unwrap().unwrap(), Some(0));
+        });
+        assert_eq!(group.status().unwrap().last_applied, 1);
+        drop((group, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A thread that queued on the runtime lock before an install gets it before the installer
+    /// does; one that comes later is turned away at once.
+    #[test]
+    fn install_lets_queued_threads_go_first() {
+        let dir = temp_dir("queue");
+        let (group, db) = lone_group(&dir, 60_000);
+        let apply_guard = group.apply_lock.lock().unwrap();
+        let runtime = group.runtime.lock().unwrap();
+        thread::scope(|scope| {
+            let queued = scope.spawn(|| group.lock_runtime_unless_installing().is_some());
+            wait_until("the thread queues", || {
+                group.install_gate.runtime_waiters.load(Ordering::SeqCst) == 1
+            });
+            let installer = scope.spawn(|| {
+                let mark = group.begin_snapshot_install(&apply_guard);
+                let waiters = group.install_gate.runtime_waiters.load(Ordering::SeqCst);
+                drop(mark);
+                waiters
+            });
+            wait_until("the install starts", || group.snapshot_installing());
+            assert!(group.lock_runtime_unless_installing().is_none());
+            assert!(!installer.is_finished(), "the installer must wait for the queued thread");
+            drop(runtime);
+            assert!(queued.join().unwrap(), "the queued thread must get the lock");
+            assert_eq!(installer.join().unwrap(), 0);
+        });
+        assert!(group.lock_runtime_unless_installing().is_some());
+        drop(apply_guard);
+        drop((group, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A snapshot send that ends while this replica installs one is not left as running, and
+    /// nothing is recorded about the peer's build.
+    #[test]
+    fn snapshot_send_that_ends_during_an_install_is_recorded_afterwards() {
+        let dir = temp_dir("send_end");
+        let (group, db) = lone_group(&dir, 60_000);
+        {
+            let mut rt = group.runtime.lock().unwrap();
+            rt.snapshot_sending.insert(3);
+            rt.snapshot_copies.insert(3, None);
+        }
+        let (req, total) = snapshot_req(true, 2, 10);
+        let held = HeldInstall::start(&group, req, total);
+        assert_eq!(group.peer_routed_replication(3), None);
+        assert!(group.next_peer_rpc(3).is_none());
+        // A request built just before the install is capped to the safe commit index at once.
+        let heartbeat = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: Vec::new(),
+            leader_commit: 7,
+        };
+        let (capped, routed) = prepare_append_for_peer(&group, 3, heartbeat);
+        assert_eq!((capped.leader_commit, routed), (0, false));
+        assert_eq!(group.commit_index_unless_installing(), 0);
+        let step = group.on_snapshot_send_outcome(
+            3,
+            1,
+            5,
+            Instant::now(),
+            Err(DbError::Http("connection reset".into())),
+        );
+        assert!(!step.transport_error && !step.reached_peer);
+        assert_eq!(held.finish().1, Some(10));
+        let rt = group.lock_runtime_unless_installing().unwrap();
+        assert!(!rt.snapshot_sending.contains(&3));
+        assert!(matches!(rt.snapshot_copies.get(&3), Some(Some(_))));
+        assert!(!rt.peer_supported_ops.contains_key(&3));
+        drop(rt);
+        drop((group, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The group stops being skipped before the entries behind the snapshot apply.
+    #[test]
+    fn install_mark_is_gone_before_later_entries_apply() {
+        for streamed in [true, false] {
+            let dir = temp_dir(&format!("mark_{streamed}"));
+            let (group, db) = lone_group(&dir, 60_000);
+            let entries = (1..=12u64)
+                .map(|index| RaftLogEntry {
+                    index,
+                    term: 2,
+                    command: MultiRaftCmd::Noop.to_bytes(),
+                })
+                .collect();
+            let (resp, _) = group
+                .handle_append_entries_deferred_with_results(
+                    &AppendEntriesReq {
+                        term: 2,
+                        leader_id: 2,
+                        prev_log_index: 0,
+                        prev_log_term: 0,
+                        entries,
+                        leader_commit: 12,
+                    },
+                    None,
+                )
+                .unwrap();
+            assert!(resp.success);
+            // A halted replica takes a repair snapshot below its commit index.
+            group.runtime.lock().unwrap().apply_halted = true;
+            let seen: Arc<Mutex<Vec<(u64, bool)>>> = Arc::default();
+            let (seen_in_hook, weak) = (Arc::clone(&seen), Arc::downgrade(&group));
+            *group.test_before_apply_entry_hook.lock().unwrap() = Some(Box::new(move |index, _| {
+                let installing = weak.upgrade().unwrap().snapshot_installing();
+                seen_in_hook.lock().unwrap().push((index, installing));
+            }));
+            let (req, total) = snapshot_req(streamed, 2, 10);
+            let (resp, installed) = group
+                .handle_install_snapshot_chunk_reporting(&req, 0, total, true)
+                .unwrap();
+            assert!(resp.success);
+            assert_eq!(installed, Some(10));
+            assert_eq!(*seen.lock().unwrap(), vec![(11, false), (12, false)], "streamed={streamed}");
+            *group.test_before_apply_entry_hook.lock().unwrap() = None;
+            drop((group, db));
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }
