@@ -534,7 +534,7 @@ Choose a separate checkpoint per slot. Checkpoint encryption is optional and per
 - **PostgreSQL TLS & Auth Caveats:** `require`, `verify-ca`, and `verify-full` (and `prefer` when it upgrades to TLS) all enforce strict WebPKI CA + hostname verification (`verify-full`) via `rustls`; pass `--pg-ca-cert` for AWS RDS, GCP Cloud SQL, or self-signed CAs. PostgreSQL client-cert mTLS is **not** supported.
 - **Reserved Table Names & Identifiers:** Built-in TrajectDB table names (`spans`, `traces`, `scores`, `annotations`, `users`, `conversations`, `experiments`, `attribute_catalog`, `observations`, `tracer_observation_span`, among others) require `--target-prefix` (e.g., `--target-prefix pg_`). Identifiers must match ASCII `[a-zA-Z_][a-zA-Z0-9_]{0,62}` (slot names `[a-z0-9_]{1,63}`).
 - **KMS Scope:** Static KMS keyrings (`--kms-key-file` / `--kms-key-env`) are optional and off by default; external Vault/AWS/GCP KMS providers are not yet wired into `pg-mirror`.
-- **Partitioned Tables:** Require a PostgreSQL 13+ publication created `WITH (publish_via_partition_root = true)`. Pre-create it, or pass `--publish-via-partition-root` with `--auto-create-publication`.
+- **Partitioned Tables:** Require a publication created `WITH (publish_via_partition_root = true)`. Pre-create it, or pass `--publish-via-partition-root` with `--auto-create-publication`.
 - **`--verify-parity` Scope:** Non-atomic, row-count-only point-in-time check; best run on quiesced or low-churn tables.
 
 ## Local and remote maintenance {#maintenance}
