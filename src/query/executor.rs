@@ -3734,7 +3734,7 @@ fn lookup_table_schema_columns(
         if let Some(cached) = walk.completed_views.get(&cache_key) {
             return cached.clone();
         }
-        if depth >= MAX_METADATA_VIEW_HINT_DEPTH
+        if depth > MAX_METADATA_VIEW_HINT_DEPTH
             || walk.budget_remaining == 0
             || walk.active_views.contains(&vlow)
         {
@@ -3753,7 +3753,7 @@ fn lookup_table_schema_columns(
             )
             .or_else(|_| crate::query::parser::parse_query(clean_sql))
             .ok()
-            .map(|stmt| extract_stmt_column_type_hints(&stmt, Some(db), None, depth + 1, walk))
+            .map(|stmt| extract_stmt_column_type_hints(&stmt, Some(db), None, 0, walk))
         };
         walk.active_views.remove(&vlow);
         if let Some(vhints) = vhints {

@@ -1854,6 +1854,32 @@ mod wire_types_of_renamed_columns {
     }
 
     #[test]
+    fn types_survive_eight_nested_views() {
+        with_db(|db| {
+            for ddl in [
+                "CREATE TABLE typed (u UInt64, d Decimal(18, 4), w Int128, n Nullable(UInt32), \
+                 t DateTime64(3)) ENGINE = MergeTree ORDER BY u",
+                "INSERT INTO typed VALUES (18446744073709551615, 1.25, 7, 3, '2026-01-02 03:04:05.678')",
+            ] {
+                db.query(ddl).unwrap_or_else(|e| panic!("{ddl}: {e}"));
+            }
+            let types = ["UInt64", "Decimal(18, 4)", "Int128", "Nullable(UInt32)", "DateTime64(3)"];
+            let mut source = "typed".to_owned();
+            for level in 1..=8 {
+                // Every second body has a derived table, which counts as a nested query of its own.
+                let from = if level % 2 == 0 { format!("(SELECT * FROM {source}) AS q") } else { source };
+                source = format!("nested_{level}");
+                let ddl = format!("CREATE VIEW {source} AS SELECT u, d, w, n, t FROM {from}");
+                db.query(&ddl).unwrap_or_else(|e| panic!("{ddl}: {e}"));
+                for filter in ["", " WHERE u = 0"] {
+                    check(db, &format!("SELECT u, d, w, n, t FROM {source}{filter}"), &types);
+                    check(db, &format!("SELECT * FROM {source}{filter}"), &types);
+                }
+            }
+        });
+    }
+
+    #[test]
     fn view_column_list_over_join_star_uses_returned_values() {
         with_db(|db| {
             // The body returns f, t.id, t.label, orders.amount. Only the first position is known
