@@ -2466,6 +2466,47 @@ fi
   }
 }
 
+async function testIngestSpanKeepsCallerEndAliases(): Promise<void> {
+  for (const [label, ClientCtor] of [
+    ["src", TrajectClient],
+    ["dist", DistTrajectClient as unknown as typeof TrajectClient],
+  ] as const) {
+    const bodies: Array<Record<string, unknown>> = [];
+    const srv = await startServer(async (req, res) => {
+      bodies.push(JSON.parse((await readBody(req)).toString("utf8")) as Record<string, unknown>);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end("{}");
+    });
+    const client = new ClientCtor({ baseUrl: srv.url, maxRetries: 0 });
+    try {
+      const startNs = Date.now() * 1e6 - 60e9;
+      const name = "aliased_end";
+      const aliases: Array<Record<string, unknown>> = [
+        { latency_ms: 1450 },
+        { end_time: "2026-01-01T00:00:01Z" },
+        { end_time_unix_nano: startNs + 1e9 },
+        { duration_ms: 1450 },
+      ];
+      for (const alias of aliases) {
+        await client.ingestSpan({ name, start_ns: startNs, ...alias } as unknown as SpanPayload);
+      }
+      await client.ingestSpan({ name, start_ns: startNs } as unknown as SpanPayload);
+      assert.equal(bodies.length, aliases.length + 1);
+      aliases.forEach((alias, i) => {
+        assert.equal("end_ns" in bodies[i], false, `${label}: ${JSON.stringify(alias)} must not gain end_ns`);
+        for (const [key, value] of Object.entries(alias)) assert.equal(bodies[i][key], value);
+      });
+      assert.ok(
+        Number(bodies[aliases.length].end_ns) >= startNs,
+        `${label}: a new span with only start_ns still gets an end`
+      );
+    } finally {
+      client.close();
+      await srv.close();
+    }
+  }
+}
+
 export async function runSdkHardeningTests(): Promise<void> {
   await testRedirectRejectedAndParquetPreserved();
   await testExportParquetPreservesFileModeAndFollowsSymlinks();
@@ -2493,6 +2534,7 @@ export async function runSdkHardeningTests(): Promise<void> {
   await testWithSelectAndExplainAnalyzeClassification();
   await testEmbeddedSessionWaitRespectsProcessLivenessAndOptionalTimeout();
   await testTypeScriptSdkHardening();
+  await testIngestSpanKeepsCallerEndAliases();
 }
 
 const isMain =

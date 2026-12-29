@@ -2321,6 +2321,9 @@ export class TrajectClient {
         if (generatedSpanId &&
             enriched.start_ns != null &&
             enriched.end_ns == null &&
+            enriched.end_time == null &&
+            enriched.end_time_unix_nano == null &&
+            enriched.latency_ms == null &&
             enriched.duration_ms == null) {
             const nowNs = BigInt(Date.now()) * 1000000n;
             const startBig = typeof enriched.start_ns === "bigint"
