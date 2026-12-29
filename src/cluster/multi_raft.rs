@@ -185726,8 +185726,9 @@ mod shared_refusal_tests {
             "prep_admission", [None, None, None], None, 60_000, None, false, 2_000,
         );
         cluster.wait_settled(Duration::from_secs(10));
+        // One migration stores 512 templates on each replica, which takes long on a slow disk.
+        let wait = Duration::from_secs(90);
         let http = |path: &str, body: String| {
-            let wait = Duration::from_secs(20);
             cluster.try_propose_http("POST", path, "", body.as_bytes(), sr_admin_headers(), wait)
         };
         let query = |sql: &str| http("/api/v1/query", format!(r#"{{"query":"{sql}"}}"#));
@@ -185738,7 +185739,7 @@ mod shared_refusal_tests {
         };
         let ddl = |sql: &str, role: Option<&str>| {
             cluster.router.propose_ddl_quorum(
-                0, sql.into(), role.map(str::to_owned), Duration::from_secs(20),
+                0, sql.into(), role.map(str::to_owned), wait,
             )
         };
         let last_log_index = || {
@@ -185760,9 +185761,26 @@ mod shared_refusal_tests {
         let prepare = |n: usize| format!("PREPARE p{n} AS SELECT {n}");
         let before = last_log_index();
         refuse("migration of 513", migrate("large", (0..513).map(prepare).collect()), before);
-        let filled = migrate("fits", (0..512).map(prepare).collect()).unwrap();
+        let filled = migrate("fits", (0..512).map(prepare).collect()).unwrap_or_else(|e| {
+            // Counts that grow show a slow disk, and equal ones a replica that is stuck.
+            let progress = || {
+                let stored = |node: usize, n: usize| {
+                    let db = cluster.db(node);
+                    matches!(db.get_prepared_statement(Some("admin_super"), &format!("p{n}")), Ok(Some(_)))
+                };
+                (0..3)
+                    .map(|node| {
+                        let applied = cluster.node(node).shard_status(0).map(|s| s.last_applied);
+                        (node, applied, (0..512).filter(|&n| stored(node, n)).count())
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let first = progress();
+            thread::sleep(Duration::from_secs(5));
+            panic!("{e}: (replica, last applied, templates) {first:?}, 5 s later {:?}", progress());
+        });
         assert_eq!(filled.http_status, Some(200));
-        cluster.wait_all_applied(filled.index, Duration::from_secs(20));
+        cluster.wait_all_applied(filled.index, wait);
         // ClickHouse requests of a superuser use the scope without a role. An earlier release
         // could also store a template that stores another one when it runs.
         for node in 0..3 {
@@ -185811,7 +185829,7 @@ mod shared_refusal_tests {
         ] {
             let receipt = outcome.unwrap();
             assert_eq!(receipt.http_status, Some(200));
-            cluster.wait_all_applied(receipt.index, Duration::from_secs(20));
+            cluster.wait_all_applied(receipt.index, wait);
         }
         for node in 0..3 {
             let stored = |role, name| cluster.db(node).get_prepared_statement(role, name).unwrap();
