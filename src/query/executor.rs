@@ -9219,6 +9219,21 @@ fn ensure_custom_table_rewrite_allowed(db: &TrajectDb) -> Result<()> {
     db.ensure_writable()
 }
 
+/// `true` only while a statement runs outside every replicated apply: no forwarded or scoped
+/// apply level, no replicated log entry and no pool worker acting for one.
+///
+/// A committed `INSERT ... SELECT` or `CREATE TABLE ... AS SELECT` runs its `SELECT` on every
+/// replica, so a rule that changes which rows a `SELECT` returns, their order, or the memory it is
+/// charged applies to direct statements only. Replicated entries at every current level keep the
+/// earlier rule. Read this once on the statement thread and pass the `bool` into worker closures,
+/// because part of the replicated-apply state is thread-local.
+fn direct_sql_rules_active() -> bool {
+    crate::cluster::apply_level::forwarded_apply_level().is_none()
+        && !crate::engine::in_replicated_apply()
+        && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
+        && !QueryExecutionContext::scan_budget_exempt()
+}
+
 #[inline]
 fn is_in_replicated_apply() -> bool {
     crate::engine::in_replicated_apply()
@@ -153743,13 +153758,32 @@ fn json_value_to_ast_literal(val: &JsonValue) -> Option<Literal> {
     }
 }
 
-fn strip_external_col_alias(col: &str, table_alias: Option<&str>) -> Option<String> {
+/// How the names written in a statement map to the columns of the external source it reads.
+#[derive(Clone, Copy)]
+struct ExternalColScope<'a> {
+    /// The `FROM` alias, when one is written.
+    alias: Option<&'a str>,
+    /// The registered table name (`None` for inline `parquet(...)` / `iceberg(...)`).
+    table: Option<&'a str>,
+    /// [`direct_sql_rules_active`] of the statement.
+    direct: bool,
+}
+
+fn strip_external_col_alias(col: &str, scope: ExternalColScope<'_>) -> Option<String> {
     if let Some((pfx, rest)) = col.split_once('.') {
-        if let Some(al) = table_alias {
+        if let Some(al) = scope.alias {
             if pfx.eq_ignore_ascii_case(al) && !rest.is_empty() && !rest.contains('.') {
                 return Some(rest.to_string());
             }
             return None;
+        }
+        if scope.direct {
+            // `address.city` may be a field of the struct column `address`. Only the registered
+            // table's own name is a qualifier; the row evaluator resolves every other path.
+            return scope
+                .table
+                .filter(|t| pfx.eq_ignore_ascii_case(t) && !rest.is_empty() && !rest.contains('.'))
+                .map(|_| rest.to_string());
         }
         // Without a table alias, allow stripping simple `table.col` only if single-dot.
         if !rest.is_empty() && !rest.contains('.') {
@@ -153769,15 +153803,15 @@ fn strip_external_col_alias(col: &str, table_alias: Option<&str>) -> Option<Stri
 /// Only top-level ANDs may be split; preserve every unpushed residual.
 fn take_external_filter(
     predicate: &mut Option<Expr>,
-    table_alias: Option<&str>,
+    scope: ExternalColScope<'_>,
 ) -> Option<crate::storage::external_lake::ExternalPredicate> {
     use crate::storage::external_lake::ExternalPredicate;
     let expr = predicate.take()?;
     if let Expr::Binary { left, op: BinOp::And, right } = expr {
         let mut l = Some(*left);
         let mut r = Some(*right);
-        let lp = take_external_filter(&mut l, table_alias);
-        let rp = take_external_filter(&mut r, table_alias);
+        let lp = take_external_filter(&mut l, scope);
+        let rp = take_external_filter(&mut r, scope);
         *predicate = match (l, r) {
             (Some(a), Some(b)) => Some(Expr::Binary {
                 left: Box::new(a), op: BinOp::And, right: Box::new(b),
@@ -153789,15 +153823,15 @@ fn take_external_filter(
             (l, r) => l.or(r),
         }
     } else {
-        let pushed = expr_to_external_predicate(&expr, table_alias);
+        let pushed = expr_to_external_predicate(&expr, scope);
         if pushed.is_none() {
-            *predicate = Some(guard_marked_external_filter(expr, table_alias));
+            *predicate = Some(guard_marked_external_filter(expr, scope));
         }
         pushed
     }
 }
 
-fn guard_marked_external_filter(expr: Expr, table_alias: Option<&str>) -> Expr {
+fn guard_marked_external_filter(expr: Expr, scope: ExternalColScope<'_>) -> Expr {
     let wrap_bool_guard = |col_raw: String, inner: Expr| Expr::Case {
         operand: None,
         branches: vec![(
@@ -153815,11 +153849,11 @@ fn guard_marked_external_filter(expr: Expr, table_alias: Option<&str>) -> Expr {
             op: op @ (BinOp::And | BinOp::Or),
             right,
         } => Expr::Binary {
-            left: Box::new(guard_marked_external_filter(*left, table_alias)),
+            left: Box::new(guard_marked_external_filter(*left, scope)),
             op,
-            right: Box::new(guard_marked_external_filter(*right, table_alias)),
+            right: Box::new(guard_marked_external_filter(*right, scope)),
         },
-        Expr::Not(inner) => Expr::Not(Box::new(guard_marked_external_filter(*inner, table_alias))),
+        Expr::Not(inner) => Expr::Not(Box::new(guard_marked_external_filter(*inner, scope))),
         Expr::Binary { left, op, right }
             if matches!(
                 op,
@@ -153835,7 +153869,7 @@ fn guard_marked_external_filter(expr: Expr, table_alias: Option<&str>) -> Expr {
                 ) {
                     (Expr::Column(c), Expr::Literal(l)) | (Expr::Literal(l), Expr::Column(c))
                         if !matches!(l, Literal::Null)
-                            && strip_external_col_alias(c, table_alias).is_some() =>
+                            && strip_external_col_alias(c, scope).is_some() =>
                     {
                         Some(c.clone())
                     }
@@ -153867,7 +153901,7 @@ fn guard_marked_external_filter(expr: Expr, table_alias: Option<&str>) -> Expr {
                     ),
                     (Expr::Literal(_), Expr::Literal(_))
                 )
-                && strip_external_col_alias(c, table_alias).is_some()
+                && strip_external_col_alias(c, scope).is_some()
             {
                 Some(c.clone())
             } else {
@@ -153890,26 +153924,26 @@ fn guard_marked_external_filter(expr: Expr, table_alias: Option<&str>) -> Expr {
 
 fn expr_to_external_predicate(
     expr: &Expr,
-    table_alias: Option<&str>,
+    scope: ExternalColScope<'_>,
 ) -> Option<crate::storage::external_lake::ExternalPredicate> {
     use crate::storage::external_lake::ExternalPredicate;
 
     match expr {
         Expr::Binary { left, op, right } => match op {
             BinOp::And => {
-                let a = expr_to_external_predicate(left, table_alias)?;
-                let b = expr_to_external_predicate(right, table_alias)?;
+                let a = expr_to_external_predicate(left, scope)?;
+                let b = expr_to_external_predicate(right, scope)?;
                 Some(ExternalPredicate::And(vec![a, b]))
             }
             BinOp::Or => {
-                let a = expr_to_external_predicate(left, table_alias)?;
-                let b = expr_to_external_predicate(right, table_alias)?;
+                let a = expr_to_external_predicate(left, scope)?;
+                let b = expr_to_external_predicate(right, scope)?;
                 Some(ExternalPredicate::Or(vec![a, b]))
             }
             BinOp::Eq | BinOp::Neq | BinOp::Gt | BinOp::Ge | BinOp::Lt | BinOp::Le => {
                 let (col, eff_op, val) = match (&**left, &**right) {
                     (Expr::Column(c), Expr::Literal(l)) => (
-                        strip_external_col_alias(c, table_alias)?,
+                        strip_external_col_alias(c, scope)?,
                         *op,
                         ast_literal_to_json(l),
                     ),
@@ -153924,7 +153958,7 @@ fn expr_to_external_predicate(
                             _ => return None,
                         };
                         (
-                            strip_external_col_alias(c, table_alias)?,
+                            strip_external_col_alias(c, scope)?,
                             flipped,
                             ast_literal_to_json(l),
                         )
@@ -153958,7 +153992,7 @@ fn expr_to_external_predicate(
             let (Expr::Literal(lo), Expr::Literal(hi)) = (&**low, &**high) else {
                 return None;
             };
-            let col = strip_external_col_alias(c, table_alias)?;
+            let col = strip_external_col_alias(c, scope)?;
             let pred = ExternalPredicate::Between(
                 col,
                 ast_literal_to_json(lo),
@@ -153974,7 +154008,7 @@ fn expr_to_external_predicate(
             let Expr::Column(c) = &**inner else {
                 return None;
             };
-            let col = strip_external_col_alias(c, table_alias)?;
+            let col = strip_external_col_alias(c, scope)?;
             let vals: Vec<JsonValue> = list.iter().map(ast_literal_to_json).collect();
             Some(ExternalPredicate::In(col, vals))
         }
@@ -153982,7 +154016,7 @@ fn expr_to_external_predicate(
             let Expr::Column(c) = &**inner else {
                 return None;
             };
-            let col = strip_external_col_alias(c, table_alias)?;
+            let col = strip_external_col_alias(c, scope)?;
             let vals: Vec<JsonValue> = list.iter().map(ast_literal_to_json).collect();
             Some(ExternalPredicate::Not(Box::new(ExternalPredicate::In(
                 col, vals,
@@ -153995,7 +154029,7 @@ fn expr_to_external_predicate(
             let Expr::Column(c) = &**inner else {
                 return None;
             };
-            let col = strip_external_col_alias(c, table_alias)?;
+            let col = strip_external_col_alias(c, scope)?;
             Some(if *negated {
                 ExternalPredicate::IsNotNull(col)
             } else {
@@ -154003,14 +154037,17 @@ fn expr_to_external_predicate(
             })
         }
         Expr::Not(inner) => {
-            let p = expr_to_external_predicate(inner, table_alias)?;
+            let p = expr_to_external_predicate(inner, scope)?;
             Some(ExternalPredicate::Not(Box::new(p)))
         }
         _ => None,
     }
 }
 
-fn extract_external_projection(stmt: &SelectStmt) -> Option<Vec<String>> {
+fn extract_external_projection(
+    stmt: &SelectStmt,
+    scope: ExternalColScope<'_>,
+) -> Option<Vec<String>> {
     if !stmt.joins.is_empty() || !stmt.array_joins.is_empty() {
         return None;
     }
@@ -154075,7 +154112,7 @@ fn extract_external_projection(stmt: &SelectStmt) -> Option<Vec<String>> {
         if proj_aliases.contains(&c.to_ascii_lowercase()) {
             continue;
         }
-        let stripped = strip_external_col_alias(&c, stmt.from_alias.as_deref())?;
+        let stripped = strip_external_col_alias(&c, scope)?;
         let key = if legacy_lake {
             stripped.to_ascii_lowercase()
         } else {
@@ -154671,6 +154708,12 @@ fn load_v111_from_source(
     active_role: Option<&str>,
     caller_is_superuser: bool,
 ) -> Result<Option<(Vec<String>, Vec<RowMap>)>> {
+    let from_alias = stmt.from_alias.clone();
+    let scope = ExternalColScope {
+        alias: from_alias.as_deref(),
+        table: lake_external_table_name,
+        direct: direct_sql_rules_active(),
+    };
     if let Some(ext_name) = lake_external_table_name {
         let (lake_caller_tenant, lake_is_super) = lake_resolved_auth.ok_or_else(|| {
             DbError::PermissionDenied(format!(
@@ -154678,7 +154721,7 @@ fn load_v111_from_source(
             ))
         })?;
         let tt = iceberg_target_to_external_tt(stmt.time_travel.as_ref());
-        let ext_proj = extract_external_projection(stmt);
+        let ext_proj = extract_external_projection(stmt, scope);
         // The scan checks only table-level access. A pushed WHERE must never run on a row the
         // caller cannot see: its errors (22P02 on a non-numeric cell compared with a number)
         // would reveal hidden values. With a row policy the scan drops every row that fails it
@@ -154696,7 +154739,7 @@ fn load_v111_from_source(
             && (lake_row_policy.is_empty() || (!in_apply && stmt.from_column_aliases.is_empty()));
         let row_policy: &[(String, String)] = if push_where { lake_row_policy } else { &[] };
         let ext_pred = if push_where {
-            take_external_filter(&mut stmt.where_clause, stmt.from_alias.as_deref())
+            take_external_filter(&mut stmt.where_clause, scope)
         } else {
             None
         };
@@ -154714,9 +154757,9 @@ fn load_v111_from_source(
         return Ok(Some((res.columns, rows)));
     }
     if let TableRef::ExternalParquet { ref uri } = stmt.from {
-        let ext_proj = extract_external_projection(stmt);
+        let ext_proj = extract_external_projection(stmt, scope);
         let ext_pred = if stmt.joins.is_empty() && stmt.array_joins.is_empty() {
-            take_external_filter(&mut stmt.where_clause, stmt.from_alias.as_deref())
+            take_external_filter(&mut stmt.where_clause, scope)
         } else {
             None
         };
@@ -154726,9 +154769,9 @@ fn load_v111_from_source(
     }
     if let TableRef::ExternalIceberg { ref uri } = stmt.from {
         let tt = iceberg_target_to_external_tt(stmt.time_travel.as_ref());
-        let ext_proj = extract_external_projection(stmt);
+        let ext_proj = extract_external_projection(stmt, scope);
         let ext_pred = if stmt.joins.is_empty() && stmt.array_joins.is_empty() {
-            take_external_filter(&mut stmt.where_clause, stmt.from_alias.as_deref())
+            take_external_filter(&mut stmt.where_clause, scope)
         } else {
             None
         };
@@ -195430,3 +195473,5 @@ mod policy_comparisons;
 mod map_subscript_binding;
 #[cfg(test)]
 mod join_kernel_tests;
+#[cfg(test)]
+mod direct_select_rules;

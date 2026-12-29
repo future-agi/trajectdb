@@ -1,0 +1,193 @@
+//! `SELECT` rules that apply to direct statements only. Every rule is checked twice: a direct
+//! statement gives the documented result, and a statement inside a replicated log entry at apply
+//! levels 1, 2 and 3 keeps the earlier result, so replicas of every build store the same rows.
+use super::*;
+use crate::cluster::apply_level::ApplyLevelScope;
+use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
+use crate::engine::DbConfig;
+use crate::storage::external_lake::ExternalAccessPolicy;
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray, StructArray};
+use arrow_schema::{DataType, Field, Fields, Schema};
+use parquet::arrow::ArrowWriter;
+
+const LEVELS: [u32; 3] = [1, 2, 3];
+
+struct TestDb {
+    db: TrajectDb,
+    dir: std::path::PathBuf,
+}
+
+impl std::ops::Deref for TestDb {
+    type Target = TrajectDb;
+    fn deref(&self) -> &TrajectDb {
+        &self.db
+    }
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn open(tag: &str) -> TestDb {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "trajectdb_direct_select_{tag}_{}_{}",
+        std::process::id(),
+        SEQ.fetch_add(1, AtomicOrdering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    cfg.max_query_ms = None;
+    cfg.external_access_policy = Some(ExternalAccessPolicy::with_local_root(&dir));
+    TestDb {
+        db: TrajectDb::open(cfg).unwrap(),
+        dir,
+    }
+}
+
+/// Run `f` as a direct statement (`None`) or inside a replicated log entry at `level`.
+fn at_level<R>(level: Option<u32>, f: impl FnOnce() -> R) -> R {
+    match level {
+        None => f(),
+        Some(level) => with_raft_apply_entry_for_test(0, 900 + u64::from(level), || {
+            let _scope = ApplyLevelScope::enter(level);
+            f()
+        }),
+    }
+}
+
+fn rows(db: &TrajectDb, sql: &str) -> Vec<Vec<JsonValue>> {
+    db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).rows
+}
+
+/// First column of every row as text, sorted.
+fn firsts(rows: &[Vec<JsonValue>]) -> Vec<String> {
+    let mut out: Vec<String> = rows
+        .iter()
+        .map(|r| match &r[0] {
+            JsonValue::String(s) => s.clone(),
+            other => other.to_canonical_string(),
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn check(db: &TrajectDb, sql: &str, direct: &[&str], replicated: &[&str]) {
+    assert_eq!(firsts(&rows(db, sql)), direct, "direct: {sql}");
+    for level in LEVELS {
+        let got = at_level(Some(level), || rows(db, sql));
+        assert_eq!(firsts(&got), replicated, "level {level}: {sql}");
+    }
+}
+
+fn col(name: &str, ty: DataType) -> Field {
+    Field::new(name, ty, true)
+}
+
+/// Write one Parquet file under the database's lake root and return its quoted SQL URI.
+fn parquet_file(db: &TestDb, name: &str, fields: Vec<Field>, cols: Vec<ArrayRef>) -> String {
+    let schema = Arc::new(Schema::new(fields));
+    let batch = RecordBatch::try_new(schema.clone(), cols).unwrap();
+    let path = db.dir.join(format!("{name}.parquet"));
+    let mut w = ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), schema, None).unwrap();
+    w.write(&batch).unwrap();
+    w.close().unwrap();
+    crate::storage::iceberg::local_file_uri(&path).replace('\'', "''")
+}
+
+fn ints(v: &[i64]) -> ArrayRef {
+    Arc::new(Int64Array::from(v.to_vec()))
+}
+
+fn texts(v: &[&str]) -> ArrayRef {
+    Arc::new(StringArray::from(v.to_vec()))
+}
+
+fn scope<'a>(alias: Option<&'a str>, table: Option<&'a str>) -> ExternalColScope<'a> {
+    ExternalColScope {
+        alias,
+        table,
+        direct: true,
+    }
+}
+
+#[test]
+fn direct_rules_are_off_in_every_replicated_context() {
+    assert!(direct_sql_rules_active());
+    for level in LEVELS {
+        assert!(!at_level(Some(level), direct_sql_rules_active));
+        let _scope = ApplyLevelScope::enter(level);
+        assert!(!direct_sql_rules_active(), "level {level} without an entry");
+    }
+    assert!(!with_raft_apply_entry_for_test(
+        0,
+        7,
+        direct_sql_rules_active
+    ));
+    let on_worker = at_level(Some(3), || {
+        crate::query::morsel::run_scoped_map(2, 2, |_| direct_sql_rules_active())
+    });
+    assert_eq!(on_worker, vec![false, false]);
+    assert!(direct_sql_rules_active());
+}
+
+#[test]
+fn struct_field_filter_reads_the_struct_not_a_same_named_column() {
+    let db = open("struct_path");
+    let city: Fields = vec![col("city", DataType::Utf8)].into();
+    let address: ArrayRef = Arc::new(StructArray::new(
+        city.clone(),
+        vec![texts(&["Paris", "Rome", "Paris"])],
+        None,
+    ));
+    let uri = parquet_file(
+        &db,
+        "people",
+        vec![
+            col("id", DataType::Int64),
+            col("address", DataType::Struct(city)),
+            col("city", DataType::Utf8),
+        ],
+        vec![ints(&[1, 2, 3]), address, texts(&["Oslo", "Paris", "Oslo"])],
+    );
+    // The earlier rule filters on the unrelated top-level `city` column.
+    check(
+        &db,
+        &format!("SELECT id FROM parquet('{uri}') WHERE address.city = 'Paris'"),
+        &["1", "3"],
+        &["2"],
+    );
+    let nested = rows(
+        &db,
+        &format!("SELECT address.city FROM parquet('{uri}') WHERE id = 1"),
+    );
+    assert_eq!(firsts(&nested), ["Paris"]);
+
+    // A registered table's own name is still a qualifier, so its filter is pushed.
+    db.query(&format!(
+        "CREATE EXTERNAL TABLE lake_people FORMAT PARQUET LOCATION '{uri}'"
+    ))
+    .unwrap();
+    assert_eq!(
+        firsts(&rows(
+            &db,
+            "SELECT lake_people.id FROM lake_people WHERE lake_people.city = 'Paris'"
+        )),
+        ["2"]
+    );
+    let own = scope(None, Some("lake_people"));
+    assert_eq!(
+        strip_external_col_alias("LAKE_people.city", own).as_deref(),
+        Some("city")
+    );
+    assert_eq!(strip_external_col_alias("address.city", own), None);
+    assert_eq!(
+        strip_external_col_alias("lake_people.address.city", own),
+        None
+    );
+}
