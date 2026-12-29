@@ -11051,9 +11051,14 @@ impl AuditLogger {
                 g.committed_bytes = prev_committed_bytes;
                 g.next_seq = prev_next_seq;
                 g.head_hash = prev_head_hash;
-                let _ = file.set_len(prev_committed_bytes);
-                let _ = file.sync_data();
-                g.checkpoint_problem = Some(format!("transient audit I/O failure: {err}"));
+                // Recovery removes the refused records before the next append if this fails.
+                let taken_back =
+                    crate::storage::kernel_io::truncate_and_sync(&g.path, prev_committed_bytes);
+                let mut problem = format!("transient audit I/O failure: {err}");
+                if let Err(rollback) = taken_back {
+                    problem.push_str(&format!("; the refused records are still in the ledger: {rollback}"));
+                }
+                g.checkpoint_problem = Some(problem);
                 g.transient_problem = true;
             } else {
                 g.checkpoint_problem =
@@ -12284,6 +12289,36 @@ mod tests {
         assert_eq!(rep.total_entries, 3);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The process can stop before the next append, which would remove the record otherwise.
+    #[test]
+    fn a_refused_audit_record_is_not_in_the_ledger_after_a_restart() {
+        let dir = std::env::temp_dir().join(format!("audit_refused_{}", SpanId::new_random()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.jsonl");
+        let fault = audit_anchor_paths(&path).1.with_extension("json.tmp");
+        let log = |logger: &AuditLogger, what: &str| {
+            logger.log_event("admin", "admin", "*", "mutation.intent", what, "requested")
+        };
+
+        let logger = AuditLogger::open(&path, true).unwrap();
+        log(&logger, "kept").unwrap();
+        let before = fs::read(&path).unwrap();
+        fs::create_dir(&fault).unwrap();
+        assert!(log(&logger, "refused").is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(logger.is_transient_degraded());
+        drop(logger);
+        fs::remove_dir(&fault).unwrap();
+
+        let logger = AuditLogger::open(&path, true).unwrap();
+        let report = logger.verify_chain().unwrap();
+        assert!(report.valid);
+        assert_eq!(report.total_entries, 1);
+        assert_eq!(log(&logger, "next").unwrap().seq, 2);
+        drop(logger);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
