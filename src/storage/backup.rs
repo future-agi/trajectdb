@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{atomic::{AtomicPtr, Ordering}, Mutex};
 
 use crate::codec::json::{self, JsonValue};
 use crate::crypto::blake3::Blake3Hasher;
@@ -41,9 +41,54 @@ pub(crate) fn try_flock_exclusive(file: &File) -> std::io::Result<()> {
     }
 }
 
-fn active_data_dir_locks() -> &'static Mutex<HashSet<PathBuf>> {
-    static LOCKS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-    LOCKS.get_or_init(|| Mutex::new(HashSet::new()))
+struct DataDirLockRegistry {
+    pid: u32,
+    paths: Mutex<HashSet<PathBuf>>,
+}
+
+// A child after fork must never lock a mutex inherited while another thread held it. Replacing
+// the registry on the first call in that child gives it a fresh, process-local set.
+static DATA_DIR_LOCK_REGISTRY: AtomicPtr<DataDirLockRegistry> = AtomicPtr::new(std::ptr::null_mut());
+
+fn active_data_dir_locks() -> &'static DataDirLockRegistry {
+    let pid = std::process::id();
+    loop {
+        let current = DATA_DIR_LOCK_REGISTRY.load(Ordering::Acquire);
+        if current.is_null() {
+            let fresh = Box::into_raw(Box::new(DataDirLockRegistry {
+                pid,
+                paths: Mutex::new(HashSet::new()),
+            }));
+            if DATA_DIR_LOCK_REGISTRY
+                .compare_exchange(current, fresh, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                // SAFETY: registry allocations live until process exit.
+                return unsafe { &*fresh };
+            }
+            // SAFETY: the failed CAS allocation was never published.
+            unsafe { drop(Box::from_raw(fresh)); }
+            continue;
+        }
+        // SAFETY: registry allocations are intentionally never freed.
+        let registry = unsafe { &*current };
+        if registry.pid == pid {
+            return registry;
+        }
+        let fresh = Box::into_raw(Box::new(DataDirLockRegistry {
+            pid,
+            paths: Mutex::new(HashSet::new()),
+        }));
+        if DATA_DIR_LOCK_REGISTRY
+            .compare_exchange(current, fresh, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            // SAFETY: child replaced inherited registry before accessing its mutex.
+            return unsafe { &*fresh };
+        }
+        // SAFETY: the failed CAS allocation was never published.
+        unsafe { drop(Box::from_raw(fresh)); }
+    }
 }
 
 /// Exclusive OS-level + in-process data-directory lock guard backed by
@@ -125,6 +170,7 @@ impl DataDirLock {
             // this process first, else another process.
             let canon = fs::canonicalize(&lock_path).unwrap_or_else(|_| lock_path.clone());
             let held_here = active_data_dir_locks()
+                .paths
                 .lock()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?
                 .contains(&canon);
@@ -140,6 +186,7 @@ impl DataDirLock {
         // 1. In-process duplicate-open guard (also covers non-Unix platforms).
         {
             let mut held = active_data_dir_locks()
+                .paths
                 .lock()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             if held.contains(&canon) {
@@ -176,7 +223,7 @@ impl Drop for DataDirLock {
             if std::process::id() != self.owner_pid {
                 // Forked child: only close the descriptor. The parent still owns the lock, and
                 // the mutex may have been held by another thread at fork time.
-                if let Ok(mut held) = active_data_dir_locks().try_lock() {
+                if let Ok(mut held) = active_data_dir_locks().paths.try_lock() {
                     held.remove(&self.canonical_lock_path);
                 }
                 return;
@@ -185,7 +232,7 @@ impl Drop for DataDirLock {
             // `flock(fd, LOCK_UN)` is a best-effort advisory unlock.
             let _ = unsafe { flock(self.lock_file.as_raw_fd(), LOCK_UN) };
         }
-        if let Ok(mut held) = active_data_dir_locks().lock() {
+        if let Ok(mut held) = active_data_dir_locks().paths.lock() {
             held.remove(&self.canonical_lock_path);
         }
     }
@@ -2649,6 +2696,88 @@ mod tests {
         assert!(try_flock_exclusive(&other).is_err());
         drop(parent);
         try_flock_exclusive(&other).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fork_child_rebases_data_dir_registry_after_mutex_held_at_fork() {
+        use std::os::raw::c_void;
+
+        unsafe extern "C" {
+            fn fork() -> i32;
+            fn pipe(fds: *mut i32) -> i32;
+            fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
+            fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
+            fn close(fd: i32) -> i32;
+            fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+            fn _exit(code: i32) -> !;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_data_dir_lock_pid_registry_{}",
+            std::process::id()
+        ));
+        let lock = DataDirLock::acquire(&dir).expect("parent lock");
+        let registry_guard = active_data_dir_locks().paths.lock().expect("registry lock");
+        let mut child_ready = [0i32; 2];
+        let mut parent_released = [0i32; 2];
+        // SAFETY: `pipe` receives a valid pointer to two writable file descriptors.
+        assert_eq!(unsafe { pipe(child_ready.as_mut_ptr()) }, 0);
+        // SAFETY: `pipe` receives a valid pointer to two writable file descriptors.
+        assert_eq!(unsafe { pipe(parent_released.as_mut_ptr()) }, 0);
+
+        // SAFETY: the child only exercises the PID-aware lock drop and exits via _exit.
+        let pid = unsafe { fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            // SAFETY: these descriptors were returned by `pipe` in this child.
+            unsafe {
+                close(child_ready[0]);
+                close(parent_released[1]);
+            }
+            drop(lock);
+            let ready = [1u8];
+            // SAFETY: the one-byte buffer is valid and the descriptor is the pipe write end.
+            assert_eq!(unsafe { write(child_ready[1], ready.as_ptr().cast(), 1) }, 1);
+            let mut release = [0u8; 1];
+            // SAFETY: the one-byte buffer is valid and the descriptor is the pipe read end.
+            assert_eq!(unsafe { read(parent_released[0], release.as_mut_ptr().cast(), 1) }, 1);
+            let reopened = DataDirLock::acquire(&dir).is_ok();
+            let result = [u8::from(reopened)];
+            // SAFETY: the result buffer is valid, and `_exit` terminates this fork child.
+            unsafe {
+                write(child_ready[1], result.as_ptr().cast(), 1);
+                _exit(if reopened { 0 } else { 1 });
+            }
+        }
+
+        // SAFETY: these descriptors were returned by `pipe` in the parent.
+        unsafe {
+            close(child_ready[1]);
+            close(parent_released[0]);
+        }
+        let mut ready = [0u8; 1];
+        // SAFETY: the one-byte buffer is valid and the descriptor is the pipe read end.
+        assert_eq!(unsafe { read(child_ready[0], ready.as_mut_ptr().cast(), 1) }, 1);
+        drop(registry_guard);
+        drop(lock);
+        let release = [1u8];
+        // SAFETY: the one-byte buffer is valid and the descriptor is the pipe write end.
+        assert_eq!(unsafe { write(parent_released[1], release.as_ptr().cast(), 1) }, 1);
+        let mut result = [0u8; 1];
+        // SAFETY: the one-byte buffer is valid and the descriptor is the pipe read end.
+        assert_eq!(unsafe { read(child_ready[0], result.as_mut_ptr().cast(), 1) }, 1);
+        assert_eq!(result[0], 1, "child could not reopen after registry rebase");
+        let mut status = -1;
+        // SAFETY: `status` is writable and `pid` is the child returned by `fork`.
+        assert_eq!(unsafe { waitpid(pid, &mut status, 0) }, pid);
+        assert_eq!(status, 0, "child exited unsuccessfully");
+        // SAFETY: these descriptors were returned by `pipe` and remain open here.
+        unsafe {
+            close(child_ready[0]);
+            close(parent_released[1]);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
