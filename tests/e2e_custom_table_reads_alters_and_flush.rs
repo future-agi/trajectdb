@@ -863,6 +863,270 @@ fn uint64_text_form_and_float_column_compare_as_numbers() {
     }
 }
 
+fn custom_row(cells: &[(&str, JsonValue)]) -> CustomRow {
+    cells.iter().map(|(name, v)| (name.to_string(), v.clone())).collect()
+}
+
+/// `SELECT id` results as integers, in id order.
+fn selected_ids(db: &TrajectDb, sql: &str) -> Vec<i64> {
+    let rows = db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).rows;
+    let mut ids: Vec<i64> = rows.iter().map(|r| r[0].as_i64().expect("integer id")).collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// Create table `name` with `id`, `hit` and `columns`, and insert `rows` with their cells as given.
+fn create_parity_table(db: &TrajectDb, name: &str, columns: &str, rows: &[CustomRow], flush: bool) {
+    db.query(&format!(
+        "CREATE TABLE {name} (id Int64, hit Int64, {columns}) ENGINE = MergeTree ORDER BY id"
+    ))
+    .unwrap_or_else(|e| panic!("create {name}: {e}"));
+    let rows = rows
+        .iter()
+        .map(|row| {
+            let mut row = row.clone();
+            row.insert("hit".into(), JsonValue::Int(0));
+            row
+        })
+        .collect();
+    db.custom_tables().insert_rows(name, rows).expect("insert rows");
+    if flush {
+        db.custom_tables().flush_table(name).expect("flush table");
+    }
+}
+
+/// For each `(condition, ids)`, check that every kind of statement matches exactly the rows `ids`:
+/// reads through the scan, reads that filter after the scan, and every form of DELETE and UPDATE.
+/// Each statement runs on rows in the memtable and on rows in a segment.
+fn assert_statements_match_ids(
+    label: &str,
+    columns: &str,
+    rows: &[CustomRow],
+    conditions: &[(&str, &[i64])],
+) {
+    let dir = TestDir::new(label);
+    let db = dir.open();
+    let all: Vec<i64> = rows.iter().map(|r| r["id"].as_i64().expect("integer id")).collect();
+    // A condition on a function result is not pushed into the scan.
+    let not_pushed = "length(toString(id)) = 1";
+    let mut tables = 0;
+    let mut new_table = |flush: bool| {
+        tables += 1;
+        let name = format!("t{tables}");
+        create_parity_table(&db, &name, columns, rows, flush);
+        name
+    };
+    for flush in [false, true] {
+        let t = new_table(flush);
+        for (condition, want) in conditions {
+            for sql in [
+                format!("SELECT id FROM {t} WHERE {condition}"),
+                format!("SELECT id FROM {t} WHERE {condition} AND {not_pushed}"),
+                format!("WITH c AS (SELECT * FROM {t}) SELECT id FROM c WHERE {condition}"),
+                format!(
+                    "WITH c AS (SELECT * FROM {t} ORDER BY id LIMIT 100) \
+                     SELECT id FROM c WHERE {condition}"
+                ),
+                format!(
+                    "SELECT id FROM (SELECT * FROM {t} ORDER BY id LIMIT 100) q WHERE {condition}"
+                ),
+            ] {
+                assert_eq!(selected_ids(&db, &sql), *want, "{label} flush={flush}: {sql}");
+            }
+
+            let kept: Vec<i64> = all.iter().copied().filter(|id| !want.contains(id)).collect();
+            for (statement, suffix) in [
+                ("DELETE FROM {t} WHERE ", ""),
+                ("DELETE FROM {t} WHERE ", not_pushed),
+                ("ALTER TABLE {t} DELETE WHERE ", ""),
+                ("UPDATE {t} SET hit = 1 WHERE ", ""),
+                ("UPDATE {t} SET hit = 1 WHERE ", not_pushed),
+                ("ALTER TABLE {t} UPDATE hit = 1 WHERE ", ""),
+            ] {
+                let t = new_table(flush);
+                let mut sql = format!("{}{condition}", statement.replace("{t}", &t));
+                if !suffix.is_empty() {
+                    sql = format!("{sql} AND {suffix}");
+                }
+                db.query(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+                let left = selected_ids(&db, &format!("SELECT id FROM {t}"));
+                let hit = selected_ids(&db, &format!("SELECT id FROM {t} WHERE hit = 1"));
+                if statement.contains("DELETE") {
+                    assert_eq!(left, kept, "{label} flush={flush}: {sql}");
+                } else {
+                    assert_eq!(left, all, "{label} flush={flush}: {sql}");
+                    assert_eq!(hit, *want, "{label} flush={flush}: {sql}");
+                }
+            }
+        }
+    }
+}
+
+/// `(id, left, right)`. Text order is the reverse of the numeric order in rows 1, 2, 4 and 5.
+/// Row 8 looks like seconds against nanoseconds, and would be greater after a unit conversion.
+const WIDE_PAIRS: [(i64, u64, u64); 8] = [
+    (1, 10_000_000_000_000_000_000, 9_223_372_036_854_775_808),
+    (2, 18_446_744_073_709_551_615, 2),
+    (3, 12_000_000_000_000_000_000, 11_000_000_000_000_000_000),
+    (4, 9_223_372_036_854_775_808, 10_000_000_000_000_000_000),
+    (5, 3, 18_446_744_073_709_551_615),
+    (6, 12_000_000_000_000_000_000, 12_000_000_000_000_000_000),
+    (7, 3, 5),
+    (8, 1_767_225_601, 1_767_225_600_000_000_000),
+];
+
+/// Run the parity checks on [`WIDE_PAIRS`] in two `UInt64` columns, with the cells of the left and
+/// of the right column inserted as text or as numbers.
+fn assert_wide_pairs_match(label: &str, left: &str, right: &str, forms: [bool; 2]) {
+    let cell = |v: u64, as_text: bool| match (as_text, i64::try_from(v)) {
+        (true, _) => JsonValue::String(v.to_string()),
+        (false, Ok(v)) => JsonValue::Int(v),
+        (false, Err(_)) => JsonValue::UInt(v),
+    };
+    let rows: Vec<CustomRow> = WIDE_PAIRS
+        .iter()
+        .map(|(id, l, r)| {
+            let (l, r) = (cell(*l, forms[0]), cell(*r, forms[1]));
+            custom_row(&[("id", JsonValue::Int(*id)), (left, l), (right, r)])
+        })
+        .collect();
+    assert_statements_match_ids(
+        label,
+        &format!("{left} UInt64, {right} UInt64"),
+        &rows,
+        &[
+            (&format!("{left} < {right}"), &[4, 5, 7, 8]),
+            (&format!("{left} > {right}"), &[1, 2, 3]),
+            (&format!("{left} = {right}"), &[6]),
+        ],
+    );
+}
+
+#[test]
+fn uint64_text_cells_match_the_same_rows_in_every_statement() {
+    assert_wide_pairs_match("wide_text", "a", "b", [true, true]);
+}
+
+#[test]
+fn uint64_number_cells_match_the_same_rows_in_every_statement() {
+    assert_wide_pairs_match("wide_number", "a", "b", [false, false]);
+}
+
+#[test]
+fn uint64_mixed_cells_match_the_same_rows_in_every_statement() {
+    assert_wide_pairs_match("wide_mixed", "a", "b", [true, false]);
+}
+
+/// A `UInt64` column named like a timestamp is still a plain number.
+#[test]
+fn uint64_timestamp_names_match_the_same_rows_in_every_statement() {
+    assert_wide_pairs_match("wide_ts_names_text", "version_ns", "created_ns", [true, true]);
+    assert_wide_pairs_match("wide_ts_names_number", "version_ns", "created_ns", [false, false]);
+}
+
+/// Digit text in a `String` column compares its bytes in a DELETE and UPDATE, as in a SELECT.
+#[test]
+fn string_digits_compare_as_bytes_in_every_statement() {
+    let text = |v: &str| JsonValue::String(v.into());
+    let rows: Vec<CustomRow> = [
+        (1, "10000000000000000000", "9223372036854775808"),
+        (2, "010000000000000000000", "1"),
+        (3, "7", "10000000000000000000"),
+    ]
+    .iter()
+    .map(|(id, s, r)| custom_row(&[("id", JsonValue::Int(*id)), ("s", text(s)), ("r", text(r))]))
+    .collect();
+    assert_statements_match_ids(
+        "string_digits",
+        "s String, r String",
+        &rows,
+        &[
+            ("s >= '5'", &[3]),
+            ("'5' <= s", &[3]),
+            ("s = '10000000000000000000'", &[1]),
+            ("s IN ('10000000000000000000')", &[1]),
+            ("s > r", &[3]),
+            ("s < r", &[1, 2]),
+        ],
+    );
+}
+
+/// A `UInt64` column in nanoseconds or milliseconds against a `DateTime` in seconds and a `Date` in
+/// days compares the instants. Row 1 is one second older than its `seen_at`.
+#[test]
+fn uint64_against_datetime_and_date_converts_units() {
+    let row = |id: i64, ver: i64, seen_at: i64, day: i64| {
+        custom_row(&[
+            ("id", JsonValue::Int(id)),
+            ("ver_ns", JsonValue::Int(ver)),
+            ("seen_at", JsonValue::Int(seen_at)),
+            ("day", JsonValue::Int(day)),
+        ])
+    };
+    let columns = "ver_ns UInt64, seen_at DateTime, day Date";
+    // Day 20454 is 2026-01-01, 1767225600 seconds.
+    let older = row(1, 1_767_225_600_000_000_000, 1_767_225_601, 20_455);
+
+    let dir = TestDir::new("uint64_datetime_form");
+    let db = dir.open();
+    for (name, flush) in [("m", false), ("f", true)] {
+        create_parity_table(&db, name, columns, std::slice::from_ref(&older), flush);
+        let stored = db.custom_tables().scan_rows(name, false).expect("read rows");
+        assert_eq!(stored[0].get("seen_at"), Some(&JsonValue::Int(1_767_225_601)), "{name}");
+        assert_eq!(stored[0].get("day"), Some(&JsonValue::Int(20_455)), "{name}");
+    }
+
+    assert_statements_match_ids(
+        "uint64_datetime_one_row",
+        columns,
+        std::slice::from_ref(&older),
+        &[("ver_ns < seen_at", &[1]), ("ver_ns > seen_at", &[])],
+    );
+    let rows = [
+        older,
+        row(2, 1_767_225_602_000_000_000, 1_767_225_601, 20_454),
+        row(3, 1_767_225_600_500, 1_767_225_601, 20_454),
+    ];
+    assert_statements_match_ids(
+        "uint64_datetime",
+        columns,
+        &rows,
+        &[
+            ("ver_ns < seen_at", &[1, 3]),
+            ("ver_ns > seen_at", &[2]),
+            ("seen_at < ver_ns", &[2]),
+            ("ver_ns < day", &[1]),
+            ("ver_ns > day", &[2, 3]),
+        ],
+    );
+}
+
+/// A replicated DELETE keeps the order it had when it was logged: text cells by their bytes.
+#[test]
+fn uint64_delete_in_replicated_apply_keeps_the_old_order() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+
+    let text = |v: u64| JsonValue::String(v.to_string());
+    let rows: Vec<CustomRow> = WIDE_PAIRS
+        .iter()
+        .map(|(id, a, b)| custom_row(&[("id", JsonValue::Int(*id)), ("a", text(*a)), ("b", text(*b))]))
+        .collect();
+    let dir = TestDir::new("uint64_delete_apply");
+    let db = dir.open();
+    for level in 1..=3 {
+        let t = format!("t{level}");
+        create_parity_table(&db, &t, "a UInt64, b UInt64", &rows[..1], false);
+        let delete = format!("DELETE FROM {t} WHERE a > b");
+        {
+            let _level = ApplyLevelScope::enter(level);
+            db.query(&delete).expect("replicated delete");
+        }
+        assert_eq!(selected_ids(&db, &format!("SELECT id FROM {t}")), [1], "level {level}");
+        db.query(&delete).expect("direct delete");
+        assert!(selected_ids(&db, &format!("SELECT id FROM {t}")).is_empty(), "level {level}");
+    }
+}
+
 /// A wildcard that matches 70,000 distinct tokens can be counted with little query memory, while a
 /// BM25 ranking over all of these tokens is refused above the query memory limit.
 #[test]

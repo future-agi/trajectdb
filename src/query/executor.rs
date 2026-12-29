@@ -23889,6 +23889,10 @@ fn is_temporal_col_type(ty: &CustomColType) -> bool {
     )
 }
 
+fn is_uint64_col_type(ty: &CustomColType) -> bool {
+    matches!(unwrap_custom_col_type(ty), CustomColType::UInt64)
+}
+
 fn is_plain_numeric_col_type(ty: &CustomColType) -> bool {
     matches!(
         unwrap_custom_col_type(ty),
@@ -24288,6 +24292,10 @@ pub(crate) struct ComparisonSources {
     /// Declared non-temporal numeric columns per table/CTE qualifier so `NumericInKeys` skips
     /// allocating `from_num_ts` entries that cannot be matched by a numeric LHS.
     plain_numeric: Vec<(String, Arc<HashSet<String>>)>,
+    /// Declared `UInt64` columns per table/CTE qualifier, a subset of `plain_numeric`. A value above
+    /// `i64::MAX` is stored as a number or as decimal text, so `compare_uint64_text_operands` needs
+    /// the declared type to tell such a cell from text in a `String` column.
+    uint64: Vec<(String, Arc<HashSet<String>>)>,
     /// Declared `String` / `FixedString` columns per table/CTE qualifier (strictly excluding
     /// undeclared `allow_extra_columns` or unbound columns) used by the `value_to_unix_ns`
     /// allowlist for `toStartOf*` / `toDate` / `toMonday` truncations.
@@ -24360,6 +24368,7 @@ impl ComparisonSources {
         let mut temporal = HashSet::new();
         let mut raw_ns_temporal = HashSet::new();
         let mut plain_numeric = HashSet::new();
+        let mut uint64 = HashSet::new();
         let mut declared_string = HashSet::new();
         for c in &schema.columns {
             if is_temporal_col_type(&c.col_type) {
@@ -24373,6 +24382,9 @@ impl ComparisonSources {
                 temporal.insert(low);
             } else if is_plain_numeric_col_type(&c.col_type) {
                 plain_numeric.insert(c.name.to_ascii_lowercase());
+                if is_uint64_col_type(&c.col_type) {
+                    uint64.insert(c.name.to_ascii_lowercase());
+                }
             } else if matches!(
                 unwrap_custom_col_type(&c.col_type),
                 CustomColType::String | CustomColType::FixedString(_)
@@ -24381,6 +24393,11 @@ impl ComparisonSources {
             }
         }
         self.push_col_classes(qualifier, temporal, plain_numeric);
+        if !uint64.is_empty()
+            && !self.uint64.iter().any(|(q, _)| q.eq_ignore_ascii_case(qualifier))
+        {
+            self.uint64.push((qualifier.to_owned(), Arc::new(uint64)));
+        }
         if !raw_ns_temporal.is_empty()
             && !self
                 .raw_ns_temporal
@@ -24427,6 +24444,7 @@ impl ComparisonSources {
         let mut temporal = HashSet::new();
         let mut raw_ns_temporal = HashSet::new();
         let mut plain_numeric = HashSet::new();
+        let mut uint64 = HashSet::new();
         let mut declared_string = HashSet::new();
         for (name, ty) in col_types {
             let low = name.to_ascii_lowercase();
@@ -24443,6 +24461,9 @@ impl ComparisonSources {
                 temporal.insert(low);
             } else if is_plain_numeric_col_type(ty) {
                 plain_numeric.insert(low);
+                if is_uint64_col_type(ty) {
+                    uint64.insert(name.to_ascii_lowercase());
+                }
             } else if matches!(
                 unwrap_custom_col_type(ty),
                 CustomColType::String | CustomColType::FixedString(_)
@@ -24451,6 +24472,11 @@ impl ComparisonSources {
             }
         }
         self.push_col_classes(qualifier, temporal, plain_numeric);
+        if !uint64.is_empty()
+            && !self.uint64.iter().any(|(q, _)| q.eq_ignore_ascii_case(qualifier))
+        {
+            self.uint64.push((qualifier.to_owned(), Arc::new(uint64)));
+        }
         if !raw_ns_temporal.is_empty()
             && !self
                 .raw_ns_temporal
@@ -24503,6 +24529,17 @@ impl ComparisonSources {
             && Self::has_col_in(&self.plain_numeric, name)
             && !Self::has_col_in(&self.temporal, name)
             && !Self::has_col_in(&self.already_unix_ns, name)
+    }
+
+    fn uint64_col(&self, name: &str) -> bool {
+        Self::has_col_in(&self.uint64, name)
+            && !Self::has_col_in(&self.declared_string, name)
+            && !Self::has_col_in(&self.temporal, name)
+            && !Self::has_col_in(&self.already_unix_ns, name)
+    }
+
+    fn uint64_expr(&self, expr: &Expr) -> bool {
+        matches!(expr, Expr::Column(name) if self.uint64_col(name))
     }
 
     fn declared_string_col(&self, name: &str) -> bool {
@@ -69645,6 +69682,54 @@ pub(crate) fn compare_coordinator_temporal_values(
     Some(l_ns.cmp(&r_ns))
 }
 
+/// Compare two unsigned numbers by value when at least one operand is a declared `UInt64` column.
+/// A `UInt64` value above `i64::MAX` is a number or decimal text, and text order would put
+/// `10000000000000000000` before `9223372036854775808`. A pushed-down comparison of two columns
+/// gives the same answer, so `SELECT`, `DELETE` and `UPDATE` match the same rows.
+///
+/// Every other pair returns `None` and keeps the general rule: digit text in a `String` column or
+/// in a column of unknown type stays text, and a temporal operand (`is_ts`) needs a unit
+/// conversion. Replicated apply always gets `None` and keeps the earlier order.
+#[inline]
+fn compare_uint64_text_operands(
+    lv: &JsonValue,
+    rv: &JsonValue,
+    left: &Expr,
+    right: &Expr,
+    is_ts: bool,
+    ctx: &EvalContext,
+) -> Option<Ordering> {
+    fn as_u64(v: &JsonValue) -> Option<u64> {
+        match v {
+            JsonValue::UInt(v) => Some(*v),
+            JsonValue::Int(v) => u64::try_from(*v).ok(),
+            JsonValue::String(v) => v.trim().parse::<u64>().ok(),
+            _ => None,
+        }
+    }
+    // Check the values first, because the column checks lowercase names for every row. Two `Int`
+    // values need no help: the general rule compares them exactly.
+    let sources = &ctx.comparison_sources;
+    if matches!((lv, rv), (JsonValue::Int(_), JsonValue::Int(_)))
+        || sources.uint64.is_empty()
+        || crate::cluster::apply_level::forwarded_apply_level().is_some()
+    {
+        return None;
+    }
+    let (lhs, rhs) = (as_u64(lv)?, as_u64(rv)?);
+    if !(sources.uint64_expr(left) || sources.uint64_expr(right)) {
+        return None;
+    }
+    // Two numeric columns compare by value also when a name such as `created_ns` sets `is_ts`: the
+    // scan does not convert their units either.
+    if (is_ts || sources.temporal_expr(left) || sources.temporal_expr(right))
+        && !(sources.plain_numeric_expr(left) && sources.plain_numeric_expr(right))
+    {
+        return None;
+    }
+    Some(lhs.cmp(&rhs))
+}
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn compare_sql_pred_exprs_in_row_inner(
@@ -69725,6 +69810,9 @@ fn compare_sql_pred_exprs_in_row_with_meta<'a>(
         || r_raw_ns
         || expr_is_temporal_in_ctx(left, ctx)
         || expr_is_temporal_in_ctx(right, ctx);
+    if let Some(ord) = compare_uint64_text_operands(lv, rv, left, right, is_ts, ctx) {
+        return Some(SqlPredCmp::Ordered(ord));
+    }
     if is_ts && !ctx.is_legacy_temporal_eval() {
         if lt_ty.is_some() || rt_ty.is_some() || l_raw_ns || r_raw_ns {
             let l_ns = temporal_operand_to_unix_ns(lv, lt_ty, rt_ty, l_raw_ns);
@@ -158117,6 +158205,52 @@ mod tests {
     use super::*;
     use crate::engine::DbConfig;
     use crate::model::span::{Span, SpanKind, SpanStatus};
+
+    #[test]
+    fn uint64_text_comparison_needs_a_declared_column_and_is_off_in_replay() {
+        use crate::storage::custom_tables::CustomColDef;
+
+        let schema = CustomTableSchema::new(
+            "wide",
+            vec![
+                CustomColDef::new("a", CustomColType::UInt64),
+                CustomColDef::new("b", CustomColType::Nullable(Box::new(CustomColType::UInt64))),
+                CustomColDef::new("s", CustomColType::String),
+                CustomColDef::new("r", CustomColType::String),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["a".to_owned()],
+        );
+        let mut ctx = EvalContext::default();
+        ctx.comparison_sources.bind_custom(&schema, "wide");
+        let compare = |lv: &JsonValue, rv: &JsonValue, left: &str, right: &str| {
+            let (left, right) = (Expr::Column(left.into()), Expr::Column(right.into()));
+            compare_sql_pred_exprs_in_row_inner(lv, rv, &left, &right, false, None, false, &ctx)
+        };
+        let ordered = |ord| Some(SqlPredCmp::Ordered(ord));
+        let text = |v: u64| JsonValue::String(v.to_string());
+        let (ten, two) = (10_000_000_000_000_000_000u64, 9_223_372_036_854_775_808u64);
+
+        for lv in [text(ten), JsonValue::UInt(ten)] {
+            for rv in [text(two), JsonValue::UInt(two), JsonValue::Int(2)] {
+                let got = (compare(&lv, &rv, "a", "b"), compare(&rv, &lv, "wide.b", "wide.a"));
+                let want = (ordered(Ordering::Greater), ordered(Ordering::Less));
+                assert_eq!(got, want, "{lv:?} {rv:?}");
+            }
+            assert_eq!(compare(&lv, &text(ten), "a", "b"), ordered(Ordering::Equal), "{lv:?}");
+        }
+        // `String` columns and columns of unknown type compare their bytes.
+        for (left, right) in [("s", "r"), ("x", "y"), ("s", "x")] {
+            let got = compare(&text(ten), &text(two), left, right);
+            assert_eq!(got, ordered(Ordering::Less), "{left} {right}");
+        }
+        for level in 1..=3 {
+            let got = crate::cluster::apply_level::with_forwarded_apply_level(Some(level), || {
+                compare(&text(ten), &text(two), "a", "b")
+            });
+            assert_eq!(got, ordered(Ordering::Less), "level {level} keeps the earlier order");
+        }
+    }
 
     fn tra267_select(sql: &str) -> SelectStmt {
         match crate::query::parser::parse_query(sql).unwrap() {
