@@ -36582,17 +36582,9 @@ pub(crate) fn rewrite_volatile_sql_calls_with_dialect(
                     let inner = s[ws + 1..close_pos].trim();
                     let low_ident = ident.to_ascii_lowercase();
                     if low_ident == "generateuuidv4" && inner.is_empty() {
-                        let hex = TraceId::new_random().to_hex();
+                        let uuid = crate::storage::iceberg_catalog::generate_uuid_v4();
                         out.push('\'');
-                        out.push_str(&hex[0..8]);
-                        out.push('-');
-                        out.push_str(&hex[8..12]);
-                        out.push('-');
-                        out.push_str(&hex[12..16]);
-                        out.push('-');
-                        out.push_str(&hex[16..20]);
-                        out.push('-');
-                        out.push_str(&hex[20..32]);
+                        out.push_str(&uuid);
                         out.push('\'');
                         i = close_pos + 1;
                         continue;

@@ -38,7 +38,7 @@ use crate::codec::lz4;
 use crate::crypto::aead::{is_aead_envelope, validate_named_key_name, zeroize_bytes, KeyRing};
 use crate::crypto::crc32c::{crc32c, crc32c_append};
 use crate::error::{DbError, Result};
-use crate::model::ids::{now_unix_nanos, TraceId};
+use crate::model::ids::now_unix_nanos;
 use crate::model::span::{
     cmp_epoch_f64_with_ns, epoch_i64_to_ns, epoch_u64_to_ns, parse_timestamp_str_to_ns,
 };
@@ -10391,15 +10391,7 @@ pub fn eval_default_expr_at(expr: &str, now_ns: u64) -> JsonValue {
         return JsonValue::Int(now_ns as i64);
     }
     if lower == "generateuuidv4()" {
-        let hex = TraceId::new_random().to_hex();
-        return JsonValue::String(format!(
-            "{}-{}-{}-{}-{}",
-            &hex[0..8],
-            &hex[8..12],
-            &hex[12..16],
-            &hex[16..20],
-            &hex[20..32]
-        ));
+        return JsonValue::String(crate::storage::iceberg_catalog::generate_uuid_v4());
     }
     if trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2 {
         return JsonValue::String(trimmed[1..trimmed.len() - 1].replace("''", "'"));

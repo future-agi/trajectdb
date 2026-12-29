@@ -74492,15 +74492,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 JsonValue::Int((ns / step) * step)
             }
             "GENERATEUUIDV4" => {
-                let hex = TraceId::new_random().to_hex();
-                JsonValue::String(format!(
-                    "{}-{}-{}-{}-{}",
-                    &hex[0..8],
-                    &hex[8..12],
-                    &hex[12..16],
-                    &hex[16..20],
-                    &hex[20..32]
-                ))
+                JsonValue::String(crate::storage::iceberg_catalog::generate_uuid_v4())
             }
             lit @ ("DATE_LIT" | "TIMESTAMP_LIT") => {
                 if let Some(a) = args.first() {
