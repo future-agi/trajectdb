@@ -61254,7 +61254,8 @@ fn execute_select_leaf_inner(
                         // without RLS, joins, grouping, or arbitrary ordering: streams straight
                         // into projected `Vec<JsonValue>` rows (zero 22-entry `RowMap` retention)
                         // and charges only actual retained output cell bytes.
-                        let can_direct_proj = score_extensions.is_empty()
+                        let can_direct_proj = !keeps_replicated_rules()
+                            && score_extensions.is_empty()
                             && stmt.joins.is_empty()
                             && stmt.array_joins.is_empty()
                             && stmt.from_alias.is_none()
@@ -61474,7 +61475,8 @@ fn execute_select_leaf_inner(
                         // When a residual non-pushable predicate is present without ordering,
                         // joins, or aggregation, evaluate it during streaming conversion so
                         // non-matching rows are not retained and `LIMIT` can stop early.
-                        let can_stream_residual = !all_where_pushed
+                        let can_stream_residual = !keeps_replicated_rules()
+                            && !all_where_pushed
                             && stmt.where_clause.is_some()
                             && stmt.joins.is_empty()
                             && stmt.array_joins.is_empty()
@@ -67343,6 +67345,139 @@ fn expand_scalar_array_joins(
     Ok(expanded)
 }
 
+/// The alias substitution of replicated statements: at most 16 levels deep, lambda bodies and
+/// deeper parts stay as written, and nothing fails. Every replica of a shard has to resolve a
+/// committed entry alike, whatever build it runs, so this function must not change.
+fn substitute_select_aliases_in_expr(
+    expr: &Expr,
+    alias_map: &HashMap<String, Expr>,
+    depth: usize,
+) -> Expr {
+    if depth > 16 || alias_map.is_empty() {
+        return expr.clone();
+    }
+    match expr {
+        Expr::Column(c) => {
+            if let Some(target) = alias_map.get(&c.to_ascii_lowercase()) {
+                substitute_select_aliases_in_expr(target, alias_map, depth + 1)
+            } else {
+                expr.clone()
+            }
+        }
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: Box::new(substitute_select_aliases_in_expr(left, alias_map, depth + 1)),
+            op: *op,
+            right: Box::new(substitute_select_aliases_in_expr(right, alias_map, depth + 1)),
+        },
+        Expr::Not(e) => Expr::Not(Box::new(substitute_select_aliases_in_expr(
+            e,
+            alias_map,
+            depth + 1,
+        ))),
+        Expr::UnaryNeg(e) => Expr::UnaryNeg(Box::new(substitute_select_aliases_in_expr(
+            e,
+            alias_map,
+            depth + 1,
+        ))),
+        Expr::Cast {
+            expr: e,
+            target_type,
+        } => Expr::Cast {
+            expr: Box::new(substitute_select_aliases_in_expr(e, alias_map, depth + 1)),
+            target_type: target_type.clone(),
+        },
+        Expr::IsNull { expr: e, negated } => Expr::IsNull {
+            expr: Box::new(substitute_select_aliases_in_expr(e, alias_map, depth + 1)),
+            negated: *negated,
+        },
+        Expr::InList { expr: e, list } => Expr::InList {
+            expr: Box::new(substitute_select_aliases_in_expr(e, alias_map, depth + 1)),
+            list: list.clone(),
+        },
+        Expr::NotInList { expr: e, list } => Expr::NotInList {
+            expr: Box::new(substitute_select_aliases_in_expr(e, alias_map, depth + 1)),
+            list: list.clone(),
+        },
+        Expr::InSubquery { expr: e, subquery } => Expr::InSubquery {
+            expr: Box::new(substitute_select_aliases_in_expr(e, alias_map, depth + 1)),
+            subquery: subquery.clone(),
+        },
+        Expr::NotInSubquery { expr: e, subquery } => Expr::NotInSubquery {
+            expr: Box::new(substitute_select_aliases_in_expr(e, alias_map, depth + 1)),
+            subquery: subquery.clone(),
+        },
+        Expr::Between {
+            expr: e,
+            low,
+            high,
+            negated,
+        } => Expr::Between {
+            expr: Box::new(substitute_select_aliases_in_expr(e, alias_map, depth + 1)),
+            low: Box::new(substitute_select_aliases_in_expr(low, alias_map, depth + 1)),
+            high: Box::new(substitute_select_aliases_in_expr(high, alias_map, depth + 1)),
+            negated: *negated,
+        },
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => Expr::Case {
+            operand: operand
+                .as_ref()
+                .map(|op| Box::new(substitute_select_aliases_in_expr(op, alias_map, depth + 1))),
+            branches: branches
+                .iter()
+                .map(|(c, v)| {
+                    (
+                        substitute_select_aliases_in_expr(c, alias_map, depth + 1),
+                        substitute_select_aliases_in_expr(v, alias_map, depth + 1),
+                    )
+                })
+                .collect(),
+            else_expr: else_expr
+                .as_ref()
+                .map(|e| Box::new(substitute_select_aliases_in_expr(e, alias_map, depth + 1))),
+        },
+        Expr::Function { name, args } => Expr::Function {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|a| substitute_select_aliases_in_expr(a, alias_map, depth + 1))
+                .collect(),
+        },
+        other => other.clone(),
+    }
+}
+
+/// `WHERE` of a replicated statement with its SELECT aliases resolved by the rule that
+/// [`substitute_select_aliases_in_expr`] describes. Only the columns of the source rows hide an
+/// alias. The page scan of a stateless server passes `skip_agg` as `false`.
+fn replicated_where_with_aliases(
+    where_expr: &Expr,
+    stmt: &SelectStmt,
+    default_cols: &[String],
+    sample_row: Option<&RowMap>,
+    skip_agg: bool,
+) -> Expr {
+    let mut aliases: HashMap<String, Expr> = HashMap::new();
+    for item in &stmt.projections {
+        let SelectItem::Expr {
+            expr,
+            alias: Some(alias),
+        } = item
+        else {
+            continue;
+        };
+        let low = alias.to_ascii_lowercase();
+        let in_source = default_cols.iter().any(|c| c.eq_ignore_ascii_case(alias))
+            || sample_row.is_some_and(|r| r.contains_key(alias) || r.contains_key(&low));
+        if !in_source && !(skip_agg && (expr_contains_agg(expr) || expr_contains_window(expr))) {
+            aliases.insert(low, expr.clone());
+        }
+    }
+    substitute_select_aliases_in_expr(where_expr, &aliases, 0)
+}
+
 /// Default maximum number of AST nodes that repeated SELECT-list aliases may add to `WHERE`.
 pub const DEFAULT_WHERE_ALIAS_MAX_NODES: usize = 4_096;
 /// Default maximum estimated AST bytes that repeated SELECT-list aliases may add to `WHERE`.
@@ -68410,6 +68545,9 @@ fn execute_stateless_span_page(
             if let Some(w) = &stmt.where_clause {
                 let w = match &predicate {
                     Some(resolved) => resolved,
+                    None if keeps_replicated_rules() => predicate.insert(
+                        replicated_where_with_aliases(w, stmt, &defaults, Some(&row), false),
+                    ),
                     None => {
                         let (aliases, source_cols) = build_where_alias_map(
                             stmt,
@@ -68533,7 +68671,8 @@ fn finish_select_with_scratch<'a>(
 ) -> Result<QueryResult> {
     let ctx_with_bm25 = build_span_bm25_ctx_if_needed(&stmt, &source_rows, ctx);
     let ctx = ctx_with_bm25.as_ref().unwrap_or(ctx);
-    let (where_alias_map, where_source_cols) = if stmt.where_clause.is_some() {
+    let replicated = keeps_replicated_rules();
+    let (where_alias_map, where_source_cols) = if stmt.where_clause.is_some() && !replicated {
         build_where_alias_map(
             &stmt,
             &default_cols,
@@ -68551,6 +68690,13 @@ fn finish_select_with_scratch<'a>(
     // Expansion replaces the calls with columns, so look for them first.
     let array_join = select_has_row_multiplying_func(&stmt);
     let eff_where = match &stmt.where_clause {
+        Some(w) if replicated => Some(replicated_where_with_aliases(
+            w,
+            &stmt,
+            &default_cols,
+            source_rows.first(),
+            true,
+        )),
         Some(w) => Some(if where_alias_map.is_empty() {
             w.clone()
         } else {

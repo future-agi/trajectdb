@@ -86571,6 +86571,78 @@ mod tests {
         db.audit_logger().query_logs(1_000, Some(action)).unwrap()
     }
 
+    /// Entries that name a SELECT alias in WHERE delete the rows that v1.14.3 deleted. A direct read
+    /// resolves more of these aliases, so replicas of both builds would keep different rows.
+    #[test]
+    fn replicated_delete_resolves_where_aliases_as_v1_14_3_did() {
+        let root = temp_dir("where_alias_replay");
+        let long_list = (0..5_000).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+        let nested = (0..20).fold("b > 15".to_owned(), |w, n| format!("({w}) AND a <> {}", 1_000 + n));
+        // Subquery, rows that it returns as a direct read, and ids that stay after the entry.
+        let cases = [
+            (format!("SELECT id+1 AS b FROM t WHERE b > 15 AND id IN ({long_list})"), 6, 15),
+            ("SELECT id+1 AS b FROM t WHERE arrayExists(v -> v = b, arr)".into(), 20, 20),
+            (format!("SELECT id+1 AS b FROM t WHERE {nested}"), 6, 20),
+            ("SELECT CAST(input_tokens AS Int64) AS id FROM spans WHERE id > 3".into(), 3, 17),
+            ("SELECT CAST(input_tokens AS Int64) AS k FROM spans WHERE k > 3".into(), 5, 20),
+            ("SELECT CAST(value_num AS Int64) AS k FROM scores WHERE arrayExists(z -> z = k, [2, 3])".into(), 2, 20),
+            ("SELECT value_num AS k FROM scores WHERE arrayExists(z -> z = k, [2, 3])".into(), 2, 20),
+        ];
+        for level in 1..=3u32 {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(root.join(format!("db_{level}")))).unwrap());
+            let trace_id = TraceId::new_random();
+            // The span IDs can be read as numbers, and the token counts are twice as large.
+            let spans = (1..=6u8).map(|n| Span {
+                trace_id,
+                span_id: SpanId([0, 0, 0, 0, 0, 0, 0, n]),
+                input_tokens: 2 * u64::from(n),
+                ..Span::default()
+            });
+            db.ingest_spans(spans.collect()).unwrap();
+            for n in 1..=4 {
+                db.put_score(EvalScore {
+                    value_num: Some(f64::from(n)),
+                    ..local_only_score(&format!("alias-{n}"), &trace_id.to_hex())
+                })
+                .unwrap();
+            }
+            db.query("CREATE TABLE t (id Int64, a Int64, arr Array(Int64)) ENGINE = MergeTree ORDER BY id").unwrap();
+            let rows: Vec<_> = (1..=20).map(|id| format!("({id}, {}, [{id}, {}])", id * 10, id + 1)).collect();
+            db.query(&format!("INSERT INTO t VALUES {}", rows.join(", "))).unwrap();
+
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                HashMap::from([(1u64, "127.0.0.1:19995".to_string())]),
+                root.join(format!("raft_{level}")),
+                db.clone(),
+            );
+            cfg.apply_level_max_override = Some(3);
+            let group = ShardRaftGroup::open(cfg).unwrap();
+            for (n, (subquery, direct, stay)) in cases.iter().enumerate() {
+                let shown = &subquery[..subquery.len().min(90)];
+                let ids: Vec<_> = (1..=20).map(|id| format!("({id})")).collect();
+                db.query(&format!("CREATE TABLE d{n} (id Int64) ENGINE = MergeTree ORDER BY id")).unwrap();
+                db.query(&format!("INSERT INTO d{n} VALUES {}", ids.join(", "))).unwrap();
+                assert_eq!(db.query(subquery).unwrap().rows.len(), *direct, "direct read: {shown}");
+
+                let sql = format!("DELETE FROM d{n} WHERE id IN ({subquery})");
+                let entry = RaftLogEntry {
+                    index: n as u64 + 1,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(1, sql, None).to_log_bytes(level),
+                };
+                let outcome = group.apply_single_entry(&entry, false).unwrap();
+                assert!(outcome.apply_error.is_none(), "level {level}: {:?}: {shown}", outcome.apply_error);
+                let left = db.query(&format!("SELECT count() FROM d{n}")).unwrap().rows[0][0].as_i64();
+                assert_eq!(left, Some(*stay), "level {level}: {shown}");
+            }
+            drop((group, db));
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// Leader of a single-node group with a custom table `ct` (ids 1 to 3) and one span trace.
     fn audited_leader(dir: &Path, pii: bool) -> (Arc<TrajectDb>, Arc<ShardRaftGroup>, TraceId) {
         let mut cfg = DbConfig::new(dir.join("db"));
