@@ -1934,6 +1934,117 @@ fn unlimited_join_planning_matches_parsed_sql_or_returns_no_plan() {
     assert!(CostBasedJoinOptimizer::optimize(&[], &[]).is_some());
 }
 
+/// A live view with a multi-way inner join under an unordered `LIMIT` keeps the rows that every
+/// earlier release returns for it, also past the planning limits of direct reads (64 relations,
+/// 256 join keys). A cancelled read returns those rows or an error, never other rows.
+#[test]
+fn live_view_join_limit_keeps_its_rows_past_planning_limits_and_when_cancelled() {
+    let dir = TempDirGuard::new("live_view_join_limit");
+    let db = open_uncached(dir.path());
+    // `j3` and `j9` fan out. Above 12 relations the planner joins the smaller `j9` first.
+    for i in 0..14i64 {
+        let fanout = match i {
+            3 => 3,
+            9 => 2,
+            _ => 1,
+        };
+        let unmatched = if i == 3 { 6 } else { 2 };
+        let values: Vec<String> = (0..fanout)
+            .map(|n| format!("(1, {})", i * 10 + n))
+            .chain((0..unmatched).map(|n| format!("({}, 0)", 1_000 + i * 10 + n)))
+            .collect();
+        db.query(&format!(
+            "CREATE TABLE j{i} (k Int64, v Int64) ENGINE = MergeTree ORDER BY k"
+        ))
+        .unwrap();
+        db.query(&format!("INSERT INTO j{i} VALUES {}", values.join(", ")))
+            .unwrap();
+    }
+    db.query("CREATE TABLE one (o_id Int64) ENGINE = MergeTree ORDER BY o_id")
+        .unwrap();
+    db.query("INSERT INTO one VALUES (1)").unwrap();
+    // Relations past the fourteenth read `j1` and `j2` again, which adds no rows.
+    let source = |relations: usize, keys_per_join: usize| -> String {
+        let mut sql = String::from("SELECT a3.v AS x, a9.v AS y FROM (SELECT k, v FROM j0) AS a0");
+        for r in 1..relations {
+            let table = if r < 14 { r } else { 1 + (r % 2) };
+            let on = vec![format!("a0.k = a{r}.k"); keys_per_join].join(" AND ");
+            sql.push_str(&format!(" INNER JOIN j{table} AS a{r} ON {on}"));
+        }
+        format!("{sql} LIMIT 3")
+    };
+    let pairs = |rows: &[[i64; 2]]| -> Vec<Vec<Option<i64>>> {
+        rows.iter().map(|r| r.map(Some).to_vec()).collect()
+    };
+    let written_order = pairs(&[[30, 90], [30, 91], [31, 90]]);
+    let j9_first = pairs(&[[30, 90], [31, 90], [32, 90]]);
+    let over_relations = source(66, 1);
+    let cases = [
+        ("ten relations", source(10, 1), &written_order),
+        ("fourteen relations", source(14, 1), &j9_first),
+        ("over the relation limit", over_relations.clone(), &j9_first),
+        ("over the join key limit", source(14, 20), &j9_first),
+    ];
+    for (n, (case, sql, expected)) in cases.iter().enumerate() {
+        for ddl in [
+            format!("CREATE VIEW lv{n} AS {sql}"),
+            format!("CREATE VIEW named{n} (p, q) AS {sql}"),
+            format!("CREATE VIEW over{n} AS SELECT x, y FROM lv{n}"),
+        ] {
+            db.query(&ddl).unwrap();
+        }
+        let reads = [
+            format!("SELECT x, y FROM lv{n}"),
+            format!("SELECT p, q FROM named{n}"),
+            format!("SELECT x, y FROM over{n}"),
+            format!("SELECT s.x, s.y FROM (SELECT x, y FROM lv{n}) AS s"),
+            format!("SELECT v.x, v.y FROM one AS o CROSS JOIN lv{n} AS v"),
+        ];
+        for read in &reads {
+            let started = std::time::Instant::now();
+            assert_eq!(&nullable_ints(&db, read), *expected, "{case}: {read}");
+            let elapsed = started.elapsed();
+
+            // Cancelled before the read, then (for the plain read) at points spread over its run
+            // time.
+            let cancelled =
+                db.query_with_cancel(read, None, "", Some(Arc::new(AtomicBool::new(true))));
+            assert!(
+                matches!(cancelled, Err(DbError::QueryCancelled(_))),
+                "{case}: {read}: {cancelled:?}"
+            );
+            let steps = if read == &reads[0] { 8u32 } else { 0 };
+            for step in 0..steps {
+                let cancel = Arc::new(AtomicBool::new(false));
+                let flag = Arc::clone(&cancel);
+                let canceller = thread::spawn(move || {
+                    thread::sleep(elapsed * step / steps);
+                    flag.store(true, Ordering::Relaxed);
+                });
+                let got = db.query_with_cancel(read, None, "", Some(cancel));
+                canceller.join().unwrap();
+                match got {
+                    Ok(res) => {
+                        let rows: Vec<Vec<Option<i64>>> = res
+                            .rows
+                            .iter()
+                            .map(|r| r.iter().map(JsonValue::as_i64).collect())
+                            .collect();
+                        assert_eq!(&rows, *expected, "{case}: {read}: step {step}");
+                    }
+                    Err(e) => assert!(
+                        matches!(e, DbError::QueryCancelled(_)),
+                        "{case}: {read}: step {step}: {e}"
+                    ),
+                }
+            }
+            // The scope ends with the view: the same statement as a direct read is over the
+            // relation limit and keeps its written order.
+            assert_eq!(nullable_ints(&db, &over_relations), written_order, "{case}: {read}");
+        }
+    }
+}
+
 // ============================================================================
 // 11. Dotted attribute & JSON paths on ClickHouse Native TCP wire
 // ============================================================================

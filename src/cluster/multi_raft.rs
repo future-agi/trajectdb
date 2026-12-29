@@ -57135,7 +57135,13 @@ mod tests {
         // The rows each statement keeps, and whether one of them has `y = 91`.
         type Case = (&'static str, String, [(i64, i64); 3], bool);
         let j9_first = [(30, 90), (31, 90), (32, 90)];
-        let cases: [Case; 4] = [
+        let nested_outer = String::from(
+            "SELECT a.v AS x, s.y AS y FROM j3 AS a LEFT JOIN \
+             (SELECT b.k AS k, b.v AS y FROM j9 AS b INNER JOIN j5 AS c ON b.k = c.k) AS s \
+             ON a.k = s.k LIMIT 3",
+        );
+        let cases: [Case; 5] = [
+            ("nested outer join", nested_outer, [(30, 90), (30, 91), (31, 90)], true),
             ("ten relations", source(10, 1, 3), [(30, 90), (30, 91), (31, 90)], true),
             ("fourteen relations", source(14, 1, 3), j9_first, false),
             ("over the relation limit", source(66, 1, 3), j9_first, false),
@@ -57191,6 +57197,7 @@ mod tests {
                      (SELECT q.x * 1000 + q.y FROM ({sql}) AS q)"
                 ))?;
                 run(format!("DELETE FROM failed{n} WHERE p IN ({})", failing(sql)))?;
+                run(format!("CREATE VIEW stored{n} AS {sql}"))?;
             }
             replicate_leader_log_to_follower(&leader, &follower)?;
             assert_eq!(leader.last_applied_index(), follower.last_applied_index());
@@ -57202,12 +57209,16 @@ mod tests {
                     let kept: Vec<i64> = kept.rows.iter().map(|r| r[0].as_i64().unwrap()).collect();
                     let failed = db.query(&format!("SELECT p FROM failed{n}"))?.rows.len();
                     seen.push(format!("{key}: {kept:?} {failed}"));
+                    // A live view runs its stored body on read, on each node by itself.
+                    let view = pairs(&db.query(&format!("SELECT x, y FROM stored{n}"))?.rows);
+                    seen.push(format!("{key} view: {view:?}"));
                     let kept: Vec<i64> = all_pairs
                         .iter()
                         .filter(|pair| !rows.contains(pair))
                         .map(|(x, y)| x * 1_000 + y)
                         .collect();
                     want.push(format!("{key}: {kept:?} {}", 1 + usize::from(*fails)));
+                    want.push(format!("{key} view: {rows:?}"));
                 }
                 Ok(())
             };

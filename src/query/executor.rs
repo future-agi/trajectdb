@@ -64369,10 +64369,14 @@ fn execute_select_leaf_inner(
             // Stored views belong to default regardless of the caller's USE/header.
             view_qctx.active_database = None;
             view_qctx.clickhouse_dialect = view_is_ch;
-            let body_scope = UnlabelledScope::enter();
-            let mut computed =
-                execute_statement_with_ctx(db, parsed_view, active_role, session_id, &view_qctx)?;
-            drop(body_scope);
+            // The stored body runs outside direct reads, like its parse above. Its join order
+            // decides which rows an unordered `LIMIT` keeps, so it must not depend on the planning
+            // limits of direct reads.
+            let mut computed = {
+                let _body_scope = UnlabelledScope::enter();
+                let _stored_view_scope = NonDirectReadGuard::enter();
+                execute_statement_with_ctx(db, parsed_view, active_role, session_id, &view_qctx)?
+            };
             apply_column_aliases_to_result(
                 &mut computed,
                 vcols,
