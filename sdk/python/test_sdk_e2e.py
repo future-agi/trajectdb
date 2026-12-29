@@ -99,6 +99,33 @@ def check_lost_reply_retry(port: int) -> None:
     print("Python SDK automatic and manual retries were each replayed once")
 
 
+def check_late_screenshot_order(port: int) -> None:
+    """A screenshot uploaded after the click it led to keeps its capture time in the timeline."""
+    client = TrajectClient(f"http://127.0.0.1:{port}")
+    try:
+        trace_id = os.urandom(16).hex()
+        base = time.time_ns() - 2_000_000_000
+        client.log_computer_action(
+            {
+                "action_id": "late_shot_click",
+                "trace_id": trace_id,
+                "action_type": "CLICK",
+                "x": 1,
+                "y": 2,
+                "timestamp_ns": base + 1_000_000_000,
+                "step_index": 3,
+            }
+        )
+        client.upload_media(trace_id, b"LATE_SCREENSHOT", timestamp_ns=base, step_index=3)
+        events = client.trace_timeline(trace_id)
+        assert [(e["category"], e["timestamp_ns"], e["step_index"]) for e in events] == [
+            ("MEDIA", base, 3),
+            ("COMPUTER_USE", base + 1_000_000_000, 3),
+        ], events
+    finally:
+        client.close()
+
+
 def main() -> None:
     bin_path = os.path.abspath(
         os.path.join(os.path.dirname(__file__), "../../target/release/trajectdb")
@@ -487,6 +514,7 @@ def main() -> None:
             batch_client.close(timeout=5.0)
 
         check_lost_reply_retry(port)
+        check_late_screenshot_order(port)
         print("Python E2E SDK v0.3 test PASSED! Stats:", json.dumps(st, indent=2))
     finally:
         client.close()

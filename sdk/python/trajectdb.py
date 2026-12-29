@@ -2851,7 +2851,22 @@ class TrajectClient:
         user_id: str = "",
         transcript: str = "",
         caption: str = "",
+        timestamp_ns: Optional[int] = None,
+        step_index: Optional[int] = None,
     ) -> Dict[str, Any]:
+        """Upload one media asset for a trace.
+
+        ``timestamp_ns`` is the capture time in Unix nanoseconds and ``step_index`` the step the
+        asset belongs to. Without them the server stores its own receive time and step 0, so a
+        screenshot uploaded late can sort after the action it led to. Take ``time.time_ns()`` at
+        capture and pass it here. A value that is not an integer in range raises ``ValueError``
+        before any request is sent.
+        """
+        for name, value, bits in (("timestamp_ns", timestamp_ns, 64), ("step_index", step_index, 32)):
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < (1 << bits):
+                raise ValueError(f"{name} must be an integer between 0 and 2**{bits}-1")
         body: Dict[str, Any] = {
             "trace_id": trace_id,
             "modality": modality,
@@ -2865,6 +2880,10 @@ class TrajectClient:
             body["asset_id"] = asset_id
         if span_id:
             body["span_id"] = span_id
+        if timestamp_ns is not None:
+            body["timestamp_ns"] = timestamp_ns
+        if step_index is not None:
+            body["step_index"] = step_index
         return self._req("POST", "/api/v1/media", body)
 
     def download_media(self, blob_hash: str) -> bytes:

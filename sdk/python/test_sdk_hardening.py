@@ -5145,5 +5145,43 @@ class PythonSdkHardeningRegressionTests(unittest.TestCase):
             trajectdb._current_trace_id.reset(t_tok)
             cli.close()
 
+class UploadMediaCaptureTimeTests(unittest.TestCase):
+    """Capture time and step index of `upload_media`."""
+
+    TRACE = "00112233445566778899aabbccddeeff"
+
+    def _recording_client(self):
+        cli = trajectdb.TrajectClient("http://127.0.0.1:1")
+        self.addCleanup(cli.close)
+        calls = []
+        cli._req = lambda method, path, body=None, **kw: calls.append((method, path, body)) or {}
+        return cli, calls
+
+    def test_upload_media_sends_capture_time_and_step(self):
+        cli, calls = self._recording_client()
+        cli.upload_media(self.TRACE, b"png", timestamp_ns=1700000000000000123, step_index=0)
+        cli.upload_media(self.TRACE, b"png")
+        self.assertEqual([c[:2] for c in calls], [("POST", "/api/v1/media")] * 2)
+        self.assertEqual(calls[0][2]["timestamp_ns"], 1700000000000000123)
+        self.assertEqual(calls[0][2]["step_index"], 0)
+        self.assertNotIn("timestamp_ns", calls[1][2])
+        self.assertNotIn("step_index", calls[1][2])
+
+    def test_upload_media_refuses_invalid_capture_time(self):
+        cli, calls = self._recording_client()
+        for bad in (
+            {"timestamp_ns": -1},
+            {"timestamp_ns": True},
+            {"timestamp_ns": 1.5},
+            {"timestamp_ns": 2**64},
+            {"step_index": -1},
+            {"step_index": False},
+            {"step_index": 2**32},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                cli.upload_media(self.TRACE, b"png", **bad)
+        self.assertEqual(calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()
