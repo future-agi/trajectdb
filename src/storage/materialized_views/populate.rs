@@ -1251,6 +1251,10 @@ mod tests {
         fs::create_dir_all(to).unwrap();
         for entry in fs::read_dir(from).unwrap() {
             let entry = entry.unwrap();
+            // Lock files are held without sharing on Windows, and an open creates them again.
+            if entry.file_name().to_string_lossy().ends_with(".lock") {
+                continue;
+            }
             let target = to.join(entry.file_name());
             if entry.file_type().unwrap().is_dir() {
                 copy_tree(&entry.path(), &target);
