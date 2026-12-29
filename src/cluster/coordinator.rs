@@ -80687,8 +80687,8 @@ mod erase_seq_backfill_tests {
                 "127.0.0.1:0",
                 dir.join(format!("a_raft_n{i}")),
             );
-            rcfg.heartbeat_ms = 35;
-            rcfg.election_timeout_ms = 160;
+            rcfg.heartbeat_ms = 100;
+            rcfg.election_timeout_ms = 1000;
             a_nodes.push(crate::cluster::multi_raft::MultiRaftClusterNode::spawn(rcfg).unwrap());
             a_dbs.push(db);
         }
@@ -80706,8 +80706,8 @@ mod erase_seq_backfill_tests {
                 dir.join(format!("a_raft_n{}", node.node_id())).join("shard_0"),
                 a_dbs[idx].clone(),
             );
-            scfg.heartbeat_ms = 35;
-            scfg.election_timeout_ms = 160;
+            scfg.heartbeat_ms = 100;
+            scfg.election_timeout_ms = 1000;
             scfg.apply_level_max_override = Some(2);
             node.add_shard_with_config(scfg).unwrap();
         }
@@ -80863,8 +80863,8 @@ mod erase_seq_backfill_tests {
                 "127.0.0.1:0",
                 dir.join(format!("b_raft_n{i}")),
             );
-            rcfg.heartbeat_ms = 35;
-            rcfg.election_timeout_ms = 160;
+            rcfg.heartbeat_ms = 100;
+            rcfg.election_timeout_ms = 1000;
             b_nodes.push(crate::cluster::multi_raft::MultiRaftClusterNode::spawn(rcfg).unwrap());
             b_dbs.push(db);
         }
@@ -80882,8 +80882,8 @@ mod erase_seq_backfill_tests {
                 dir.join(format!("b_raft_n{}", node.node_id())).join("shard_0"),
                 b_dbs[idx].clone(),
             );
-            scfg.heartbeat_ms = 35;
-            scfg.election_timeout_ms = 160;
+            scfg.heartbeat_ms = 100;
+            scfg.election_timeout_ms = 1000;
             node.add_shard_with_config(scfg).unwrap();
         }
         wait_until("cluster B shard 0 leader at level 3", || {

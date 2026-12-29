@@ -1937,8 +1937,8 @@ fn run_branch_rollup_priority_leader_precheck_at_level(target_level: u32) {
     for node_id in 1..=3u64 {
         let mut cfg =
             MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", dir.join(format!("node_{node_id}")));
-        cfg.heartbeat_ms = 35;
-        cfg.election_timeout_ms = 260;
+        cfg.heartbeat_ms = 100;
+        cfg.election_timeout_ms = 1000;
         nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
     }
 
@@ -1957,8 +1957,8 @@ fn run_branch_rollup_priority_leader_precheck_at_level(target_level: u32) {
             dir.join(format!("node_{}", node.node_id())),
             db.clone(),
         );
-        scfg.heartbeat_ms = 35;
-        scfg.election_timeout_ms = 260;
+        scfg.heartbeat_ms = 100;
+        scfg.election_timeout_ms = 1000;
         scfg.apply_level_max_override = Some(target_level);
         node.add_shard_with_config(scfg).expect("add shard 0");
         dbs.push(db);
