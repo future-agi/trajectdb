@@ -133838,7 +133838,8 @@ fn try_vectorized_span_aggregation(
                 } else {
                     (proj.statuses.as_deref().unwrap(), 3usize, false)
                 };
-                qctx.reserve_memory(num_slots.saturating_mul(per_slot_struct_bytes))?;
+                let scratch_bytes = num_slots.saturating_mul(per_slot_struct_bytes);
+                qctx.reserve_memory(scratch_bytes)?;
                 let mut flat_accs: Vec<Vec<Acc>> = (0..num_slots).map(|_| make_accs()).collect();
                 let mut seen = [false; 12];
                 match &mask_opt {
@@ -133886,11 +133887,14 @@ fn try_vectorized_span_aggregation(
                         if let Some(existing) = local.get_mut(&key) {
                             merge_accs(existing, accs)?;
                         } else {
-                            qctx.reserve_memory(per_group_acc_bytes + s.len())?;
+                            qctx.reserve_memory(
+                                per_group_acc_bytes + new_key_bytes(&key, s.len()),
+                            )?;
                             local.insert(key, accs);
                         }
                     }
                 }
+                release_scratch(scratch_bytes);
                 return Ok(());
             }
         }
@@ -133910,11 +133914,10 @@ fn try_vectorized_span_aggregation(
             let nb_usize = buckets.clamp(1, 10_000) as usize;
             let null_slot = nb_usize + 2;
             let num_slots = nb_usize + 3;
-            qctx.reserve_memory(
-                num_slots
-                    .saturating_mul(per_slot_struct_bytes)
-                    .saturating_add(num_slots),
-            )?;
+            let scratch_bytes = num_slots
+                .saturating_mul(per_slot_struct_bytes)
+                .saturating_add(num_slots);
+            qctx.reserve_memory(scratch_bytes)?;
             let mut flat_accs: Vec<Vec<Acc>> = (0..num_slots).map(|_| make_accs()).collect();
             let mut seen = vec![false; num_slots];
 
@@ -134118,11 +134121,12 @@ fn try_vectorized_span_aggregation(
                     if let Some(existing) = local.get_mut(&key_vec) {
                         merge_accs(existing, accs)?;
                     } else {
-                        qctx.reserve_memory(per_group_acc_bytes + 16)?;
+                        qctx.reserve_memory(per_group_acc_bytes + new_key_bytes(&key_vec, 16))?;
                         local.insert(key_vec, accs);
                     }
                 }
             }
+            release_scratch(scratch_bytes);
             return Ok(());
         }
 

@@ -5,7 +5,7 @@ use super::*;
 use crate::cluster::apply_level::ApplyLevelScope;
 use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
 use crate::engine::DbConfig;
-use crate::model::span::SpanKind;
+use crate::model::span::{SpanKind, SpanStatus};
 use crate::query::parser::parse_query;
 use crate::storage::external_lake::{ExternalAccessPolicy, ExternalPredicate};
 use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, StructArray};
@@ -936,6 +936,47 @@ fn dictionary_group_by_releases_its_segment_scratch() {
     let sqls: Vec<&str> = sqls.iter().map(String::as_str).collect();
     check_charge("dict_scratch", &sqls, 200, 200 * 16, users(1));
     check_charge("dict_rle_scratch", &sqls, 200, 200 * 16, users(10));
+}
+
+#[test]
+fn enum_and_width_bucket_group_by_release_their_segment_scratch() {
+    let spans = |n: u64| {
+        (0..220)
+            .map(|i| {
+                let mut span = trace_span(TraceId([1; 16]), n * 220 + i);
+                span.kind = SpanKind::from_u8((i % 4) as u8);
+                span.status = SpanStatus::from_u8((i % 2) as u8);
+                let score = JsonValue::Float((i % 110) as f64 + 0.5);
+                span.attributes.insert("score".into(), score);
+                span
+            })
+            .collect::<Vec<_>>()
+    };
+    let bucket = "WIDTH_BUCKET(attributes->'score', 0, 100, 10)";
+    // One slot takes at least 56 bytes: 3 statuses, 12 kinds, and 10 buckets with 3 more slots
+    // for the values outside them.
+    for (tag, key, groups, slots) in [
+        ("status_scratch", "status", 2, 3),
+        ("kind_scratch", "kind", 4, 12),
+        ("width_scratch", bucket, 11, 13),
+    ] {
+        let mut sqls = Vec::new();
+        for agg in ["uniq(name)", "countIf(name != 'step_7')"] {
+            sqls.push(format!("SELECT {key} AS k, {agg} FROM spans GROUP BY k"));
+            sqls.push(format!(
+                "SELECT {key} AS k, {agg} FROM spans WHERE name != 'none' GROUP BY k"
+            ));
+        }
+        let sqls: Vec<&str> = sqls.iter().map(String::as_str).collect();
+        let db = check_charge(tag, &sqls, groups, slots * 56, spans);
+        let counts = rows(
+            &db,
+            &format!("SELECT {key} AS k, countIf(name != 'none') FROM spans GROUP BY k"),
+        );
+        assert_eq!(counts.len(), groups, "{tag}");
+        let total: i64 = counts.iter().filter_map(|r| r[1].as_i64()).sum();
+        assert_eq!(total, 40 * 220, "{tag}");
+    }
 }
 
 /// Run `sql` under `budget` bytes and the default spill threshold, half the budget.
