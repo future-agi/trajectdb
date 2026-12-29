@@ -80002,8 +80002,24 @@ pub(crate) fn eval_cast_value_with_preserve(
                     JsonValue::Array(arr) => arr,
                     JsonValue::String(s) => {
                         let trimmed = s.trim();
-                        if let Some(pg_elems) = parse_pg_array_text_literal(trimmed) {
-                            pg_elems
+                        let log_entry =
+                            crate::cluster::apply_level::forwarded_apply_level().is_some();
+                        let pg_elems = if log_entry {
+                            parse_pg_array_text_literal_of_log_entry(trimmed)
+                        } else {
+                            parse_pg_array_text_literal(trimmed)?
+                        };
+                        if let Some(pg_elems) = pg_elems {
+                            let mut dims = 1usize;
+                            let mut elem_type = inner.as_ref();
+                            while let CustomColType::Array(t)
+                            | CustomColType::Nullable(t)
+                            | CustomColType::LowCardinality(t) = elem_type
+                            {
+                                dims += usize::from(matches!(elem_type, CustomColType::Array(_)));
+                                elem_type = t;
+                            }
+                            flatten_pg_array(pg_elems, dims)
                         } else if let Ok(JsonValue::Array(arr)) = crate::codec::json::parse(trimmed)
                         {
                             arr
@@ -155122,9 +155138,116 @@ fn eval_quantified_comparison(
     }
 }
 
-/// Parse PostgreSQL text array literal syntax (`'{1,2}'`, `'{"a,b",NULL,"c\"d"}'`) into a vector
-/// of raw `JsonValue` elements (strings or `Null`), returning `None` when not braced `{...}`.
-fn parse_pg_array_text_literal(raw: &str) -> Option<Vec<JsonValue>> {
+/// Deepest nesting of an array literal, as in PostgreSQL.
+const PG_ARRAY_MAX_DIMS: usize = 6;
+
+/// Parse PostgreSQL text array literal syntax (`'{1,2}'`, `'{"a,b",NULL,"c\"d"}'`,
+/// `'{{a,b},{c,d}}'`) into a vector of raw `JsonValue` elements (strings, `Null` or nested arrays).
+/// `None` when `raw` is not braced `{...}`, and an error when it is but its content is malformed
+/// or nested deeper than [`PG_ARRAY_MAX_DIMS`].
+fn parse_pg_array_text_literal(raw: &str) -> Result<Option<Vec<JsonValue>>> {
+    if !(raw.len() >= 2 && raw.starts_with('{') && raw.ends_with('}')) {
+        return Ok(None);
+    }
+    let malformed = |why: &str| {
+        let shown: String = raw.chars().take(64).collect();
+        let more = if shown.len() < raw.len() { "..." } else { "" };
+        DbError::InvalidArgument(format!("malformed array literal '{shown}{more}': {why}"))
+    };
+    // Arrays that are still open, innermost last.
+    let mut open: Vec<Vec<JsonValue>> = vec![Vec::new()];
+    let mut chars = raw[1..].chars().peekable();
+    let skip_space = |chars: &mut std::iter::Peekable<std::str::Chars<'_>>| {
+        while chars.next_if(|c| c.is_whitespace()).is_some() {}
+    };
+    // An element, or for a new array its closing brace, comes next.
+    let mut expect_value = true;
+    loop {
+        skip_space(&mut chars);
+        let Some(&c) = chars.peek() else {
+            return Err(malformed("a brace is not closed"));
+        };
+        if expect_value && c == '{' {
+            chars.next();
+            if open.len() == PG_ARRAY_MAX_DIMS {
+                return Err(malformed("too many dimensions"));
+            }
+            open.push(Vec::new());
+            continue;
+        }
+        let empty = open.last().is_none_or(Vec::is_empty);
+        if expect_value && !(c == '}' && empty) {
+            let value = if c == '"' {
+                chars.next();
+                let mut text = String::new();
+                loop {
+                    match chars.next() {
+                        None => return Err(malformed("a quote is not closed")),
+                        Some('\\') => text.extend(chars.next()),
+                        Some('"') if chars.next_if_eq(&'"').is_none() => break,
+                        Some(other) => text.push(other),
+                    }
+                }
+                JsonValue::String(text)
+            } else {
+                let mut text = String::new();
+                while let Some(other) = chars.next_if(|c| !matches!(c, ',' | '}')) {
+                    text.push(other);
+                }
+                let text = text.trim();
+                if text.eq_ignore_ascii_case("NULL") {
+                    JsonValue::Null
+                } else {
+                    JsonValue::String(text.to_string())
+                }
+            };
+            if let Some(top) = open.last_mut() {
+                top.push(value);
+            }
+            expect_value = false;
+            continue;
+        }
+        chars.next();
+        match c {
+            ',' => expect_value = true,
+            '}' => {
+                let done = open.pop().unwrap_or_default();
+                let Some(outer) = open.last_mut() else {
+                    skip_space(&mut chars);
+                    return if chars.next().is_none() {
+                        Ok(Some(done))
+                    } else {
+                        Err(malformed("text follows the closing brace"))
+                    };
+                };
+                outer.push(JsonValue::Array(done));
+                expect_value = false;
+            }
+            _ => return Err(malformed("text follows an element")),
+        }
+    }
+}
+
+/// Fit the elements of an array literal to a type of `dims` array dimensions: the elements of
+/// deeper arrays take the place of those arrays. As in PostgreSQL, `text[]` holds any number of
+/// dimensions, and `ANY` and `ALL` visit every leaf.
+fn flatten_pg_array(elems: Vec<JsonValue>, dims: usize) -> Vec<JsonValue> {
+    let mut out = Vec::with_capacity(elems.len());
+    for e in elems {
+        match e {
+            JsonValue::Array(inner) if dims > 1 => {
+                out.push(JsonValue::Array(flatten_pg_array(inner, dims - 1)));
+            }
+            JsonValue::Array(inner) => out.extend(flatten_pg_array(inner, 1)),
+            leaf => out.push(leaf),
+        }
+    }
+    out
+}
+
+/// Earlier array literal reading, which a replicated log entry keeps: one brace pair is removed and
+/// every comma outside quotes separates two elements. `None` when not braced `{...}`.
+fn parse_pg_array_text_literal_of_log_entry(raw: &str) -> Option<Vec<JsonValue>> {
     let inner = raw.strip_prefix('{')?.strip_suffix('}')?;
     if inner.trim().is_empty() {
         return Some(Vec::new());
