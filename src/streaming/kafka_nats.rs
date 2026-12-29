@@ -11,11 +11,11 @@
 //!   never emitted in `Debug` or `to_json()`), with fail-closed KMS AEAD encryption (`0600`)
 //!   on disk whenever credentials are persisted.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::codec::json::{self, JsonValue};
@@ -28,9 +28,10 @@ use crate::ingest::otlp::{parse_otlp_json_value_with_id_flags, parse_otlp_protob
 use crate::model::ids::now_unix_nanos;
 use crate::model::span::Span;
 use crate::streaming::{
-    connect_validated_stream_with_deadline_cancel, load_sealed_envelope, parse_host_port,
-    save_sealed_envelope, validate_endpoint_host_syntax_and_policy, NetworkEndpointPolicy,
-    SecretString, MAX_STREAMING_STATE_FILE_BYTES,
+    connect_endpoint, connect_validated_stream_with_deadline_cancel, load_sealed_envelope,
+    parse_host_port, save_sealed_envelope, validate_endpoint_host_syntax_and_policy,
+    EndpointConnectError, EndpointConnectParams, NetworkEndpointPolicy, SecretString,
+    MAX_STREAMING_STATE_FILE_BYTES,
 };
 
 /// Hard upper bound on any single Kafka request or response wire frame (16 MiB).
@@ -679,12 +680,36 @@ pub fn decode_record_batches_from(raw: &[u8], min_offset: i64) -> Result<Vec<Kaf
 
 /// [`decode_record_batches_from`] plus the number of records skipped below `min_offset`.
 fn decode_record_batches_resumable(raw: &[u8], min_offset: i64) -> Result<(Vec<KafkaRecord>, usize)> {
+    let decoded = decode_record_batches_resumable_filtered(raw, min_offset, None, &[])?;
+    Ok((decoded.records, decoded.skipped_below_min))
+}
+
+struct DecodedFetchBatches {
+    records: Vec<KafkaRecord>,
+    skipped_below_min: usize,
+    aborted_skipped: usize,
+    highest_consumed_offset: Option<i64>,
+}
+
+fn decode_record_batches_resumable_filtered(
+    raw: &[u8],
+    min_offset: i64,
+    read_committed_lso: Option<i64>,
+    aborted_txs: &[KafkaAbortedTransaction],
+) -> Result<DecodedFetchBatches> {
     let mut budget = ResumableDecodeBudget {
         min_offset,
         out: Vec::new(),
         emitted_bytes: 0,
         decompressed_work: 0,
         skipped_below_min: 0,
+        aborted_skipped: 0,
+        highest_consumed_offset: None,
+        read_committed_lso,
+        active_aborted: aborted_txs
+            .iter()
+            .map(|ab| (ab.producer_id, ab.first_offset))
+            .collect(),
     };
     let mut pos = 0usize;
     while pos < raw.len() {
@@ -736,7 +761,12 @@ fn decode_record_batches_resumable(raw: &[u8], min_offset: i64) -> Result<(Vec<K
         }
         pos += entry_len;
     }
-    Ok((budget.out, budget.skipped_below_min))
+    Ok(DecodedFetchBatches {
+        records: budget.out,
+        skipped_below_min: budget.skipped_below_min,
+        aborted_skipped: budget.aborted_skipped,
+        highest_consumed_offset: budget.highest_consumed_offset,
+    })
 }
 
 struct ResumableDecodeBudget {
@@ -745,9 +775,42 @@ struct ResumableDecodeBudget {
     emitted_bytes: usize,
     decompressed_work: usize,
     skipped_below_min: usize,
+    aborted_skipped: usize,
+    highest_consumed_offset: Option<i64>,
+    read_committed_lso: Option<i64>,
+    active_aborted: Vec<(i64, i64)>,
 }
 
 impl ResumableDecodeBudget {
+    fn note_consumed_offset(&mut self, offset: i64) {
+        note_consumed_offset(
+            &mut self.highest_consumed_offset,
+            self.min_offset,
+            self.read_committed_lso,
+            offset,
+        );
+    }
+
+    /// In `read_committed` mode, records at or above the last stable offset are not visible yet.
+    fn is_past_lso(&self, offset: i64) -> bool {
+        self.read_committed_lso.is_some_and(|lso| offset >= lso)
+    }
+
+    fn is_aborted(&self, producer_id: i64, offset: i64) -> bool {
+        producer_id >= 0
+            && self
+                .active_aborted
+                .iter()
+                .any(|&(pid, first_off)| pid == producer_id && offset >= first_off)
+    }
+
+    fn close_aborted_at_marker(&mut self, producer_id: i64, marker_offset: i64) {
+        if producer_id >= 0 {
+            self.active_aborted
+                .retain(|&(pid, first_off)| !(pid == producer_id && first_off <= marker_offset));
+        }
+    }
+
     /// Returns `Ok(false)` when the record does not fit in this fetch and decoding must stop;
     /// errors only when the record could never fit (nothing has been returned yet).
     fn admit(&mut self, record_bytes: usize) -> Result<bool> {
@@ -764,6 +827,46 @@ impl ResumableDecodeBudget {
         }
         Ok(false)
     }
+}
+
+/// The one place that moves the consumed offset of a fetch: never back before `min_offset`, and in
+/// `read_committed` mode never to the last stable offset (`lso`) or beyond it.
+fn note_consumed_offset(
+    highest: &mut Option<i64>,
+    min_offset: i64,
+    lso: Option<i64>,
+    offset: i64,
+) {
+    if offset >= min_offset && lso.is_none_or(|lso| offset < lso) {
+        *highest = Some(highest.map_or(offset, |cur| cur.max(offset)));
+    }
+}
+
+/// Whether the control batch with these `records` ends its transaction with an abort. The key of a
+/// control record is `version: i16, type: i16`, with type `0` for ABORT and `1` for COMMIT. A batch
+/// whose marker was removed by compaction, and any other type, does not end an aborted range.
+fn is_abort_marker(records: &[u8], records_count: i32) -> Result<bool> {
+    if records_count == 0 {
+        return Ok(false);
+    }
+    let mut r = KafkaWireReader::new(records);
+    let _record_len = r.read_varint_i32()?;
+    let _record_attributes = r.read_i8()?;
+    let _timestamp_delta = r.read_varlong_i64()?;
+    let _offset_delta = r.read_varint_i32()?;
+    let key_len = r.read_varint_i32()?;
+    if key_len < 4 {
+        return Err(DbError::Corruption(format!(
+            "invalid Kafka control record key length {key_len}"
+        )));
+    }
+    let version = r.read_i16()?;
+    if version < 0 {
+        return Err(DbError::Corruption(format!(
+            "invalid Kafka control record key version {version}"
+        )));
+    }
+    Ok(r.read_i16()? == 0)
 }
 
 /// Chunked streaming reader for Xerial-framed Kafka Snappy payloads (`\x82SNAPPY\x00`).
@@ -1169,7 +1272,7 @@ fn decode_record_batch_v2_resumable(
     let last_offset_delta = r.read_i32()?;
     let base_timestamp = r.read_i64()?;
     let _max_timestamp = r.read_i64()?;
-    let _producer_id = r.read_i64()?;
+    let producer_id = r.read_i64()?;
     let _producer_epoch = r.read_i16()?;
     let _base_sequence = r.read_i32()?;
     let records_count = r.read_i32()?;
@@ -1178,17 +1281,43 @@ fn decode_record_batch_v2_resumable(
             "invalid Kafka RecordBatch v2 recordsCount {records_count}"
         )));
     }
-    // Control batches (commit/abort markers, bit 5) contain no user data. A batch whose last
-    // offset is below the resume point was fully consumed earlier: skip it without decompressing.
-    if (attributes & 0x0020) != 0 {
+    let is_transactional = (attributes & 0x0010) != 0;
+    let is_control = (attributes & 0x0020) != 0;
+    let batch_last_offset = base_offset.saturating_add(i64::from(last_offset_delta.max(0)));
+    // In read_committed mode (KIP-98), stop at last_stable_offset regardless of whether a batch
+    // is transactional, since an open transaction at LSO gates visibility of all higher offsets.
+    if budget.is_past_lso(base_offset) {
+        return Ok(false);
+    }
+    let raw_records = &crc_region[r.pos()..];
+    // Control batches (commit/abort markers, bit 5) contain no user data. Only an ABORT marker
+    // closes the aborted range of its producer, so that a later committed transaction of the same
+    // producer is kept. A COMMIT marker belongs to another transaction and closes nothing.
+    if is_control {
+        if budget.is_aborted(producer_id, base_offset)
+            && is_abort_marker(raw_records, records_count)?
+        {
+            budget.close_aborted_at_marker(producer_id, base_offset);
+        }
+        budget.note_consumed_offset(batch_last_offset);
         return Ok(true);
     }
-    if base_offset.saturating_add(i64::from(last_offset_delta.max(0))) < budget.min_offset {
+    // Skip transactional batches whose producer/offset falls in the broker's aborted list.
+    if is_transactional && budget.is_aborted(producer_id, base_offset) {
+        budget.aborted_skipped = budget.aborted_skipped.saturating_add(records_count as usize);
+        budget.note_consumed_offset(batch_last_offset);
+        return Ok(true);
+    }
+    if batch_last_offset < budget.min_offset {
         budget.skipped_below_min = budget.skipped_below_min.saturating_add(records_count as usize);
         return Ok(true);
     }
-    let raw_records = &crc_region[r.pos()..];
-    let codec = attributes & 0x0007;
+    // An empty batch without a payload has nothing to decompress, whatever codec it names.
+    let codec = if records_count == 0 && raw_records.is_empty() {
+        0
+    } else {
+        attributes & 0x0007
+    };
     let rem_work = MAX_KAFKA_DECOMPRESSED_FETCH_BYTES.saturating_sub(budget.decompressed_work);
     if codec != 0 && rem_work == 0 {
         if budget.out.is_empty() {
@@ -1254,7 +1383,6 @@ fn decode_record_batch_v2_resumable(
                 }
             }
         }
-        return Ok(true);
     }
 
     budget.out.reserve((records_count as usize).min(4096));
@@ -1297,6 +1425,9 @@ fn decode_record_batch_v2_resumable(
         }
         let rem_body = rec_len_u - hdr_bytes;
         let offset = base_offset.saturating_add(i64::from(offset_delta));
+        if budget.read_committed_lso.is_some_and(|lso| offset >= lso) {
+            return Ok(false);
+        }
         if offset < budget.min_offset {
             if let Err(e) = skip_exact_bytes(&mut reader, rem_body) {
                 if reader.is_exceeded() {
@@ -1310,6 +1441,33 @@ fn decode_record_batch_v2_resumable(
                 )));
             }
             budget.skipped_below_min += 1;
+            continue;
+        }
+        if is_transactional
+            && producer_id >= 0
+            && budget
+                .active_aborted
+                .iter()
+                .any(|&(pid, first_off)| pid == producer_id && offset >= first_off)
+        {
+            if let Err(e) = skip_exact_bytes(&mut reader, rem_body) {
+                if reader.is_exceeded() {
+                    if !budget.out.is_empty() {
+                        return Ok(false);
+                    }
+                    return Err(DbError::PayloadTooLarge(e.to_string()));
+                }
+                return Err(DbError::Corruption(format!(
+                    "truncated Kafka v2 record body while skipping aborted record: {e}"
+                )));
+            }
+            budget.aborted_skipped += 1;
+            note_consumed_offset(
+                &mut budget.highest_consumed_offset,
+                budget.min_offset,
+                budget.read_committed_lso,
+                offset,
+            );
             continue;
         }
         let fits = budget.out.len() < MAX_KAFKA_RECORDS_PER_BATCH
@@ -1396,7 +1554,18 @@ fn decode_record_batch_v2_resumable(
             value,
             headers,
         });
+        note_consumed_offset(
+            &mut budget.highest_consumed_offset,
+            budget.min_offset,
+            budget.read_committed_lso,
+            offset,
+        );
     }
+    // Compacted topics can emit batches whose trailing (or all) offsets were removed by log
+    // compaction while `batch_last_offset` advances the partition log. Once the entire batch
+    // has been read without hitting `read_committed_lso` or the byte budget, advance the
+    // consumed offset through `batch_last_offset` so the consumer never stalls re-fetching.
+    budget.note_consumed_offset(batch_last_offset);
     Ok(true)
 }
 
@@ -1411,11 +1580,18 @@ fn decode_message_set_entry_resumable(
         budget.skipped_below_min += 1;
         return Ok(true);
     }
+    // Old messages carry no transaction, but an open transaction hides everything behind it.
+    if budget.is_past_lso(offset) {
+        return Ok(false);
+    }
     if !budget.admit(entry.len())? {
         return Ok(false);
     }
     let (mut records, mut bytes) = (0usize, 0usize);
     decode_message_set_v0_v1_entry(offset, magic, entry, &mut budget.out, &mut records, &mut bytes)?;
+    if let Some(last) = budget.out.last() {
+        budget.note_consumed_offset(last.offset);
+    }
     Ok(true)
 }
 
@@ -2219,6 +2395,12 @@ pub struct KafkaMetadataResponse {
     pub topics: Vec<KafkaTopicMeta>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KafkaAbortedTransaction {
+    pub producer_id: i64,
+    pub first_offset: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct KafkaFetchRequest {
     /// Supported versions: `4` (default) or `11`.
@@ -2242,7 +2424,7 @@ impl KafkaFetchRequest {
             max_wait_ms: 500,
             min_bytes: 1,
             max_bytes: 4 * 1024 * 1024,
-            isolation_level: 0,
+            isolation_level: 1,
         }
     }
 }
@@ -2255,11 +2437,16 @@ pub struct KafkaFetchResponse {
     pub error_code: i16,
     pub high_watermark: i64,
     pub last_stable_offset: i64,
+    pub aborted_transactions: Vec<KafkaAbortedTransaction>,
     /// Records at or after the requested `fetch_offset`, bounded per fetch (see
     /// [`decode_record_batches_from`]); fetch again from the next offset for the rest.
     pub records: Vec<KafkaRecord>,
     /// Records the broker re-sent from before `fetch_offset` (start of a batch), skipped.
     pub records_below_fetch_offset: usize,
+    /// Transactional records skipped because their producer/offset matched `aborted_transactions`.
+    pub aborted_records_skipped: usize,
+    /// Highest offset processed in this fetch (including skipped aborted/control batches below LSO).
+    pub highest_consumed_offset: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2271,11 +2458,124 @@ pub struct KafkaProducePartitionResponse {
     pub log_append_time_ms: i64,
 }
 
+/// Least time a stream source gives one broker for a full try, however short `timeout_ms` is.
+/// Silence counts against a broker only when it lasted at least this long.
+const KAFKA_FULL_TRY_MIN: Duration = Duration::from_millis(1_500);
+/// Absolute end of one broker call of a stream source, even while data is still arriving.
+const KAFKA_CALL_MAX: Duration = Duration::from_secs(60);
+
+/// Time limits for the broker calls of a stream source. They start with each call and do not
+/// depend on how much of the poll round is left.
+#[derive(Clone, Copy)]
+struct KafkaCallLimits {
+    /// Longest wait without a single byte once the broker has started to answer (`timeout_ms`).
+    idle: Duration,
+    /// Common end for a group of calls, such as every attempt of one `OffsetCommit`.
+    deadline: Option<Instant>,
+}
+
+impl KafkaCallLimits {
+    fn from_timeout_ms(timeout_ms: u64) -> Self {
+        Self {
+            idle: Duration::from_millis(timeout_ms.max(100)).min(KAFKA_CALL_MAX),
+            deadline: None,
+        }
+    }
+
+    /// Longest wait for the first byte of an answer, and for one whole connection attempt.
+    fn full_try(self) -> Duration {
+        self.idle.max(KAFKA_FULL_TRY_MIN)
+    }
+
+    /// Absolute end of a call that started at `started`.
+    fn call_end(self, started: Instant) -> Instant {
+        let end = started + KAFKA_CALL_MAX;
+        self.deadline.map_or(end, |deadline| deadline.min(end))
+    }
+
+    /// End of a full try that started at `started`.
+    fn try_end(self, started: Instant) -> Instant {
+        (started + self.full_try()).min(self.call_end(started))
+    }
+
+    /// Limits for the first of `calls` calls that share the common end, so that a silent broker
+    /// leaves time to ask the others. A call never gets less than the least full try.
+    fn share_of(self, calls: usize) -> Self {
+        let now = Instant::now();
+        let deadline = self.deadline.map(|end| {
+            let rest = end.saturating_duration_since(now);
+            let share = rest / u32::try_from(calls.max(1)).unwrap_or(u32::MAX);
+            end.min(now + share.max(KAFKA_FULL_TRY_MIN))
+        });
+        Self { deadline, ..self }
+    }
+
+    /// Server-side wait of a fetch: at most half of `timeout_ms`, so the empty answer of an idle
+    /// partition arrives in time even with the smallest `timeout_ms`.
+    fn fetch_wait_ms(self, wanted_ms: i32) -> i32 {
+        let half_idle = i32::try_from(self.idle.as_millis() / 2).unwrap_or(i32::MAX);
+        wanted_ms.clamp(0, half_idle)
+    }
+}
+
+/// When a broker last sent something. All connections of the stream sources to one broker share it,
+/// so that one slow answer is not taken for a broker that is down.
+#[derive(Clone, Default)]
+struct BrokerLastAnswer(Arc<Mutex<Option<Instant>>>);
+
+impl BrokerLastAnswer {
+    fn note(&self) {
+        if let Ok(mut last) = self.0.lock() {
+            *last = Some(Instant::now());
+        }
+    }
+
+    fn is_after(&self, started: Instant) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|last| last.is_some_and(|at| at > started))
+    }
+}
+
+/// A broker call of a stream source that failed for good.
+struct KafkaCallFailure {
+    /// The broker to mark for every source. Set only when the broker itself is down: its name did
+    /// not resolve, it could not be reached, or it sent nothing on any connection for a full try.
+    /// Any other failure belongs to this source only.
+    down_broker: Option<String>,
+    err: DbError,
+}
+
+impl KafkaCallFailure {
+    fn source_only(err: DbError) -> Self {
+        Self {
+            down_broker: None,
+            err,
+        }
+    }
+}
+
 /// Pure-Rust zero-crate Apache Kafka / Redpanda binary wire protocol client.
 pub struct KafkaWireClient {
     stream: MaybeTlsStream,
     client_id: String,
     next_corr_id: i32,
+    /// Limits for the calls of a stream source; `None` uses `base_timeout` for each wait.
+    call_limits: Option<KafkaCallLimits>,
+    /// Start of the most recent request.
+    call_started: Instant,
+    /// Whether the broker has sent at least one byte of an answer since `call_started`. Over TLS
+    /// only decrypted data counts: a session ticket or another TLS message is not an answer.
+    answered: bool,
+    /// The last request has no complete answer. The rest may still arrive, so the connection
+    /// cannot be used for another call and does not go back to the pool.
+    unfinished: bool,
+    /// Shared with the other connections to the same broker.
+    last_answer: BrokerLastAnswer,
+    base_timeout: Duration,
+    /// The last `Fetch` answer carried a throttle time. A broker may stay silent on this connection
+    /// until that time is over, so it does not go back to the pool and its silence marks nothing.
+    throttled: bool,
 }
 
 /// Target partition and acknowledgement policy for a Kafka `Produce` request.
@@ -2318,8 +2618,14 @@ pub(crate) struct KafkaPollParams<'a> {
     pub source_id: &'a str,
     pub partition: i32,
     pub max_bytes: i32,
+    /// Longest server-side wait for new records, cut to half of `timeout_ms`.
+    pub max_wait_ms: i32,
     pub tls_cfg: Option<&'a TlsClientConfig>,
     pub commit_immediately: bool,
+    /// Connections, metadata and broker marks shared with the other polls.
+    pub pool: Option<&'a KafkaSessionPool>,
+    /// Poll round of this call: a broker failure counts once per round (`0` counts every one).
+    pub round_id: u64,
 }
 
 impl KafkaWireClient {
@@ -2340,22 +2646,35 @@ impl KafkaWireClient {
         deadline: Option<Instant>,
         cancel: Option<&AtomicBool>,
     ) -> Result<Self> {
+        let deadline = deadline
+            .unwrap_or_else(|| Instant::now() + Duration::from_millis(cfg.timeout_ms.max(100)));
+        Self::connect_endpoint_noted(cfg, tls_cfg, deadline, cancel, BrokerLastAnswer::default())
+            .map_err(DbError::from)
+    }
+
+    /// [`Self::connect_with_deadline_cancel`] that reports how far a failed attempt got, and notes
+    /// in `last_answer` when the broker answers the login.
+    fn connect_endpoint_noted(
+        cfg: &KafkaClientConfig,
+        tls_cfg: Option<&TlsClientConfig>,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+        last_answer: BrokerLastAnswer,
+    ) -> std::result::Result<Self, EndpointConnectError> {
         let (host, port) = parse_host_port(&cfg.broker, Some(9092))?;
         let policy = NetworkEndpointPolicy {
             allow_private_endpoints_for_test: cfg.allow_private_endpoints_for_test,
         };
-        let eff_deadline =
-            deadline.unwrap_or_else(|| Instant::now() + Duration::from_millis(cfg.timeout_ms.max(100)));
-        let stream = connect_validated_stream_with_deadline_cancel(
-            &host,
+        let stream = connect_endpoint(EndpointConnectParams {
+            host: &host,
             port,
-            cfg.use_tls,
-            cfg.tls_server_name.as_deref(),
+            use_tls: cfg.use_tls,
+            tls_server_name: cfg.tls_server_name.as_deref(),
             tls_cfg,
-            eff_deadline,
+            deadline,
             cancel,
-            &policy,
-        )?;
+            policy: &policy,
+        })?;
         let mut client = Self {
             stream,
             client_id: if cfg.client_id.is_empty() {
@@ -2364,18 +2683,72 @@ impl KafkaWireClient {
                 cfg.client_id.clone()
             },
             next_corr_id: 1,
+            call_limits: None,
+            call_started: Instant::now(),
+            answered: false,
+            unfinished: false,
+            last_answer,
+            throttled: false,
+            base_timeout: Duration::from_millis(cfg.timeout_ms.max(100)),
         };
         if let Some(ref creds) = cfg.sasl_plain {
-            let mechs = client.sasl_handshake_with_io("PLAIN", Some(eff_deadline), cancel)?;
+            let mechs = client
+                .sasl_handshake_with_io("PLAIN", Some(deadline), cancel)
+                .map_err(|e| match e {
+                    // A finished TLS handshake alone does not show that the broker works.
+                    DbError::Timeout(_) if !client.answered => EndpointConnectError::Silent(e),
+                    other => EndpointConnectError::Other(other),
+                })?;
             if !mechs.iter().any(|m| m.eq_ignore_ascii_case("PLAIN")) {
-                return Err(DbError::PermissionDenied(format!(
+                return Err(EndpointConnectError::Other(DbError::PermissionDenied(format!(
                     "Kafka broker does not advertise SASL/PLAIN (supported: {:?})",
                     mechs
-                )));
+                ))));
             }
-            client.sasl_authenticate_plain_with_io(creds, Some(eff_deadline), cancel)?;
+            client.sasl_authenticate_plain_with_io(creds, Some(deadline), cancel)?;
         }
+        // Restore OS socket timeouts to the configured `base_timeout` so the time left of the
+        // connect deadline never stays behind on a pooled socket.
+        client.restore_base_timeouts();
         Ok(client)
+    }
+
+    /// Connect for a stream source. The attempt always gets a full try, and the failure names the
+    /// broker when it is down.
+    fn connect_for_source(
+        cfg: &KafkaClientConfig,
+        tls_cfg: Option<&TlsClientConfig>,
+        limits: KafkaCallLimits,
+        pool: Option<&KafkaSessionPool>,
+    ) -> std::result::Result<Self, KafkaCallFailure> {
+        let last_answer = pool
+            .map(|p| p.last_answer(&cfg.broker))
+            .unwrap_or_default();
+        let started = Instant::now();
+        let try_end = limits.try_end(started);
+        match Self::connect_endpoint_noted(cfg, tls_cfg, try_end, None, last_answer.clone()) {
+            Ok(mut client) => {
+                client.call_limits = Some(limits);
+                Ok(client)
+            }
+            Err(failure) => {
+                // A commit deadline can end an attempt early, and one attempt can be slow while the
+                // broker answers other connections. Neither means that the broker is down.
+                let silent =
+                    started.elapsed() >= KAFKA_FULL_TRY_MIN && !last_answer.is_after(started);
+                let down = match &failure {
+                    EndpointConnectError::Resolve(_) => true,
+                    EndpointConnectError::Connect(DbError::Timeout(_))
+                    | EndpointConnectError::Silent(_) => silent,
+                    EndpointConnectError::Connect(_) => true,
+                    EndpointConnectError::Other(_) => false,
+                };
+                Err(KafkaCallFailure {
+                    down_broker: down.then(|| cfg.broker.clone()),
+                    err: failure.into(),
+                })
+            }
+        }
     }
 
     /// Wrap an already-connected `MaybeTlsStream` (useful for unit tests).
@@ -2384,7 +2757,48 @@ impl KafkaWireClient {
             stream,
             client_id: client_id.into(),
             next_corr_id: 1,
+            call_limits: None,
+            call_started: Instant::now(),
+            answered: false,
+            unfinished: false,
+            last_answer: BrokerLastAnswer::default(),
+            throttled: false,
+            base_timeout: Duration::from_secs(10),
         }
+    }
+
+    pub(crate) fn set_base_timeout(&mut self, timeout: Duration) {
+        self.base_timeout = timeout.max(Duration::from_millis(100));
+        self.restore_base_timeouts();
+    }
+
+    fn set_call_limits(&mut self, limits: Option<KafkaCallLimits>) {
+        self.call_limits = limits;
+    }
+
+    pub(crate) fn restore_base_timeouts(&self) {
+        let _ = self.stream.set_read_timeout(Some(self.base_timeout));
+        let _ = self.stream.set_write_timeout(Some(self.base_timeout));
+    }
+
+    /// Describe the call that just failed with `err` on this connection to `broker`. The broker is
+    /// down only if it sent nothing at all for a full try, on this or on any other connection; a
+    /// connection that it closed or reset says nothing about other sources, and a broker that is
+    /// really down refuses the next connect.
+    fn call_failure(&self, broker: &str, err: DbError) -> KafkaCallFailure {
+        let down = matches!(err, DbError::Timeout(_))
+            && !self.answered
+            && self.call_started.elapsed() >= KAFKA_FULL_TRY_MIN
+            && !self.last_answer.is_after(self.call_started)
+            && !self.throttled;
+        KafkaCallFailure {
+            down_broker: down.then(|| broker.to_string()),
+            err,
+        }
+    }
+
+    pub(crate) fn is_idle_alive(&self) -> bool {
+        self.stream.is_idle_alive()
     }
 
     fn send_request_only_with_io(
@@ -2396,6 +2810,9 @@ impl KafkaWireClient {
         deadline: Option<Instant>,
         cancel: Option<&AtomicBool>,
     ) -> Result<i32> {
+        self.call_started = Instant::now();
+        self.answered = false;
+        self.unfinished = true;
         let corr_id = self.next_corr_id;
         self.next_corr_id = self.next_corr_id.wrapping_add(1).max(1);
 
@@ -2439,7 +2856,43 @@ impl KafkaWireClient {
         body: &[u8],
         zeroize_frame: bool,
     ) -> Result<Vec<u8>> {
-        self.send_rpc_with_io(api_key, api_version, body, zeroize_frame, None, None)
+        let Some(limits) = self.call_limits else {
+            return self.send_rpc_with_io(api_key, api_version, body, zeroize_frame, None, None);
+        };
+        if self.unfinished {
+            // The late answer of that call would be taken for the answer of this one.
+            return Err(DbError::Io(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "an earlier call on this Kafka connection got no complete answer",
+            )));
+        }
+        let started = Instant::now();
+        let end = limits.call_end(started);
+        let corr_id = self.send_request_only_with_io(
+            api_key,
+            api_version,
+            body,
+            zeroize_frame,
+            Some(limits.try_end(started)),
+            None,
+        )?;
+        // Once the broker has started to answer, every byte that arrives extends the wait, up to
+        // the absolute end of the call. TLS messages before that do not extend the first wait.
+        let mut last_byte = Instant::now();
+        let resp = self.read_response(corr_id, |stream, buf, answered| {
+            let wait = if answered {
+                limits.idle
+            } else {
+                limits.full_try()
+            };
+            let step = stream.read_step_with_deadline(buf, (last_byte + wait).min(end));
+            if answered || matches!(step, Ok(Some(_))) {
+                last_byte = Instant::now();
+            }
+            step
+        })?;
+        self.restore_base_timeouts();
+        Ok(resp)
     }
 
     fn send_rpc_with_io(
@@ -2459,10 +2912,22 @@ impl KafkaWireClient {
             deadline,
             cancel,
         )?;
+        self.read_response(corr_id, |stream, buf, _| {
+            stream
+                .read_chunk_with_deadline_cancel(buf, deadline, cancel)
+                .map(Some)
+        })
+    }
 
+    /// Read one response frame. `read_step` reads once, given whether the broker has already sent
+    /// something on this call; `Ok(None)` means that TLS bytes arrived without new data yet.
+    fn read_response(
+        &mut self,
+        corr_id: i32,
+        mut read_step: impl FnMut(&mut MaybeTlsStream, &mut [u8], bool) -> Result<Option<usize>>,
+    ) -> Result<Vec<u8>> {
         let mut resp_len_buf = [0u8; 4];
-        self.stream
-            .read_exact_with_deadline_cancel(&mut resp_len_buf, deadline, cancel)?;
+        self.fill_from_broker(&mut resp_len_buf, &mut read_step)?;
         let resp_len = i32::from_be_bytes(resp_len_buf);
         if resp_len < 4 {
             return Err(DbError::Codec(format!(
@@ -2475,15 +2940,39 @@ impl KafkaWireClient {
             )));
         }
         let mut resp = vec![0u8; resp_len as usize];
-        self.stream
-            .read_exact_with_deadline_cancel(&mut resp, deadline, cancel)?;
+        self.fill_from_broker(&mut resp, &mut read_step)?;
         let resp_corr = i32::from_be_bytes(resp[0..4].try_into().unwrap());
         if resp_corr != corr_id {
             return Err(DbError::Codec(format!(
                 "Kafka correlation_id mismatch: expected {corr_id}, got {resp_corr}"
             )));
         }
+        self.unfinished = false;
         Ok(resp[4..].to_vec())
+    }
+
+    /// Fill `buf` with `read_step` and note that the broker has answered.
+    fn fill_from_broker(
+        &mut self,
+        mut buf: &mut [u8],
+        mut read_step: impl FnMut(&mut MaybeTlsStream, &mut [u8], bool) -> Result<Option<usize>>,
+    ) -> Result<()> {
+        while !buf.is_empty() {
+            let filled = match read_step(&mut self.stream, buf, self.answered)? {
+                Some(0) => {
+                    return Err(DbError::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "failed to fill whole buffer",
+                    )));
+                }
+                Some(n) => n,
+                None => continue,
+            };
+            self.answered = true;
+            self.last_answer.note();
+            buf = &mut buf[filled..];
+        }
+        Ok(())
     }
 
     /// `ApiVersions` (API key `18`, v0–v2).
@@ -2592,48 +3081,76 @@ impl KafkaWireClient {
         partition: i32,
         timestamp: i64,
     ) -> Result<i64> {
+        self.list_offsets_with_code(topic, partition, timestamp)
+            .map_err(|(_, e)| e)
+    }
+
+    fn list_offsets_with_code(
+        &mut self,
+        topic: &str,
+        partition: i32,
+        timestamp: i64,
+    ) -> std::result::Result<i64, (Option<i16>, DbError)> {
         let mut w = KafkaWireWriter::new();
         w.write_i32(-1); // replica_id
         w.write_i32(1); // 1 topic
-        w.write_string(topic)?;
+        w.write_string(topic).map_err(|e| (None, e))?;
         w.write_i32(1); // 1 partition
         w.write_i32(partition);
         w.write_i64(timestamp);
 
-        let resp = self.send_rpc(KAFKA_API_LIST_OFFSETS, 1, w.as_slice(), false)?;
+        let resp = self
+            .send_rpc(KAFKA_API_LIST_OFFSETS, 1, w.as_slice(), false)
+            .map_err(|e| (None, e))?;
         let mut r = KafkaWireReader::new(&resp);
-        let t_count = r.read_array_len()?;
+        let t_count = r.read_array_len().map_err(|e| (None, e))?;
         for _ in 0..t_count {
-            let t_name = r.read_string()?;
-            let p_count = r.read_array_len()?;
+            let t_name = r.read_string().map_err(|e| (None, e))?;
+            let p_count = r.read_array_len().map_err(|e| (None, e))?;
             for _ in 0..p_count {
-                let p_idx = r.read_i32()?;
-                let error_code = r.read_i16()?;
-                let _ts = r.read_i64()?;
-                let offset = r.read_i64()?;
+                let p_idx = r.read_i32().map_err(|e| (None, e))?;
+                let error_code = r.read_i16().map_err(|e| (None, e))?;
+                let _ts = r.read_i64().map_err(|e| (None, e))?;
+                let offset = r.read_i64().map_err(|e| (None, e))?;
                 if t_name == topic && p_idx == partition {
                     if error_code != 0 {
-                        return Err(DbError::Http(format!(
-                            "Kafka ListOffsets error_code={error_code} for {topic}[{partition}]"
-                        )));
+                        return Err((
+                            Some(error_code),
+                            DbError::Http(format!(
+                                "Kafka ListOffsets error_code={error_code} for {topic}[{partition}]"
+                            )),
+                        ));
                     }
                     return Ok(offset);
                 }
             }
         }
-        Err(DbError::NotFound(format!(
-            "Kafka ListOffsets missing response for {topic}[{partition}]"
-        )))
+        Err((
+            None,
+            DbError::NotFound(format!(
+                "Kafka ListOffsets missing response for {topic}[{partition}]"
+            )),
+        ))
     }
 
     /// `Fetch` (API key `1`, v4 or v11) — parses both MessageSet v0/v1 and RecordBatch v2 (CRC32C).
     pub fn fetch(&mut self, req: &KafkaFetchRequest) -> Result<KafkaFetchResponse> {
+        self.fetch_with_code(req).map_err(|(_, e)| e)
+    }
+
+    fn fetch_with_code(
+        &mut self,
+        req: &KafkaFetchRequest,
+    ) -> std::result::Result<KafkaFetchResponse, (Option<i16>, DbError)> {
         let ver = match req.api_version {
             4 | 11 => req.api_version,
             other => {
-                return Err(DbError::InvalidArgument(format!(
-                    "Kafka Fetch supports v4 or v11, got v{other}"
-                )));
+                return Err((
+                    None,
+                    DbError::InvalidArgument(format!(
+                        "Kafka Fetch supports v4 or v11, got v{other}"
+                    )),
+                ));
             }
         };
         let bounded_max = req.max_bytes.clamp(1024, (MAX_KAFKA_FRAME_BYTES - 4096) as i32);
@@ -2648,7 +3165,7 @@ impl KafkaWireClient {
             w.write_i32(-1); // session_epoch
         }
         w.write_i32(1); // topics count
-        w.write_string(&req.topic)?;
+        w.write_string(&req.topic).map_err(|e| (None, e))?;
         w.write_i32(1); // partitions count
         w.write_i32(req.partition);
         if ver == 11 {
@@ -2661,56 +3178,90 @@ impl KafkaWireClient {
         w.write_i32(bounded_max); // partition_max_bytes
         if ver == 11 {
             w.write_i32(0); // forgotten_topics_data
-            w.write_string("")?; // rack_id
+            w.write_string("").map_err(|e| (None, e))?; // rack_id
         }
 
-        let resp = self.send_rpc(KAFKA_API_FETCH, ver, w.as_slice(), false)?;
+        let resp = self
+            .send_rpc(KAFKA_API_FETCH, ver, w.as_slice(), false)
+            .map_err(|e| (None, e))?;
         let mut r = KafkaWireReader::new(&resp);
-        let throttle_time_ms = r.read_i32()?;
+        let throttle_time_ms = r.read_i32().map_err(|e| (None, e))?;
+        self.throttled = throttle_time_ms > 0;
         if ver == 11 {
-            let top_err = r.read_i16()?;
-            let _session_id = r.read_i32()?;
+            let top_err = r.read_i16().map_err(|e| (None, e))?;
+            let _session_id = r.read_i32().map_err(|e| (None, e))?;
             if top_err != 0 {
-                return Err(DbError::Http(format!(
-                    "Kafka Fetch v11 top-level error_code={top_err}"
-                )));
+                return Err((
+                    Some(top_err),
+                    DbError::Http(format!("Kafka Fetch v11 top-level error_code={top_err}")),
+                ));
             }
         }
-        let t_count = r.read_array_len()?;
+        let t_count = r.read_array_len().map_err(|e| (None, e))?;
         for _ in 0..t_count {
-            let t_name = r.read_string()?;
-            let p_count = r.read_array_len()?;
+            let t_name = r.read_string().map_err(|e| (None, e))?;
+            let p_count = r.read_array_len().map_err(|e| (None, e))?;
             for _ in 0..p_count {
-                let p_idx = r.read_i32()?;
-                let error_code = r.read_i16()?;
-                let high_watermark = r.read_i64()?;
-                let last_stable_offset = r.read_i64()?;
+                let p_idx = r.read_i32().map_err(|e| (None, e))?;
+                let error_code = r.read_i16().map_err(|e| (None, e))?;
+                let high_watermark = r.read_i64().map_err(|e| (None, e))?;
+                let last_stable_offset = r.read_i64().map_err(|e| (None, e))?;
                 if ver == 11 {
-                    let _log_start_offset = r.read_i64()?;
+                    let _log_start_offset = r.read_i64().map_err(|e| (None, e))?;
                 }
-                let aborted_n = r.read_array_len()?;
+                let aborted_n = r.read_array_len().map_err(|e| (None, e))?;
+                let mut aborted_transactions = Vec::with_capacity(aborted_n);
                 for _ in 0..aborted_n {
-                    let _prod_id = r.read_i64()?;
-                    let _first_off = r.read_i64()?;
+                    let producer_id = r.read_i64().map_err(|e| (None, e))?;
+                    let first_offset = r.read_i64().map_err(|e| (None, e))?;
+                    aborted_transactions.push(KafkaAbortedTransaction {
+                        producer_id,
+                        first_offset,
+                    });
                 }
                 if ver == 11 {
-                    let _preferred_read_replica = r.read_i32()?;
+                    let _preferred_read_replica = r.read_i32().map_err(|e| (None, e))?;
                 }
-                let record_bytes = r.read_nullable_bytes()?;
+                let record_bytes = r.read_nullable_bytes().map_err(|e| (None, e))?;
                 if t_name == req.topic && p_idx == req.partition {
                     if error_code != 0 {
-                        return Err(DbError::Http(format!(
-                            "Kafka Fetch error_code={error_code} for {}[{}]",
-                            req.topic, req.partition
-                        )));
+                        return Err((
+                            Some(error_code),
+                            DbError::Http(format!(
+                                "Kafka Fetch error_code={error_code} for {}[{}]",
+                                req.topic, req.partition
+                            )),
+                        ));
                     }
-                    // Resume inside the fetched batches and never stall on large compressed
-                    // fetches: see `decode_record_batches_from`.
-                    let (records, records_below_fetch_offset) = match record_bytes {
+                    // Resume inside the fetched batches and filter aborted transactions when
+                    // `isolation_level == 1` (`read_committed`).
+                    let read_committed_lso = if req.isolation_level == 1 && last_stable_offset >= 0
+                    {
+                        Some(last_stable_offset)
+                    } else {
+                        None
+                    };
+                    let active_aborted: &[KafkaAbortedTransaction] = if req.isolation_level == 1 {
+                        &aborted_transactions
+                    } else {
+                        &[]
+                    };
+                    let decoded = match record_bytes {
                         Some(ref raw) if !raw.is_empty() => {
-                            decode_record_batches_resumable(raw, req.fetch_offset)?
+                            decode_record_batches_resumable_filtered(
+                                raw,
+                                req.fetch_offset,
+                                read_committed_lso,
+                                active_aborted,
+                            )
+                            .map_err(|e| (None, e))?
                         }
-                        _ => (Vec::new(), 0),
+                        _ => DecodedFetchBatches {
+                            records: Vec::new(),
+                            skipped_below_min: 0,
+                            aborted_skipped: 0,
+                            highest_consumed_offset: None,
+                        },
                     };
                     return Ok(KafkaFetchResponse {
                         throttle_time_ms,
@@ -2719,16 +3270,22 @@ impl KafkaWireClient {
                         error_code,
                         high_watermark,
                         last_stable_offset,
-                        records,
-                        records_below_fetch_offset,
+                        aborted_transactions,
+                        records: decoded.records,
+                        records_below_fetch_offset: decoded.skipped_below_min,
+                        aborted_records_skipped: decoded.aborted_skipped,
+                        highest_consumed_offset: decoded.highest_consumed_offset,
                     });
                 }
             }
         }
-        Err(DbError::NotFound(format!(
-            "Kafka Fetch missing response for {}[{}]",
-            req.topic, req.partition
-        )))
+        Err((
+            None,
+            DbError::NotFound(format!(
+                "Kafka Fetch missing response for {}[{}]",
+                req.topic, req.partition
+            )),
+        ))
     }
 
     /// `FindCoordinator` (API key `10`, v0) — discover the consumer group coordinator broker.
@@ -3031,6 +3588,7 @@ impl KafkaWireClient {
                 deadline,
                 cancel,
             )?;
+            self.unfinished = false;
             return Ok(KafkaProducePartitionResponse {
                 topic: topic.to_string(),
                 partition,
@@ -3195,73 +3753,200 @@ struct CoordinatorConnectCtx<'a> {
     brokers: &'a [String],
     base_cfg: &'a KafkaClientConfig,
     tls_cfg: Option<&'a TlsClientConfig>,
+    pool: Option<&'a KafkaSessionPool>,
+    round_id: u64,
+    limits: KafkaCallLimits,
 }
 
+fn check_kafka_deadline(deadline: Option<Instant>, context: &str) -> Result<()> {
+    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+        return Err(DbError::Timeout(format!(
+            "Kafka {context} did not finish within its time limit"
+        )));
+    }
+    Ok(())
+}
+
+fn sleep_bounded_to_deadline(delay_ms: u64, deadline: Option<Instant>, context: &str) -> Result<()> {
+    let delay = Duration::from_millis(delay_ms);
+    std::thread::sleep(deadline.map_or(delay, |dl| {
+        delay.min(dl.saturating_duration_since(Instant::now()))
+    }));
+    check_kafka_deadline(deadline, context)
+}
+
+impl CoordinatorConnectCtx<'_> {
+    /// Configured brokers other than `bootstrap_broker` that are not paused.
+    fn alternates(&self, bootstrap_broker: &str) -> Vec<&str> {
+        let mut seen = HashSet::from([normalize_broker_key(bootstrap_broker)]);
+        self.brokers
+            .iter()
+            .filter(|broker| {
+                seen.insert(normalize_broker_key(broker))
+                    && self
+                        .pool
+                        .is_none_or(|p| p.check_broker_backoff(broker).is_none())
+            })
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// Connect again to the broker that the partition is read from.
+    fn reconnect(
+        &self,
+        broker: &str,
+    ) -> std::result::Result<KafkaWireClient, KafkaCallFailure> {
+        let mut cfg = self.base_cfg.clone();
+        cfg.broker = broker.to_string();
+        KafkaWireClient::connect_for_source(&cfg, self.tls_cfg, self.limits, self.pool)
+    }
+
+    /// Ask one other configured broker for the coordinator, over a pooled connection if there is
+    /// one. The connection goes back to the pool if the broker has answered.
+    fn ask_alternate(
+        &self,
+        broker: &str,
+        limits: KafkaCallLimits,
+        group_id: &str,
+    ) -> std::result::Result<KafkaCoordinator, (Option<i16>, KafkaCallFailure)> {
+        let mut cfg = self.base_cfg.clone();
+        cfg.broker = broker.to_string();
+        let mut idle_client = self.pool.and_then(|p| p.take_idle(&cfg));
+        loop {
+            let pooled = idle_client.is_some();
+            let mut client = match idle_client.take() {
+                Some(mut client) => {
+                    client.set_call_limits(Some(limits));
+                    client
+                }
+                None => KafkaWireClient::connect_for_source(&cfg, self.tls_cfg, limits, self.pool)
+                    .map_err(|failure| (None, failure))?,
+            };
+            let answer = match client.find_coordinator_with_code(group_id) {
+                // The broker may close an idle pooled connection at any time: ask on a new one.
+                Err((None, DbError::Io(_))) if pooled => continue,
+                Ok(coord) => Ok(coord),
+                Err((code, err)) => Err((code, client.call_failure(broker, err))),
+            };
+            if let Some(p) = self.pool {
+                p.checkin(&cfg, client);
+            }
+            return answer;
+        }
+    }
+}
+
+/// Ask the broker that the partition is read from for the coordinator of `group_id`, and the other
+/// configured brokers when it closes the connection or stays silent.
 fn find_coordinator_with_retries(
     bootstrap_client: &mut KafkaWireClient,
+    bootstrap_broker: &str,
     ctx: &CoordinatorConnectCtx<'_>,
     group_id: &str,
-) -> Result<KafkaCoordinator> {
+) -> std::result::Result<KafkaCoordinator, KafkaCallFailure> {
     let mut last_err: Option<DbError> = None;
     for attempt in 0..KAFKA_COORDINATOR_MAX_ATTEMPTS {
-        match bootstrap_client.find_coordinator_with_code(group_id) {
+        check_kafka_deadline(ctx.limits.deadline, "FindCoordinator")
+            .map_err(KafkaCallFailure::source_only)?;
+        let alternates = ctx.alternates(bootstrap_broker);
+        // The lookups share the time limit of a commit with the commit itself.
+        let first_limits = if alternates.is_empty() {
+            ctx.limits
+        } else {
+            ctx.limits.share_of(alternates.len() + 2)
+        };
+        let paused = ctx
+            .pool
+            .filter(|_| ctx.limits.deadline.is_some())
+            .and_then(|p| p.check_broker_backoff(bootstrap_broker));
+        let asked = if let Some(err) = &paused {
+            // Commits run one after another. An earlier one has just found this broker down, so do
+            // not make the partitions behind it wait for it again.
+            Err((
+                None,
+                DbError::Http(format!("Kafka broker '{bootstrap_broker}' backed off: {err}")),
+            ))
+        } else {
+            bootstrap_client.set_call_limits(Some(first_limits));
+            let asked = bootstrap_client.find_coordinator_with_code(group_id);
+            bootstrap_client.set_call_limits(Some(ctx.limits));
+            asked
+        };
+        match asked {
             Ok(coord) => return Ok(coord),
             Err((Some(code), err)) if is_retryable_coordinator_error(code) => {
                 last_err = Some(err);
             }
-            Err((Some(_), err)) => return Err(err),
+            Err((Some(_), err)) => return Err(KafkaCallFailure::source_only(err)),
             Err((None, err)) => {
-                last_err = Some(err);
+                let ask_once = paused.is_some() || matches!(err, DbError::Timeout(_));
+                let waited = bootstrap_client.call_started.elapsed();
+                let first_failure = bootstrap_client.call_failure(bootstrap_broker, err);
                 let mut found_retryable = false;
-                for alt_broker in ctx.brokers.iter().skip(1) {
-                    let mut alt_cfg = ctx.base_cfg.clone();
-                    alt_cfg.broker = alt_broker.clone();
-                    match KafkaWireClient::connect(&alt_cfg, ctx.tls_cfg) {
-                        Ok(mut alt_client) => {
-                            match alt_client.find_coordinator_with_code(group_id) {
-                                Ok(coord) => return Ok(coord),
-                                Err((Some(code), e)) if is_retryable_coordinator_error(code) => {
-                                    last_err = Some(e);
-                                    found_retryable = true;
-                                }
-                                Err((Some(_), e)) => return Err(e),
-                                Err((None, e)) => {
-                                    last_err = Some(e);
-                                }
+                let mut alt_err: Option<DbError> = None;
+                for (idx, alt_broker) in alternates.iter().enumerate() {
+                    if check_kafka_deadline(ctx.limits.deadline, "FindCoordinator").is_err() {
+                        break;
+                    }
+                    let limits = ctx.limits.share_of(alternates.len() - idx + 1);
+                    match ctx.ask_alternate(alt_broker, limits, group_id) {
+                        Ok(coord) => {
+                            // The partition was just read from the silent broker. A wait that was
+                            // cut short for the others is not enough to pause it for that.
+                            if let Some(p) = ctx.pool
+                                && waited >= ctx.limits.full_try()
+                            {
+                                p.note_call_failure(&first_failure, ctx.round_id);
                             }
+                            return Ok(coord);
                         }
-                        Err(e) => {
-                            last_err = Some(e);
+                        Err((Some(code), failure)) if is_retryable_coordinator_error(code) => {
+                            alt_err = Some(failure.err);
+                            found_retryable = true;
+                        }
+                        Err((Some(_), failure)) => return Err(failure),
+                        Err((None, failure)) => {
+                            if let Some(p) = ctx.pool {
+                                p.note_call_failure(&failure, ctx.round_id);
+                            }
+                            alt_err = Some(failure.err);
                         }
                     }
                 }
-                if !found_retryable
-                    && !matches!(
-                        last_err,
-                        Some(DbError::Io(_) | DbError::Timeout(_) | DbError::Http(_))
-                    )
-                    && let Some(err) = last_err
-                {
-                    return Err(err);
+                if ask_once {
+                    // The partition is read from this broker too, so do not wait for it again. No
+                    // broker has answered, so the silent one is paused after its share of the time
+                    // limit, which is never less than the least full try.
+                    return Err(first_failure);
                 }
-                if attempt + 1 < KAFKA_COORDINATOR_MAX_ATTEMPTS
-                    && let Ok(reconnected) = KafkaWireClient::connect(ctx.base_cfg, ctx.tls_cfg)
+                let err = alt_err.unwrap_or(first_failure.err);
+                if !found_retryable
+                    && !matches!(err, DbError::Io(_) | DbError::Timeout(_) | DbError::Http(_))
                 {
-                    *bootstrap_client = reconnected;
+                    return Err(KafkaCallFailure::source_only(err));
+                }
+                last_err = Some(err);
+                if attempt + 1 < KAFKA_COORDINATOR_MAX_ATTEMPTS {
+                    match ctx.reconnect(bootstrap_broker) {
+                        Ok(reconnected) => *bootstrap_client = reconnected,
+                        Err(failure) if failure.down_broker.is_some() => return Err(failure),
+                        Err(_) => {}
+                    }
                 }
             }
         }
         if attempt + 1 < KAFKA_COORDINATOR_MAX_ATTEMPTS {
             let delay = KAFKA_COORDINATOR_BACKOFF_MS
                 [attempt.min(KAFKA_COORDINATOR_BACKOFF_MS.len() - 1)];
-            std::thread::sleep(Duration::from_millis(delay));
+            sleep_bounded_to_deadline(delay, ctx.limits.deadline, "FindCoordinator")
+                .map_err(KafkaCallFailure::source_only)?;
         }
     }
-    Err(last_err.unwrap_or_else(|| {
+    Err(KafkaCallFailure::source_only(last_err.unwrap_or_else(|| {
         DbError::Http(format!(
             "Kafka FindCoordinator failed for group '{group_id}' after {KAFKA_COORDINATOR_MAX_ATTEMPTS} attempts"
         ))
-    }))
+    })))
 }
 
 struct KafkaCoordinatorSession {
@@ -3283,23 +3968,36 @@ impl KafkaCoordinatorSession {
     fn ensure_connected(
         &mut self,
         bootstrap_client: &mut KafkaWireClient,
+        bootstrap_broker: &str,
         ctx: &CoordinatorConnectCtx<'_>,
         group_id: &str,
         force_refresh: bool,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), KafkaCallFailure> {
         if !force_refresh && self.uses_bootstrap.is_some() {
             return Ok(());
         }
-        let coord = find_coordinator_with_retries(bootstrap_client, ctx, group_id)?;
+        let coord = if !force_refresh
+            && let Some(p) = ctx.pool
+            && let Some(cached) = p.cached_coordinator(ctx.brokers, group_id, ctx.base_cfg)
+        {
+            cached
+        } else {
+            let discovered =
+                find_coordinator_with_retries(bootstrap_client, bootstrap_broker, ctx, group_id)?;
+            if let Some(p) = ctx.pool {
+                p.cache_coordinator(ctx.brokers, group_id, ctx.base_cfg, discovered.clone());
+            }
+            discovered
+        };
         let coord_port = u16::try_from(coord.port).map_err(|_| {
-            DbError::Codec(format!(
+            KafkaCallFailure::source_only(DbError::Codec(format!(
                 "Kafka FindCoordinator returned out-of-range port {}",
                 coord.port
-            ))
+            )))
         })?;
         let endpoint = (normalize_kafka_host(&coord.host), coord_port);
         if endpoint == self.base_endpoint {
-            self.dedicated = None;
+            self.release_dedicated(ctx.pool, ctx.base_cfg);
             self.uses_bootstrap = Some(true);
             return Ok(());
         }
@@ -3309,22 +4007,65 @@ impl KafkaCoordinatorSession {
             self.uses_bootstrap = Some(false);
             return Ok(());
         }
+        self.release_dedicated(ctx.pool, ctx.base_cfg);
         let mut coord_cfg = ctx.base_cfg.clone();
-        coord_cfg.broker = format_kafka_host_port(&coord.host, coord_port);
-        match KafkaWireClient::connect(&coord_cfg, ctx.tls_cfg) {
+        coord_cfg.broker = format_kafka_host_port(&endpoint.0, endpoint.1);
+        if let Some(p) = ctx.pool
+            && p.check_broker_backoff(&coord_cfg.broker).is_some()
+        {
+            // Advertised coordinator is already marked unreachable; fall back cleanly to
+            // bootstrap (works immediately behind port-forwards and fails fast on real clusters).
+            self.uses_bootstrap = Some(true);
+            return Ok(());
+        }
+        let connected = match ctx.pool {
+            Some(p) => p.checkout(&coord_cfg, ctx.tls_cfg, ctx.limits),
+            None => KafkaWireClient::connect_for_source(&coord_cfg, ctx.tls_cfg, ctx.limits, None),
+        };
+        match connected {
             Ok(coord_client) => {
                 self.dedicated = Some((endpoint, coord_client));
                 self.uses_bootstrap = Some(false);
             }
-            Err(_) => {
-                // When the broker-advertised coordinator host:port is unreachable from TrajectDB
+            Err(failure) => {
+                if let Some(p) = ctx.pool {
+                    p.note_call_failure(&failure, ctx.round_id);
+                }
+                // When the broker-advertised coordinator host:port cannot be used from TrajectDB
                 // (e.g. private/internal advertised listener behind a TCP proxy or port-forward),
                 // fall back cleanly to the already-connected bootstrap broker.
-                self.dedicated = None;
                 self.uses_bootstrap = Some(true);
             }
         }
         Ok(())
+    }
+
+    fn active_broker(&self, bootstrap_broker: &str) -> String {
+        if self.uses_bootstrap == Some(false)
+            && let Some(((ref host, port), _)) = self.dedicated
+        {
+            return format_kafka_host_port(host, port);
+        }
+        bootstrap_broker.to_string()
+    }
+
+    fn return_to_pool(mut self, pool: Option<&KafkaSessionPool>, base_cfg: &KafkaClientConfig) {
+        self.release_dedicated(pool, base_cfg);
+    }
+
+    /// Give up the connection to the coordinator. The pool keeps it if it can be used again.
+    fn release_dedicated(
+        &mut self,
+        pool: Option<&KafkaSessionPool>,
+        base_cfg: &KafkaClientConfig,
+    ) {
+        if let Some(((host, port), client)) = self.dedicated.take()
+            && let Some(p) = pool
+        {
+            let mut cfg = base_cfg.clone();
+            cfg.broker = format_kafka_host_port(&host, port);
+            p.checkin(&cfg, client);
+        }
     }
 
     fn client_mut<'a>(
@@ -3342,45 +4083,29 @@ impl KafkaCoordinatorSession {
     fn offset_fetch_with_retry(
         &mut self,
         bootstrap_client: &mut KafkaWireClient,
+        bootstrap_broker: &str,
         ctx: &CoordinatorConnectCtx<'_>,
         group_id: &str,
         topic: &str,
         partitions: &[i32],
-    ) -> Result<BTreeMap<i32, i64>> {
-        let mut force_refresh = false;
-        let mut last_err: Option<DbError> = None;
-        for attempt in 0..KAFKA_COORDINATOR_MAX_ATTEMPTS {
-            self.ensure_connected(bootstrap_client, ctx, group_id, force_refresh)?;
-            match self
-                .client_mut(bootstrap_client)
-                .offset_fetch_with_code(group_id, topic, partitions)
-            {
-                Ok(offsets) => return Ok(offsets),
-                Err((Some(code), err)) if is_retryable_coordinator_error(code) => {
-                    last_err = Some(err);
-                    force_refresh = true;
-                    if attempt + 1 < KAFKA_COORDINATOR_MAX_ATTEMPTS {
-                        let delay = KAFKA_COORDINATOR_BACKOFF_MS
-                            [attempt.min(KAFKA_COORDINATOR_BACKOFF_MS.len() - 1)];
-                        std::thread::sleep(Duration::from_millis(delay));
-                    }
-                }
-                Err((_, err)) => return Err(err),
-            }
-        }
-        Err(last_err.unwrap_or_else(|| {
-            DbError::Http(format!(
-                "Kafka OffsetFetch failed for group '{group_id}' after {KAFKA_COORDINATOR_MAX_ATTEMPTS} attempts"
-            ))
-        }))
+    ) -> std::result::Result<BTreeMap<i32, i64>, KafkaCallFailure> {
+        self.call_coordinator_with_retry(
+            bootstrap_client,
+            bootstrap_broker,
+            ctx,
+            group_id,
+            "OffsetFetch",
+            |client| client.offset_fetch_with_code(group_id, topic, partitions),
+        )
     }
 
     fn offset_commit_with_retry(
         &mut self,
         bootstrap_client: &mut KafkaWireClient,
+        bootstrap_broker: &str,
         ctx: &CoordinatorConnectCtx<'_>,
         entry: OffsetCommitEntry<'_>,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), KafkaCallFailure> {
         let OffsetCommitEntry {
             group_id,
             topic,
@@ -3388,36 +4113,806 @@ impl KafkaCoordinatorSession {
             committed_offset,
             metadata,
         } = entry;
+        self.call_coordinator_with_retry(
+            bootstrap_client,
+            bootstrap_broker,
+            ctx,
+            group_id,
+            "OffsetCommit",
+            |client| {
+                client.offset_commit_with_code(
+                    group_id,
+                    topic,
+                    partition,
+                    committed_offset,
+                    metadata,
+                )
+            },
+        )
+    }
+
+    /// Run `call` against the group coordinator. A coordinator that moved, is still loading, or
+    /// closed the connection is looked up again; every other failure ends the call.
+    fn call_coordinator_with_retry<T>(
+        &mut self,
+        bootstrap_client: &mut KafkaWireClient,
+        bootstrap_broker: &str,
+        ctx: &CoordinatorConnectCtx<'_>,
+        group_id: &str,
+        api_name: &str,
+        mut call: impl FnMut(&mut KafkaWireClient) -> std::result::Result<T, (Option<i16>, DbError)>,
+    ) -> std::result::Result<T, KafkaCallFailure> {
         let mut force_refresh = false;
         let mut last_err: Option<DbError> = None;
         for attempt in 0..KAFKA_COORDINATOR_MAX_ATTEMPTS {
-            self.ensure_connected(bootstrap_client, ctx, group_id, force_refresh)?;
-            match self.client_mut(bootstrap_client).offset_commit_with_code(
-                group_id,
-                topic,
-                partition,
-                committed_offset,
-                metadata,
-            ) {
-                Ok(()) => return Ok(()),
-                Err((Some(code), err)) if is_retryable_coordinator_error(code) => {
-                    last_err = Some(err);
-                    force_refresh = true;
-                    if attempt + 1 < KAFKA_COORDINATOR_MAX_ATTEMPTS {
-                        let delay = KAFKA_COORDINATOR_BACKOFF_MS
-                            [attempt.min(KAFKA_COORDINATOR_BACKOFF_MS.len() - 1)];
-                        std::thread::sleep(Duration::from_millis(delay));
+            check_kafka_deadline(ctx.limits.deadline, api_name)
+                .map_err(KafkaCallFailure::source_only)?;
+            self.ensure_connected(bootstrap_client, bootstrap_broker, ctx, group_id, force_refresh)?;
+            let active_addr = self.active_broker(bootstrap_broker);
+            if self.uses_bootstrap == Some(true)
+                && bootstrap_client.unfinished
+                && ctx
+                    .pool
+                    .is_none_or(|p| p.check_broker_backoff(bootstrap_broker).is_none())
+            {
+                // Another broker named the coordinator after this connection had failed.
+                *bootstrap_client = ctx.reconnect(bootstrap_broker)?;
+            }
+            if ctx.limits.deadline.is_some()
+                && let Some(p) = ctx.pool
+                && let Some(err) = p.check_broker_backoff(&active_addr)
+            {
+                // Commits run one after another. Another partition has just found this broker down,
+                // so do not make the partitions behind this one wait for it again.
+                self.release_dedicated(ctx.pool, ctx.base_cfg);
+                self.uses_bootstrap = None;
+                return Err(KafkaCallFailure::source_only(DbError::Http(format!(
+                    "Kafka broker '{active_addr}' backed off: {err}"
+                ))));
+            }
+            let client = self.client_mut(bootstrap_client);
+            client.set_call_limits(Some(ctx.limits));
+            let (code, err) = match call(client) {
+                Ok(done) => {
+                    if let Some(p) = ctx.pool {
+                        p.clear_broker_backoff(&active_addr);
                     }
+                    return Ok(done);
                 }
-                Err((_, err)) => return Err(err),
+                Err(failed) => failed,
+            };
+            let failure = client.call_failure(&active_addr, err);
+            let Some(code) = code else {
+                // The connection cannot be used any more.
+                let dedicated = self.uses_bootstrap == Some(false);
+                if dedicated {
+                    self.dedicated = None;
+                    self.uses_bootstrap = None;
+                }
+                if !dedicated || !matches!(failure.err, DbError::Io(_)) {
+                    return Err(failure);
+                }
+                // The coordinator may close an idle pooled connection at any time.
+                if let Some(p) = ctx.pool {
+                    p.invalidate_coordinator(ctx.brokers, group_id, ctx.base_cfg);
+                }
+                last_err = Some(failure.err);
+                force_refresh = true;
+                continue;
+            };
+            if let Some(p) = ctx.pool {
+                p.clear_broker_backoff(&active_addr);
+            }
+            if !is_retryable_coordinator_error(code) {
+                return Err(failure);
+            }
+            if let Some(p) = ctx.pool {
+                p.invalidate_coordinator(ctx.brokers, group_id, ctx.base_cfg);
+            }
+            last_err = Some(failure.err);
+            force_refresh = true;
+            if attempt + 1 < KAFKA_COORDINATOR_MAX_ATTEMPTS {
+                let delay = KAFKA_COORDINATOR_BACKOFF_MS
+                    [attempt.min(KAFKA_COORDINATOR_BACKOFF_MS.len() - 1)];
+                sleep_bounded_to_deadline(delay, ctx.limits.deadline, api_name)
+                    .map_err(KafkaCallFailure::source_only)?;
             }
         }
-        Err(last_err.unwrap_or_else(|| {
+        Err(KafkaCallFailure::source_only(last_err.unwrap_or_else(|| {
             DbError::Http(format!(
-                "Kafka OffsetCommit failed for group '{group_id}' after {KAFKA_COORDINATOR_MAX_ATTEMPTS} attempts"
+                "Kafka {api_name} failed for group '{group_id}' after {KAFKA_COORDINATOR_MAX_ATTEMPTS} attempts"
             ))
-        }))
+        })))
     }
+}
+
+const KAFKA_META_TTL: Duration = Duration::from_secs(30);
+const KAFKA_MAX_IDLE_CONNS_PER_BROKER: usize = 16;
+const KAFKA_IDLE_CONN_TTL: Duration = Duration::from_secs(60);
+const KAFKA_BACKOFF_BASE_SECS: u64 = 15;
+const KAFKA_BACKOFF_MAX_SECS: u64 = 60;
+
+#[inline]
+fn is_retryable_leader_error(code: i16) -> bool {
+    // 3 = UNKNOWN_TOPIC_OR_PARTITION, 5 = LEADER_NOT_AVAILABLE, 6 = NOT_LEADER_OR_FOLLOWER
+    matches!(code, 3 | 5 | 6)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct KafkaPoolScopeKey {
+    use_tls: bool,
+    tls_server_name: Option<String>,
+    sasl_username: Option<String>,
+    sasl_password_hash: Option<[u8; 32]>,
+    allow_private_endpoints_for_test: bool,
+}
+
+impl KafkaPoolScopeKey {
+    fn from_cfg(cfg: &KafkaClientConfig) -> Self {
+        let (sasl_username, sasl_password_hash) = match cfg.sasl_plain.as_ref() {
+            Some(s) => {
+                let mut h = crate::crypto::blake3::Blake3Hasher::new();
+                h.update(b"tdb-kafka-pool-sasl-v1\0");
+                h.update(s.username.as_bytes());
+                h.update(b"\0");
+                h.update(s.password.expose().as_bytes());
+                (Some(s.username.clone()), Some(h.finalize()))
+            }
+            None => (None, None),
+        };
+        Self {
+            use_tls: cfg.use_tls,
+            tls_server_name: cfg.tls_server_name.clone(),
+            sasl_username,
+            sasl_password_hash,
+            allow_private_endpoints_for_test: cfg.allow_private_endpoints_for_test,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BrokerPoolKey {
+    broker: String,
+    /// Each source has its own client ID, which every request carries. Brokers use it for quotas,
+    /// metrics and request logs, so a connection is never used for another source.
+    client_id: String,
+    scope: KafkaPoolScopeKey,
+}
+
+impl BrokerPoolKey {
+    fn from_cfg(cfg: &KafkaClientConfig) -> Self {
+        Self {
+            broker: normalize_broker_key(&cfg.broker),
+            client_id: cfg.client_id.clone(),
+            scope: KafkaPoolScopeKey::from_cfg(cfg),
+        }
+    }
+}
+
+/// Cached topic partition leader map discovered via Kafka `Metadata` (API key 3).
+#[derive(Debug, Clone)]
+pub(crate) struct TopicRouteSnapshot {
+    pub(crate) fetched_at: Instant,
+    pub(crate) supports_metadata: bool,
+    pub(crate) partitions: Vec<i32>,
+    pub(crate) leaders: HashMap<i32, String>,
+}
+
+type KafkaMetaKey = (Vec<String>, String, KafkaPoolScopeKey);
+type KafkaNegativeMetaKey = (Vec<String>, String, KafkaPoolScopeKey, String);
+type KafkaCoordCache = HashMap<(Vec<String>, String, KafkaPoolScopeKey), (Instant, KafkaCoordinator)>;
+
+type KafkaBackoffEntry = (Instant, u32, u64, String);
+type KafkaBackoffMap = HashMap<String, KafkaBackoffEntry>;
+
+struct PooledKafkaConn {
+    client: KafkaWireClient,
+    returned_at: Instant,
+}
+
+fn normalize_broker_key(broker: &str) -> String {
+    match parse_host_port(broker, Some(9092)) {
+        Ok((host, port)) => format_kafka_host_port(&normalize_kafka_host(&host), port),
+        Err(_) => broker.trim().to_ascii_lowercase(),
+    }
+}
+
+fn exponential_backoff_duration(consecutive_failures: u32) -> Duration {
+    let shift = consecutive_failures.saturating_sub(1).min(4);
+    let secs = KAFKA_BACKOFF_BASE_SECS
+        .saturating_mul(1u64 << shift)
+        .min(KAFKA_BACKOFF_MAX_SECS);
+    Duration::from_secs(secs)
+}
+
+/// Record a failure under `key` and return how long its pause lasts. One poll round counts as one
+/// failure, however many threads report it. A pause that has already ended while the round is
+/// still running starts again with the same count, so the rest of a long round does not wait for
+/// the same broker again.
+fn note_failure_for_round(
+    map: &mut KafkaBackoffMap,
+    key: String,
+    round_id: u64,
+    err: String,
+) -> Duration {
+    let now = Instant::now();
+    let failures = match map.get(&key) {
+        Some((until, failures, round, _)) if round_id != 0 && *round == round_id => {
+            let rest = until.saturating_duration_since(now);
+            if !rest.is_zero() {
+                return rest;
+            }
+            *failures
+        }
+        Some((_, failures, _, _)) => failures.saturating_add(1),
+        None => 1,
+    };
+    let pause = exponential_backoff_duration(failures);
+    map.insert(key, (now + pause, failures, round_id, err));
+    pause
+}
+
+/// Close the idle connections that are too old or whose source `keep` rejects.
+fn retain_idle(
+    map: &mut HashMap<BrokerPoolKey, Vec<PooledKafkaConn>>,
+    keep: impl Fn(&str) -> bool,
+) {
+    let now = Instant::now();
+    map.retain(|key, bucket| {
+        if !keep(&key.client_id) {
+            return false;
+        }
+        bucket.retain(|conn| {
+            now.saturating_duration_since(conn.returned_at) < KAFKA_IDLE_CONN_TTL
+        });
+        !bucket.is_empty()
+    });
+}
+
+/// Reusable thread-safe Kafka broker connection pool and topic metadata/coordinator cache.
+pub(crate) struct KafkaSessionPool {
+    conns: Mutex<HashMap<BrokerPoolKey, Vec<PooledKafkaConn>>>,
+    meta_cache: RwLock<HashMap<KafkaMetaKey, TopicRouteSnapshot>>,
+    negative_meta_cache: RwLock<HashMap<KafkaNegativeMetaKey, TopicRouteSnapshot>>,
+    coord_cache: RwLock<KafkaCoordCache>,
+    source_failure_backoff: RwLock<KafkaBackoffMap>,
+    broker_failure_backoff: RwLock<KafkaBackoffMap>,
+    last_answers: Mutex<HashMap<String, BrokerLastAnswer>>,
+    poll_round_seq: std::sync::atomic::AtomicU64,
+    active_client_ids: RwLock<Option<HashSet<String>>>,
+}
+
+impl Default for KafkaSessionPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KafkaSessionPool {
+    pub(crate) fn new() -> Self {
+        Self {
+            conns: Mutex::new(HashMap::new()),
+            meta_cache: RwLock::new(HashMap::new()),
+            negative_meta_cache: RwLock::new(HashMap::new()),
+            coord_cache: RwLock::new(HashMap::new()),
+            source_failure_backoff: RwLock::new(HashMap::new()),
+            broker_failure_backoff: RwLock::new(HashMap::new()),
+            last_answers: Mutex::new(HashMap::new()),
+            poll_round_seq: std::sync::atomic::AtomicU64::new(1),
+            active_client_ids: RwLock::new(None),
+        }
+    }
+
+    pub(crate) fn next_poll_round_id(&self) -> u64 {
+        self.poll_round_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn check_source_backoff(&self, client_id: &str) -> Option<String> {
+        let guard = self.source_failure_backoff.read().ok()?;
+        let (until, _, _, err) = guard.get(client_id)?;
+        if Instant::now() < *until {
+            Some(err.clone())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn note_source_unreachable_for_round(
+        &self,
+        client_id: &str,
+        round_id: u64,
+        err: String,
+    ) -> Duration {
+        match self.source_failure_backoff.write() {
+            Ok(mut guard) => note_failure_for_round(&mut guard, client_id.to_string(), round_id, err),
+            Err(_) => Duration::from_secs(KAFKA_BACKOFF_BASE_SECS),
+        }
+    }
+
+    pub(crate) fn clear_source_backoff(&self, client_id: &str) {
+        if let Ok(mut guard) = self.source_failure_backoff.write() {
+            guard.remove(client_id);
+        }
+    }
+
+    pub(crate) fn check_broker_backoff(&self, broker: &str) -> Option<String> {
+        let key = normalize_broker_key(broker);
+        let guard = self.broker_failure_backoff.read().ok()?;
+        let (until, _, _, err) = guard.get(&key)?;
+        if Instant::now() < *until {
+            Some(err.clone())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn broker_backoff_state(&self, broker: &str) -> Option<(u32, u64)> {
+        let key = normalize_broker_key(broker);
+        let guard = self.broker_failure_backoff.read().ok()?;
+        let (until, failures, _, _) = guard.get(&key)?;
+        let now = Instant::now();
+        if now < *until {
+            Some((*failures, until.saturating_duration_since(now).as_millis() as u64))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn expire_broker_backoff_for_test(&self, broker: &str) {
+        let key = normalize_broker_key(broker);
+        if let Ok(mut guard) = self.broker_failure_backoff.write()
+            && let Some(entry) = guard.get_mut(&key)
+        {
+            entry.0 = Instant::now() - Duration::from_millis(1);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_broker_unreachable(&self, broker: &str, err: String) -> Duration {
+        self.note_broker_unreachable_for_round(broker, 0, err)
+    }
+
+    pub(crate) fn note_broker_unreachable_for_round(
+        &self,
+        broker: &str,
+        round_id: u64,
+        err: String,
+    ) -> Duration {
+        let key = normalize_broker_key(broker);
+        match self.broker_failure_backoff.write() {
+            Ok(mut guard) => note_failure_for_round(&mut guard, key, round_id, err),
+            Err(_) => Duration::from_secs(KAFKA_BACKOFF_BASE_SECS),
+        }
+    }
+
+    /// Mark the broker that `failure` found down, if any, for every source.
+    fn note_call_failure(&self, failure: &KafkaCallFailure, round_id: u64) {
+        if let Some(broker) = &failure.down_broker {
+            let _ =
+                self.note_broker_unreachable_for_round(broker, round_id, failure.err.to_string());
+        }
+    }
+
+    pub(crate) fn clear_broker_backoff(&self, broker: &str) {
+        let key = normalize_broker_key(broker);
+        if let Ok(mut guard) = self.broker_failure_backoff.write() {
+            guard.remove(&key);
+        }
+    }
+
+    pub(crate) fn all_brokers_backed_off(&self, brokers: &[String]) -> Option<String> {
+        if brokers.is_empty() {
+            return None;
+        }
+        let mut last_err = None;
+        for b in brokers {
+            last_err = Some(self.check_broker_backoff(b)?);
+        }
+        last_err
+    }
+
+    /// Synchronize the set of live Kafka source `client_id`s and immediately close any idle
+    /// pooled connections belonging to removed sources (including closing all connections and
+    /// caches when the last Kafka source is removed).
+    pub(crate) fn sync_active_kafka_sources(&self, active_ids: &HashSet<String>) {
+        if let Ok(mut guard) = self.active_client_ids.write() {
+            *guard = Some(active_ids.clone());
+        }
+        if let Ok(mut map) = self.conns.lock() {
+            retain_idle(&mut map, |client_id| active_ids.contains(client_id));
+        }
+        if active_ids.is_empty() {
+            if let Ok(mut guard) = self.meta_cache.write() {
+                guard.clear();
+            }
+            if let Ok(mut guard) = self.negative_meta_cache.write() {
+                guard.clear();
+            }
+            if let Ok(mut guard) = self.coord_cache.write() {
+                guard.clear();
+            }
+        }
+    }
+
+    /// Whether a live source uses `broker`: it is one of the configured brokers of a list in
+    /// `live`, or a leader or group coordinator that was found through such a list.
+    fn broker_in_use(&self, broker: &str, live: &[Vec<String>]) -> bool {
+        let key = normalize_broker_key(broker);
+        let same = |other: &str| normalize_broker_key(other) == key;
+        live.iter().flatten().any(|b| same(b))
+            || self.meta_cache.read().is_ok_and(|cache| {
+                cache.iter().any(|((brokers, _, _), route)| {
+                    live.contains(brokers) && route.leaders.values().any(|leader| same(leader))
+                })
+            })
+            || self.coord_cache.read().is_ok_and(|cache| {
+                cache.iter().any(|((brokers, _, _), (_, coord))| {
+                    live.contains(brokers)
+                        && u16::try_from(coord.port)
+                            .is_ok_and(|port| same(&format_kafka_host_port(&coord.host, port)))
+                })
+            })
+    }
+
+    /// Clear per-source failure backoff, negative Metadata cache entries and idle pooled
+    /// connections owned by this source when it is re-registered or dropped. The backoff marks of
+    /// its `brokers` are cleared too, except for a broker that another live source uses: `live`
+    /// holds the broker lists of these sources, and they still need the mark.
+    pub(crate) fn clear_source_state(
+        &self,
+        client_id: &str,
+        brokers: &[String],
+        live: &[Vec<String>],
+    ) {
+        self.clear_source_backoff(client_id);
+        for b in brokers {
+            if !self.broker_in_use(b, live) {
+                self.clear_broker_backoff(b);
+            }
+        }
+        if let Ok(mut guard) = self.negative_meta_cache.write() {
+            guard.retain(|(_, _, _, cid), _| cid != client_id);
+        }
+        if let Ok(mut map) = self.conns.lock() {
+            retain_idle(&mut map, |owner| owner != client_id);
+        }
+    }
+
+    pub(crate) fn idle_bucket_count(&self) -> usize {
+        self.conns.lock().map(|m| m.len()).unwrap_or(0)
+    }
+
+    pub(crate) fn take_idle(&self, cfg: &KafkaClientConfig) -> Option<KafkaWireClient> {
+        let key = BrokerPoolKey::from_cfg(cfg);
+        let mut map = self.conns.lock().ok()?;
+        let now = Instant::now();
+        let mut result = None;
+        if let Some(bucket) = map.get_mut(&key) {
+            while let Some(entry) = bucket.pop() {
+                if now.saturating_duration_since(entry.returned_at) >= KAFKA_IDLE_CONN_TTL {
+                    continue;
+                }
+                if entry.client.is_idle_alive() {
+                    let mut client = entry.client;
+                    client.set_base_timeout(Duration::from_millis(cfg.timeout_ms.max(100)));
+                    result = Some(client);
+                    break;
+                }
+            }
+            if bucket.is_empty() {
+                map.remove(&key);
+            }
+        }
+        result
+    }
+
+    fn checkout(
+        &self,
+        cfg: &KafkaClientConfig,
+        tls_cfg: Option<&TlsClientConfig>,
+        limits: KafkaCallLimits,
+    ) -> std::result::Result<KafkaWireClient, KafkaCallFailure> {
+        if let Some(mut client) = self.take_idle(cfg) {
+            client.set_call_limits(Some(limits));
+            return Ok(client);
+        }
+        KafkaWireClient::connect_for_source(cfg, tls_cfg, limits, Some(self))
+    }
+
+    /// The time at which `broker` last sent something, shared by all connections to it.
+    fn last_answer(&self, broker: &str) -> BrokerLastAnswer {
+        let Ok(mut map) = self.last_answers.lock() else {
+            return BrokerLastAnswer::default();
+        };
+        // An entry is of use only as long as a connection, or an attempt to connect, holds it.
+        map.retain(|_, answer| Arc::strong_count(&answer.0) > 1);
+        map.entry(normalize_broker_key(broker)).or_default().clone()
+    }
+
+    pub(crate) fn checkin(&self, cfg: &KafkaClientConfig, mut client: KafkaWireClient) {
+        if client.throttled || client.unfinished {
+            return;
+        }
+        if let Ok(guard) = self.active_client_ids.read()
+            && let Some(ref active) = *guard
+            && !active.contains(&cfg.client_id)
+        {
+            drop(client);
+            return;
+        }
+        client.set_call_limits(None);
+        let key = BrokerPoolKey::from_cfg(cfg);
+        if let Ok(mut map) = self.conns.lock() {
+            let now = Instant::now();
+            // Evict expired idle sockets across buckets opportunistically.
+            retain_idle(&mut map, |_| true);
+            let bucket = map.entry(key).or_default();
+            if bucket.len() < KAFKA_MAX_IDLE_CONNS_PER_BROKER {
+                bucket.push(PooledKafkaConn {
+                    client,
+                    returned_at: now,
+                });
+            }
+        }
+    }
+
+    fn cached_coordinator(
+        &self,
+        brokers: &[String],
+        group_id: &str,
+        base_cfg: &KafkaClientConfig,
+    ) -> Option<KafkaCoordinator> {
+        let key = (
+            brokers.to_vec(),
+            group_id.to_string(),
+            KafkaPoolScopeKey::from_cfg(base_cfg),
+        );
+        let guard = self.coord_cache.read().ok()?;
+        let (ts, coord) = guard.get(&key)?;
+        if ts.elapsed() < KAFKA_META_TTL {
+            Some(coord.clone())
+        } else {
+            None
+        }
+    }
+
+    fn cache_coordinator(
+        &self,
+        brokers: &[String],
+        group_id: &str,
+        base_cfg: &KafkaClientConfig,
+        coord: KafkaCoordinator,
+    ) {
+        let key = (
+            brokers.to_vec(),
+            group_id.to_string(),
+            KafkaPoolScopeKey::from_cfg(base_cfg),
+        );
+        if let Ok(mut guard) = self.coord_cache.write() {
+            guard.insert(key, (Instant::now(), coord));
+        }
+    }
+
+    fn invalidate_coordinator(
+        &self,
+        brokers: &[String],
+        group_id: &str,
+        base_cfg: &KafkaClientConfig,
+    ) {
+        let key = (
+            brokers.to_vec(),
+            group_id.to_string(),
+            KafkaPoolScopeKey::from_cfg(base_cfg),
+        );
+        if let Ok(mut guard) = self.coord_cache.write() {
+            guard.remove(&key);
+        }
+    }
+
+    pub(crate) fn invalidate_topic(
+        &self,
+        brokers: &[String],
+        topic: &str,
+        base_cfg: &KafkaClientConfig,
+    ) {
+        let scope = KafkaPoolScopeKey::from_cfg(base_cfg);
+        let key = (brokers.to_vec(), topic.to_string(), scope.clone());
+        if let Ok(mut guard) = self.meta_cache.write() {
+            guard.remove(&key);
+        }
+        let neg_key = (
+            brokers.to_vec(),
+            topic.to_string(),
+            scope,
+            base_cfg.client_id.clone(),
+        );
+        if let Ok(mut guard) = self.negative_meta_cache.write() {
+            guard.remove(&neg_key);
+        }
+    }
+
+    /// Leaders of `topic`, from the cache unless `force_refresh` is set. When no configured broker
+    /// can be reached, only this source is paused.
+    pub(crate) fn resolve_topic_route(
+        &self,
+        brokers: &[String],
+        base_cfg: &KafkaClientConfig,
+        topic: &str,
+        tls_cfg: Option<&TlsClientConfig>,
+        force_refresh: bool,
+        round_id: u64,
+    ) -> Result<TopicRouteSnapshot> {
+        let scope = KafkaPoolScopeKey::from_cfg(base_cfg);
+        let key = (brokers.to_vec(), topic.to_string(), scope.clone());
+        let neg_key = (
+            brokers.to_vec(),
+            topic.to_string(),
+            scope,
+            base_cfg.client_id.clone(),
+        );
+        if !force_refresh {
+            // Check the pause of this source first, so that a cached entry is not used while the
+            // source is paused.
+            if let Some(err) = self.check_source_backoff(&base_cfg.client_id) {
+                return Err(DbError::Http(err));
+            }
+            if let Ok(guard) = self.meta_cache.read()
+                && let Some(snap) = guard.get(&key)
+                && snap.fetched_at.elapsed() < KAFKA_META_TTL
+            {
+                return Ok(snap.clone());
+            }
+            if let Ok(guard) = self.negative_meta_cache.read()
+                && let Some(snap) = guard.get(&neg_key)
+                && snap.fetched_at.elapsed() < KAFKA_META_TTL
+            {
+                return Ok(snap.clone());
+            }
+        }
+        let route = match fetch_topic_route_uncached(
+            brokers,
+            base_cfg,
+            topic,
+            tls_cfg,
+            Some(self),
+            round_id,
+        ) {
+            Ok(route) => route,
+            Err(err) => {
+                // Pause ONLY this source (not sibling sources) when all brokers failed (including
+                // login/TLS/policy/config errors).
+                let _ = self.note_source_unreachable_for_round(
+                    &base_cfg.client_id,
+                    round_id,
+                    err.to_string(),
+                );
+                return Err(err);
+            }
+        };
+        self.clear_source_backoff(&base_cfg.client_id);
+        if route.supports_metadata {
+            if let Ok(mut guard) = self.meta_cache.write() {
+                guard.insert(key, route.clone());
+            }
+            if let Ok(mut guard) = self.negative_meta_cache.write() {
+                guard.remove(&neg_key);
+            }
+        } else if let Ok(mut guard) = self.negative_meta_cache.write() {
+            // Scope negative Metadata results to this source/client_id so another source
+            // never inherits a failed probe.
+            guard.insert(neg_key, route.clone());
+        }
+        Ok(route)
+    }
+}
+
+/// Ask the configured brokers in turn for the leaders of `topic`. A broker that is reachable but
+/// does not answer `Metadata` still gives a route, without leaders; the error of the last broker is
+/// returned when none can be reached.
+fn fetch_topic_route_uncached(
+    brokers: &[String],
+    base_cfg: &KafkaClientConfig,
+    topic: &str,
+    tls_cfg: Option<&TlsClientConfig>,
+    pool: Option<&KafkaSessionPool>,
+    round_id: u64,
+) -> Result<TopicRouteSnapshot> {
+    let policy = NetworkEndpointPolicy {
+        allow_private_endpoints_for_test: base_cfg.allow_private_endpoints_for_test,
+    };
+    let limits = KafkaCallLimits::from_timeout_ms(base_cfg.timeout_ms);
+    let mut any_broker_connected = false;
+    let mut last_err: Option<DbError> = None;
+    for broker in brokers {
+        if let Some(p) = pool
+            && let Some(backoff_err) = p.check_broker_backoff(broker)
+        {
+            last_err = Some(DbError::Http(format!(
+                "broker '{broker}' backed off: {backoff_err}"
+            )));
+            continue;
+        }
+        let mut cfg = base_cfg.clone();
+        cfg.broker = broker.clone();
+        let mut idle_client = pool.and_then(|p| p.take_idle(&cfg));
+        let answer = loop {
+            let pooled = idle_client.is_some();
+            let mut client = match idle_client.take() {
+                Some(mut client) => {
+                    client.set_call_limits(Some(limits));
+                    client
+                }
+                None => match KafkaWireClient::connect_for_source(&cfg, tls_cfg, limits, pool) {
+                    Ok(client) => client,
+                    Err(failure) => break Err((failure, false)),
+                },
+            };
+            match client.metadata(Some(&[topic])) {
+                Ok(meta) => break Ok((meta, client)),
+                // The broker may close an idle pooled connection at any time: ask on a new one.
+                Err(DbError::Io(_)) if pooled => {}
+                Err(err) => break Err((client.call_failure(broker, err), true)),
+            }
+        };
+        let (meta, client) = match answer {
+            Ok(answer) => answer,
+            Err((failure, accepted)) => {
+                // A broker that accepted the connection and is not down (e.g. a minimal broker that
+                // does not implement Metadata v1 and closes the socket on unknown API key 3) can
+                // still serve the partitions; keep trying remaining brokers before falling back.
+                any_broker_connected |= accepted && failure.down_broker.is_none();
+                if let Some(p) = pool {
+                    p.note_call_failure(&failure, round_id);
+                }
+                last_err = Some(failure.err);
+                continue;
+            }
+        };
+        if let Some(p) = pool {
+            p.clear_broker_backoff(broker);
+            p.checkin(&cfg, client);
+        }
+        let mut node_addrs: HashMap<i32, String> = HashMap::with_capacity(meta.brokers.len());
+        for b in &meta.brokers {
+            if let Ok(port) = u16::try_from(b.port)
+                && port > 0
+                && validate_endpoint_host_syntax_and_policy(&b.host, port, &policy).is_ok()
+            {
+                node_addrs.insert(b.node_id, format_kafka_host_port(&b.host, port));
+            }
+        }
+        let mut leaders = HashMap::new();
+        let mut partitions = Vec::new();
+        if let Some(tmeta) = meta.topics.iter().find(|t| t.name == topic && t.error_code == 0) {
+            for pm in &tmeta.partitions {
+                partitions.push(pm.partition_index);
+                if pm.leader_id >= 0
+                    && let Some(addr) = node_addrs.get(&pm.leader_id)
+                {
+                    leaders.insert(pm.partition_index, addr.clone());
+                }
+            }
+            partitions.sort_unstable();
+            partitions.dedup();
+        }
+        return Ok(TopicRouteSnapshot {
+            fetched_at: Instant::now(),
+            supports_metadata: true,
+            partitions,
+            leaders,
+        });
+    }
+    if any_broker_connected {
+        return Ok(TopicRouteSnapshot {
+            fetched_at: Instant::now(),
+            supports_metadata: false,
+            partitions: Vec::new(),
+            leaders: HashMap::new(),
+        });
+    }
+    Err(last_err
+        .unwrap_or_else(|| DbError::Http("all configured Kafka brokers unreachable".into())))
 }
 
 // ============================================================================
@@ -5400,6 +6895,13 @@ impl OffsetCheckpointStore {
     }
 }
 
+/// Drop repeated partitions and keep the order of the first ones, so that a poll round never reads
+/// the same partition twice.
+fn dedup_partitions(partitions: &mut Vec<i32>) {
+    let mut seen = HashSet::with_capacity(partitions.len());
+    partitions.retain(|p| seen.insert(*p));
+}
+
 /// Source transport specification for [`StreamSourceDef`].
 #[derive(Debug, Clone)]
 pub enum StreamSourceKind {
@@ -5609,7 +7111,7 @@ impl StreamSourceKind {
                     .and_then(|x| x.as_str())
                     .ok_or_else(|| DbError::Codec("Kafka source missing topic".into()))?
                     .to_string();
-                let partitions = v
+                let mut partitions = v
                     .get("partitions")
                     .and_then(|x| x.as_array())
                     .map(|a| {
@@ -5617,7 +7119,8 @@ impl StreamSourceKind {
                             .filter_map(|x| x.as_i64().map(|p| p as i32))
                             .collect::<Vec<_>>()
                     })
-                    .unwrap_or_else(|| vec![0]);
+                    .unwrap_or_default();
+                dedup_partitions(&mut partitions);
                 let consumer_group = v
                     .get("consumer_group")
                     .and_then(|x| x.as_str())
@@ -5895,6 +7398,7 @@ pub struct KafkaPollBatch {
     pub duplicates_skipped: usize,
     pub highest_offset: Option<u64>,
     pub high_watermark: i64,
+    pub resolved_fetch_offset: i64,
 }
 
 /// Batch of spans pulled from NATS JetStream.
@@ -6122,7 +7626,33 @@ pub struct StreamSourceCatalog {
     // Runtime failures belong to the exact registration and partition. Keep
     // them under the catalog lock, never under a second lock in reverse order.
     poll_errors: BTreeMap<(String, i32), String>,
+    /// Runtime high-watermark observed per `(source_id, partition)` for lag reporting.
+    partition_hwm: BTreeMap<(String, i32), i64>,
+    /// Runtime starting offset resolved via `OffsetFetch`/`ListOffsets(EARLIEST)` per
+    /// `(source_id, partition)` so uncheckpointed pruned empty partitions report zero lag.
+    partition_base_offset: BTreeMap<(String, i32), i64>,
+    /// Runtime partition list discovered via Kafka `Metadata` when configured `partitions` is empty.
+    discovered_partitions: BTreeMap<String, Vec<i32>>,
+    /// Index of the partition that the next poll round starts with: the first one that had no turn
+    /// in the last round.
+    partition_cursor: BTreeMap<String, usize>,
+    /// Partitions that had no turn because the poll round was over, until they are read again.
+    partition_deferred: BTreeMap<(String, i32), DeferredPartition>,
     checkpoints: OffsetCheckpointStore,
+}
+
+/// Rounds in a row without a turn after which a partition is reported as stalled.
+const DEFERRED_ROUNDS_UNTIL_STALLED: u32 = 3;
+
+/// A partition that had no turn in at least one poll round since it was last read.
+#[derive(Debug, Clone, Copy)]
+struct DeferredPartition {
+    /// Rounds without a turn since the offset last moved.
+    rounds: u32,
+    /// `next_offset` while these rounds are counted.
+    next_offset: Option<u64>,
+    /// Whether the most recent round was one of them.
+    in_last_round: bool,
 }
 
 impl Default for StreamSourceCatalog {
@@ -6133,6 +7663,11 @@ impl Default for StreamSourceCatalog {
             next_registration_gen: 1,
             stream_epoch_hwm: BTreeMap::new(),
             poll_errors: BTreeMap::new(),
+            partition_hwm: BTreeMap::new(),
+            partition_base_offset: BTreeMap::new(),
+            discovered_partitions: BTreeMap::new(),
+            partition_cursor: BTreeMap::new(),
+            partition_deferred: BTreeMap::new(),
             checkpoints: OffsetCheckpointStore::new(),
         }
     }
@@ -6180,15 +7715,42 @@ impl StreamSourceCatalog {
         Ok(worker)
     }
 
+    /// Build an isolated single-partition worker catalog copying only `(id, partition)` state
+    /// so concurrent or sequential per-partition polls never carry stale sibling checkpoints.
+    pub(crate) fn spawn_partition_poll_worker(
+        &self,
+        id: &str,
+        partition: i32,
+        def: StreamSourceDef,
+    ) -> Result<Self> {
+        let mut worker = Self::new();
+        worker.register_source(def)?;
+        if let Some(reg_gen) = self.registrations.get(id).copied() {
+            worker.registrations.insert(id.to_string(), reg_gen);
+        } else {
+            worker.registrations.remove(id);
+        }
+        if let Some(&epoch) = self.stream_epoch_hwm.get(&(id.to_string(), partition)) {
+            worker
+                .stream_epoch_hwm
+                .insert((id.to_string(), partition), epoch);
+        }
+        worker.merge_partition_checkpoint(id, partition, &self.checkpoints);
+        Ok(worker)
+    }
+
     pub fn register_source(&mut self, def: StreamSourceDef) -> Result<()> {
         self.register_source_with_runtime_policy(def, false)
     }
 
     pub fn register_source_with_runtime_policy(
         &mut self,
-        def: StreamSourceDef,
+        mut def: StreamSourceDef,
         allow_private_runtime: bool,
     ) -> Result<()> {
+        if let StreamSourceKind::Kafka { partitions, .. } = &mut def.kind {
+            dedup_partitions(partitions);
+        }
         def.validate_with_runtime_policy(allow_private_runtime)?;
         let target_changed = if let Some(existing) = self.sources.get(&def.source_id) {
             if existing.tenant_id != def.tenant_id {
@@ -6202,11 +7764,18 @@ impl StreamSourceCatalog {
             true
         };
         self.poll_errors.retain(|(id, _), _| id != &def.source_id);
+        self.partition_deferred
+            .retain(|(id, _), _| id != &def.source_id);
         if target_changed {
             // Reset any stale checkpoint from a previous target and advance the monotonic
             // registration generation so the new target ingests from scratch without colliding
             // with deterministic IDs from the earlier target or registration.
             self.checkpoints.remove_source(&def.source_id);
+            self.partition_hwm.retain(|(id, _), _| id != &def.source_id);
+            self.partition_base_offset
+                .retain(|(id, _), _| id != &def.source_id);
+            self.discovered_partitions.remove(&def.source_id);
+            self.partition_cursor.remove(&def.source_id);
             let reg_gen = self.allocate_registration_gen();
             self.registrations.insert(def.source_id.clone(), reg_gen);
         }
@@ -6218,6 +7787,13 @@ impl StreamSourceCatalog {
         let removed = self.sources.remove(source_id).is_some();
         self.registrations.remove(source_id);
         self.poll_errors.retain(|(id, _), _| id != source_id);
+        self.partition_hwm.retain(|(id, _), _| id != source_id);
+        self.partition_base_offset
+            .retain(|(id, _), _| id != source_id);
+        self.discovered_partitions.remove(source_id);
+        self.partition_cursor.remove(source_id);
+        self.partition_deferred
+            .retain(|(id, _), _| id != source_id);
         self.checkpoints.remove_source(source_id);
         removed
     }
@@ -6234,6 +7810,16 @@ impl StreamSourceCatalog {
             .collect()
     }
 
+    /// `(source_id, brokers)` of every enabled Kafka source.
+    pub(crate) fn enabled_kafka_sources(&self) -> impl Iterator<Item = (&str, &[String])> {
+        self.sources.values().filter(|def| def.enabled).filter_map(|def| match &def.kind {
+            StreamSourceKind::Kafka { brokers, .. } => {
+                Some((def.source_id.as_str(), brokers.as_slice()))
+            }
+            _ => None,
+        })
+    }
+
     pub(crate) fn same_registration(&self, snapshot: &Self, id: &str) -> bool {
         self.sources.get(id).zip(snapshot.sources.get(id))
             .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
@@ -6248,11 +7834,99 @@ impl StreamSourceCatalog {
         }
     }
 
+    pub(crate) fn set_partition_hwm_and_base(
+        &mut self,
+        id: &str,
+        partition: i32,
+        hwm: i64,
+        base_offset: i64,
+    ) {
+        if hwm >= 0 {
+            self.partition_hwm.insert((id.to_owned(), partition), hwm);
+        }
+        if base_offset >= 0 {
+            self.partition_base_offset
+                .insert((id.to_owned(), partition), base_offset);
+        }
+    }
+
+    pub(crate) fn set_discovered_partitions(&mut self, id: &str, parts: Vec<i32>) {
+        if !parts.is_empty() {
+            self.discovered_partitions.insert(id.to_owned(), parts);
+        }
+    }
+
+    pub(crate) fn discovered_partitions_for_source(&self, id: &str) -> Option<&[i32]> {
+        self.discovered_partitions
+            .get(id)
+            .filter(|p| !p.is_empty())
+            .map(Vec::as_slice)
+    }
+
+    pub(crate) fn partition_cursor(&self, id: &str) -> usize {
+        self.partition_cursor.get(id).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn set_partition_cursor(&mut self, id: &str, cursor: usize) {
+        self.partition_cursor.insert(id.to_owned(), cursor);
+    }
+
+    /// Record that the poll round was over before `partition` had its turn.
+    pub(crate) fn note_partition_deferred(&mut self, id: &str, partition: i32) {
+        let next_offset = self.checkpoints.next_offset(id, partition);
+        let entry = self
+            .partition_deferred
+            .entry((id.to_owned(), partition))
+            .or_insert(DeferredPartition {
+                rounds: 0,
+                next_offset,
+                in_last_round: true,
+            });
+        if entry.next_offset != next_offset {
+            entry.rounds = 0;
+            entry.next_offset = next_offset;
+        }
+        entry.rounds = entry.rounds.saturating_add(1);
+        entry.in_last_round = true;
+    }
+
+    /// Record that the round did not leave out `partition` for lack of time. Only a successful
+    /// read ends the count of rounds without a turn.
+    pub(crate) fn note_partition_polled(&mut self, id: &str, partition: i32, read: bool) {
+        let key = (id.to_owned(), partition);
+        if read {
+            self.partition_deferred.remove(&key);
+        } else if let Some(entry) = self.partition_deferred.get_mut(&key) {
+            entry.in_last_round = false;
+        }
+    }
+
+    pub(crate) fn known_partitions_for_source(&self, id: &str) -> Vec<i32> {
+        if let Some(def) = self.sources.get(id)
+            && let StreamSourceKind::Kafka { partitions, .. } = &def.kind
+            && !partitions.is_empty()
+        {
+            return partitions.clone();
+        }
+        if let Some(parts) = self.discovered_partitions.get(id)
+            && !parts.is_empty()
+        {
+            return parts.clone();
+        }
+        vec![0]
+    }
+
     pub(crate) fn status(&self, source: &StreamSourceDef) -> JsonValue {
         let mut json = source.to_json();
         let JsonValue::Object(ref mut obj) = json else { return json };
         let parts: &[i32] = match &source.kind {
             StreamSourceKind::Kafka { partitions, .. } if !partitions.is_empty() => partitions,
+            StreamSourceKind::Kafka { .. } => self
+                .discovered_partitions
+                .get(&source.source_id)
+                .filter(|p| !p.is_empty())
+                .map(Vec::as_slice)
+                .unwrap_or(&[0]),
             _ => &[0],
         };
         let mut skipped = 0u64;
@@ -6260,12 +7934,43 @@ impl StreamSourceCatalog {
         let mut latest_skip_ns = 0;
         let mut failure = None;
         let mut statuses = Vec::new();
+        let mut total_lag: i64 = 0;
+        let mut has_any_hwm = false;
+        let mut deferred_count = 0u64;
         for &part in parts {
             let cp = self.checkpoints.get(&source.source_id, part);
-            let stalled = self.poll_errors.get(&(source.source_id.clone(), part));
+            let without_turn = self
+                .partition_deferred
+                .get(&(source.source_id.clone(), part));
+            let stalled = self
+                .poll_errors
+                .get(&(source.source_id.clone(), part))
+                .cloned()
+                .or_else(|| {
+                    without_turn
+                        .filter(|d| d.rounds >= DEFERRED_ROUNDS_UNTIL_STALLED)
+                        .map(|d| {
+                            format!(
+                                "not read in {} poll rounds: timeout_ms was over before its turn",
+                                d.rounds
+                            )
+                        })
+                });
+            let deferred = without_turn.is_some_and(|d| d.in_last_round);
+            if deferred {
+                deferred_count = deferred_count.saturating_add(1);
+            }
             let mut status = BTreeMap::new();
             let count = cp.map_or(0, |c| c.skipped_count);
             skipped = skipped.saturating_add(count);
+            let next_off_i64 = cp
+                .map(|c| i64::try_from(c.next_offset).unwrap_or(i64::MAX))
+                .or_else(|| {
+                    self.partition_base_offset
+                        .get(&(source.source_id.clone(), part))
+                        .copied()
+                })
+                .unwrap_or(0i64);
             if let Some(cp) = cp {
                 status.insert("next_offset".into(), JsonValue::Int(cp.next_offset as i64));
                 if let Some(offset) = cp.last_skipped_offset {
@@ -6278,20 +7983,34 @@ impl StreamSourceCatalog {
                     latest_skip = Some(error);
                 }
             }
-            if let Some(error) = stalled {
-                failure = Some(error);
+            if let Some(&hwm) = self.partition_hwm.get(&(source.source_id.clone(), part)) {
+                has_any_hwm = true;
+                let lag = hwm.saturating_sub(next_off_i64).max(0);
+                total_lag = total_lag.saturating_add(lag);
+                status.insert("high_watermark".into(), JsonValue::Int(hwm));
+                status.insert("lag".into(), JsonValue::Int(lag));
             }
-            let error = stalled.or_else(|| cp.and_then(|c| c.last_decode_error.as_ref()));
             status.insert("partition".into(), JsonValue::Int(part as i64));
             status.insert("skipped_count".into(), JsonValue::Int(count as i64));
             status.insert("stalled".into(), JsonValue::Bool(stalled.is_some()));
-            status.insert("last_error".into(), error.cloned().map_or(JsonValue::Null, JsonValue::String));
+            status.insert("deferred".into(), JsonValue::Bool(deferred));
+            if stalled.is_some() {
+                failure = stalled.clone();
+            }
+            let error = stalled.or_else(|| cp.and_then(|c| c.last_decode_error.clone()));
+            status.insert("last_error".into(), error.map_or(JsonValue::Null, JsonValue::String));
             statuses.push(JsonValue::Object(status));
         }
         obj.insert("partition_status".into(), JsonValue::Array(statuses));
         obj.insert("skipped_count".into(), JsonValue::Int(skipped as i64));
         obj.insert("stalled".into(), JsonValue::Bool(failure.is_some()));
-        let error = failure.or(latest_skip).cloned().map_or(JsonValue::Null, JsonValue::String);
+        obj.insert("deferred_partitions".into(), JsonValue::Int(deferred_count as i64));
+        if has_any_hwm {
+            obj.insert("lag".into(), JsonValue::Int(total_lag));
+        }
+        let error = failure
+            .or_else(|| latest_skip.cloned())
+            .map_or(JsonValue::Null, JsonValue::String);
         obj.insert("last_error".into(), error);
         json
     }
@@ -6424,6 +8143,22 @@ impl StreamSourceCatalog {
             registrations,
             stream_epochs,
         }
+    }
+
+    /// Write and sync the file that [`Self::save_to_path_with_checkpoints`] would publish, and then
+    /// discard it. Shows that the state can be saved before a broker is told to retire messages.
+    pub(crate) fn check_save_to_path(
+        &self,
+        path: &Path,
+        keyring: Option<&KeyRing>,
+        checkpoints: &OffsetCheckpointStore,
+    ) -> Result<()> {
+        let mut staged = false;
+        let discarded = self.save_to_path_with_checkpoints(path, keyring, checkpoints, || {
+            staged = true;
+            Err(DbError::QueryCancelled("checkpoint file staged only".into()))
+        });
+        if staged { Ok(()) } else { discarded }
     }
 
     pub(crate) fn save_to_path_with_checkpoints(
@@ -6620,6 +8355,11 @@ impl StreamSourceCatalog {
                 stream_epoch_hwm,
                 checkpoints,
                 poll_errors: BTreeMap::new(),
+                partition_hwm: BTreeMap::new(),
+                partition_base_offset: BTreeMap::new(),
+                discovered_partitions: BTreeMap::new(),
+                partition_cursor: BTreeMap::new(),
+                partition_deferred: BTreeMap::new(),
             })
         })();
         zeroize_bytes(&mut raw);
@@ -6630,17 +8370,40 @@ impl StreamSourceCatalog {
     pub fn merge_source_checkpoints(&mut self, source_id: &str, other: &OffsetCheckpointStore) {
         for ((sid, part), cp) in other.all() {
             if sid == source_id {
-                if cp.stream_epoch > 0 {
-                    self.stream_epoch_hwm
-                        .entry((sid.clone(), *part))
-                        .and_modify(|e| *e = (*e).max(cp.stream_epoch))
-                        .or_insert(cp.stream_epoch);
-                }
-                self.checkpoints
-                    .checkpoints
-                    .insert((sid.clone(), *part), cp.clone());
+                self.merge_single_checkpoint(sid, *part, cp);
             }
         }
+    }
+
+    /// Merge ONLY the single `(source_id, partition)` checkpoint updated by a per-partition worker,
+    /// preserving all sibling partitions' offsets, skipped counts, and decode errors and never
+    /// regressing `next_offset` within the same stream epoch.
+    pub fn merge_partition_checkpoint(
+        &mut self,
+        source_id: &str,
+        partition: i32,
+        other: &OffsetCheckpointStore,
+    ) {
+        if let Some(cp) = other.get(source_id, partition) {
+            self.merge_single_checkpoint(source_id, partition, cp);
+        }
+    }
+
+    fn merge_single_checkpoint(&mut self, source_id: &str, partition: i32, cp: &PartitionCheckpoint) {
+        if cp.stream_epoch > 0 {
+            self.stream_epoch_hwm
+                .entry((source_id.to_string(), partition))
+                .and_modify(|e| *e = (*e).max(cp.stream_epoch))
+                .or_insert(cp.stream_epoch);
+        }
+        let key = (source_id.to_string(), partition);
+        if let Some(existing) = self.checkpoints.checkpoints.get(&key)
+            && (existing.stream_epoch > cp.stream_epoch
+                || (existing.stream_epoch == cp.stream_epoch && existing.next_offset > cp.next_offset))
+        {
+            return;
+        }
+        self.checkpoints.checkpoints.insert(key, cp.clone());
     }
 
     /// Poll a Kafka source partition, decode all records into tenant-bound [`Span`]s, invoke
@@ -6673,8 +8436,11 @@ impl StreamSourceCatalog {
                 source_id,
                 partition,
                 max_bytes,
+                max_wait_ms: 500,
                 tls_cfg,
                 commit_immediately,
+                pool: None,
+                round_id: 0,
             },
             ingest_fn,
             |catalog, staged, acknowledge| match persist_path {
@@ -6684,6 +8450,9 @@ impl StreamSourceCatalog {
         )
     }
 
+    /// Poll one Kafka partition. Once started, the poll is limited per broker call only: it goes on
+    /// for as long as the broker keeps sending, and a batch that was fetched and decoded is always
+    /// handed to `ingest_fn`.
     pub(crate) fn poll_kafka_staged<F, P>(
         &mut self,
         params: KafkaPollParams<'_>,
@@ -6698,8 +8467,11 @@ impl StreamSourceCatalog {
             source_id,
             partition,
             max_bytes,
+            max_wait_ms,
             tls_cfg,
             commit_immediately,
+            pool,
+            round_id,
         } = params;
         let def = self
             .sources
@@ -6728,11 +8500,11 @@ impl StreamSourceCatalog {
             )));
         };
 
-        let broker = brokers
+        let first_broker = brokers
             .first()
             .ok_or_else(|| DbError::InvalidArgument("Kafka source has no brokers".into()))?;
-        let cfg = KafkaClientConfig {
-            broker: broker.clone(),
+        let base_cfg = KafkaClientConfig {
+            broker: first_broker.clone(),
             client_id: format!("trajectdb-{source_id}"),
             use_tls: *use_tls,
             tls_server_name: tls_server_name.clone(),
@@ -6740,13 +8512,139 @@ impl StreamSourceCatalog {
             timeout_ms: *timeout_ms,
             allow_private_endpoints_for_test: *allow_private_endpoints_for_test,
         };
-        let mut client = KafkaWireClient::connect(&cfg, tls_cfg)?;
-        let coord_ctx = CoordinatorConnectCtx {
-            brokers,
-            base_cfg: &cfg,
-            tls_cfg,
+
+        let limits = KafkaCallLimits::from_timeout_ms(*timeout_ms);
+        // Mark the broker of a failed call when it is down, and pause this source once none of its
+        // configured brokers is left.
+        let note_failure = |failure: KafkaCallFailure| -> DbError {
+            if let Some(p) = pool
+                && failure.down_broker.is_some()
+            {
+                p.note_call_failure(&failure, round_id);
+                p.invalidate_topic(brokers, topic, &base_cfg);
+                p.invalidate_coordinator(brokers, consumer_group, &base_cfg);
+                if p.all_brokers_backed_off(brokers).is_some() {
+                    let _ = p.note_source_unreachable_for_round(
+                        &base_cfg.client_id,
+                        round_id,
+                        failure.err.to_string(),
+                    );
+                }
+            }
+            failure.err
         };
-        let mut coordinator = KafkaCoordinatorSession::new(&cfg)?;
+        // Returns `(leader_cfg, client, using_fallback)`. The bool is `true` when Metadata named
+        // another broker as the leader, but that one is paused or cannot be reached, so a
+        // configured bootstrap broker is used instead (e.g. Docker / port-forward).
+        let connect_leader =
+            |force_refresh: bool| -> Result<(KafkaClientConfig, KafkaWireClient, bool)> {
+                if let Some(p) = pool
+                    && !force_refresh
+                    && let Some(err) = p.check_source_backoff(&base_cfg.client_id)
+                {
+                    return Err(DbError::Http(format!(
+                        "Kafka source '{source_id}' backed off after broker failure: {err}"
+                    )));
+                }
+                let route = match pool {
+                    Some(p) => p.resolve_topic_route(
+                        brokers,
+                        &base_cfg,
+                        topic,
+                        tls_cfg,
+                        force_refresh,
+                        round_id,
+                    )?,
+                    None => fetch_topic_route_uncached(
+                        brokers, &base_cfg, topic, tls_cfg, None, round_id,
+                    )?,
+                };
+                // Try the Metadata-advertised partition leader first, then fall back to configured
+                // bootstrap brokers that are not backed off (so port-forward / Docker deployments
+                // where the advertised listener is unreachable keep working like v1.13.2 while a
+                // non-leader on a real cluster answers NOT_LEADER_OR_FOLLOWER immediately).
+                let advertised_leader = route.leaders.get(&partition).cloned();
+                let advertised_leader_norm = advertised_leader.as_deref().map(normalize_broker_key);
+                let mut candidates: Vec<(String, bool)> = Vec::with_capacity(brokers.len() + 1);
+                let mut seen_norm: HashSet<String> = HashSet::with_capacity(brokers.len() + 1);
+                if let Some(ref leader_addr) = advertised_leader {
+                    seen_norm.insert(normalize_broker_key(leader_addr));
+                    candidates.push((leader_addr.clone(), false));
+                }
+                for b in brokers {
+                    let norm = normalize_broker_key(b);
+                    if seen_norm.insert(norm.clone()) {
+                        let is_fallback = advertised_leader_norm
+                            .as_ref()
+                            .is_some_and(|ln| *ln != norm);
+                        candidates.push((b.clone(), is_fallback));
+                    }
+                }
+                let mut last_err: Option<DbError> = None;
+                let mut saw_source_only_err = false;
+                let active_cands: Vec<(String, bool)> = candidates
+                    .into_iter()
+                    .filter(|(addr, _)| {
+                        if let Some(p) = pool
+                            && let Some(err) = p.check_broker_backoff(addr)
+                        {
+                            last_err.get_or_insert_with(|| {
+                                DbError::Http(format!("Kafka broker '{addr}' backed off: {err}"))
+                            });
+                            false
+                        } else {
+                            true
+                        }
+                    })
+                    .collect();
+                // The advertised leader comes first, so a fallback broker is only reached when the
+                // leader is paused or the connection to it has just failed.
+                for (addr, is_fallback) in active_cands {
+                    let mut cfg = base_cfg.clone();
+                    cfg.broker = addr;
+                    let connected = match pool {
+                        Some(p) if !force_refresh => p.checkout(&cfg, tls_cfg, limits),
+                        _ => KafkaWireClient::connect_for_source(&cfg, tls_cfg, limits, pool),
+                    };
+                    match connected {
+                        Ok(c) => {
+                            // Do NOT clear broker backoff on TCP connect alone — a tarpit broker
+                            // that accepts TCP and never replies must keep growing its backoff
+                            // until it actually answers a Kafka RPC!
+                            return Ok((cfg, c, is_fallback));
+                        }
+                        Err(failure) => {
+                            saw_source_only_err |= failure.down_broker.is_none();
+                            if let Some(p) = pool {
+                                p.note_call_failure(&failure, round_id);
+                            }
+                            last_err = Some(failure.err);
+                        }
+                    }
+                }
+                let err = last_err.unwrap_or_else(|| {
+                    DbError::Http(format!(
+                        "failed to connect to any Kafka broker for '{source_id}'"
+                    ))
+                });
+                if let Some(p) = pool
+                    && (p.all_brokers_backed_off(brokers).is_some() || saw_source_only_err)
+                {
+                    let _ = p.note_source_unreachable_for_round(
+                        &base_cfg.client_id,
+                        round_id,
+                        err.to_string(),
+                    );
+                }
+                Err(err)
+            };
+
+        // A broker that answers that it is not the leader gets the metadata refreshed. If a
+        // refresh still ends at a fallback broker, the leader is not available and it stops there.
+        let may_refresh = |attempt: u32, using_fallback: bool| attempt < if using_fallback { 1 } else { 2 };
+
+        let (mut leader_cfg, mut client, mut using_fallback) = connect_leader(false)?;
+        let mut coordinator = KafkaCoordinatorSession::new(&leader_cfg)?;
 
         let fetch_offset = match self.checkpoints.next_offset(source_id, partition) {
             Some(off) => off as i64,
@@ -6754,27 +8652,130 @@ impl StreamSourceCatalog {
                 // Propagate `OffsetFetch` errors fail-closed (never silently reset to EARLIEST on
                 // broker/network errors); only fall back to EARLIEST when the group has no
                 // committed offset (`-1` / absent).
-                let fetched = coordinator.offset_fetch_with_retry(
+                let coord_ctx = CoordinatorConnectCtx {
+                    brokers,
+                    base_cfg: &base_cfg,
+                    tls_cfg,
+                    pool,
+                    round_id,
+                    limits,
+                };
+                let fetched = match coordinator.offset_fetch_with_retry(
                     &mut client,
+                    &leader_cfg.broker,
                     &coord_ctx,
                     consumer_group,
                     topic,
                     &[partition],
-                )?;
+                ) {
+                    Ok(f) => f,
+                    Err(failure) => {
+                        coordinator.return_to_pool(pool, &base_cfg);
+                        if let Some(p) = pool {
+                            p.checkin(&leader_cfg, client);
+                        }
+                        return Err(note_failure(failure));
+                    }
+                };
                 match fetched.get(&partition).copied() {
                     Some(off) if off >= 0 => off,
-                    _ => client.list_offsets(topic, partition, KAFKA_OFFSET_EARLIEST)?,
+                    _ => {
+                        let mut attempt = 0;
+                        loop {
+                            match client.list_offsets_with_code(topic, partition, KAFKA_OFFSET_EARLIEST)
+                            {
+                                Ok(off) => {
+                                    if let Some(p) = pool {
+                                        p.clear_broker_backoff(&leader_cfg.broker);
+                                        p.clear_source_backoff(&base_cfg.client_id);
+                                    }
+                                    break off;
+                                }
+                                Err((Some(code), _))
+                                    if is_retryable_leader_error(code)
+                                        && may_refresh(attempt, using_fallback) =>
+                                {
+                                    if let Some(p) = pool {
+                                        p.clear_broker_backoff(&leader_cfg.broker);
+                                        p.invalidate_topic(brokers, topic, &base_cfg);
+                                        p.checkin(&leader_cfg, client);
+                                    }
+                                }
+                                // The broker may close an idle pooled connection at any time:
+                                // connect again once.
+                                Err((None, DbError::Io(_))) if attempt == 0 => {}
+                                Err((code, err)) => {
+                                    let failure = client.call_failure(&leader_cfg.broker, err);
+                                    coordinator.return_to_pool(pool, &base_cfg);
+                                    if code.is_some()
+                                        && let Some(p) = pool
+                                    {
+                                        p.clear_broker_backoff(&leader_cfg.broker);
+                                        p.checkin(&leader_cfg, client);
+                                    }
+                                    return Err(note_failure(failure));
+                                }
+                            }
+                            attempt += 1;
+                            coordinator.return_to_pool(pool, &base_cfg);
+                            (leader_cfg, client, using_fallback) = connect_leader(true)?;
+                            coordinator = KafkaCoordinatorSession::new(&leader_cfg)?;
+                        }
+                    }
                 }
             }
         };
 
         let mut req = KafkaFetchRequest::new(topic.clone(), partition, fetch_offset);
         req.max_bytes = max_bytes.max(1024);
-        let resp = client.fetch(&req)?;
+        req.max_wait_ms = limits.fetch_wait_ms(max_wait_ms);
+
+        let mut attempt = 0;
+        let resp = loop {
+            match client.fetch_with_code(&req) {
+                Ok(r) => {
+                    if let Some(p) = pool {
+                        p.clear_broker_backoff(&leader_cfg.broker);
+                        p.clear_source_backoff(&base_cfg.client_id);
+                    }
+                    break r;
+                }
+                Err((Some(code), _))
+                    if is_retryable_leader_error(code) && may_refresh(attempt, using_fallback) =>
+                {
+                    if let Some(p) = pool {
+                        p.clear_broker_backoff(&leader_cfg.broker);
+                        p.invalidate_topic(brokers, topic, &base_cfg);
+                        p.checkin(&leader_cfg, client);
+                    }
+                }
+                // The broker may close an idle pooled connection at any time: connect again once.
+                Err((None, DbError::Io(_))) if attempt == 0 => {}
+                Err((code, err)) => {
+                    let failure = client.call_failure(&leader_cfg.broker, err);
+                    coordinator.return_to_pool(pool, &base_cfg);
+                    if code.is_some()
+                        && let Some(p) = pool
+                    {
+                        p.clear_broker_backoff(&leader_cfg.broker);
+                        p.checkin(&leader_cfg, client);
+                    }
+                    return Err(note_failure(failure));
+                }
+            }
+            attempt += 1;
+            coordinator.return_to_pool(pool, &base_cfg);
+            (leader_cfg, client, using_fallback) = connect_leader(true)?;
+            coordinator = KafkaCoordinatorSession::new(&leader_cfg)?;
+        };
 
         let mut spans = Vec::new();
         let mut duplicates_skipped = resp.records_below_fetch_offset;
-        let mut highest_offset: Option<u64> = None;
+        let mut highest_offset: Option<u64> = resp
+            .highest_consumed_offset
+            .filter(|&o| o >= 0)
+            .map(|o| o as u64)
+            .filter(|&o| self.checkpoints.should_process(source_id, partition, o));
         let mut highest_ts_ns: u64 = 0;
 
         let target_key = def.kind.target_key();
@@ -6842,7 +8843,14 @@ impl StreamSourceCatalog {
         }
 
         // Run caller ingestion strictly BEFORE broker OffsetCommit, disk save, or checkpoint mutation.
-        ingest_fn(&spans)?;
+        let ingest_res = ingest_fn(&spans);
+        if let Err(e) = ingest_res {
+            coordinator.return_to_pool(pool, &base_cfg);
+            if let Some(p) = pool {
+                p.checkin(&leader_cfg, client);
+            }
+            return Err(e);
+        }
 
         if commit_immediately && let Some(max_off) = highest_offset {
             let mut staged_checkpoints = self.checkpoints.clone();
@@ -6854,20 +8862,70 @@ impl StreamSourceCatalog {
                 highest_ts_ns,
             );
             failures.apply(&mut staged_checkpoints, source_id, partition);
-            persist(self, &staged_checkpoints, &mut || {
-                coordinator.offset_commit_with_retry(
-                    &mut client,
-                    &coord_ctx,
-                    OffsetCommitEntry {
-                        group_id: consumer_group,
-                        topic,
-                        partition,
-                        committed_offset: next_off as i64,
-                        metadata: Some("trajectdb"),
+            // OffsetCommit has its own time limit (at least 5s), so a slow save never prevents
+            // advancing the broker offset.
+            let commit_budget = Duration::from_millis((*timeout_ms).clamp(5_000, 10_000));
+            let mut commit_failure: Option<KafkaCallFailure> = None;
+            let persist_res = persist(self, &staged_checkpoints, &mut || {
+                // `persist` calls this when it is the turn of this partition. The limit starts
+                // here, so that waiting for the other partitions does not use it up.
+                let coord_ctx = CoordinatorConnectCtx {
+                    brokers,
+                    base_cfg: &base_cfg,
+                    tls_cfg,
+                    pool,
+                    round_id,
+                    limits: KafkaCallLimits {
+                        deadline: Some(Instant::now() + commit_budget),
+                        ..limits
                     },
-                )
-            })?;
+                };
+                coordinator
+                    .offset_commit_with_retry(
+                        &mut client,
+                        &leader_cfg.broker,
+                        &coord_ctx,
+                        OffsetCommitEntry {
+                            group_id: consumer_group,
+                            topic,
+                            partition,
+                            committed_offset: next_off as i64,
+                            metadata: Some("trajectdb"),
+                        },
+                    )
+                    .map_err(|failure| {
+                        // Mark ONLY the broker that is down (never leader b1 when coordinator b3
+                        // failed), before the next partition gets the lock and asks it as well.
+                        if let Some(p) = pool {
+                            p.note_call_failure(&failure, round_id);
+                        }
+                        let err = failure.err.clone_class();
+                        commit_failure = Some(failure);
+                        err
+                    })
+            });
+            if let Err(e) = persist_res {
+                coordinator.return_to_pool(pool, &base_cfg);
+                if let Some(p) = pool {
+                    p.checkin(&leader_cfg, client);
+                }
+                if let Some(failure) = commit_failure {
+                    return Err(note_failure(failure));
+                }
+                // Local checkpoint persistence error (e.g. disk error): NEVER mark any Kafka
+                // broker unreachable.
+                return Err(e);
+            }
             self.checkpoints = staged_checkpoints;
+            if let Some(p) = pool {
+                // This source can commit, so a pause that another partition started meanwhile ends.
+                p.clear_source_backoff(&base_cfg.client_id);
+            }
+        }
+
+        coordinator.return_to_pool(pool, &base_cfg);
+        if let Some(p) = pool {
+            p.checkin(&leader_cfg, client);
         }
 
         Ok(KafkaPollBatch {
@@ -6879,6 +8937,7 @@ impl StreamSourceCatalog {
             duplicates_skipped,
             highest_offset,
             high_watermark: resp.high_watermark,
+            resolved_fetch_offset: fetch_offset,
         })
     }
 
@@ -8006,5 +10065,699 @@ mod tests {
         assert!(floor_loaded.next_registration_gen() > 1_000_000);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_compacted_empty_batch_advances_consumed_offset_and_dedups_partitions() {
+        // Construct a valid RecordBatch v2 with records_count=0 and last_offset_delta=5
+        // (compacted batch covering offsets 10..=15) and verify consumed offset advances to 15.
+        let mut crc_body = KafkaWireWriter::new();
+        crc_body.write_i16(0); // attributes: plain, uncompressed
+        crc_body.write_i32(5); // last_offset_delta -> batch_last_offset = 15
+        crc_body.write_i64(1_700_000_000_000); // base_timestamp
+        crc_body.write_i64(1_700_000_000_000); // max_timestamp
+        crc_body.write_i64(-1); // producer_id
+        crc_body.write_i16(-1); // producer_epoch
+        crc_body.write_i32(-1); // base_sequence
+        crc_body.write_i32(0); // records_count = 0 (all records compacted)
+        let crc_bytes = crc_body.into_bytes();
+        let crc = crc32c(&crc_bytes);
+        let mut batch = KafkaWireWriter::new();
+        batch.write_i64(10); // base_offset
+        batch.write_i32((4 + 1 + 4 + crc_bytes.len()) as i32); // batchLength
+        batch.write_i32(0); // partitionLeaderEpoch
+        batch.write_i8(2); // magic = 2
+        batch.write_i32(crc as i32);
+        batch.write_raw(&crc_bytes);
+        let raw = batch.into_bytes();
+
+        let dec = decode_record_batches_resumable_filtered(&raw, 10, Some(20), &[]).unwrap();
+        assert!(dec.records.is_empty());
+        assert_eq!(
+            dec.highest_consumed_offset,
+            Some(15),
+            "empty compacted batch below LSO must advance consumed offset to batch_last_offset"
+        );
+        // When LSO == 15 (<= batch_last_offset), must NOT advance past LSO.
+        let dec_lso = decode_record_batches_resumable_filtered(&raw, 10, Some(15), &[]).unwrap();
+        assert_eq!(dec_lso.highest_consumed_offset, None);
+
+        // Duplicate partition entries are deduplicated preserving order on registration.
+        let mut cat = StreamSourceCatalog::new();
+        cat.register_source_with_runtime_policy(
+            StreamSourceDef {
+                source_id: "dedup_parts".into(),
+                tenant_id: "t1".into(),
+                org_id: None,
+                payload_format: PayloadFormat::Auto,
+                kind: StreamSourceKind::Kafka {
+                    brokers: vec!["127.0.0.1:9092".into()],
+                    topic: "t".into(),
+                    partitions: vec![2, 0, 2, 1, 0, 3],
+                    consumer_group: "cg".into(),
+                    sasl_plain: None,
+                    use_tls: false,
+                    tls_server_name: None,
+                    timeout_ms: 1000,
+                    allow_private_endpoints_for_test: true,
+                },
+                enabled: true,
+                created_ns: 0,
+            },
+            true,
+        )
+        .unwrap();
+        let stored = cat.get_source("dedup_parts").unwrap();
+        match &stored.kind {
+            StreamSourceKind::Kafka { partitions, .. } => {
+                assert_eq!(partitions, &vec![2, 0, 1, 3]);
+            }
+            _ => panic!("expected kafka"),
+        }
+
+        // Per-broker exponential backoff grows 15s -> 30s -> 60s and is isolated per broker.
+        let pool = KafkaSessionPool::new();
+        let d1 = pool.note_broker_unreachable("127.0.0.1:19091", "refused".into());
+        let d2 = pool.note_broker_unreachable("127.0.0.1:19091", "refused".into());
+        let d3 = pool.note_broker_unreachable("127.0.0.1:19091", "refused".into());
+        assert_eq!(d1, Duration::from_secs(15));
+        assert_eq!(d2, Duration::from_secs(30));
+        assert_eq!(d3, Duration::from_secs(60));
+        // Clearing a healthy sibling broker must NOT clear the failing broker's backoff.
+        pool.clear_broker_backoff("127.0.0.1:19092");
+        assert!(pool.check_broker_backoff("127.0.0.1:19091").is_some());
+        assert!(pool.check_broker_backoff("127.0.0.1:19092").is_none());
+    }
+
+    /// A broker that answers the login of one connection is not down, although another connection
+    /// that was opened at the same time gets nothing.
+    #[test]
+    fn kafka_login_answer_on_one_connection_counts_for_the_broker() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let broker = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let mut socks: Vec<_> = (0..2).map(|_| listener.accept().unwrap().0).collect();
+            let mut corr_id = Vec::new();
+            for sock in &mut socks {
+                let mut len = [0u8; 4];
+                sock.read_exact(&mut len).unwrap();
+                let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+                sock.read_exact(&mut body).unwrap();
+                corr_id = body[4..8].to_vec();
+            }
+            // Answer the last login request only, and then nothing on any connection.
+            let mut answer = KafkaWireWriter::with_capacity(32);
+            answer.write_raw(&corr_id);
+            answer.write_i16(0);
+            answer.write_i32(1);
+            answer.write_string("PLAIN").unwrap();
+            let answer = answer.into_bytes();
+            let len = u32::try_from(answer.len()).unwrap().to_be_bytes();
+            socks[1].write_all(&len).unwrap();
+            socks[1].write_all(&answer).unwrap();
+            // Keep both connections open until both clients have given up.
+            for sock in &mut socks {
+                let _ = sock.read_to_end(&mut Vec::new());
+            }
+        });
+        let pool = KafkaSessionPool::new();
+        let cfg = KafkaClientConfig {
+            broker,
+            client_id: "login".into(),
+            use_tls: false,
+            tls_server_name: None,
+            sasl_plain: Some(KafkaSaslPlain {
+                username: "user".into(),
+                password: SecretString::new("password"),
+            }),
+            timeout_ms: 100,
+            allow_private_endpoints_for_test: true,
+        };
+        let limits = KafkaCallLimits::from_timeout_ms(cfg.timeout_ms);
+        let failures: Vec<KafkaCallFailure> = std::thread::scope(|scope| {
+            let attempts: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        KafkaWireClient::connect_for_source(&cfg, None, limits, Some(&pool))
+                            .err()
+                            .expect("no login can complete")
+                    })
+                })
+                .collect();
+            attempts.into_iter().map(|a| a.join().unwrap()).collect()
+        });
+        server.join().unwrap();
+        for failure in failures {
+            assert!(matches!(failure.err, DbError::Timeout(_)), "{}", failure.err);
+            assert_eq!(failure.down_broker, None, "the broker has answered a login");
+        }
+    }
+
+    #[test]
+    fn kafka_failure_classification_round_dedup_and_uppercase_pool_key() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = KafkaWireClient::from_stream(
+            MaybeTlsStream::Plain(std::net::TcpStream::connect(addr).unwrap()),
+            "trajectdb-classify",
+        );
+        let b1 = "127.0.0.1:19092";
+
+        // On an accepted connection, only silence for a full try marks the broker.
+        client.call_started = Instant::now() - KAFKA_FULL_TRY_MIN;
+        for err in [
+            DbError::PermissionDenied("Kafka SASL authentication failed".into()),
+            DbError::Http("Kafka Fetch error_code=6".into()),
+            DbError::Io(io::ErrorKind::ConnectionReset.into()),
+            DbError::Io(io::ErrorKind::BrokenPipe.into()),
+            DbError::Io(io::ErrorKind::UnexpectedEof.into()),
+        ] {
+            assert_eq!(client.call_failure(b1, err).down_broker, None);
+        }
+        let timed_out = || DbError::Timeout("stream read deadline exceeded".into());
+        assert_eq!(
+            client.call_failure(b1, timed_out()).down_broker.as_deref(),
+            Some(b1)
+        );
+        client.answered = true;
+        assert_eq!(client.call_failure(b1, timed_out()).down_broker, None);
+        client.answered = false;
+        // A broker that has answered on another connection since the call started is up. An answer
+        // of another broker, or one from before the call, says nothing.
+        let answers = KafkaSessionPool::new();
+        client.last_answer = answers.last_answer(b1);
+        answers.last_answer("127.0.0.1:19093").note();
+        client.last_answer.note();
+        client.call_started = Instant::now();
+        std::thread::sleep(KAFKA_FULL_TRY_MIN);
+        assert_eq!(
+            client.call_failure(b1, timed_out()).down_broker.as_deref(),
+            Some(b1)
+        );
+        answers.last_answer(b1).note();
+        assert_eq!(client.call_failure(b1, timed_out()).down_broker, None);
+        client.call_started = Instant::now();
+        assert_eq!(client.call_failure(b1, timed_out()).down_broker, None);
+
+        // A refused connect marks the broker at once.
+        drop(client);
+        drop(listener);
+        let refused_cfg = KafkaClientConfig {
+            broker: addr.to_string(),
+            timeout_ms: 1_000,
+            allow_private_endpoints_for_test: true,
+            ..KafkaClientConfig::default()
+        };
+        let limits = KafkaCallLimits::from_timeout_ms(refused_cfg.timeout_ms);
+        let refused = KafkaWireClient::connect_for_source(&refused_cfg, None, limits, None)
+            .err()
+            .expect("connect to a closed port must fail");
+        assert_eq!(refused.down_broker, Some(addr.to_string()));
+
+        // Multiple threads reporting the same broker in one round count as a single failure.
+        let pool = KafkaSessionPool::new();
+        let r1 = pool.next_poll_round_id();
+        for _ in 0..8 {
+            let _ = pool.note_broker_unreachable_for_round("127.0.0.1:19999", r1, "refused".into());
+        }
+        assert_eq!(pool.broker_backoff_state("127.0.0.1:19999").unwrap().0, 1);
+        // A pause that ended within the same round starts again with the same count.
+        pool.expire_broker_backoff_for_test("127.0.0.1:19999");
+        assert!(pool.broker_backoff_state("127.0.0.1:19999").is_none());
+        let _ = pool.note_broker_unreachable_for_round("127.0.0.1:19999", r1, "refused".into());
+        assert_eq!(pool.broker_backoff_state("127.0.0.1:19999").unwrap().0, 1);
+        let r2 = pool.next_poll_round_id();
+        let _ = pool.note_broker_unreachable_for_round("127.0.0.1:19999", r2, "refused".into());
+        assert_eq!(pool.broker_backoff_state("127.0.0.1:19999").unwrap().0, 2);
+
+        // Uppercase coordinator hostname maps to the exact same BrokerPoolKey.
+        let cfg_upper = KafkaClientConfig {
+            broker: "LOCALHOST:9092".into(),
+            client_id: "trajectdb-case".into(),
+            use_tls: false,
+            tls_server_name: None,
+            sasl_plain: None,
+            timeout_ms: 1000,
+            allow_private_endpoints_for_test: true,
+        };
+        let mut cfg_lower = cfg_upper.clone();
+        cfg_lower.broker = "localhost:9092".into();
+        assert_eq!(
+            BrokerPoolKey::from_cfg(&cfg_upper),
+            BrokerPoolKey::from_cfg(&cfg_lower)
+        );
+    }
+
+    #[test]
+    fn kafka_call_limits_give_a_full_try_and_an_absolute_end() {
+        let started = Instant::now();
+        let short = KafkaCallLimits::from_timeout_ms(500);
+        assert_eq!(short.idle, Duration::from_millis(500));
+        assert_eq!(short.try_end(started), started + Duration::from_millis(1_500));
+        assert_eq!(short.call_end(started), started + Duration::from_secs(60));
+        // The server-side wait of a fetch is at most half of the longest wait for a byte.
+        assert_eq!(short.fetch_wait_ms(150), 150);
+        assert_eq!(short.fetch_wait_ms(500), 250);
+        assert_eq!(KafkaCallLimits::from_timeout_ms(1).fetch_wait_ms(150), 50);
+        // A long `timeout_ms` counts for the first byte too, up to the absolute end.
+        let long = KafkaCallLimits::from_timeout_ms(600_000);
+        assert_eq!(long.try_end(started), started + Duration::from_secs(60));
+        // The common end of a group of calls ends each of them.
+        let deadline = started + Duration::from_secs(1);
+        let commit = KafkaCallLimits {
+            deadline: Some(deadline),
+            ..short
+        };
+        assert_eq!(commit.try_end(started), deadline);
+        assert_eq!(commit.call_end(started), deadline);
+    }
+
+    #[test]
+    fn kafka_call_ends_at_its_absolute_end_while_data_still_arrives() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Announces a long answer and then sends one byte of it at a time for up to 5 seconds.
+        let peer = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.write_all(&1_000_000i32.to_be_bytes()).unwrap();
+            for _ in 0..250 {
+                if sock.write_all(&[0]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let mut client = KafkaWireClient::from_stream(
+            MaybeTlsStream::Plain(std::net::TcpStream::connect(addr).unwrap()),
+            "trajectdb-call-end",
+        );
+        client.set_call_limits(Some(KafkaCallLimits {
+            deadline: Some(Instant::now() + Duration::from_secs(1)),
+            ..KafkaCallLimits::from_timeout_ms(10_000)
+        }));
+        let err = client.metadata(None).unwrap_err();
+        assert!(matches!(err, DbError::Timeout(_)), "{err}");
+        assert!(client.answered, "the broker was still sending when the call ended");
+        drop(client);
+        peer.join().unwrap();
+    }
+
+    /// RecordBatch v2 with exactly these fields. A producer ID of `-1` means that there is none.
+    fn raw_batch_v2(
+        base_offset: i64,
+        last_offset_delta: i32,
+        attributes: i16,
+        producer_id: i64,
+        records_count: i32,
+        records: &[u8],
+    ) -> Vec<u8> {
+        let mut body = KafkaWireWriter::new();
+        body.write_i16(attributes);
+        body.write_i32(last_offset_delta);
+        body.write_i64(1_700_000_000_000); // base_timestamp
+        body.write_i64(1_700_000_000_000); // max_timestamp
+        body.write_i64(producer_id);
+        body.write_i16(0); // producer_epoch
+        body.write_i32(-1); // base_sequence
+        body.write_i32(records_count);
+        body.write_raw(records);
+        let body = body.into_bytes();
+        let mut batch = KafkaWireWriter::new();
+        batch.write_i64(base_offset);
+        batch.write_i32((4 + 1 + 4 + body.len()) as i32);
+        batch.write_i32(0); // partition_leader_epoch
+        batch.write_i8(2); // magic
+        batch.write_i32(crc32c(&body) as i32);
+        batch.write_raw(&body);
+        batch.into_bytes()
+    }
+
+    fn marker_batch(offset: i64, producer_id: i64, key: &[u8]) -> Vec<u8> {
+        // Length, attributes, timestamp delta, offset delta, key, value of 6 bytes, no headers.
+        let mut record = vec![0u8, 0, 0, (key.len() as u8) << 1];
+        record.extend_from_slice(key);
+        record.push(6 << 1);
+        record.extend_from_slice(&[0; 6]);
+        record.push(0);
+        record.insert(0, (record.len() as u8) << 1);
+        raw_batch_v2(offset, 0, 0x0030, producer_id, 1, &record)
+    }
+
+    fn transactional_batch(offset: i64, producer_id: i64) -> Vec<u8> {
+        // One record with an empty value and no key.
+        raw_batch_v2(offset, 0, 0x0010, producer_id, 1, &[12, 0, 0, 0, 1, 0, 0])
+    }
+
+    #[test]
+    fn kafka_compressed_empty_batches_move_the_consumed_offset() {
+        let streams: [(i16, &str, Vec<u8>); 6] = [
+            (0, "none", Vec::new()),
+            (1, "gzip", compress_kafka_gzip(&[]).unwrap()),
+            (2, "snappy", compress_kafka_snappy_xerial(&[])),
+            (2, "raw snappy", vec![0]),
+            (3, "lz4", compress_kafka_lz4_frame(&[])),
+            (4, "zstd", zstd::stream::encode_all(&[][..], 3).unwrap()),
+        ];
+        let mut cases: Vec<(String, Vec<u8>)> = streams
+            .into_iter()
+            .map(|(codec, name, stream)| {
+                (name.to_string(), raw_batch_v2(10, 5, codec, -1, 0, &stream))
+            })
+            .collect();
+        // Log compaction can leave a batch that names a codec and has no payload at all.
+        for codec in 1..=4 {
+            cases.push((
+                format!("codec {codec} without a payload"),
+                raw_batch_v2(10, 5, codec, -1, 0, &[]),
+            ));
+        }
+        for (name, mut raw) in cases {
+            let decode = |raw: &[u8], min_offset, lso| {
+                decode_record_batches_resumable_filtered(raw, min_offset, lso, &[])
+                    .unwrap_or_else(|e| panic!("{name}: {e}"))
+            };
+            for min_offset in [10, 13] {
+                let empty = decode(&raw, min_offset, Some(16));
+                assert!(empty.records.is_empty(), "{name}");
+                assert_eq!(empty.highest_consumed_offset, Some(15), "{name}");
+            }
+            assert_eq!(decode(&raw, 10, None).highest_consumed_offset, Some(15), "{name}");
+            // The last stable offset is inside of the empty range.
+            assert_eq!(decode(&raw, 10, Some(15)).highest_consumed_offset, None, "{name}");
+            // The batch behind the empty one is read in the same fetch.
+            raw.extend_from_slice(&raw_batch_v2(16, 0, 0, -1, 1, &[12, 0, 0, 0, 1, 0, 0]));
+            let both = decode(&raw, 10, Some(17));
+            assert_eq!(both.records.len(), 1, "{name}");
+            assert_eq!(both.highest_consumed_offset, Some(16), "{name}");
+        }
+    }
+
+    #[test]
+    fn kafka_only_an_abort_marker_ends_an_aborted_range() {
+        const ABORT: [u8; 4] = [0, 0, 0, 0];
+        const COMMIT: [u8; 4] = [0, 0, 0, 1];
+        let aborted = [KafkaAbortedTransaction {
+            producer_id: 7,
+            first_offset: 0,
+        }];
+        let read = |marker: Vec<u8>| {
+            let raw = [transactional_batch(0, 7), marker, transactional_batch(2, 7)].concat();
+            decode_record_batches_resumable_filtered(&raw, 0, Some(3), &aborted)
+        };
+        let offsets = |marker: Vec<u8>| -> (Vec<i64>, usize, Option<i64>) {
+            let decoded = read(marker).unwrap();
+            (
+                decoded.records.iter().map(|r| r.offset).collect(),
+                decoded.aborted_skipped,
+                decoded.highest_consumed_offset,
+            )
+        };
+        assert_eq!(offsets(marker_batch(1, 7, &ABORT)), (vec![2], 1, Some(2)));
+        // A later version of the key can have more fields.
+        assert_eq!(offsets(marker_batch(1, 7, &[0, 1, 0, 0, 9])), (vec![2], 1, Some(2)));
+        // These do not end the range: a commit, an unknown type, the abort of another producer, and
+        // a marker that log compaction has removed.
+        for marker in [
+            marker_batch(1, 7, &COMMIT),
+            marker_batch(1, 7, &[0, 0, 0, 5]),
+            marker_batch(1, 8, &ABORT),
+            raw_batch_v2(1, 0, 0x0030, 7, 0, &[]),
+        ] {
+            assert_eq!(offsets(marker), (vec![], 2, Some(2)));
+        }
+        // A key that cannot be read stops the partition instead of guessing what is committed.
+        for key in [&[][..], &[0, 0, 0], &[0xff, 0xff, 0, 0]] {
+            assert!(
+                matches!(read(marker_batch(1, 7, key)), Err(DbError::Corruption(_))),
+                "{key:?}"
+            );
+        }
+        // Without an aborted transaction there is nothing to decide.
+        let raw = marker_batch(1, 7, &[]);
+        let decoded = decode_record_batches_resumable_filtered(&raw, 0, Some(3), &[]).unwrap();
+        assert_eq!(decoded.highest_consumed_offset, Some(1));
+    }
+
+    #[test]
+    fn kafka_consumed_offset_stays_below_the_last_stable_offset() {
+        let aborted = [KafkaAbortedTransaction {
+            producer_id: 7,
+            first_offset: 0,
+        }];
+        // Whole batches that are skipped: an aborted one, a control batch and an empty one.
+        for (attributes, producer_id) in [(0x0010, 7), (0x0030, 9), (0, -1)] {
+            let raw = raw_batch_v2(0, 5, attributes, producer_id, 0, &[]);
+            let consumed = |lso| {
+                decode_record_batches_resumable_filtered(&raw, 0, Some(lso), &aborted)
+                    .unwrap()
+                    .highest_consumed_offset
+            };
+            assert_eq!(consumed(6), Some(5), "attributes {attributes:#06x}");
+            for lso in 0..=5 {
+                assert_eq!(consumed(lso), None, "attributes {attributes:#06x}, lso {lso}");
+            }
+        }
+    }
+
+    #[test]
+    fn kafka_old_message_sets_are_read_up_to_the_last_stable_offset() {
+        let message = |magic: u8, offset: i64| {
+            let mut body = KafkaWireWriter::new();
+            body.write_i8(magic as i8);
+            body.write_i8(0); // attributes
+            if magic == 1 {
+                body.write_i64(1_700_000_000_000);
+            }
+            body.write_nullable_bytes(None).unwrap();
+            body.write_nullable_bytes(Some(b"value")).unwrap();
+            let body = body.into_bytes();
+            let mut entry = KafkaWireWriter::new();
+            entry.write_i64(offset);
+            entry.write_i32((4 + body.len()) as i32);
+            entry.write_i32(crc32_ieee(&body) as i32);
+            entry.write_raw(&body);
+            entry.into_bytes()
+        };
+        for magic in [0u8, 1] {
+            let raw: Vec<u8> = (0..4).flat_map(|offset| message(magic, offset)).collect();
+            let read = |lso| {
+                let decoded =
+                    decode_record_batches_resumable_filtered(&raw, 1, lso, &[]).unwrap();
+                (decoded.records.len(), decoded.highest_consumed_offset)
+            };
+            assert_eq!(read(None), (3, Some(3)), "magic {magic}");
+            assert_eq!(read(Some(4)), (3, Some(3)), "magic {magic}");
+            assert_eq!(read(Some(3)), (2, Some(2)), "magic {magic}");
+            assert_eq!(read(Some(1)), (0, None), "magic {magic}");
+            assert_eq!(read(Some(0)), (0, None), "magic {magic}");
+        }
+    }
+
+    /// How a TLS broker of [`silent_tls_broker`] behaves before it goes silent.
+    #[derive(Clone, Copy, PartialEq)]
+    enum TlsBroker {
+        /// Sends only a part of the TLS handshake.
+        PartOfHandshake,
+        /// Completes the TLS handshake, which includes session tickets.
+        Handshake,
+        /// Sends four bytes of an answer as well.
+        PartOfAnswer,
+    }
+
+    fn silent_tls_broker(
+        behavior: TlsBroker,
+    ) -> (KafkaClientConfig, TlsClientConfig, std::thread::JoinHandle<()>) {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let server = crate::crypto::tls::TlsServerConfig::from_pem_bytes(
+            cert.cert.pem().as_bytes(),
+            cert.key_pair.serialize_pem().as_bytes(),
+            None,
+        )
+        .unwrap();
+        let client = TlsClientConfig::from_pem_bytes(cert.cert.pem().as_bytes(), None).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let cfg = KafkaClientConfig {
+            broker: listener.local_addr().unwrap().to_string(),
+            client_id: "tls-silence".into(),
+            use_tls: true,
+            tls_server_name: Some("localhost".into()),
+            sasl_plain: None,
+            timeout_ms: 100,
+            allow_private_endpoints_for_test: true,
+        };
+        let broker = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            if behavior == TlsBroker::PartOfHandshake {
+                // The header of a handshake record of 100 bytes and nothing else.
+                sock.write_all(&[22, 3, 3, 0, 100]).unwrap();
+                let _ = sock.read_to_end(&mut Vec::new());
+                return;
+            }
+            let mut tls = server.accept(sock).unwrap();
+            let mut buf = [0u8; 1024];
+            let wait = || Some(Instant::now() + Duration::from_secs(20));
+            if behavior == TlsBroker::PartOfAnswer {
+                tls.read_chunk_with_deadline_cancel(&mut buf, wait(), None).unwrap();
+                tls.write_all_with_deadline_cancel(&[0, 0, 0, 100], wait(), None).unwrap();
+                tls.flush_with_deadline_cancel(wait(), None).unwrap();
+            }
+            // Keep the connection open until the client gives up.
+            while matches!(tls.read_chunk_with_deadline_cancel(&mut buf, wait(), None), Ok(1..)) {}
+        });
+        (cfg, client, broker)
+    }
+
+    /// Only decrypted data shows that a TLS broker works. One that goes silent during or after the
+    /// TLS handshake is down, although it has sent handshake messages and session tickets.
+    #[test]
+    fn kafka_tls_broker_without_any_data_is_down() {
+        let limits = KafkaCallLimits::from_timeout_ms(100);
+        let call = |behavior, login: bool| -> KafkaCallFailure {
+            let (mut cfg, tls_cfg, broker) = silent_tls_broker(behavior);
+            if login {
+                cfg.sasl_plain = Some(KafkaSaslPlain {
+                    username: "user".into(),
+                    password: SecretString::new("password"),
+                });
+            }
+            let pool = KafkaSessionPool::new();
+            let started = Instant::now();
+            let failure =
+                match KafkaWireClient::connect_for_source(&cfg, Some(&tls_cfg), limits, Some(&pool))
+                {
+                    Err(failure) => failure,
+                    Ok(mut client) => {
+                        let err = client.metadata(None).unwrap_err();
+                        assert!(client.unfinished);
+                        client.call_failure(&cfg.broker, err)
+                    }
+                };
+            assert!(matches!(failure.err, DbError::Timeout(_)), "{}", failure.err);
+            assert!(started.elapsed() < Duration::from_secs(10));
+            broker.join().unwrap();
+            if let Some(down) = &failure.down_broker {
+                assert_eq!(*down, cfg.broker);
+            }
+            failure
+        };
+        std::thread::scope(|scope| {
+            for (behavior, login, down) in [
+                (TlsBroker::PartOfHandshake, false, true),
+                (TlsBroker::Handshake, true, true),
+                (TlsBroker::Handshake, false, true),
+                (TlsBroker::PartOfAnswer, true, false),
+                (TlsBroker::PartOfAnswer, false, false),
+            ] {
+                let call = &call;
+                scope.spawn(move || {
+                    assert_eq!(call(behavior, login).down_broker.is_some(), down, "{login}");
+                });
+            }
+        });
+    }
+
+    fn pool_test_cfg(broker: &str, client_id: &str) -> KafkaClientConfig {
+        KafkaClientConfig {
+            broker: broker.into(),
+            client_id: client_id.into(),
+            allow_private_endpoints_for_test: true,
+            ..KafkaClientConfig::default()
+        }
+    }
+
+    #[test]
+    fn kafka_pool_gives_a_connection_only_to_its_own_source_and_only_when_usable() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let broker = listener.local_addr().unwrap().to_string();
+        let (cfg_a, cfg_b) = (pool_test_cfg(&broker, "a"), pool_test_cfg(&broker, "b"));
+        let connect = || {
+            let stream = MaybeTlsStream::Plain(std::net::TcpStream::connect(&broker).unwrap());
+            (KafkaWireClient::from_stream(stream, "a"), listener.accept().unwrap())
+        };
+        let pool = KafkaSessionPool::new();
+        let (client, _peer) = connect();
+        pool.checkin(&cfg_a, client);
+        assert!(pool.take_idle(&cfg_b).is_none(), "the connection belongs to source a");
+        let client = pool.take_idle(&cfg_a).expect("source a must get its connection back");
+        assert_eq!(client.client_id, "a");
+
+        // The answer to an earlier request may still arrive on this connection.
+        let mut late = client;
+        late.set_call_limits(Some(KafkaCallLimits {
+            deadline: Some(Instant::now() + Duration::from_millis(50)),
+            ..KafkaCallLimits::from_timeout_ms(100)
+        }));
+        assert!(matches!(late.metadata(None), Err(DbError::Timeout(_))));
+        assert!(matches!(late.metadata(None), Err(DbError::Io(_))));
+        pool.checkin(&cfg_a, late);
+        assert_eq!(pool.idle_bucket_count(), 0);
+
+        // Dropping one source closes its own connections only.
+        let ((client_a, _peer_a), (client_b, _peer_b)) = (connect(), connect());
+        pool.checkin(&cfg_a, client_a);
+        pool.checkin(&cfg_b, client_b);
+        pool.clear_source_state("a", &[], &[]);
+        assert!(pool.take_idle(&cfg_a).is_none());
+        assert!(pool.take_idle(&cfg_b).is_some());
+    }
+
+    /// The mark of a broker stays while a live source uses the broker, whether the source has it in
+    /// its own list or found it as a leader or as the coordinator of its group.
+    #[test]
+    fn kafka_broker_mark_stays_while_a_live_source_uses_the_broker() {
+        let (down, seed) = ("127.0.0.1:19101", "127.0.0.1:19102");
+        let seeds = vec![seed.to_string()];
+        let cfg = pool_test_cfg(seed, "live");
+        let clear = |pool: &KafkaSessionPool, live: &[Vec<String>]| {
+            let _ = pool.note_broker_unreachable(down, "refused".into());
+            pool.clear_source_state("dropped", &[down.to_string()], live);
+            pool.check_broker_backoff(down).is_none()
+        };
+
+        let pool = KafkaSessionPool::new();
+        assert!(clear(&pool, &[]));
+        assert!(clear(&pool, std::slice::from_ref(&seeds)));
+        assert!(!clear(&pool, &[seeds.clone(), vec![down.to_string()]]));
+
+        let route = TopicRouteSnapshot {
+            fetched_at: Instant::now(),
+            supports_metadata: true,
+            partitions: vec![0],
+            leaders: HashMap::from([(0, down.to_string())]),
+        };
+        let key = (seeds.clone(), "topic".to_string(), KafkaPoolScopeKey::from_cfg(&cfg));
+        pool.meta_cache.write().unwrap().insert(key, route);
+        assert!(!clear(&pool, std::slice::from_ref(&seeds)), "leader of a live source");
+        assert!(clear(&pool, &[]), "the cached leader belongs to no live source");
+
+        let pool = KafkaSessionPool::new();
+        let coordinator = KafkaCoordinator {
+            node_id: 1,
+            host: "127.0.0.1".into(),
+            port: 19101,
+        };
+        pool.cache_coordinator(&seeds, "group", &cfg, coordinator);
+        assert!(!clear(&pool, std::slice::from_ref(&seeds)), "coordinator of a live source");
+        assert!(clear(&pool, &[]));
+    }
+
+    #[test]
+    fn kafka_lookups_share_the_time_limit_of_a_commit() {
+        let now = Instant::now();
+        let commit = |secs| KafkaCallLimits {
+            deadline: Some(now + Duration::from_secs(secs)),
+            ..KafkaCallLimits::from_timeout_ms(10_000)
+        };
+        let share = |secs, calls| {
+            let end = commit(secs).share_of(calls).deadline.unwrap();
+            end.duration_since(now).as_secs_f64()
+        };
+        assert!((share(9, 3) - 3.0).abs() < 0.5);
+        assert!((share(9, 1) - 9.0).abs() < 0.5);
+        // Never shorter than the least full try, and never longer than the common end.
+        assert!((share(9, 100) - 1.5).abs() < 0.5);
+        assert!((share(1, 3) - 1.0).abs() < 0.1);
+        // Without a common end, every call has its own full try.
+        assert!(KafkaCallLimits::from_timeout_ms(500).share_of(3).deadline.is_none());
     }
 }

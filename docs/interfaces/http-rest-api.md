@@ -781,32 +781,89 @@ set `--allow-private-stream-brokers` on each startup. Registration rejects disal
 addresses with `403`. The consumer checks hostnames at connection time. Link-local and cloud
 metadata addresses remain blocked.
 
-Kafka connects to `brokers[0]` for partition fetches and discovers the consumer-group
-coordinator via `FindCoordinator` (API key `10`), routing `OffsetFetch` (API key `9`) and
-`OffsetCommit` (API key `8`, v2) to the discovered coordinator (or falling back to `brokers[0]`
-when the broker-advertised coordinator address is unreachable, such as behind a TCP proxy or
-port-forward). Transient coordinator errors (`COORDINATOR_LOAD_IN_PROGRESS` = `14`,
-`COORDINATOR_NOT_AVAILABLE` = `15`, `NOT_COORDINATOR` = `16`) trigger bounded retries and
-coordinator refresh. Omitted `partitions` defaults to `[0]`. Specify every partition you want
-to read, for example `[0, 1, 2]`. For JetStream, provision a durable pull consumer with
-explicit acknowledgements.
+Kafka queries `Metadata` (API key `3`) to discover partition leaders and routes each
+partition's `ListOffsets` and `Fetch` requests directly to its leader broker over pooled
+persistent connections, refreshing metadata automatically on leader changes
+(`UNKNOWN_TOPIC_OR_PARTITION` = `3`, `LEADER_NOT_AVAILABLE` = `5`,
+`NOT_LEADER_OR_FOLLOWER` = `6`). If the advertised leader cannot be reached, for example
+behind a port-forward, the configured brokers are asked instead. If such a broker answers that
+it is not the leader, the metadata is refreshed once more, so a new leader is used at once.
+Consumer-group offset state
+uses `FindCoordinator` (API key `10`), routing `OffsetFetch` (API key `9`) and `OffsetCommit`
+(API key `8`, v2) to the discovered coordinator (or to the broker that the partition is read
+from when the advertised address cannot be used). Transient coordinator errors
+(`14`/`15`/`16`) trigger bounded retries and coordinator refresh. If the broker that is asked
+for the coordinator stays silent or closes the connection, the other configured brokers are
+asked. Fetches request `read_committed` (`isolation_level = 1`) and filter aborted transactional
+batches using the broker's aborted-transaction list, the abort markers in the log and
+`last_stable_offset`. Offsets at or above `last_stable_offset` are never consumed.
+
+When `partitions` is omitted or empty, partitions are discovered from broker metadata. If
+metadata is unavailable, the source keeps the last discovered list, or reads only partition
+`0` if there is none. A source polls up to 16 partitions at the same time, or one after
+another if metadata is unavailable. Create the topic before you register its source: a cluster
+with `auto.create.topics.enable` turned on creates a missing topic when its metadata is requested.
+
+For a Kafka source, `timeout_ms` is used for two limits:
+
+- **Poll round:** `timeout_ms`, but between `200` and `10000` ms, only decides whether the round
+  still starts the next partitions. Unless the source is paused after a failure, every round
+  starts at least one partition. A partition that has started is not cut short by the end of
+  the round, and a batch that was fetched is never thrown away because of the time it took.
+- **Broker calls:** once a broker has started to answer, `timeout_ms` (at least `100` ms) is the
+  longest wait without a single new byte. A slow answer is read for as long as data arrives.
+  A connection attempt, and the wait for the first byte of an answer, get `timeout_ms` but at
+  least `1500` ms. Over TLS, only decrypted data ends this first wait, not a handshake message
+  or a session ticket. Each call ends after 60 seconds in any case, even if data still arrives.
+
+Partitions save their offsets one after another. `OffsetCommit` has its own limit of
+`timeout_ms`, but at least `5000` and at most `10000` ms. It starts when it is the partition's
+turn, so neither a slow save nor the wait for other partitions uses it up. Registering or
+dropping a source and rotating the encryption key do not wait for a broker.
+
+If the round is over before every partition had its turn, the others are reported with
+`deferred: true`, and the next round starts with the first of them. This is not an error and
+does not pause a broker. A partition that gets no turn in three rounds in a row is also
+reported as `stalled`, with a `last_error`, until it is read again. A longer `timeout_ms` lets
+each round start more partitions.
+
+A broker is paused for every source, for 15 seconds at first and for up to 60 seconds, only
+when it is down: its name does not resolve, it cannot be reached, or it sends no data at all, on
+any connection, during a full wait. The brokers that are asked during an offset commit share its
+time limit, so there a full wait can be shorter than `timeout_ms`, but never shorter than `1500`
+ms. Over TLS, a finished handshake alone is not data. Dropping a
+source or registering it again ends the pause of its brokers, except for a broker that another
+enabled source uses. Any other failure, such as a rejected login or a connection
+that the broker closes, affects only the source that had it. A source is paused for the same
+time when none of its brokers can be used.
+
+Sources created on `v1.13.2` without `partitions` persisted `partitions: [0]`; re-`POST` the
+source with the same `source_id` and `partitions` omitted (or `[]`) to enable automatic
+discovery of all topic partitions. Before going back to `v1.13.2`, register each source that
+has an empty `partitions` list again with an explicit list, for example `[0, 1, 2]`. That
+version reads only partition `0` of a source with an empty list.
+
+For JetStream, provision a durable pull consumer with explicit acknowledgements.
 
 Read `GET /api/v1/streaming/sources` to distinguish a stalled source from a
 source that skipped malformed messages.
 
 | Field | Meaning |
 | --- | --- |
-| `stalled` | A poll failed, for example during connection, ingestion, checkpoint staging, or broker acknowledgement. The status clears only after a successful poll. For Kafka, the client discovers the group coordinator via `FindCoordinator` (API key `10`) and retries transient coordinator errors (`14`/`15`/`16`) with coordinator refresh (falling back to `brokers[0]` if the advertised coordinator host is unreachable); if `OffsetCommit` still fails after retries, `stalled` stays `true` and offsets do not advance. |
+| `stalled` | A poll failed, for example during connection, ingestion, checkpoint staging, or broker acknowledgement. The status clears only after a successful poll. For Kafka, leader routing and group coordinator retries run with bounded refreshes; if `OffsetCommit` still fails after retries, `stalled` stays `true` and offsets do not advance. A Kafka partition that gets no turn in three poll rounds in a row is `stalled` too, until it is read again. |
 | `skipped_count` | Persisted count of messages skipped for permanent decoding errors across the source. A multi-span message counts once. |
-| `last_error` | A current poll failure, otherwise the most recent persisted decode error, or `null`. |
-| `partition_status` | Per-partition status with the same fields, plus `partition`, `next_offset` and `last_skipped_offset` when available. JetStream uses partition 0 and one-based stream sequences. |
+| `last_error` | The reason for `stalled`, otherwise the most recent persisted decode error, or `null`. |
+| `lag` | Aggregate Kafka consumer lag (`sum(max(high_watermark - next_offset, 0))`) across partitions once a high watermark has been observed. |
+| `deferred_partitions` | Number of Kafka partitions that had no turn in the last poll round because `timeout_ms` was over. The next round starts with the first of them. |
+| `partition_status` | Per-partition status with the same fields, plus `partition`, `deferred` (`true` when the partition had no turn in the last poll round), `next_offset`, `high_watermark`, `lag`, and `last_skipped_offset` when available. JetStream uses partition 0 and one-based stream sequences. |
 
 For JSON, OTLP JSON, OTLP protobuf and auto-detected payloads, a decoding failure
 discards the whole malformed message. The consumer records the error class and
 position without saving the original payload. It ingests the other messages,
 then commits Kafka offsets via `OffsetCommit` v2 to the discovered group
-coordinator (or `brokers[0]` when the advertised coordinator is unreachable;
-for JetStream it sends `+TERM` for malformed messages and `+ACK` for valid ones).
+coordinator (or to the broker that the partition is read from when the advertised
+coordinator is unreachable; for JetStream it sends `+TERM` for malformed messages
+and `+ACK` for valid ones).
 If `OffsetCommit` fails after bounded coordinator discovery/refresh retries,
 `stalled` stays `true` and neither the broker offset nor the local checkpoint
 (`next_offset`, `skipped_count`, `last_skipped_offset`) advances. Preserve a
@@ -814,13 +871,14 @@ broker-side copy if you need to recover bad input.
 
 The consumer waits for local WAL fsync or synchronous S3 publication, including
 when ordinary requests use `--stateless-s3-durability async`. It writes and syncs
-the staged checkpoint before acknowledging the broker, then publishes that file.
+a staged checkpoint before acknowledging the broker, and after that writes and publishes
+the checkpoint together with any change that was made to the sources meanwhile.
 An ingest, staging, or broker-acknowledgement failure (including a Kafka
 `OffsetCommit` error such as `NOT_COORDINATOR`) leaves the staged checkpoint
 unpublished and local offsets unchanged. Valid spans from the batch were already
 ingested before the commit attempt, so delivery is at least once; retries use
-deterministic span IDs. A crash between broker acknowledgement and local file
-publication can leave local status behind the broker.
+deterministic span IDs. A crash or a failed write between broker acknowledgement and local
+file publication can leave local status behind the broker.
 
 Re-registering an existing `source_id` preserves local checkpoints, registration
 generation, and deterministic ID scope when only consumer identity changes
