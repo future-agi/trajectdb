@@ -477,19 +477,20 @@ impl<'a> Snapshot<'a> {
 
     // Remote segments use manifest order and the storage reader's version/delete
     // coercions before the executor's tombstone check.
-    fn rank(&self, order: u64, sp: &Span) -> ((u64, bool, u64), bool) {
+    fn rank(&self, order: u64, sp: &Span) -> Result<((u64, bool, u64), bool)> {
         if self.db.is_stateless_s3() && order != u64::MAX {
             let deleted = sp.is_lww_deleted();
-            ((sp.lww_version(), deleted, order), !deleted && !span_is_lww_deleted(sp))
+            Ok(((sp.lww_version(), deleted, order), !deleted && !span_is_lww_deleted(sp)))
         } else {
             let ver = span_lww_version(sp);
             let deleted = span_is_lww_deleted(sp);
-            let tombstoned = self
-                .tombstones
-                .as_ref()
-                .and_then(|t| t.get(&sp.lww_key(), self.tomb_kr.as_ref()).ok().flatten())
-                .is_some_and(|tv| ver <= tv);
-            ((ver, deleted, order), !deleted && !tombstoned)
+            let tombstoned = match self.tombstones.as_ref() {
+                Some(t) => t
+                    .get(&sp.lww_key(), self.tomb_kr.as_ref())?
+                    .is_some_and(|tv| ver <= tv),
+                None => false,
+            };
+            Ok(((ver, deleted, order), !deleted && !tombstoned))
         }
     }
 
@@ -508,7 +509,7 @@ impl<'a> Snapshot<'a> {
         // Released on every exit, including a budget or cancellation error.
         let mut scratch = QueryScratch::new(self.qctx);
         let scanned = self.visit(Scope::Traces(ids), |order, sp| {
-            let (rank, live) = self.rank(order, sp);
+            let (rank, live) = self.rank(order, sp)?;
             let value = || live.then(|| project(sp));
             match winners.entry(sp.lww_key()) {
                 std::collections::hash_map::Entry::Occupied(mut e) => {
@@ -545,7 +546,7 @@ impl<'a> Snapshot<'a> {
         let mut keep = Vec::new();
         let mut charged = 0;
         let mut scanned = self.visit(Scope::Catalog, |order, sp| {
-            let (rank, live) = self.rank(order, sp);
+            let (rank, live) = self.rank(order, sp)?;
             let candidate = live && visible(sp, self.policies);
             // A visit processes each source contiguously. Update the source map
             // only at its first row and its first hidden row.
@@ -606,7 +607,7 @@ impl<'a> Snapshot<'a> {
                         last = Some(order);
                     }
                     if let Some((best, ordinal)) = winners.get_mut(&sp.lww_key()) {
-                        let (rank, live) = self.rank(order, sp);
+                        let (rank, live) = self.rank(order, sp)?;
                         if rank >= *best {
                             *best = rank;
                             keep[*ordinal] = live && visible(sp, self.policies);
@@ -628,7 +629,7 @@ impl<'a> Snapshot<'a> {
             let mut flags = keep.iter();
             let mismatch = || DbError::Corruption("catalog snapshot changed during replay".into());
             self.visit(Scope::Catalog, |order, sp| {
-                if self.rank(order, sp).1 && visible(sp, self.policies)
+                if self.rank(order, sp)?.1 && visible(sp, self.policies)
                     && *flags.next().ok_or_else(mismatch)?
                 {
                     catalog.observe(order, sp, self)?;

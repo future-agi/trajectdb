@@ -67,6 +67,7 @@ DEFAULTS = {
     "nvme-cache-max-mb": "Alias of --nvme-cache-mb", "object-store-prefix": "trajectdb",
     "object-store-publish-interval-ms": "1,000 ms (0 disables)",
     "multi-raft-heartbeat-ms": "40 ms", "multi-raft-election-timeout-ms": "300 ms",
+    "multi-raft-max-connections-per-address": "192",
     "max-fanin-mb": "64 MiB", "shard-connect-timeout-ms": "1,500 ms",
     "pg-port": "5432", "pg-tls-mode": "prefer", "pg-db": "postgres", "pg-user": "postgres", "compat-columns": "peerdb",
     "max-tx-buffer-mb": "64 MiB", "max-tx-buffer-ops": "250,000 operations",
@@ -533,7 +534,7 @@ Choose a separate checkpoint per slot. Checkpoint encryption is optional and per
 - **PostgreSQL TLS & Auth Caveats:** `require`, `verify-ca`, and `verify-full` (and `prefer` when it upgrades to TLS) all enforce strict WebPKI CA + hostname verification (`verify-full`) via `rustls`; pass `--pg-ca-cert` for AWS RDS, GCP Cloud SQL, or self-signed CAs. PostgreSQL client-cert mTLS is **not** supported.
 - **Reserved Table Names & Identifiers:** Built-in TrajectDB table names (`spans`, `traces`, `scores`, `annotations`, `users`, `conversations`, `experiments`, `attribute_catalog`, `observations`, `tracer_observation_span`, among others) require `--target-prefix` (e.g., `--target-prefix pg_`). Identifiers must match ASCII `[a-zA-Z_][a-zA-Z0-9_]{0,62}` (slot names `[a-z0-9_]{1,63}`).
 - **KMS Scope:** Static KMS keyrings (`--kms-key-file` / `--kms-key-env`) are optional and off by default; external Vault/AWS/GCP KMS providers are not yet wired into `pg-mirror`.
-- **Partitioned Tables:** Require a PostgreSQL 13+ publication created `WITH (publish_via_partition_root = true)`. Pre-create it, or pass `--publish-via-partition-root` with `--auto-create-publication`.
+- **Partitioned Tables:** Require a publication created `WITH (publish_via_partition_root = true)`. Pre-create it, or pass `--publish-via-partition-root` with `--auto-create-publication`.
 - **`--verify-parity` Scope:** Non-atomic, row-count-only point-in-time check; best run on quiesced or low-churn tables.
 
 ## Local and remote maintenance {#maintenance}
@@ -598,10 +599,13 @@ trajectdb restore --backup /backups/snap-2026-06-01 --data-dir /var/lib/trajectd
 
 Runs a comprehensive diagnostic health check against a live server (`GET /api/v1/admin/doctor`) or a local data directory (`--data-dir`), reporting binary version, storage stats, table & part counts, `CHECK TABLE` pass/fail across `spans` and every custom table, applied migration count, auth/KMS configuration status, and disk usage. Exits `1` if any integrity check fails.
 
+With `--downgrade-check` it also exits `1` while the node has a materialized view that must be rebuilt before a return to an earlier release, and prints the statement to run. Run it against every replica of every shard: it refuses the report of a coordinator, which covers one replica per shard. See [downgrade and rollback](../operations/upgrades.md#rollback).
+
 <!-- illustrative -->
 ```bash
 trajectdb doctor --url https://db.internal:4318 --api-key-file "$ADMIN_KEY_FILE"
 trajectdb doctor --data-dir /var/lib/trajectdb
+trajectdb doctor --url https://shard-0-replica-1.internal:4318 --api-key-file "$ADMIN_KEY_FILE" --downgrade-check
 ```
 
 ### `trajectdb compact`, `check-table`, `scrub`, `stats`, and `ingest`
@@ -654,7 +658,9 @@ Native persistent opens, including encrypted opens, reserve both the snapshot an
 until the handle closes. A competing persistent open from the CLI or an SDK fails
 immediately with `already open`. When a WAL exists, even `stats`, `query`,
 `sync-manifest` and `export-ndjson` open the database for recovery. Close the owner
-first. Flushing or checkpointing does not release ownership. A Rust clone is detached
+first. `ingest-ndjson --wal` stores each line as it arrives and owns the file until its
+input ends. Without `--wal` it reads the whole input first, up to 256 MiB, and stores it
+at once. Flushing or checkpointing does not release ownership. A Rust clone is detached
 from the file. After its original owner writes or checkpoints, the stale clone
 rejects writes and checkpoints.
 
@@ -672,7 +678,7 @@ Build the edge CLI and libraries for local storage, encrypted snapshots and peer
 
 An Edge file has a **256 MiB uncompressed snapshot limit** and **32 MiB WAL record limit** (up to 256 MiB plus 1 KiB WAL size). Telemetry writes check capacity before appending, so a write may return `edge store full` before the file reaches its nominal limit. Existing records stay in place. Export and rotate to a fresh path when the store fills. Checkpointing frees WAL space while retaining snapshot records.
 
-Applying a peer sync page writes one WAL record for each Merkle node it adds, including nodes whose spans arrive on a later page, so a later turn that extends a synced conversation still replays after a crash. Readers from before this record type refuse such a WAL instead of skipping it. Before downgrading, open the file with the current binary and run a checkpoint.
+Applying a peer sync page writes one WAL record for each Merkle node it adds, including nodes whose spans arrive on a later page, so a later turn that extends a synced conversation still replays after a crash. Readers from before this record type refuse such a WAL instead of skipping it. They also refuse a flight recorder record that refers to earlier upload acknowledgements instead of repeating them. Before downgrading, open the file with the current binary and run a checkpoint.
 
 The native C and C++ open calls use a 4 MiB initial checkpoint interval when the threshold argument is zero. With automatic checkpoints enabled, the interval grows to at least one quarter of the estimated snapshot size once the estimate reaches 4 MiB. A zero interval set later via `configure_wal` disables automatic checkpoints. Use `wal_sync` or flush the WAL to request disk sync. Acknowledgment with buffered writes alone does not guarantee power-loss durability.
 
@@ -881,6 +887,8 @@ LIMITS = [
     ("server/grpc", "MAX_FLIGHT_INGEST_BYTES", "Flight DoPut", "MiB", "Reduce the batch size."),
     ("engine", "max_entries", "Idempotency-Key cache", "entries", "Old entries can be evicted during subsequent checks."),
     ("engine", "ttl", "Completed response retention", "s", "A later retry can execute again. Restart clears the cache."),
+    ("engine", "MAX_LIVE_GRPO_ROLLOUTS_PER_TENANT", "Live GRPO stream runs", "runs", "Per tenant, runs and rewarded spans together. The oldest leave the stream first; the stored signals stay."),
+    ("engine", "MAX_LIVE_SIGNAL_KEYS_PER_TENANT", "Live GRPO stream signals", "signal keys", "Per tenant. The oldest runs leave the stream first; the stored signals stay."),
     ("engine", "MAX_INMEM_FULLTEXT_DOCS", "Hot full-text index", "documents", "An incomplete index can require a scan."),
     ("engine", "MAX_AUTO_SKETCH_HNSW_NODES", "Automatic sketch index", "nodes", "Automatic indexing stops. Explicit vectors have separate behavior."),
     ("engine", "MAX_EXPLICIT_PARTITION_DIMS", "Explicit HNSW dimension partitions", "dimensions", "Distinct non-default explicit vector dimensions indexed in HNSW; REST searches for skipped dimensions return HTTP 400."),

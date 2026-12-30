@@ -314,7 +314,7 @@ fn test_p0_2_tewe_ct_len_tamper_no_wipe_sequence_atomic_and_cross_epoch() {
             "{label}: Frame 1 must NOT remain mutated after rejection"
         );
         assert_eq!(probe.wal_stats().wal_seq, 0);
-        assert!(probe.export_wal_bytes().is_empty());
+        assert!(probe.export_wal_bytes().unwrap().is_empty());
     }
 
     // 2C. Atomic staging rollback on Frame 2 Poly1305 tag tamper:
@@ -337,7 +337,7 @@ fn test_p0_2_tewe_ct_len_tamper_no_wipe_sequence_atomic_and_cross_epoch() {
         "atomic staging must NOT leak Frame 1 memory when Frame 2 fails Poly1305"
     );
     assert_eq!(atomic_db.wal_stats().wal_seq, 0);
-    assert!(atomic_db.export_wal_bytes().is_empty());
+    assert!(atomic_db.export_wal_bytes().unwrap().is_empty());
 
     // 2D. Cross-Epoch Binding: checkpoint advances `wal_encryption_epoch` (1 -> 2) and persists it
     // inside the encrypted snapshot; replaying an epoch-1 frame against an epoch-2 DB MUST FAIL CLOSED!

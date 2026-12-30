@@ -290,3 +290,106 @@ fn corrupt_stateless_manifest_reports_not_ready_and_the_latch_metric() {
     assert!(!body.contains(prefix), "/readyz must not name object-store keys: {body}");
     assert_eq!(latched(&db).as_deref(), Some("1"));
 }
+
+/// `UPDATE` and `DELETE FROM` on a custom table rewrite its segments without passing the main
+/// WAL, so they have to look at the latch themselves, as `INSERT` and `ALTER TABLE` do.
+#[test]
+fn custom_table_update_and_delete_are_refused_after_a_wal_fault() {
+    let dir = Directory::new("custom_dml");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.wal_sync_mode = SyncMode::Always;
+    let db = TrajectDb::open(cfg.clone()).unwrap();
+    db.query("CREATE TABLE t (id Int64, v String) ENGINE=MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO t VALUES (1, 'a'), (2, 'b')").unwrap();
+
+    db.inner.write().unwrap().wal.fail_next_sync_for_test();
+    db.ingest_spans(vec![span("lost")]).unwrap_err();
+    assert_eq!(db.write_fault_reason(), Some("wal_sync_failed"));
+
+    for sql in [
+        "INSERT INTO t VALUES (3, 'c')",
+        "ALTER TABLE t DELETE WHERE id = 1",
+        "DELETE FROM t WHERE id = 1",
+        "UPDATE t SET v = 'x' WHERE id = 2",
+    ] {
+        let err = db.query(sql).unwrap_err();
+        assert!(matches!(err, DbError::Unavailable { .. }), "{sql}: {err:?}");
+    }
+    let rows = |db: &TrajectDb| db.query("SELECT id, v FROM t ORDER BY id").unwrap().rows;
+    let before = rows(&db);
+    assert_eq!(before.len(), 2);
+    drop(db);
+    let db = TrajectDb::open(cfg).unwrap();
+    assert_eq!(rows(&db), before);
+    db.query("DELETE FROM t WHERE id = 1").unwrap();
+    assert_eq!(rows(&db).len(), 1);
+}
+
+/// A committed log entry is applied whatever the latch of this node says. At apply levels 1 to 3
+/// `UPDATE` and `DELETE FROM` give the rows they gave before the latch was looked at, while the
+/// same statements sent to the node directly are refused.
+#[test]
+fn committed_custom_table_update_and_delete_apply_after_a_wal_fault() {
+    use crate::cluster::apply_level::ApplyLevelScope;
+
+    let dir = Directory::new("custom_dml_entry");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.wal_sync_mode = SyncMode::Always;
+    let db = TrajectDb::open(cfg.clone()).unwrap();
+    db.query("CREATE TABLE t (id Int64, v String) ENGINE=MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (9, 'z')")
+        .unwrap();
+    db.inner.write().unwrap().wal.fail_next_sync_for_test();
+    db.ingest_spans(vec![span("lost")]).unwrap_err();
+    assert_eq!(db.write_fault_reason(), Some("wal_sync_failed"));
+
+    let rows = |db: &TrajectDb| -> Vec<(i64, String)> {
+        db.query("SELECT id, v FROM t ORDER BY id")
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| (r[0].as_i64().unwrap(), r[1].as_str().unwrap().to_string()))
+            .collect()
+    };
+    let refused = |id: i64| {
+        let before = rows(&db);
+        for sql in [
+            "UPDATE t SET v = 'direct' WHERE id = 9".to_string(),
+            format!("DELETE FROM t WHERE id = {id}"),
+        ] {
+            let err = db.query(&sql).unwrap_err();
+            assert!(matches!(err, DbError::Unavailable { .. }), "{sql}: {err:?}");
+        }
+        assert_eq!(rows(&db), before);
+    };
+    let apply = |id: i64| {
+        for (sql, message) in [
+            (format!("UPDATE t SET v = 'entry {id}' WHERE id = 9"), "UPDATE"),
+            (format!("DELETE FROM t WHERE id = {id}"), "DELETE"),
+        ] {
+            db.query(&sql).unwrap_or_else(|e| panic!("{message} of entry {id}: {e}"));
+        }
+        let now = rows(&db);
+        assert!(now.iter().all(|r| r.0 != id), "{now:?}");
+        assert_eq!(now.last(), Some(&(9, format!("entry {id}"))));
+    };
+    for level in 1..=3u32 {
+        refused(i64::from(level));
+        let _scope = ApplyLevelScope::enter(level);
+        // A level scope alone is not a replicated entry. The latch still refuses direct DML.
+        refused(i64::from(level));
+    }
+    refused(4);
+    {
+        // The entry point of replicated apply that carries no level.
+        let _entry = ReplicatedApplyGuard::enter(0);
+        apply(4);
+    }
+    refused(9);
+
+    drop(db);
+    let db = TrajectDb::open(cfg).unwrap();
+    assert_eq!(rows(&db), [(1, "a".to_string()), (2, "b".to_string()), (3, "c".to_string()), (9, "entry 4".to_string())]);
+}

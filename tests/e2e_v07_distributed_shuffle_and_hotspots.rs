@@ -210,6 +210,136 @@ where
     panic!("timed out waiting for condition: {desc}");
 }
 
+/// A join across shards has to fetch every column it reads. Aggregates in HAVING and ORDER BY read
+/// the source column even when the SELECT list gives the same name to another expression, and the
+/// join key is needed also when no selected name is on the list of columns that a shard can send.
+#[test]
+fn shuffle_joins_fetch_keys_and_columns_behind_projection_aliases() {
+    use trajectdb::multimodal::voice::{VoicePipelineArch, VoiceSession};
+    let base = make_temp_dir("shuffle_alias_columns");
+    let mut dbs = Vec::new();
+    let mut servers = Vec::new();
+    let mut ring = ConsistentHashRing::new(64);
+    for id in 0..3u32 {
+        let mut cfg = DbConfig::new(base.join(format!("node_{id}")));
+        cfg.node_id = format!("node-{id}");
+        cfg.auto_cost_estimation = false;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        let srv = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
+        // The last node is the single server to compare with.
+        if id < 2 {
+            ring.add_shard(id, vec![format!("http://{}", srv.addr)]);
+        }
+        servers.push(srv);
+        dbs.push(db);
+    }
+    let now = now_unix_nanos();
+    // Ordered by status the users come as beta, gamma, alpha. The spans of delta take no time.
+    for (i, (user, status, ms)) in [
+        ("alpha", SpanStatus::Unset, 3),
+        ("beta", SpanStatus::Error, 1),
+        ("gamma", SpanStatus::Ok, 2),
+        ("delta", SpanStatus::Error, 0),
+    ].into_iter().enumerate() {
+        let start_ns = 1_000_000_000 + i as u64;
+        let end_ns = start_ns + ms * 1_000_000;
+        let span = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "call".into(),
+            user_id: user.into(),
+            conversation_id: format!("conv_{user}"),
+            status,
+            start_ns,
+            end_ns,
+            ..Span::default()
+        };
+        let memory = MemoryRecord {
+            memory_id: format!("m_{user}"), tier: MemoryTier::Semantic, user_id: user.into(),
+            agent_name: "a".into(), conversation_id: "conv".into(), content: "note".into(),
+            edges: Vec::new(), salience: 0.9, confidence: 0.95,
+            source_trace_id: None, source_span_id: None,
+            valid_from_ns: now, valid_until_ns: None, recorded_ns: now,
+            superseded_by: None, tags: Vec::new(), attributes: BTreeMap::new(),
+        };
+        let voice = VoiceSession {
+            session_id: format!("voice_{user}"), trace_id: TraceId::new_random(),
+            conversation_id: format!("conv_{user}"), user_id: user.into(),
+            transport: "webrtc".into(), direction: "inbound".into(),
+            pipeline_arch: VoicePipelineArch::Cascaded, codec: "opus".into(),
+            sample_rate_hz: 48_000, channels: 1, stt_provider: "stt".into(),
+            llm_model: "m1".into(), tts_provider: "tts".into(), voice_id: "v1".into(),
+            language: "en-US".into(), start_ns, end_ns, duration_ms: ms, user_talk_ms: 1,
+            agent_talk_ms: 1, overlap_ms: 0, longest_dead_air_ms: 0, packet_loss_pct: 0.0,
+            jitter_ms: 1.0, rtt_ms: 1.0, mos_score: Some(4.0 - i as f64), snr_db: 20.0,
+            hangup_reason: format!("{user}_done"), total_cost_usd: 0.0, attributes: BTreeMap::new(),
+        };
+        for (spans, others) in [(&dbs[i % 2], &dbs[(i + 1) % 2]), (&dbs[2], &dbs[2])] {
+            spans.ingest_span(span.clone()).unwrap();
+            others.put_memory(memory.clone()).unwrap();
+            others.put_voice_session(voice.clone()).unwrap();
+        }
+    }
+    let coord = spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+    let query = |addr: &str, sql: &str| {
+        let body = JsonValue::Object(BTreeMap::from([("query".into(), JsonValue::String(sql.into()))]))
+            .to_canonical_string();
+        let (status, bytes) = http_call(addr, "POST", "/api/v1/query", Some(body.as_bytes()));
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert_eq!(status, 200, "{sql}: {text}");
+        extract_cols_rows(&json::parse(text).unwrap())
+    };
+    let join = "FROM spans s JOIN memories m ON s.user_id = m.user_id GROUP BY s.user_id";
+    for (sql, users) in [
+        (
+            format!("SELECT s.user_id AS who, 'fixed' AS duration_ms {join} HAVING sum(duration_ms) > 0 ORDER BY max(status)"),
+            vec!["beta", "gamma", "alpha"],
+        ),
+        (
+            format!("SELECT s.user_id AS who, count() AS status {join} HAVING sum(duration_ms) > 0 ORDER BY max(status) DESC"),
+            vec!["alpha", "gamma", "beta"],
+        ),
+        (
+            format!("SELECT s.user_id AS who, 'fixed' AS duration_ms, count() AS status {join} HAVING sum(duration_ms) > 1 ORDER BY max(status)"),
+            vec!["gamma", "alpha"],
+        ),
+    ] {
+        let sharded = query(&coord.addr, &sql);
+        let got: Vec<_> = sharded.1.iter().map(|row| cell(row, 0, &sharded.0).as_str().unwrap()).collect();
+        assert_eq!(got, users, "{sql}");
+        // With a constant and a count behind two such aliases one server returns no rows yet.
+        if sharded.0.len() < 3 {
+            assert_eq!(sharded, query(&servers[2].addr, &sql), "{sql}");
+        }
+    }
+    // Neither mos_score nor hangup_reason nor the key is on the list for voice_sessions.
+    let voice = "SELECT mos_score, hangup_reason, c.trace_count FROM voice_sessions v \
+                 JOIN conversations c ON v.conversation_id = c.conversation_id";
+    for addr in [&coord.addr, &servers[2].addr] {
+        let (cols, rows) = query(addr, voice);
+        let mut got: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                let reason = cell(row, 1, &cols).as_str().unwrap().to_owned();
+                (reason, cell(row, 0, &cols).as_f64().unwrap(), cell(row, 2, &cols).as_i64().unwrap())
+            })
+            .collect();
+        got.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let want: Vec<_> = ["alpha", "beta", "gamma", "delta"]
+            .into_iter()
+            .zip([4.0, 3.0, 2.0, 1.0])
+            .map(|(user, mos)| (format!("{user}_done"), mos, 1))
+            .collect();
+        assert_eq!(got, want);
+    }
+    coord.stop();
+    drop(servers);
+    drop(dbs);
+    let _ = fs::remove_dir_all(base);
+}
+
 // ── Test 1: 3-Shard Distributed Arrow IPC Shuffle (JOINs + Cross-Shard Users/Conversations) ────
 
 #[test]

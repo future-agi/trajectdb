@@ -1154,6 +1154,9 @@ fn try_execute_multi_seg_1str_count_distinct_int_upper_bound_inner(
                 let s_ok = AtomicBool::new(true);
                 let s_next_ref = &s_next;
                 let s_ok_ref = &s_ok;
+                // Charges the worker sets and the merged sets of all seeds.
+                let seed_mem = CtAtomicMemGuard::current();
+                let seed_mem_ref = &seed_mem;
 
                 let seed_worker_sets: Vec<Vec<FlatI64Set>> = run_ct_workers(seg_workers, |_| {
                     let mut sets: Vec<FlatI64Set> = (0..seed_len)
@@ -1334,7 +1337,7 @@ fn try_execute_multi_seg_1str_count_distinct_int_upper_bound_inner(
                                                 has_last = true;
                                                 last_slot = sl;
                                                 last_v = v;
-                                                set.insert(v);
+                                                set.insert_charged(v, seed_mem_ref)?;
                                             }
                                             row += take;
                                             b_idx += 1;
@@ -1409,7 +1412,7 @@ fn try_execute_multi_seg_1str_count_distinct_int_upper_bound_inner(
                                         has_last = true;
                                         last_slot = sl;
                                         last_v = v;
-                                        sets[sl as usize].insert(v);
+                                        sets[sl as usize].insert_charged(v, seed_mem_ref)?;
                                     }
                                 } else {
                                     views[dv].unpack_i64_range(row, take, &mut u_buf[..take]);
@@ -1431,7 +1434,7 @@ fn try_execute_multi_seg_1str_count_distinct_int_upper_bound_inner(
                                         has_last = true;
                                         last_slot = sl;
                                         last_v = v;
-                                        sets[sl as usize].insert(v);
+                                        sets[sl as usize].insert_charged(v, seed_mem_ref)?;
                                     }
                                 }
                                 row += take;
@@ -1451,18 +1454,26 @@ fn try_execute_multi_seg_1str_count_distinct_int_upper_bound_inner(
                         run_ct_tasks(seed_len, merge_workers, |slot| {
                             let est: usize = sws_ref.iter().map(|w| w[slot].len()).sum();
                             let mut merged_set = if est > 0 {
-                                FlatI64Set::with_capacity(est.min(4 * 1024 * 1024))
+                                FlatI64Set::with_capacity_charged(
+                                    est.min(4 * 1024 * 1024),
+                                    seed_mem_ref,
+                                )?
                             } else {
                                 FlatI64Set::new_empty()
                             };
                             for w in sws_ref {
                                 if w[slot].len() > 0 {
-                                    merged_set.merge_from(&w[slot]);
+                                    merged_set.merge_from_charged(&w[slot], seed_mem_ref)?;
                                 }
                             }
-                            Ok(merged_set.len() as u64)
+                            let distinct = merged_set.len() as u64;
+                            let merged_bytes = merged_set.slot_bytes();
+                            drop(merged_set);
+                            seed_mem_ref.release(merged_bytes);
+                            Ok(distinct)
                         })?;
                     drop(seed_worker_sets);
+                    drop(seed_mem);
                     let mut dist_counts: Vec<u64> = seed_dist_counts.clone();
                     dist_counts.sort_unstable_by_key(|&c| std::cmp::Reverse(c));
                     let l_k = dist_counts[k_lim - 1];
@@ -2249,6 +2260,9 @@ fn try_execute_multi_seg_1str_count_distinct_int_upper_bound_inner(
 
         let next_s = AtomicUsize::new(0);
         let s2_fallback = AtomicBool::new(false);
+        // Charges the worker sets and the merged sets of this batch.
+        let set_mem = CtAtomicMemGuard::current();
+        let set_mem_ref = &set_mem;
         let worker_sets: Vec<Vec<FlatI64Set>> = run_ct_workers(seg_workers, |_| {
             let mut sets: Vec<FlatI64Set> = (0..batch_len)
                 .map(|_| FlatI64Set::new_empty())
@@ -2429,7 +2443,7 @@ fn try_execute_multi_seg_1str_count_distinct_int_upper_bound_inner(
                                     has_last_hit = true;
                                     last_hit_gid = gid;
                                     last_hit_v = v;
-                                    sets[gid as usize].insert(v);
+                                    sets[gid as usize].insert_charged(v, set_mem_ref)?;
                                 }
                                 row += take;
                             }
@@ -2467,7 +2481,7 @@ fn try_execute_multi_seg_1str_count_distinct_int_upper_bound_inner(
                                         has_last_hit = true;
                                         last_hit_gid = gid;
                                         last_hit_v = v;
-                                        sets[gid as usize].insert(v);
+                                        sets[gid as usize].insert_charged(v, set_mem_ref)?;
                                     }
                                     Ok(())
                                 },
@@ -2515,7 +2529,7 @@ fn try_execute_multi_seg_1str_count_distinct_int_upper_bound_inner(
                                     has_last_hit = true;
                                     last_hit_gid = gid;
                                     last_hit_v = v;
-                                    sets[gid as usize].insert(v);
+                                    sets[gid as usize].insert_charged(v, set_mem_ref)?;
                                 }
                                 Ok(())
                             },
@@ -2535,9 +2549,13 @@ fn try_execute_multi_seg_1str_count_distinct_int_upper_bound_inner(
         let exact_distincts: Vec<u64> = run_ct_tasks(batch_len, merge_workers, |gid| {
             let mut merged_set = FlatI64Set::new_empty();
             for w in ws_ref {
-                merged_set.merge_from(&w[gid]);
+                merged_set.merge_from_charged(&w[gid], set_mem_ref)?;
             }
-            Ok(merged_set.len() as u64)
+            let distinct = merged_set.len() as u64;
+            let merged_bytes = merged_set.slot_bytes();
+            drop(merged_set);
+            set_mem_ref.release(merged_bytes);
+            Ok(distinct)
         })?;
 
         for (rel, dist_cnt) in exact_distincts.into_iter().enumerate() {
@@ -2561,4 +2579,162 @@ fn try_execute_multi_seg_1str_count_distinct_int_upper_bound_inner(
     evaluated.truncate(k_lim);
     let out = evaluated.into_iter().map(|(k, v, _)| (k, v)).collect();
     Ok(Some((out, total_sk)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Phrase with the most distinct users in the table that [`write_hits`] creates.
+    const TOP_PHRASE_SQL: &str = "SELECT phrase, count(DISTINCT uid) FROM hits GROUP BY phrase \
+                                  ORDER BY count(DISTINCT uid) DESC LIMIT 1";
+
+    /// Create table `hits` with `segments` segments. Together they hold 100,000 rows of the
+    /// phrase `hot`, each with its own `uid`, and 100 rows of ten other phrases per segment.
+    fn write_hits(segments: i64) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_str_distinct_topk_{segments}_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db = crate::TrajectDb::open(crate::DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE hits (phrase String, uid Int64) ENGINE = MergeTree ORDER BY uid")
+            .unwrap();
+        let hot_rows = 100_000 / segments;
+        for seg in 0..segments {
+            let mut phrases = vec!["hot".to_string(); hot_rows as usize];
+            let mut uids: Vec<i64> = (0..hot_rows).map(|r| seg * hot_rows + r).collect();
+            for r in 0..100 {
+                phrases.push(format!("other {}", r % 10));
+                uids.push(1_000_000 + seg * 100 + r);
+            }
+            db.custom_tables()
+                .ingest_columnar_segment_no_wal(
+                    "hits",
+                    phrases.len(),
+                    vec![
+                        (
+                            "phrase".into(),
+                            BulkColumnInput::Str {
+                                values: phrases,
+                                null_bm: None,
+                            },
+                        ),
+                        (
+                            "uid".into(),
+                            BulkColumnInput::Int64 {
+                                values: uids,
+                                null_bm: None,
+                            },
+                        ),
+                    ],
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            db.custom_tables().tables.get("hits").unwrap().segments.len() as i64,
+            segments
+        );
+        dir
+    }
+
+    /// Open the data again without the result cache and with a query memory limit.
+    fn reopen_with_query_memory(dir: &Path, bytes: usize) -> crate::TrajectDb {
+        let mut cfg = crate::DbConfig::new(dir);
+        cfg.max_query_memory_bytes = bytes;
+        cfg.enable_query_cache = false;
+        crate::TrajectDb::open(cfg).unwrap()
+    }
+
+    #[test]
+    fn str_group_count_distinct_topk_respects_query_memory_limit() {
+        // Two segments use the candidate pass, four segments the seed pre-pass. The set of `hot`
+        // needs 1 MiB for its table when it passes 43,690 values, which the limit does not allow.
+        for segments in [2, 4] {
+            let dir = write_hits(segments);
+            let db = reopen_with_query_memory(&dir, 1024 * 1024);
+            let res = with_ct_worker_cap_for_test(1, || db.query(TOP_PHRASE_SQL));
+            assert!(
+                matches!(res, Err(DbError::ResourceExhausted(_))),
+                "{segments} segments: {:?}",
+                res.map(|r| r.rows)
+            );
+
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn str_group_count_distinct_topk_result_with_enough_memory() {
+        for segments in [2, 4] {
+            let dir = write_hits(segments);
+            let db = reopen_with_query_memory(&dir, 64 * 1024 * 1024);
+            let hits_before = columnar_accel_hits();
+            let seed_runs =
+                || STR_DISTINCT_PIGEONHOLE_STEP1_EXECUTIONS.load(AtomicOrdering::Relaxed);
+            let seed_runs_before = seed_runs();
+            let rows = db.query(TOP_PHRASE_SQL).unwrap().rows;
+            assert_eq!(
+                rows,
+                [vec![JsonValue::String("hot".into()), JsonValue::Int(100_000)]],
+                "{segments} segments"
+            );
+            assert!(
+                columnar_accel_hits() > hits_before,
+                "{segments} segments must use the columnar Top-K path"
+            );
+            if segments == 4 {
+                assert!(
+                    seed_runs() > seed_runs_before,
+                    "four segments must use the seed pre-pass"
+                );
+            }
+
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The charge equals the bytes of the live slot table, except while a set grows: then the old
+    /// and the new table both count.
+    #[test]
+    fn charged_int_set_accounts_for_its_slot_table() {
+        let used = Arc::new(AtomicUsize::new(0));
+        let budget = CtQueryBudget::new(
+            None,
+            Arc::new(AtomicBool::new(false)),
+            1024,
+            Arc::clone(&used),
+        );
+        let _scope = enter_ct_query_budget(Some(budget));
+        let mem = CtAtomicMemGuard::current();
+        let used_bytes = || used.load(AtomicOrdering::Relaxed);
+
+        let mut set = FlatI64Set::new_empty();
+        set.insert_charged(i64::MIN, &mem).unwrap();
+        assert_eq!(used_bytes(), 0, "the smallest value needs no slot");
+
+        // 16 slots of 8 bytes hold 10 values, 32 slots hold 21.
+        let mut values = 0i64..;
+        for (count, bytes) in [(10, 128), (1, 256), (10, 256), (1, 512)] {
+            for v in values.by_ref().take(count) {
+                set.insert_charged(v, &mem).unwrap();
+            }
+            assert_eq!(used_bytes(), bytes, "after {} values", set.len());
+        }
+
+        // 64 slots hold 42 values. The next table takes 1024 bytes while 512 are still in use.
+        let err = values
+            .find_map(|v| set.insert_charged(v, &mem).err())
+            .expect("the set must stop growing");
+        assert!(matches!(err, DbError::ResourceExhausted(_)), "{err:?}");
+        assert_eq!(set.len(), 42 + 1);
+        assert_eq!(used_bytes(), 512);
+
+        drop(set);
+        drop(mem);
+        assert_eq!(used_bytes(), 0);
+    }
 }

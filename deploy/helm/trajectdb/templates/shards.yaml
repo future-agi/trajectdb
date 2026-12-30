@@ -54,6 +54,22 @@ spec:
   {{- $useCsi = $csi.enabled }}
   {{- end }}
   {{- $shardStartupProbe := .Values.shards.startupProbe | default dict }}
+  {{- $nvmeCache := .Values.shards.nvmeCache | default dict }}
+  {{- $nvmeCacheMb := "" }}
+  {{- $nvmeCacheSize := "" }}
+  {{- if $nvmeCache.enabled }}
+  {{- $rawCacheMb := ternary 40960 $nvmeCache.maxBytesMb (kindIs "invalid" $nvmeCache.maxBytesMb) }}
+  {{- $nvmeCacheMb = include "trajectdb.uint" (dict "name" "shards.nvmeCache.maxBytesMb" "value" $rawCacheMb) }}
+  {{- $rawCacheSize := $nvmeCache.size | default "50Gi" }}
+  {{- $nvmeCacheSize = toString (ternary (int64 $rawCacheSize) $rawCacheSize (kindIs "float64" $rawCacheSize)) }}
+  {{- $cacheBytes := mulf (float64 $nvmeCacheMb) 1048576.0 }}
+  {{- if not (gt $cacheBytes 0.0) }}
+  {{- fail "shards.nvmeCache.maxBytesMb must be greater than 0" }}
+  {{- end }}
+  {{- if ge $cacheBytes (float64 (include "trajectdb.quantityBytes" (dict "name" "shards.nvmeCache.size" "value" $nvmeCacheSize))) }}
+  {{- fail (printf "shards.nvmeCache.maxBytesMb (%s MiB) must be smaller than shards.nvmeCache.size (%s)" $nvmeCacheMb $nvmeCacheSize) }}
+  {{- end }}
+  {{- end }}
   {{- $shardCert := ternary "/etc/trajectdb/mesh-tls/$(POD_NAME).crt" "/etc/trajectdb/mesh-tls/tls.crt" (and $perPod (not $useCsi)) }}
   {{- $shardKey := ternary "/etc/trajectdb/mesh-tls/$(POD_NAME).key" "/etc/trajectdb/mesh-tls/tls.key" (and $perPod (not $useCsi)) }}
   {{- $preStopCert := ternary "/etc/trajectdb/mesh-tls/${POD_NAME}.crt" "/etc/trajectdb/mesh-tls/tls.crt" (and $perPod (not $useCsi)) }}
@@ -159,6 +175,9 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            {{- with include "trajectdb.preserveDowngradeEnv" . }}
+            {{- . | nindent 12 }}
+            {{- end }}
           args:
             - roles
             - check
@@ -219,6 +238,9 @@ spec:
                   fieldPath: metadata.name
             - name: TRAJECTDB_WAL_FSYNC_EVERY
               value: {{ include "trajectdb.uint" (dict "name" "engine.walFsyncEvery" "value" (.Values.engine.walFsyncEvery | default 1)) | quote }}
+            {{- with include "trajectdb.preserveDowngradeEnv" . }}
+            {{- . | nindent 12 }}
+            {{- end }}
             {{- if .Values.statelessS3.enabled }}
             - name: TRAJECTDB_STATELESS_S3
               value: "true"
@@ -339,6 +361,12 @@ spec:
             {{- if .Values.engine.piiRedact }}
             - --pii-redact
             {{- end }}
+            {{- if $nvmeCache.enabled }}
+            - --nvme-cache-dir
+            - /var/cache/trajectdb
+            - --nvme-cache-mb
+            - {{ $nvmeCacheMb | quote }}
+            {{- end }}
           ports:
             - name: https
               containerPort: 4318
@@ -401,6 +429,10 @@ spec:
             {{- end }}
             - name: data
               mountPath: /data
+            {{- if $nvmeCache.enabled }}
+            - name: nvme-cache
+              mountPath: /var/cache/trajectdb
+            {{- end }}
             {{- if .Values.tls.enabled }}
             - name: mesh-tls
               mountPath: /etc/trajectdb/mesh-tls
@@ -464,6 +496,19 @@ spec:
         - name: backup-scratch
           persistentVolumeClaim:
             claimName: {{ required "backupVerify.sharedBackupClaimName is required when backupVerify.enabled is true" .Values.backupVerify.sharedBackupClaimName | quote }}
+        {{- end }}
+        {{- if $nvmeCache.enabled }}
+        - name: nvme-cache
+          ephemeral:
+            volumeClaimTemplate:
+              spec:
+                accessModes: ["ReadWriteOnce"]
+                {{- with ($nvmeCache.storageClass | default .Values.shards.storageClassName) }}
+                storageClassName: {{ . | quote }}
+                {{- end }}
+                resources:
+                  requests:
+                    storage: {{ $nvmeCacheSize | quote }}
         {{- end }}
         {{- if $statelessEphemeralData }}
         - name: data

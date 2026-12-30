@@ -47,6 +47,10 @@ fn is_promotable_jshred_key_bytes(seg: &[u8]) -> bool {
 /// to reference a promoted JSON sub-column (`__jshred_path:<parent_col>:<escaped_dot_path>`).
 pub const VIRTUAL_JSHRED_COL_PREFIX: &str = "__jshred_path:";
 
+/// Precedes every ASCII uppercase letter, and every literal marker, of the path inside a virtual
+/// column name (see [`format_virtual_jshred_col`]).
+const VIRTUAL_JSHRED_CASE_MARK: char = '\x1f';
+
 /// Per-segment metadata for a promoted typed JSON sub-column.
 #[derive(Debug, Clone)]
 pub(crate) struct JsonSubcolMeta {
@@ -58,7 +62,7 @@ pub(crate) struct JsonSubcolMeta {
 /// Table-wide resolved JSON sub-column returned by [`CustomTableStore::resolve_json_subcol`].
 #[derive(Debug, Clone)]
 pub struct ResolvedJsonSubcol {
-    /// Synthetic virtual column name (`__jshred_path:<parent_col>:<escaped_dot_path>`).
+    /// Synthetic virtual column name, built by [`format_virtual_jshred_col`].
     pub virtual_col_name: String,
     /// Canonical declared parent `JSON` column name.
     pub parent_col: String,
@@ -165,15 +169,50 @@ fn hash_escaped_jshred_path(escaped_path: &str) -> u64 {
     h
 }
 
+/// Build the virtual column name of a promoted JSON sub-column.
+///
+/// JSON keys are case-sensitive, while column names are looked up without regard to ASCII case.
+/// The path therefore carries a [`VIRTUAL_JSHRED_CASE_MARK`] before each ASCII uppercase letter
+/// and each literal marker, so two different paths always give two names that also differ after
+/// ASCII lowercasing. Replicated apply ([`ct_int_expr_legacy`]) uses the plain path.
 #[inline]
 pub fn format_virtual_jshred_col(parent_col: &str, escaped_path: &str) -> String {
-    format!("{VIRTUAL_JSHRED_COL_PREFIX}{parent_col}:{escaped_path}")
+    let needs_mark = |c: char| c.is_ascii_uppercase() || c == VIRTUAL_JSHRED_CASE_MARK;
+    let mut name = format!("{VIRTUAL_JSHRED_COL_PREFIX}{parent_col}:");
+    if ct_int_expr_legacy() || !escaped_path.contains(needs_mark) {
+        name.push_str(escaped_path);
+        return name;
+    }
+    for c in escaped_path.chars() {
+        if needs_mark(c) {
+            name.push(VIRTUAL_JSHRED_CASE_MARK);
+        }
+        name.push(c);
+    }
+    name
 }
 
+/// Split a name built by [`format_virtual_jshred_col`] into the parent column and the exact
+/// escaped path. Must run under the same [`ct_int_expr_legacy`] state as the call that built it.
 #[inline]
-pub fn parse_virtual_jshred_col(name: &str) -> Option<(&str, &str)> {
+pub fn parse_virtual_jshred_col(name: &str) -> Option<(&str, Cow<'_, str>)> {
     let rest = name.strip_prefix(VIRTUAL_JSHRED_COL_PREFIX)?;
-    let (parent, path) = rest.split_once(':')?;
+    let (parent, marked_path) = rest.split_once(':')?;
+    let path = if ct_int_expr_legacy() || !marked_path.contains(VIRTUAL_JSHRED_CASE_MARK) {
+        Cow::Borrowed(marked_path)
+    } else {
+        let mut plain = String::with_capacity(marked_path.len());
+        let mut chars = marked_path.chars();
+        while let Some(c) = chars.next() {
+            // The character after a marker belongs to the path as it is.
+            plain.push(if c == VIRTUAL_JSHRED_CASE_MARK {
+                chars.next()?
+            } else {
+                c
+            });
+        }
+        Cow::Owned(plain)
+    };
     if parent.is_empty() || path.is_empty() || path.split('.').any(|s| s.is_empty()) {
         return None;
     }
@@ -2146,11 +2185,19 @@ impl CustomTableStore {
                     col_def.name
                 )));
             }
+            check_omitted_default_exprs(&state.schema, |col_idx| col_idx == ci)?;
             if !state.schema.order_by.is_empty() {
                 return Err(DbError::InvalidArgument(format!(
                     "ingest_ndjson_json_column_no_wal requires empty ORDER BY on '{}'",
                     state.schema.name
                 )));
+            }
+            // Refuse a left-out column whose default does not fit into one segment column before
+            // buffered rows are flushed or a segment id is reserved.
+            for (col_idx, col) in state.schema.columns.iter().enumerate() {
+                if col_idx != ci {
+                    col.check_omitted_insert_size(row_count)?;
+                }
             }
 
             // sibling fix: flush any buffered memtable rows BEFORE reserving `(seg_id, start_seq, end_seq)`
@@ -2390,7 +2437,7 @@ impl CustomTableStore {
             if ci == target_ci {
                 continue;
             }
-            let def = col.materialize_default();
+            let def = col.omitted_insert_value();
             let vals: Vec<&JsonValue> = vec![&def; row_count];
             let (raw_zm, non_null, raw_zm_mode) = compute_zone_map(&vals, &col.col_type);
             let zone_map = sanitize_zone_map_for_encryption(raw_zm, col, has_master_key);
@@ -2401,7 +2448,7 @@ impl CustomTableStore {
             };
             let policy = write_policy_for_col(&schema, col.col_id, kr.as_ref())?;
             let preserve_tiled_aead = !matches!(policy, BlockEncPolicy::Plaintext);
-            let raw = encode_json_column_with_profile(&vals, profile, preserve_tiled_aead);
+            let raw = encode_repeated_json_column(&vals, profile, preserve_tiled_aead);
             let comp = compress_and_encrypt_ctseg_block(
                 &raw,
                 &schema.name,
@@ -2791,7 +2838,7 @@ pub(super) fn resolve_fast_agg_schema_and_cols(
                     }
                 } else {
                     let bloom = seg.json_residual_blooms.get(&parent_def.col_id)?;
-                    if bloom.may_contain_path(escaped_path) {
+                    if bloom.may_contain_path(&escaped_path) {
                         return None;
                     }
                 }
@@ -2896,6 +2943,27 @@ pub(super) fn unwrap_custom_col_type_ct(ct: &CustomColType) -> &CustomColType {
 #[cfg(test)]
 mod shred_budget_tests {
     use super::*;
+
+    #[test]
+    fn virtual_jshred_name_round_trips_and_is_unique_after_lowercasing() {
+        let paths = ["Cost", "cost", "\x1fcost", "\x1fCost", "a.B", "A.b"];
+        let mut lowered = HashSet::new();
+        for path in paths {
+            let name = format_virtual_jshred_col("data", path);
+            let (parent, parsed) = parse_virtual_jshred_col(&name).expect("name must parse");
+            assert_eq!((parent, parsed.as_ref()), ("data", path), "{name:?}");
+            assert!(
+                lowered.insert(name.to_ascii_lowercase()),
+                "{path:?} shares its lowercased name with another path"
+            );
+        }
+
+        // A path without an uppercase letter or a marker keeps the plain name.
+        assert_eq!(format_virtual_jshred_col("data", "a.b_1"), "__jshred_path:data:a.b_1");
+        // No path ends in a marker that stands alone, and a path has no empty segment.
+        assert!(parse_virtual_jshred_col("__jshred_path:data:cost\x1f").is_none());
+        assert!(parse_virtual_jshred_col("__jshred_path:data:a.").is_none());
+    }
 
     #[test]
     fn select_promoted_specs_respects_shared_file_budget() {

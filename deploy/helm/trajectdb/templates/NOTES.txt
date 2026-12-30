@@ -36,3 +36,7 @@ TrajectDB v{{ .Chart.AppVersion }} has been deployed to namespace '{{ .Release.N
    - Upgrade order: update shard StatefulSet pods one replica at a time (RollingUpdate; shards.podManagementPolicy defaults to Parallel but cannot change on an existing StatefulSet, so keep the installed value on every upgrade: check it with `kubectl -n {{ .Release.Namespace }} get statefulset {{ include "trajectdb.fullname" . }}-shard -o jsonpath='{.spec.podManagementPolicy}'`; choose OrderedReady on fresh installs only), verify /readyz == 200 on all shards, then update coordinators, then compactors.
    - Rollback order: roll back coordinators BEFORE shards when rolling back across a new Multi-Raft log command, and never start a shard rollback while committed entries of the newer op are unapplied on any replica (verify last_applied == commit_index and apply_error_count == 0 on /raft/status).
 {{- end }}
+
+{{- if eq (include "trajectdb.singleCoordinator" .) "true" }}
+NOTE: with raft.enabled=false, coordinator.stateDir.existingClaim means exactly one coordinator. It overrides coordinator.replicas and coordinator.hpa.
+{{- end }}

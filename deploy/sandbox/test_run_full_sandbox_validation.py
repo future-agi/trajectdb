@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import io
 import json
+import re
 import stat
 import subprocess
 import sys
@@ -14,7 +16,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from unittest import mock
 
 HARNESS_PY = Path(__file__).resolve().parent / "run_full_sandbox_validation.py"
@@ -93,6 +95,38 @@ def _default_sql_response(sql: str) -> Dict[str, Any]:
             "rows": [["part_0001", True, 10, 1024, "ok"]],
         }
     return {"columns": ["count"], "rows": [[1]]}
+
+
+class _GateFStore:
+    """The server side of a mocked Gate F: keeps what the harness posts and answers its count queries."""
+
+    def __init__(self, count_override: Optional[Callable[..., Optional[int]]] = None) -> None:
+        self.spans: List[Dict[str, Any]] = []
+        self._override = count_override
+
+    def post(self, payload: List[Dict[str, Any]]) -> None:
+        self.spans.extend(payload)
+
+    def answer(self, sql: str, kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        needle = re.search(r"SEARCH_TEXT\('([^']+)'\)", sql)
+        tag = re.search(r"name LIKE 'soak_%(_\w+)'", sql)
+        model = re.search(r"model = '([^']+)'", sql)
+        if needle:
+            count = sum(needle.group(1) in span["output_text"] for span in list(self.spans))
+        elif tag:
+            count = sum(span["name"].endswith(tag.group(1)) for span in list(self.spans))
+        elif model:
+            count = sum(span["model"] == model.group(1) for span in list(self.spans))
+        elif "FROM soak_events" in sql:
+            count = 1
+        else:
+            raise AssertionError(f"the store does not know this count query: {sql}")
+        if self._override is not None:
+            changed = self._override(sql, count, **kwargs)
+            count = count if changed is None else changed
+        if model:
+            return {"columns": ["model", "n", "sum(input_tokens)"], "rows": [[model.group(1), count, 0]] if count else []}
+        return {"columns": ["n"], "rows": [[count]]}
 
 
 class TestGateSelectionFailClosed(unittest.TestCase):
@@ -550,7 +584,16 @@ class TestGateFFailClosed(unittest.TestCase):
         worker_join_timeout_secs: Optional[float] = None,
         rss_sample_interval_secs: float = 0.05,
         maintenance_interval_secs: Optional[float] = None,
+        skip_rss_check: bool = False,
+        count_override: Optional[Callable[..., Optional[int]]] = None,
+        lose_batch: Optional[Callable[[List[Dict[str, Any]]], bool]] = None,
     ) -> Any:
+        """Run Gate F against a store that counts the posted spans.
+
+        The fakes of a test run first, because they may block or raise. `count_override(sql, count, **kwargs)`
+        may change one answer, and `lose_batch(batch)` drops a batch that was acknowledged.
+        """
+        store = _GateFStore(count_override)
         sandbox = harness.SandboxManager()
         try:
             fake_bin = sandbox.root_dir / "fake_bin"
@@ -558,6 +601,17 @@ class TestGateFFailClosed(unittest.TestCase):
             fake_proc = _FakeProc(pid=_FAKE_SENTINEL_PID)
             http_fn = http_json_side_effect or (lambda *_a, **_kw: (200, {"ok": True}, '{"ok":true}'))
             sql_fn = sql_query_side_effect or (lambda _url, sql, **_kw: _default_sql_response(sql))
+
+            def http_with_store(url: str, method: str, path: str, *args: Any, **kwargs: Any) -> Tuple[int, Any, str]:
+                res = http_fn(url, method, path, *args, **kwargs)
+                if res[0] == 200 and path == "/api/v1/spans/batch" and not (lose_batch and lose_batch(args[0])):
+                    store.post(args[0])
+                return res
+
+            def sql_with_store(url: str, sql: str, **kwargs: Any) -> Dict[str, Any]:
+                res = sql_fn(url, sql, **kwargs)
+                return store.answer(sql, kwargs) if "count() AS n" in sql else res
+
             rss_fn = sample_rss_side_effect if sample_rss_side_effect is not None else (lambda _pid: 128.0)
 
             with _no_os_signals(sandbox), mock.patch.object(
@@ -569,9 +623,9 @@ class TestGateFFailClosed(unittest.TestCase):
             ), mock.patch.object(
                 harness, "check_clickhouse_driver_available", return_value=(False, False)
             ), mock.patch.object(
-                harness, "http_json", side_effect=http_fn
+                harness, "http_json", side_effect=http_with_store
             ), mock.patch.object(
-                harness, "sql_query", side_effect=sql_fn
+                harness, "sql_query", side_effect=sql_with_store
             ), mock.patch.object(
                 harness, "sample_rss_mb", side_effect=rss_fn
             ):
@@ -589,6 +643,7 @@ class TestGateFFailClosed(unittest.TestCase):
                     rss_sample_interval_secs=rss_sample_interval_secs,
                     maintenance_interval_secs=maintenance_interval_secs,
                     skip_native_tcp=True,
+                    skip_rss_check=skip_rss_check,
                 )
         finally:
             sandbox.cleanup()
@@ -973,6 +1028,358 @@ class TestGateFFailClosed(unittest.TestCase):
         )
         self.assertFalse(res.passed)
         self.assertIn("rss stability bound exceeded", (res.error or "").lower())
+
+    def test_gate_f_fails_when_search_text_finds_nothing(self) -> None:
+        def never(sql: str, _count: int, **_kw: Any) -> Optional[int]:
+            return 0 if "SEARCH_TEXT" in sql else None
+
+        def only_during_the_soak(sql: str, _count: int, **_kw: Any) -> Optional[int]:
+            reading = threading.current_thread().name.startswith("reader_")
+            return 0 if reading and "SEARCH_TEXT" in sql else None
+
+        for label, override in (("after the warmup", never), ("during the soak", only_during_the_soak)):
+            with self.subTest(label):
+                res = self._run_mocked_gate_f(count_override=override)
+                self.assertFalse(res.passed)
+                self.assertRegex(res.error or "", r"SEARCH_TEXT soak_needle_\w+.* found 0 rows")
+
+    def test_gate_f_fails_when_the_other_reader_queries_find_nothing(self) -> None:
+        for source in ("FROM soak_events", "WHERE model ="):
+            with self.subTest(source=source):
+                res = self._run_mocked_gate_f(count_override=lambda sql, _n, source=source, **_kw: 0 if source in sql else None)
+                self.assertFalse(res.passed)
+                self.assertIn("found 0 rows, expected at least 1", res.error or "")
+
+    def test_gate_f_fails_when_acknowledged_spans_are_missing(self) -> None:
+        for label, cluster in (("embedded", {}), ("cluster", {"cluster_url": "http://c:4318", "skip_rss_check": True})):
+            with self.subTest(label), mock.patch.object(harness, "GATE_F_CLUSTER_VISIBILITY_SECS", 0.3):
+                lost: List[int] = []
+
+                def lose_one(batch: List[Dict[str, Any]], lost: List[int] = lost) -> bool:
+                    if lost or not batch[0]["name"].startswith("soak_step_"):
+                        return False
+                    lost.append(len(batch))
+                    return True
+
+                res = self._run_mocked_gate_f(lose_batch=lose_one, **cluster)
+                self.assertEqual(lost, [5])
+                self.assertFalse(res.passed, "acknowledged spans were lost")
+                written, counted = res.metrics["spans_written"], res.metrics["spans_counted"]
+                self.assertEqual(written - counted, 5)
+                self.assertEqual(res.metrics["search_text_hits"], counted)
+                self.assertIn(f"spans_counted={counted}, expected at least {written}", res.error or "")
+
+        with self.subTest("a number above the acknowledged one is no loss"):
+            res = self._run_mocked_gate_f(count_override=lambda _sql, count, **_kw: count + 5)
+            self.assertTrue(res.passed, res.error)
+        with self.subTest("a failed final read is an error, and the metrics are still there"):
+            def refuse_final(_url: str, sql: str, **_kw: Any) -> Dict[str, Any]:
+                if "name LIKE" in sql:
+                    raise RuntimeError("read refused")
+                return _default_sql_response(sql)
+
+            res = self._run_mocked_gate_f(sql_query_side_effect=refuse_final)
+            self.assertFalse(res.passed)
+            self.assertIn("post-soak count: read refused", res.error or "")
+            self.assertGreater(res.metrics["spans_written"], 200)
+
+    def test_gate_f_cluster_mode_waits_for_readers_that_lag(self) -> None:
+        cluster = {"cluster_url": "http://c:4318", "skip_rss_check": True}
+        primary = harness.GATE_F_PRIMARY_READ_HEADERS
+        self.assertEqual(primary, {"X-TrajectDB-Read-Preference": "primary"})
+        early = [0]
+
+        def lagging(_sql: str, _count: int, extra_headers: Any = None, **_kw: Any) -> Optional[int]:
+            early[0] += 1
+            if early[0] <= 2:
+                return 0  # The first reads after the warmup see nothing yet.
+            reading = threading.current_thread().name.startswith("reader_")
+            return 0 if reading and extra_headers != primary else None
+
+        res = self._run_mocked_gate_f(count_override=lagging, **cluster)
+        self.assertTrue(res.passed, res.error)
+        self.assertGreater(res.metrics["search_text_ops"], 0)
+        with self.subTest("the embedded server gets no such time"):
+            early[0] = 0
+            self.assertFalse(self._run_mocked_gate_f(count_override=lagging).passed)
+
+    def test_gate_f_cluster_mode_measures_each_health_url(self) -> None:
+        def run(second: Callable[[int], str]) -> Any:
+            calls = [0]
+
+            def http(url: str, _method: str, path: str, *_args: Any, **_kw: Any) -> Tuple[int, Any, str]:
+                if path != "/metrics":
+                    return 200, {"ok": True}, '{"ok":true}'
+                body = f"process_resident_memory_bytes {128 * 2**20}\n"
+                if "s1" in url:
+                    body = second(calls[0])
+                    calls[0] += 1
+                return 200, body, body
+
+            return self._run_mocked_gate_f(
+                http_json_side_effect=http, cluster_url="http://c:4318", cluster_health_url="http://s0:8081, http://s1:8081,"
+            )
+
+        growing = run(lambda n: f"process_resident_memory_bytes {(100 + 600 * n) * 2**20}\n")
+        self.assertFalse(growing.passed)
+        self.assertIn("RSS stability bound exceeded by --cluster-health-url (http://s1:8081)", growing.error or "")
+        self.assertNotIn("(http://s0:8081)", growing.error or "")
+        self.assertGreaterEqual(growing.metrics["rss_steady_state_growth_mb"], 600)
+
+        no_gauge = run(lambda _n: "trajectdb_component_ready 1\n")
+        self.assertFalse(no_gauge.passed)
+        self.assertRegex(no_gauge.error or "", r"\(http://s1:8081\): server exports no RSS gauge")
+        self.assertEqual(no_gauge.metrics["rss_sample_count"], 0)
+
+        once = run(lambda n: f"process_resident_memory_bytes {2**27}\n" if n == 0 else "")
+        self.assertFalse(once.passed)
+        self.assertRegex(once.error or "", r"post-warmup RSS samples from --cluster-health-url \(http://s1:8081\)")
+
+        flat = run(lambda _n: f"process_resident_memory_bytes {2**27}\n")
+        self.assertTrue(flat.passed, flat.error)
+        self.assertEqual(list(flat.metrics["rss_targets"]), ["http://s0:8081", "http://s1:8081"])
+
+    def test_gate_f_cluster_mode_skip_rss_check(self) -> None:
+        polled: List[str] = []
+
+        def http(_url: str, _method: str, path: str, *_args: Any, **_kw: Any) -> Tuple[int, Any, str]:
+            polled.append(path)
+            return 200, {"ok": True}, '{"ok":true}'
+
+        cluster = {"cluster_url": "http://c:4318", "http_json_side_effect": http}
+        res = self._run_mocked_gate_f(skip_rss_check=True, **cluster)
+        self.assertTrue(res.passed, res.error)
+        self.assertEqual(res.metrics["rss_source"], "skipped")
+        self.assertEqual(res.metrics["rss_sample_count"], 0)
+        self.assertIsNone(res.metrics["rss_steady_state_growth_mb"])
+        self.assertIn("(RSS not measured)", res.title)
+        self.assertIn("RSS not measured (--skip-rss-check)", res.details)
+        self.assertNotIn("/metrics", polled)
+        for urls in (None, "", " , "):
+            with self.subTest(urls=urls):
+                res = self._run_mocked_gate_f(cluster_health_url=urls, **cluster)
+                self.assertFalse(res.passed)
+                self.assertIn("refusing to pass unmeasured", res.error or "")
+                self.assertNotIn("not measured", res.title)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(harness.main(["--skip-rss-check"]), 2)
+        self.assertIn("--skip-rss-check requires --cluster-url", err.getvalue())
+
+
+class TestExplicitPathsFailClosed(unittest.TestCase):
+    def setUp(self) -> None:
+        self.sandbox = harness.SandboxManager()
+        self.addCleanup(self.sandbox.cleanup)
+
+    def test_empty_bin_value_is_refused(self) -> None:
+        fake_bin = _make_fake_binary(self.sandbox.root_dir)
+        with mock.patch.object(harness.shutil, "which", return_value=str(fake_bin)):
+            for empty in ("", "  "):
+                with self.subTest(value=empty), self.assertRaisesRegex(FileNotFoundError, "--bin is empty"):
+                    harness.resolve_binary(empty)
+            self.assertTrue(harness.os.access(harness.resolve_binary(None), harness.os.X_OK))
+
+    def test_empty_migrations_dir_value_is_refused(self) -> None:
+        with mock.patch.dict(harness.os.environ):
+            harness.os.environ.pop(harness.DEFAULT_MIGRATIONS_ENV_VAR, None)
+            for empty in ("", "  "):
+                with self.subTest(value=empty), self.assertRaisesRegex(FileNotFoundError, "--migrations-dir is empty"):
+                    harness.resolve_migrations_dir(self.sandbox, empty)
+            found, builtin = harness.resolve_migrations_dir(self.sandbox, None)
+            self.assertTrue(found.is_dir())
+            self.assertTrue(builtin)
+
+
+class TestGateBDriver(unittest.TestCase):
+    """Runs the driver script of Gate B against a stand-in for the clickhouse_driver package."""
+
+    STUB = """
+import os, re
+
+class Client:
+    def __init__(self, **_kw):
+        self.inserted, self.steps = [], 0
+
+    def disconnect(self):
+        pass
+
+    def execute(self, sql, rows=None):
+        if rows is not None:
+            self.inserted = rows
+            return len(rows)
+        if "FROM spans_per_session" in sql:
+            return [(int(os.environ["ROLLUP"]),)]
+        if "FROM trace_sessions" in sql:
+            return [(self.inserted[0][2],)]
+        if "FROM trajectory_items" in sql:
+            return [self.inserted[0][4:6]]
+        if "dictGetOrDefault" in sql:
+            return [("tcp-trace-dict-verified",)]
+        if "FROM spans" in sql:
+            return [("tcp_seed_span_1", "tier-standard", 1), ("tcp_seed_span_2", "tier-standard", 1)]
+        if "FROM traces" in sql:
+            return [("t", 2)]
+        if "cloud_region" in sql and sql.startswith("SELECT"):
+            return [(1, "us-east"), (2, "eu-central")]
+        if "FROM sandbox_tcp_evo" in sql:
+            return [(1, "us-east"), (2, "us-east")]
+        return [(1,)]
+"""
+
+    def test_gate_b_driver_fails_when_the_session_rollup_is_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            script = Path(td) / "driver.py"
+            script.write_text(harness.GATE_B_DRIVER_SCRIPT, encoding="utf-8")
+            (Path(td) / "clickhouse_driver.py").write_text(self.STUB, encoding="utf-8")
+
+            def run(rollup: int) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [sys.executable, str(script), "h", "1", "p", "t", "s", "1"],
+                    env={"PYTHONPATH": td, "ROLLUP": str(rollup)}, capture_output=True, text=True, timeout=30,
+                )
+
+            filled, empty = run(2), run(0)
+        self.assertEqual(filled.returncode, 0, filled.stderr)
+        self.assertEqual(json.loads(filled.stdout)["lz4"]["spans_per_session_span_count"], 2)
+        self.assertNotEqual(empty.returncode, 0)
+        self.assertIn("spans_per_session is empty", empty.stderr)
+
+
+class TestGateEFailClosed(unittest.TestCase):
+    """Runs Gate E against two fake servers whose rows a test can change."""
+
+    def _run(self, change_source: Any = None, change_restored: Any = None, probe_counts: bool = True) -> Any:
+        def table(name: str, engine: str, ddl: str) -> Dict[str, Any]:
+            return {
+                "database": "default", "name": name, "engine": engine, "sorting_key": "id", "partition_key": "",
+                "primary_key": "id", "create_table_query": ddl,
+            }
+
+        def state() -> Dict[str, List[Dict[str, Any]]]:
+            return {
+                "definitions": [
+                    table("datasets", "NativeLSM", ""),
+                    table("spans", "NativeColumnar", "CREATE TABLE spans"),
+                    table("spans_per_session", "AggregatingMergeTree", "CREATE TABLE spans_per_session"),
+                    table("spans_per_session_mv", "MaterializedView", "CREATE MATERIALIZED VIEW spans_per_session_mv"),
+                    table("trajectory_items", "ReplacingMergeTree", "CREATE TABLE trajectory_items (role String DEFAULT 'a')"),
+                ],
+                "migrations": [{"version": 1, "name": "one", "checksum": "c"}],
+                "spans": [{"span_id": str(i), "output_text": f"text {i}"} for i in range(10)],
+                "scores": [{"name": "accuracy", "value": 0.97}],
+                "trace_sessions": [{"trace_session_id": "s"}],
+                "traces": [{"id": "t"}],
+                "spans_per_session": [{"trace_session_id": "s", "cnt": 10, "tokens": 1650}],
+                "backup_evo_tbl": [{"id": 1, "label": "one", "dc_region": "us-west"}],
+            }
+
+        source, restored = state(), state()
+        if change_source:
+            change_source(source)
+        if change_restored:
+            change_restored(restored)
+        labels = {sql: label for label, sql in harness.GATE_E_STATE_QUERIES}
+        servers: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
+
+        def sql_query(url: str, sql: str, **_kw: Any) -> Dict[str, Any]:
+            rows: List[Any] = [["backup-verified-trace"]]
+            if sql in labels:
+                rows = servers[url][labels[sql]]
+            elif "FROM spans_per_session" in sql:
+                rows = [[sum(r["cnt"] for r in servers[url]["spans_per_session"])]]
+            elif "release_channel FROM spans" in sql:
+                rows = [["s", "canary-e" if "backup_span_0" in sql else "stable"]]
+            return {"columns": [], "rows": json.loads(json.dumps(rows))}
+
+        def http_json(url: str, _method: str, path: str, payload: Any = None, **_kw: Any) -> Tuple[int, Any, str]:
+            if path == "/api/v1/spans/batch" and len(payload) == 1 and probe_counts:
+                servers[url]["spans_per_session"][0]["cnt"] += 1
+            return 200, {}, "{}"
+
+        sandbox = harness.SandboxManager()
+
+        def run_cli(_bin: Path, args: List[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            out = ""
+            if args[0] == "backup":
+                target = sandbox.root_dir / "gate_e_src_data" / "backups" / args[-1]
+                target.mkdir(parents=True)
+                (target / "BACKUP_MANIFEST.json").write_text("{}", encoding="utf-8")
+                out = f"backup written on the server at '{target}'\n"
+            return subprocess.CompletedProcess(args, 0, out, "")
+
+        def wait_for_health(url: str, **_kw: Any) -> None:
+            servers[url] = restored if servers else source
+
+        try:
+            migrations = sandbox.subdir("migrations")
+            (migrations / "001_one.sql").write_text("SELECT 1;", encoding="utf-8")
+            with _no_os_signals(sandbox), mock.patch.object(
+                sandbox, "spawn", return_value=(_FakeProc(), sandbox.root_dir / "e.log")
+            ), mock.patch.multiple(
+                harness, sql_query=sql_query, http_json=http_json, run_cli=run_cli, wait_for_health=wait_for_health
+            ):
+                return harness.run_gate_e(sandbox, sandbox.root_dir / "bin", migrations)
+        finally:
+            sandbox.cleanup()
+
+    def test_gate_e_fails_when_a_restored_definition_or_span_text_differs(self) -> None:
+        with self.subTest("equal servers pass"):
+            res = self._run()
+            self.assertTrue(res.passed, res.error)
+            self.assertTrue(res.metrics["mv_restored"])
+            self.assertEqual((res.metrics["definitions_equal"], res.metrics["spans_equal"]), (5, 10))
+            self.assertNotIn("100%", " ".join(res.details))
+
+        def no_items(state: Any) -> None:
+            state["definitions"].pop()
+
+        def other_default(state: Any) -> None:
+            state["definitions"][-1]["create_table_query"] = "CREATE TABLE trajectory_items (role String DEFAULT 'b')"
+
+        def other_database(state: Any) -> None:
+            state["definitions"][-1]["database"] = "elsewhere"
+
+        def other_text(state: Any) -> None:
+            state["spans"][3]["output_text"] = "damaged"
+
+        for change, named in (
+            (no_items, "missing ['default.trajectory_items']"),
+            (other_default, "changed ['default.trajectory_items']"),
+            (other_database, "extra ['elsewhere.trajectory_items']"),
+            (other_text, "Restored spans differ from the source (10 rows, expected 10): {'span_id': '3'"),
+            (lambda state: state["traces"].clear(), "Restored traces differ from the source (0 rows, expected 1)"),
+        ):
+            with self.subTest(named):
+                res = self._run(change_restored=change)
+                self.assertFalse(res.passed)
+                self.assertIn(named, res.error or "")
+        with self.subTest("a restored view that no longer counts"):
+            res = self._run(probe_counts=False)
+            self.assertFalse(res.passed)
+            self.assertIn("did not increment", res.error or "")
+
+    def test_gate_e_needs_a_filled_rollup_before_the_backup(self) -> None:
+        def zero(state: Any) -> None:
+            state["spans_per_session"][0]["cnt"] = 0
+
+        res = self._run(change_source=zero, change_restored=zero)
+        self.assertFalse(res.passed)
+        self.assertIn("spans_per_session", res.error or "")
+
+    def test_gate_e_never_compares_empty_lists_or_unknown_definitions(self) -> None:
+        for label, _sql in harness.GATE_E_STATE_QUERIES:
+            with self.subTest(empty=label):
+                res = self._run(change_source=lambda s: s[label].clear(), change_restored=lambda s: s[label].clear())
+                self.assertFalse(res.passed)
+                self.assertIn(f"no rows in {label}", res.error or "")
+        for name in ("spans", "spans_per_session_mv", "trajectory_items"):
+            def no_ddl(state: Any) -> None:
+                next(d for d in state["definitions"] if d["name"] == name)["create_table_query"] = ""
+
+            with self.subTest(without_ddl=name):
+                res = self._run(change_source=no_ddl, change_restored=no_ddl)
+                self.assertFalse(res.passed)
+                self.assertIn(f"no create_table_query for {name}", res.error or "")
 
 
 if __name__ == "__main__":

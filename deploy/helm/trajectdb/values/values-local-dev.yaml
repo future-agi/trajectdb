@@ -23,6 +23,13 @@ objectStore:
   endpoint: ""
   credentialsSecret: ""
 
+# Sized for the 2Gi shard limit below: the block cache is 25% of it, 256 MiB is the server's own default
+# query budget, and one HTTP worker can hold a 96 MiB request body.
+engine:
+  workers: 4
+  blockCacheMb: 512
+  maxQueryMemoryMb: 256
+
 shards:
   replicas: 1
   storageClassName: ""

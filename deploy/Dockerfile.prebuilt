@@ -2,7 +2,7 @@
 # Matches the runtime user, ports, healthcheck, and entrypoint of the root `Dockerfile`, while using
 # `ubuntu:24.04` to match the exact glibc 2.39 ABI of `ubuntu-latest` and `ubuntu-24.04-arm` runners
 # (eliminating 90-minute QEMU Rust compilation timeouts during multi-arch releases).
-FROM ubuntu:24.04
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 ARG TARGETARCH
 ARG TRAJECTDB_VERSION
 

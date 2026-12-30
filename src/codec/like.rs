@@ -70,7 +70,7 @@ impl LikePattern {
     }
 
     /// Whether `text` matches the whole compiled pattern.
-    pub(crate) fn matches(&self, text: &str) -> bool {
+    fn matches(&self, text: &str, mut abort: impl FnMut(u32) -> bool) -> bool {
         let atoms = &self.atoms;
         let unicode_ci = self.case_insensitive && UNICODE_FOLD && !text.is_ascii();
         let ascii_ci = self.case_insensitive && !unicode_ci;
@@ -84,35 +84,79 @@ impl LikePattern {
             }
         }
 
-        let step_char = |tc: char, prev: &mut [bool], curr: &mut [bool]| {
+        let mut step_char = |tc: char, prev: &mut [bool], curr: &mut [bool]| {
+            if abort(1) {
+                return false;
+            }
             curr[0] = false;
             for j in 1..=m {
+                if j.is_multiple_of(4096) && abort(4096) {
+                    return false;
+                }
                 curr[j] = match atoms[j - 1] {
                     LikeCharAtom::Percent => prev[j] || curr[j - 1],
                     LikeCharAtom::AnyChar => prev[j - 1],
                     LikeCharAtom::Literal(pc) => prev[j - 1] && tc == pc,
                 };
             }
-            prev.copy_from_slice(curr);
+            true
         };
 
-        if unicode_ci {
-            // Fold one character at a time, like the pattern: whole-string lowercasing maps a
-            // word-final capital sigma to `ς`, which a per-character `σ` would never match.
-            for tc in text.chars().flat_map(char::to_lowercase) {
-                step_char(tc, &mut prev, &mut curr);
+        // Fold scalars individually, as in the pattern compiler. Whole-string lowercasing
+        // would map a word-final capital sigma to a different scalar.
+        let mut advance = |tc| {
+            if !step_char(tc, &mut prev, &mut curr) {
+                return false;
             }
+            std::mem::swap(&mut prev, &mut curr);
+            true
+        };
+        let finished = if unicode_ci {
+            text.chars().flat_map(char::to_lowercase).all(advance)
         } else if ascii_ci {
-            for tc in text.chars() {
-                step_char(tc.to_ascii_lowercase(), &mut prev, &mut curr);
-            }
+            text.chars().all(|tc| advance(tc.to_ascii_lowercase()))
         } else {
-            for tc in text.chars() {
-                step_char(tc, &mut prev, &mut curr);
-            }
-        }
-        prev[m]
+            text.chars().all(advance)
+        };
+        finished && prev[m]
     }
+}
+
+/// Knuth-Morris-Pratt over folded bytes avoids retrying a long prefix at each position.
+#[cfg(feature = "full")]
+pub(crate) fn contains_ascii_ci(text: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > text.len() {
+        return false;
+    }
+    let mut prefix = vec![0usize; needle.len()];
+    let mut matched = 0;
+    for i in 1..needle.len() {
+        if i.is_multiple_of(4096) && crate::query::regex::abort_tick(4096) {
+            return false;
+        }
+        while matched != 0 && !needle[i].eq_ignore_ascii_case(&needle[matched]) {
+            matched = prefix[matched - 1];
+        }
+        matched += usize::from(needle[i].eq_ignore_ascii_case(&needle[matched]));
+        prefix[i] = matched;
+    }
+    matched = 0;
+    for (i, byte) in text.iter().enumerate() {
+        if i.is_multiple_of(4096) && crate::query::regex::abort_tick(4096) {
+            return false;
+        }
+        while matched != 0 && !byte.eq_ignore_ascii_case(&needle[matched]) {
+            matched = prefix[matched - 1];
+        }
+        matched += usize::from(byte.eq_ignore_ascii_case(&needle[matched]));
+        if matched == needle.len() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Configurable-escape exact SQL `LIKE`/`ILIKE` matcher.
@@ -122,7 +166,14 @@ pub fn sql_like_match_with_escape(
     case_insensitive: bool,
     escape: Option<char>,
 ) -> bool {
-    LikePattern::compile(pattern, case_insensitive, escape).matches(text)
+    #[cfg(feature = "full")]
+    let abort = crate::query::regex::abort_tick;
+    #[cfg(not(feature = "full"))]
+    let abort = |_| false;
+    if abort(1024) {
+        return false;
+    }
+    LikePattern::compile(pattern, case_insensitive, escape).matches(text, abort)
 }
 
 #[cfg(test)]

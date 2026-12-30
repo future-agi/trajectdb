@@ -787,7 +787,7 @@ fn test_pillar3_rle_u64_and_dict_rle_exact_parity_with_soft_deletes() {
         assert_eq!(got, vals[i] >= 42 && vals[i] <= 10_000);
     }
 
-    let expected_sum: u64 = vals.iter().sum();
+    let expected_sum: u128 = vals.iter().map(|&v| u128::from(v)).sum();
     assert_eq!(rle_col.sum_unmasked(), expected_sum);
     let (u_sum, u_min, u_max, u_cnt) = rle_col.agg_unmasked();
     assert_eq!(u_sum, expected_sum);
@@ -797,14 +797,14 @@ fn test_pillar3_rle_u64_and_dict_rle_exact_parity_with_soft_deletes() {
 
     // Arbitrary sparse/mixed bitmask (every 7th row OR rows 200..350)
     let mut arb_mask = vec![0u64; words];
-    let mut exp_m_sum = 0u64;
+    let mut exp_m_sum = 0u128;
     let mut exp_m_min = u64::MAX;
     let mut exp_m_max = 0u64;
     let mut exp_m_cnt = 0u64;
     for (i, &v) in vals.iter().enumerate() {
         if i % 7 == 0 || (200..350).contains(&i) {
             arb_mask[i / 64] |= 1u64 << (i & 63);
-            exp_m_sum += v;
+            exp_m_sum += u128::from(v);
             exp_m_min = exp_m_min.min(v);
             exp_m_max = exp_m_max.max(v);
             exp_m_cnt += 1;
@@ -821,7 +821,7 @@ fn test_pillar3_rle_u64_and_dict_rle_exact_parity_with_soft_deletes() {
     let const_enc = encode_u64_column(&const_vals);
     let const_col = decode_u64_column_rle(&const_enc).unwrap();
     assert!(matches!(const_col, DecodedU64Col::Rle { .. }));
-    assert_eq!(const_col.sum_unmasked(), 777u64 * (n as u64));
+    assert_eq!(const_col.sum_unmasked(), 777u128 * n as u128);
 
     // 2. `DecodedStringCol::DictRle` + `DecodedAttrColRepr::DictStrRle`
     let clustered_strs: Vec<String> = (0..n).map(|i| format!("tenant_{:02}", i / 120)).collect();

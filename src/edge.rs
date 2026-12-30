@@ -25,6 +25,14 @@
 //!    and **Bidirectional BLAKE3 Merkle-Hash Delta Sync** (`Edge <-> Cloud`).
 
 mod sync_page;
+
+#[cfg(test)]
+thread_local! {
+    // Calls of `TrajectEdgeDb::kv_cache_stats` on this thread.
+    pub(crate) static KV_CACHE_STATS_CALLS: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(0) };
+}
+
 #[cfg(any(target_arch = "wasm32", test))]
 mod pool_map;
 #[cfg(target_arch = "wasm32")]
@@ -275,7 +283,7 @@ const MAX_SYNC_DELTA_ITEMS: usize = 100_000;
 const PROLLY_MIN_ENTRIES: usize = 4;
 const PROLLY_MAX_ENTRIES: usize = 64;
 const PROLLY_BOUNDARY_THRESHOLD: u16 = 4096; // 65536 / 16 (avg fanout ~16)
-const MAX_PROLLY_REQUEST_HASHES: usize = 256;
+pub(crate) const MAX_PROLLY_REQUEST_HASHES: usize = 256;
 const MAX_PROLLY_RESPONSE_ITEMS: usize = 16_384;
 
 const FASTCDC_THRESHOLD: usize = 4096;
@@ -374,18 +382,24 @@ pub enum EdgeDistanceMetric {
 }
 
 impl EdgeDistanceMetric {
-    pub fn parse(s: &str) -> Self {
+    /// Parse a metric name in any letter case. An unknown name is an error.
+    pub fn parse(s: &str) -> Result<Self> {
         let t = s.trim();
-        if t.eq_ignore_ascii_case("dot")
-            || t.eq_ignore_ascii_case("ip")
-            || t.eq_ignore_ascii_case("inner_product")
-        {
-            Self::Dot
-        } else if t.eq_ignore_ascii_case("l2") || t.eq_ignore_ascii_case("euclidean") {
-            Self::L2
-        } else {
-            Self::Cosine
+        for (name, metric) in [
+            ("cosine", Self::Cosine),
+            ("dot", Self::Dot),
+            ("ip", Self::Dot),
+            ("inner_product", Self::Dot),
+            ("l2", Self::L2),
+            ("euclidean", Self::L2),
+        ] {
+            if t.eq_ignore_ascii_case(name) {
+                return Ok(metric);
+            }
         }
+        Err(inv_arg(
+            "unknown vector metric; use cosine, dot, ip, inner_product, l2 or euclidean",
+        ))
     }
 }
 
@@ -1277,7 +1291,15 @@ impl StoredVector {
         }
         let norm = norm_sq.sqrt() as f32;
         let range = max_v - min_v;
-        let scale = if range > 0.0 { range / 255.0 } else { 0.0 };
+        // The difference of two finite values can exceed the f32 range; 1/255 of it cannot.
+        let wide = range == f32::INFINITY;
+        let scale = if wide {
+            ((max_v as f64 - min_v as f64) / 255.0) as f32
+        } else if range > 0.0 {
+            range / 255.0
+        } else {
+            0.0
+        };
         let inv_scale = if scale > 0.0 { 1.0 / scale } else { 0.0 };
 
         let mut sq8 = Vec::with_capacity(vector.len());
@@ -1286,7 +1308,9 @@ impl StoredVector {
             if v >= 0.0 {
                 sign_bits[i >> 6] |= 1u64 << (i & 63);
             }
-            let q = if inv_scale > 0.0 {
+            let q = if wide {
+                ((v as f64 - min_v as f64) / scale as f64).round().clamp(0.0, 255.0) as u8
+            } else if inv_scale > 0.0 {
                 ((v - min_v) * inv_scale).round().clamp(0.0, 255.0) as u8
             } else {
                 0u8
@@ -1318,13 +1342,13 @@ impl StoredVector {
         q_i16: &[i16],
         q_scale: f32,
         q_sum: f64,
-        q_norm: f32,
+        q_norm: f64,
         metric: EdgeDistanceMetric,
     ) -> f64 {
         let est_dot = self.rabitq4.dot_i16(q_i16, q_scale, q_sum);
         let raw = match metric {
             EdgeDistanceMetric::Cosine => {
-                let denom = (self.norm as f64) * (q_norm as f64);
+                let denom = (self.norm as f64) * q_norm;
                 if denom > 0.0 {
                     (est_dot / denom).clamp(-1.0, 1.0)
                 } else {
@@ -1334,7 +1358,7 @@ impl StoredVector {
             EdgeDistanceMetric::Dot => est_dot,
             EdgeDistanceMetric::L2 => {
                 let n2 = (self.norm as f64) * (self.norm as f64)
-                    + (q_norm as f64) * (q_norm as f64)
+                    + q_norm * q_norm
                     - 2.0 * est_dot;
                 -n2.max(0.0).sqrt()
             }
@@ -1353,56 +1377,63 @@ impl StoredVector {
         if let Some(ref exact) = self.exact_f32 {
             return exact.clone();
         }
-        let min_v = self.min_val;
-        let scale = self.scale;
-        self.sq8
-            .iter()
-            .map(|&q| min_v + (q as f32) * scale)
-            .collect()
+        self.sq8.iter().map(|&q| decode_sq8(self.min_val, self.scale, q)).collect()
     }
 
-    fn score(&self, query: &[f32], query_norm: f32, metric: EdgeDistanceMetric) -> f64 {
-        if let Some(ref exact) = self.exact_f32 {
-            return score_f32_slices(exact, self.norm, query, query_norm, metric);
-        }
-        let min_v = self.min_val as f64;
-        let scale = self.scale as f64;
-        match metric {
-            EdgeDistanceMetric::Cosine => {
-                if query_norm <= 0.0 || self.norm <= 0.0 {
-                    return 0.0;
+    /// Score against a query with the norm `q_norm` (see [`edge_query_norm`]). `None` when the
+    /// result is undefined: the cosine of an all-zero vector, or an entry that cannot be decoded.
+    /// Such a vector has no rank and must not be sorted among real scores.
+    fn score(&self, query: &[f32], q_norm: f64, metric: EdgeDistanceMetric) -> Option<f64> {
+        let score = if let Some(ref exact) = self.exact_f32 {
+            score_f32_slices(exact, self.norm, query, q_norm, metric)
+        } else {
+            let min_v = self.min_val as f64;
+            let scale = self.scale as f64;
+            let pairs = self
+                .sq8
+                .iter()
+                .zip(query.iter())
+                .map(|(&q_byte, &qv)| (min_v + (q_byte as f64) * scale, qv as f64));
+            match metric {
+                EdgeDistanceMetric::Cosine => {
+                    let mut dot = 0.0f64;
+                    let mut v_norm_sq = 0.0f64;
+                    for (v, qv) in pairs {
+                        dot += v * qv;
+                        v_norm_sq += v * v;
+                    }
+                    cosine(dot, v_norm_sq.sqrt() * q_norm)
                 }
-                let mut dot = 0.0f64;
-                let mut v_norm_sq = 0.0f64;
-                for (&q_byte, &qv) in self.sq8.iter().zip(query.iter()) {
-                    let v = min_v + (q_byte as f64) * scale;
-                    dot += v * (qv as f64);
-                    v_norm_sq += v * v;
-                }
-                let denom = v_norm_sq.sqrt() * (query_norm as f64);
-                if denom > 0.0 {
-                    (dot / denom).clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                }
+                _ => dot_or_l2(pairs, metric),
             }
-            EdgeDistanceMetric::Dot => {
-                let mut dot = 0.0f64;
-                for (&q_byte, &qv) in self.sq8.iter().zip(query.iter()) {
-                    let v = min_v + (q_byte as f64) * scale;
-                    dot += v * (qv as f64);
-                }
-                dot
-            }
-            EdgeDistanceMetric::L2 => {
-                let mut dist_sq = 0.0f64;
-                for (&q_byte, &qv) in self.sq8.iter().zip(query.iter()) {
-                    let diff = (min_v + (q_byte as f64) * scale) - (qv as f64);
-                    dist_sq += diff * diff;
-                }
-                -dist_sq.sqrt()
-            }
-        }
+        };
+        score.is_finite().then_some(score)
+    }
+}
+
+/// Decode one SQ8 value. The f32 sum can overflow for a vector that spans more than the f32 range.
+fn decode_sq8(min_val: f32, scale: f32, q: u8) -> f32 {
+    let v = min_val + (q as f32) * scale;
+    if v.is_finite() {
+        return v;
+    }
+    let v = min_val as f64 + (q as f64) * (scale as f64);
+    v.clamp(f32::MIN as f64, f32::MAX as f64) as f32
+}
+
+/// Norm of a query, rounded to f32 as stored norms are, unless it exceeds the f32 range.
+fn edge_query_norm(q: &[f32]) -> f64 {
+    let root = q.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+    let rounded = root as f32;
+    if rounded.is_finite() { rounded as f64 } else { root }
+}
+
+/// NaN when the cosine is undefined.
+fn cosine(dot: f64, denom: f64) -> f64 {
+    if denom > 0.0 && denom.is_finite() {
+        (dot / denom).clamp(-1.0, 1.0)
+    } else {
+        f64::NAN
     }
 }
 
@@ -1410,35 +1441,32 @@ fn score_f32_slices(
     v: &[f32],
     v_norm: f32,
     q: &[f32],
-    q_norm: f32,
+    q_norm: f64,
     metric: EdgeDistanceMetric,
 ) -> f64 {
+    let pairs = v.iter().zip(q.iter()).map(|(&a, &b)| (a as f64, b as f64));
     match metric {
         EdgeDistanceMetric::Cosine => {
-            if v_norm <= 0.0 || q_norm <= 0.0 {
-                return 0.0;
-            }
-            let mut dot = 0.0f64;
-            for (&a, &b) in v.iter().zip(q.iter()) {
-                dot += (a as f64) * (b as f64);
-            }
-            (dot / ((v_norm as f64) * (q_norm as f64))).clamp(-1.0, 1.0)
+            let v_norm = if v_norm.is_finite() { v_norm as f64 } else { edge_query_norm(v) };
+            cosine(dot_or_l2(pairs, EdgeDistanceMetric::Dot), v_norm * q_norm)
         }
-        EdgeDistanceMetric::Dot => {
-            let mut dot = 0.0f64;
-            for (&a, &b) in v.iter().zip(q.iter()) {
-                dot += (a as f64) * (b as f64);
-            }
-            dot
+        _ => dot_or_l2(pairs, metric),
+    }
+}
+
+/// Negative distance for `L2`, else the dot product.
+fn dot_or_l2(pairs: impl Iterator<Item = (f64, f64)>, metric: EdgeDistanceMetric) -> f64 {
+    let mut sum = 0.0f64;
+    if metric == EdgeDistanceMetric::L2 {
+        for (a, b) in pairs {
+            sum += (a - b) * (a - b);
         }
-        EdgeDistanceMetric::L2 => {
-            let mut dist_sq = 0.0f64;
-            for (&a, &b) in v.iter().zip(q.iter()) {
-                let d = (a as f64) - (b as f64);
-                dist_sq += d * d;
-            }
-            -dist_sq.sqrt()
+        -sum.sqrt()
+    } else {
+        for (a, b) in pairs {
+            sum += a * b;
         }
+        sum
     }
 }
 
@@ -1468,6 +1496,14 @@ impl VectorPool {
         self.logical_bytes += (vec.len() * 4) as u64;
         if let Some(existing) = self.vectors.get_mut(&h) {
             existing.ref_count += 1;
+            if !existing.scale.is_finite() {
+                // Earlier versions stored unusable codes for a vector wider than the f32 range.
+                *existing = StoredVector {
+                    ref_count: existing.ref_count,
+                    exact_f32: existing.exact_f32.take(),
+                    ..StoredVector::encode(vec, false)
+                };
+            }
             if store_exact_f32 && existing.exact_f32.is_none() {
                 existing.exact_f32 = Some(vec.to_vec());
                 self.stored_bytes += (vec.len() * 4) as u64;
@@ -2845,10 +2881,7 @@ impl TrajectEdgeDb {
         let Ok(s) = self.chunks.get_string(&h) else {
             return BTreeMap::new();
         };
-        match json::parse(&s) {
-            Ok(JsonValue::Object(m)) => m,
-            _ => BTreeMap::new(),
-        }
+        parse_attrs(&s)
     }
 
     // ── 1. Universal Content-Addressed Blobs (FastCDC + BLAKE3 + LZ4) ────────────────────────────
@@ -3370,6 +3403,8 @@ impl TrajectEdgeDb {
 
     /// Compute exact KV-cache prefix reuse ratio and cache-bust cliffs with zero chunk decompression.
     pub fn kv_cache_stats(&self) -> EdgeKvCacheStats {
+        #[cfg(test)]
+        KV_CACHE_STATS_CALLS.set(KV_CACHE_STATS_CALLS.get() + 1);
         let compression_dedup_ratio = if self.merkle_physical_bytes > 0 {
             self.merkle_logical_bytes as f64 / self.merkle_physical_bytes as f64
         } else {
@@ -3519,11 +3554,11 @@ impl TrajectEdgeDb {
         if top_k == 0 || query.is_empty() || query.iter().any(|x| !x.is_finite()) {
             return Vec::new();
         }
-        let q_norm = query
-            .iter()
-            .map(|&x| (x as f64) * (x as f64))
-            .sum::<f64>()
-            .sqrt() as f32;
+        let q_norm = edge_query_norm(query);
+        let cosine = metric == EdgeDistanceMetric::Cosine;
+        if cosine && q_norm == 0.0 {
+            return Vec::new();
+        }
         let dim = query.len() as u32;
 
         let mut candidates: Vec<(&InternalVectorDoc, &StoredVector)> = Vec::new();
@@ -3535,6 +3570,9 @@ impl TrajectEdgeDb {
             }
             if let Some(sv) = self.vector_pool.get(&doc.vec_hash)
                 && sv.dim == dim
+                // Without a direction, or without usable codes, it must not take a prefilter slot.
+                && !(cosine && sv.norm <= 0.0)
+                && (sv.scale.is_finite() || sv.exact_f32.is_some())
             {
                 candidates.push((doc, sv));
             }
@@ -3549,10 +3587,19 @@ impl TrajectEdgeDb {
         let rerank_k = (top_k.saturating_mul(8)).max(64).min(candidates.len());
         let use_rabitq4 = (force_rabitq4 && candidates.len() > rerank_k)
             || (query.len() >= 16 && candidates.len() > prefilter_threshold);
-        let rerank_pool: Vec<(&InternalVectorDoc, &StoredVector)> = if use_rabitq4 {
-            let (q_i16, q_scale, q_sum) = RabitQ4Code::quantize_query(query);
+        // A query that is too large to rotate has no code; then rank all candidates exactly.
+        let code = use_rabitq4
+            .then(|| RabitQ4Code::quantize_query(query))
+            .filter(|(_, q_scale, _)| *q_scale > 0.0 || q_norm == 0.0);
+        let rerank_pool = if let Some((q_i16, q_scale, q_sum)) = code {
+            let mut pool = Vec::new();
             let mut heap: Vec<(f64, usize)> = Vec::with_capacity(rerank_k);
-            for (idx, (_, sv)) in candidates.iter().enumerate() {
+            for (idx, &(doc, sv)) in candidates.iter().enumerate() {
+                if sv.norm > 0.0 && sv.rabitq4.scale == 0.0 && sv.rabitq4.offset == 0.0 {
+                    // Too large to rotate. Rank it exactly, beside the best of the others.
+                    pool.push((doc, sv));
+                    continue;
+                }
                 let sc_raw = sv.score_rabitq4(&q_i16, q_scale, q_sum, q_norm, metric);
                 let sc = if sc_raw.is_finite() { sc_raw } else { f64::NEG_INFINITY };
                 if heap.len() < rerank_k {
@@ -3592,7 +3639,8 @@ impl TrajectEdgeDb {
                     }
                 }
             }
-            heap.into_iter().map(|(_, idx)| candidates[idx]).collect()
+            pool.extend(heap.into_iter().map(|(_, idx)| candidates[idx]));
+            pool
         } else {
             candidates
         };
@@ -3600,7 +3648,7 @@ impl TrajectEdgeDb {
         // Stage 2: Exact (or high-precision SQ8) rerank
         let mut scored: Vec<(&InternalVectorDoc, f64)> = rerank_pool
             .into_iter()
-            .map(|(doc, sv)| (doc, sv.score(query, q_norm, metric)))
+            .filter_map(|(doc, sv)| Some((doc, sv.score(query, q_norm, metric)?)))
             .collect();
         heapsort_by(&mut scored, |a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
         scored.truncate(top_k);
@@ -4006,18 +4054,14 @@ impl TrajectEdgeDb {
         }
 
         if let Some(qv) = valid_vec {
-            let q_norm = qv
-                .iter()
-                .map(|&x| (x as f64) * (x as f64))
-                .sum::<f64>()
-                .sqrt() as f32;
+            let q_norm = edge_query_norm(qv);
             let mut vec_ranked: Vec<(usize, f64)> = Vec::new();
             for (idx, mem) in valid_mems.iter().enumerate() {
                 if let Some(vh) = mem.vec_hash
                     && let Some(sv) = self.vector_pool.get(&vh)
                     && sv.dim as usize == qv.len()
+                    && let Some(sim) = sv.score(qv, q_norm, EdgeDistanceMetric::Cosine)
                 {
-                    let sim = sv.score(qv, q_norm, EdgeDistanceMetric::Cosine);
                     vec_ranked.push((idx, sim));
                 }
             }
@@ -4127,7 +4171,12 @@ impl TrajectEdgeDb {
         } else {
             None
         };
-
+        // A link to a missing turn cannot be read, and a sync receiver refuses the span.
+        if span.messages.as_ref().is_none_or(Vec::is_empty)
+            && prompt_head_hash.is_some_and(|h| !self.merkle_nodes.contains_key(&h))
+        {
+            return Err(not_found("Merkle node not found"));
+        }
 
         let (ts, ts_used_seq) = self.peek_timestamp_ms(span.timestamp_ms);
         let meta = EdgeSpanMeta {
@@ -4221,7 +4270,12 @@ impl TrajectEdgeDb {
     }
 
     /// Match `->` step/tool/kind sequences across local traces (e.g. `"llm -> tool:search -> error"`).
-    pub fn match_trajectory(&self, pattern: &str) -> Vec<String> {
+    ///
+    /// Here `->` means "later in the trace", with any number of spans in between. The server
+    /// writes that as `>>` and uses `->` for the very next span. Server operators (`>>`,
+    /// `TOOL(name)` and repeat counts such as `{>=3}`) are refused with an error. A name that
+    /// contains `(` or `{` is written as `name:...` or `tool:...`.
+    pub fn match_trajectory(&self, pattern: &str) -> Result<Vec<String>> {
         let mut steps: Vec<&str> = Vec::new();
         let pb = pattern.as_bytes();
         let mut start = 0usize;
@@ -4230,6 +4284,7 @@ impl TrajectEdgeDb {
             if pb[i] == b'-' && pb[i + 1] == b'>' {
                 let seg = pattern[start..i].trim();
                 if !seg.is_empty() {
+                    refuse_server_operator(seg)?;
                     steps.push(seg);
                 }
                 i += 2;
@@ -4240,10 +4295,11 @@ impl TrajectEdgeDb {
         }
         let tail = pattern[start..].trim();
         if !tail.is_empty() {
+            refuse_server_operator(tail)?;
             steps.push(tail);
         }
         if steps.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let mut matched = Vec::new();
         for trace_id in self.trace_spans.keys() {
@@ -4260,7 +4316,7 @@ impl TrajectEdgeDb {
             }
         }
         heapsort_ord(&mut matched);
-        matched
+        Ok(matched)
     }
 
     /// Detect on-device infinite agent tool/step loops (direct repeats and period-2/3 cycles).
@@ -4563,6 +4619,11 @@ impl TrajectEdgeDb {
         }
     }
 
+    /// Number of stored spans, without the cost of a full [`Self::stats`].
+    pub(crate) fn span_count(&self) -> usize {
+        self.spans.len()
+    }
+
     /// Return comprehensive engine statistics including KV-cache and universal deduplication metrics.
     pub fn stats(&self) -> EdgeStats {
         EdgeStats {
@@ -4584,173 +4645,178 @@ impl TrajectEdgeDb {
 
     /// Execute embedded SQL over virtual tables:
     /// `spans`, `memories`, `vectors`, `sensors`, `kv_cache`, `agent_loops`, `dedup_stats`.
+    ///
+    /// Text and attribute values that a query keeps are limited to 128 MiB in total. A query above
+    /// that fails with `ERR_PAYLOAD_TOO_LARGE`.
     pub fn query_sql(&self, sql: &str) -> Result<EdgeQueryResult> {
         let parsed = parse_edge_sql(sql)?;
         let rows = self.materialize_table(&parsed.table)?;
+        let mut budget = MAX_SQL_TEXT_BYTES;
+        let where_cols: Vec<&str> = parsed.where_clauses.iter().map(|p| p.col.as_str()).collect();
+        let matches = |row: &SqlRow| -> Result<bool> {
+            // Predicate values are temporary, but still bounded before decompression.
+            let mut predicate_budget = MAX_SQL_TEXT_BYTES;
+            let cells = self.sql_cells(row, &where_cols, &mut predicate_budget)?;
+            Ok(parsed.where_clauses.iter().zip(&cells).all(|(p, val)| eval_sql_pred(val, p)))
+        };
 
-        let filtered: Vec<BTreeMap<String, JsonValue>> = rows
-            .into_iter()
-            .filter(|row| parsed.where_clauses.iter().all(|p| eval_sql_pred(row, p)))
-            .collect();
+        let is_grouped =
+            !parsed.group_by.is_empty() || parsed.select_items.iter().any(|s| s.agg.is_some());
+        let columns: Vec<String> = if parsed.select_star && !is_grouped {
+            default_table_columns(&parsed.table)
+        } else {
+            parsed.select_items.iter().map(|item| item.output_name()).collect()
+        };
+        let sources: Vec<&str> = if parsed.select_star {
+            columns.iter().map(String::as_str).collect()
+        } else {
+            parsed.select_items.iter().map(|item| item.expr.as_str()).collect()
+        };
+        let order_idx = parsed.order_by.as_ref().and_then(|(order_col, _)| {
+            columns.iter().position(|c| c.eq_ignore_ascii_case(order_col)).or_else(|| {
+                parsed.select_items.iter().position(|it| {
+                    it.raw_label.eq_ignore_ascii_case(order_col)
+                        || (it.agg.is_none() && it.expr.eq_ignore_ascii_case(order_col))
+                })
+            })
+        });
 
-        let has_agg = parsed.select_items.iter().any(|s| s.agg.is_some());
-        let is_grouped = !parsed.group_by.is_empty() || has_agg;
-        let mut group_order_vals: Option<Vec<JsonValue>> = None;
-        let (columns, mut out_rows): (Vec<String>, Vec<Vec<JsonValue>>) =
-            if is_grouped {
-                let mut groups: PoolMap<String, Vec<usize>> = PoolMap::default();
-                if parsed.group_by.is_empty() {
-                    groups.insert(String::new(), (0..filtered.len()).collect());
-                } else {
-                    for (ri, row) in filtered.iter().enumerate() {
-                        let mut key = String::new();
-                        for (gi, c) in parsed.group_by.iter().enumerate() {
-                            if gi > 0 {
-                                key.push('\0');
-                            }
-                            if let Some(v) = row.get(c) {
-                                key.push_str(&v.to_canonical_string());
-                            } else {
-                                key.push_str("null");
-                            }
-                        }
-                        groups.get_or_insert_default(key).push(ri);
-                    }
-                }
-                let gkeys = groups.sorted_str_keys();
-                let cols: Vec<String> = parsed
-                    .select_items
-                    .iter()
-                    .map(|item| item.output_name())
-                    .collect();
-                let extra_order_item = if let Some((ref order_col, _)) = parsed.order_by {
-                    let in_select = cols.iter().any(|c| c.eq_ignore_ascii_case(order_col))
-                        || (!parsed.select_star
-                            && parsed.select_items.iter().any(|it| {
-                                it.raw_label.eq_ignore_ascii_case(order_col)
-                                    || (it.agg.is_none()
-                                        && it.expr.eq_ignore_ascii_case(order_col))
-                            }));
-                    if in_select {
-                        None
-                    } else if let Some(gb) = parsed
-                        .group_by
-                        .iter()
-                        .find(|c| c.eq_ignore_ascii_case(order_col))
+        // Sort key and index of each result row: into `grouped_rows`, or else into `rows`.
+        let mut order: Vec<(JsonValue, usize)> = Vec::new();
+        let mut grouped_rows: Vec<Vec<JsonValue>> = Vec::new();
+        if is_grouped {
+            let extra_order_item = match &parsed.order_by {
+                Some((order_col, _)) if order_idx.is_none() => Some(
+                    if let Some(gb) =
+                        parsed.group_by.iter().find(|c| c.eq_ignore_ascii_case(order_col))
                     {
-                        Some(SqlSelectItem {
+                        SqlSelectItem {
                             expr: gb.clone(),
                             agg: None,
                             alias: None,
                             raw_label: gb.clone(),
-                        })
+                        }
                     } else if let Some(agg_item) = parse_order_agg(order_col) {
-                        Some(agg_item)
+                        agg_item
                     } else {
                         return Err(qparse(
                             "ORDER BY must reference a selected column, alias, GROUP BY column, or aggregate",
                         ));
-                    }
-                } else {
-                    None
-                };
-                let mut rows_vec = Vec::with_capacity(gkeys.len());
-                let mut order_vec = extra_order_item
-                    .as_ref()
-                    .map(|_| Vec::with_capacity(gkeys.len()));
-                for gk in gkeys {
-                    let idxs = &groups[gk];
-                    let mut vals = Vec::with_capacity(parsed.select_items.len());
-                    for item in &parsed.select_items {
-                        vals.push(eval_select_agg(&filtered, idxs, item));
-                    }
-                    if let (Some(oi), Some(ov)) = (&extra_order_item, &mut order_vec) {
-                        ov.push(eval_select_agg(&filtered, idxs, oi));
-                    }
-                    rows_vec.push(vals);
-                }
-                group_order_vals = order_vec;
-                (cols, rows_vec)
-            } else {
-                let cols = if parsed.select_star {
-                    default_table_columns(&parsed.table)
-                } else {
-                    parsed
-                        .select_items
-                        .iter()
-                        .map(|item| item.output_name())
-                        .collect()
-                };
-                let mut rows_vec = Vec::with_capacity(filtered.len());
-                for row in &filtered {
-                    let vals: Vec<JsonValue> = if parsed.select_star {
-                        cols.iter()
-                            .map(|c| row.get(c).cloned().unwrap_or(JsonValue::Null))
-                            .collect()
-                    } else {
-                        parsed
-                            .select_items
-                            .iter()
-                            .map(|item| row.get(&item.expr).cloned().unwrap_or(JsonValue::Null))
-                            .collect()
-                    };
-                    rows_vec.push(vals);
-                }
-                (cols, rows_vec)
+                    },
+                ),
+                _ => None,
             };
+            let mut items: Vec<&SqlSelectItem> = parsed.select_items.iter().collect();
+            items.extend(&extra_order_item);
 
-        if let Some((ref order_col, desc)) = parsed.order_by {
-            let mut key_vals = group_order_vals;
-            if key_vals.is_none() {
-                let order_idx = columns
-                    .iter()
-                    .position(|c| c.eq_ignore_ascii_case(order_col))
-                    .or_else(|| {
-                        if parsed.select_star {
-                            return None;
+            // Each column once. COUNT(column) only asks whether a value is NULL, so its text is not
+            // kept, and the `*` of COUNT(*) is not a column.
+            let mut kept: Vec<&str> = Vec::new();
+            let mut counted: Vec<&str> = Vec::new();
+            let is_count = |item: &SqlSelectItem| item.agg == Some(SqlAgg::Count);
+            let needed = items.iter().filter(|item| !is_count(item)).map(|item| &item.expr);
+            for col in parsed.group_by.iter().chain(needed) {
+                if !kept.contains(&col.as_str()) {
+                    kept.push(col);
+                }
+            }
+            for item in items.iter().filter(|item| is_count(item) && item.expr != "*") {
+                if !kept.contains(&item.expr.as_str()) && !counted.contains(&item.expr.as_str()) {
+                    counted.push(&item.expr);
+                }
+            }
+            let position = |col: &str| {
+                kept.iter().chain(&counted).position(|c| *c == col).unwrap_or(usize::MAX)
+            };
+            let mut filtered: Vec<Vec<JsonValue>> = Vec::new();
+            for row in &rows {
+                if matches(row)? {
+                    let mut cells = self.sql_cells(row, &kept, &mut budget)?;
+                    for &col in &counted {
+                        cells.push(if self.sql_cell_present(row, col)? {
+                            JsonValue::Bool(true)
+                        } else {
+                            JsonValue::Null
+                        });
+                    }
+                    filtered.push(cells);
+                }
+            }
+
+            let mut groups: PoolMap<String, Vec<usize>> = PoolMap::default();
+            if parsed.group_by.is_empty() {
+                groups.insert(String::new(), (0..filtered.len()).collect());
+            } else {
+                for (ri, cells) in filtered.iter().enumerate() {
+                    let mut key = String::new();
+                    for (gi, col) in parsed.group_by.iter().enumerate() {
+                        if gi > 0 {
+                            key.push('\0');
                         }
-                        parsed.select_items.iter().position(|it| {
-                            it.raw_label.eq_ignore_ascii_case(order_col)
-                                || (it.agg.is_none() && it.expr.eq_ignore_ascii_case(order_col))
-                        })
-                    });
-                if let Some(idx) = order_idx {
-                    key_vals = Some(out_rows.iter().map(|r| r[idx].clone()).collect());
-                } else if !is_grouped {
-                    if parse_order_agg(order_col).is_some() {
+                        key.push_str(&cells[position(col)].to_canonical_string());
+                    }
+                    groups.get_or_insert_default(key).push(ri);
+                }
+            }
+            for gk in groups.sorted_str_keys() {
+                let mut vals = Vec::with_capacity(items.len());
+                for item in &items {
+                    let val = eval_select_agg(&filtered, &groups[gk], item, position(&item.expr));
+                    charge_sql_text(&mut budget, &val)?;
+                    vals.push(val);
+                }
+                let key = if extra_order_item.is_some() {
+                    vals.pop()
+                } else {
+                    order_idx.map(|i| vals[i].clone())
+                };
+                order.push((key.unwrap_or(JsonValue::Null), grouped_rows.len()));
+                grouped_rows.push(vals);
+            }
+        } else {
+            let key_col = match &parsed.order_by {
+                None => None,
+                Some((order_col, _)) => match order_idx {
+                    Some(i) => Some(sources[i]),
+                    None if parse_order_agg(order_col).is_some() => {
                         return Err(qparse(
                             "aggregate ORDER BY requires GROUP BY or aggregate SELECT",
                         ));
                     }
-                    if !filtered.is_empty() {
-                        key_vals = Some(
-                            filtered
-                                .iter()
-                                .map(|r| r.get(order_col).cloned().unwrap_or(JsonValue::Null))
-                                .collect(),
-                        );
-                    }
+                    None => Some(order_col.as_str()),
+                },
+            };
+            for (i, row) in rows.iter().enumerate() {
+                if key_col.is_none() && parsed.limit.is_some_and(|lim| order.len() >= lim) {
+                    break;
                 }
-            }
-            if let Some(order_vals) = key_vals {
-                let mut paired: Vec<(usize, JsonValue, Vec<JsonValue>)> = order_vals
-                    .into_iter()
-                    .zip(out_rows)
-                    .enumerate()
-                    .map(|(i, (k, v))| (i, k, v))
-                    .collect();
-                heapsort_by(&mut paired, |a, b| {
-                    let ord = cmp_json_values(&a.1, &b.1);
-                    let ord = if desc { ord.reverse() } else { ord };
-                    ord.then_with(|| a.0.cmp(&b.0))
-                });
-                out_rows = paired.into_iter().map(|(_, _, v)| v).collect();
+                if matches(row)? {
+                    let key = self.sql_cells(row, key_col.as_slice(), &mut budget)?.pop();
+                    order.push((key.unwrap_or(JsonValue::Null), i));
+                }
             }
         }
 
-        if let Some(lim) = parsed.limit {
-            out_rows.truncate(lim);
+        if let Some((_, desc)) = parsed.order_by {
+            heapsort_by(&mut order, |a, b| {
+                let ord = cmp_json_values(&a.0, &b.0);
+                let ord = if desc { ord.reverse() } else { ord };
+                ord.then_with(|| a.1.cmp(&b.1))
+            });
         }
+        if let Some(lim) = parsed.limit {
+            order.truncate(lim);
+        }
+        // Load the selected columns last, only for the rows that are returned.
+        let mut out_rows = Vec::with_capacity(order.len());
+        for (_, i) in order {
+            out_rows.push(if is_grouped {
+                std::mem::take(&mut grouped_rows[i])
+            } else {
+                self.sql_cells(&rows[i], &sources, &mut budget)?
+            });
+        }
+        drop(sources);
 
         Ok(EdgeQueryResult {
             columns,
@@ -4758,84 +4824,156 @@ impl TrajectEdgeDb {
         })
     }
 
+    /// Values of `cols` in one table row. An unknown column is NULL. Text and attribute values are
+    /// charged to `budget`, stored text before it is loaded.
     #[inline(never)]
-    fn materialize_table(&self, table: &str) -> Result<Vec<BTreeMap<String, JsonValue>>> {
-        match table.to_ascii_lowercase().as_str() {
-            "spans" => {
-                let mut out = Vec::with_capacity(self.spans.len());
-                for s in &self.spans {
-                    let mut m = BTreeMap::new();
-                    j_strs(
-                        &mut m,
-                        &[
-                            ("span_id", &s.span_id),
-                            ("trace_id", self.strings.resolve(s.trace_id_str)),
-                            ("name", self.strings.resolve(s.name_id)),
-                            ("kind", self.strings.resolve(s.kind_id)),
-                            ("status", self.strings.resolve(s.status_id)),
-                        ],
-                    );
-                    j_str_or_null(&mut m, "parent_span_id", s.parent_span_id.as_deref());
-                    j_str_or_null(&mut m, "model", s.model_id.map(|id| self.strings.resolve(id)));
-                    j_str_or_null(
-                        &mut m,
-                        "tool_name",
-                        s.tool_name_id.map(|id| self.strings.resolve(id)),
-                    );
-                    let err_s = s.error_blob.and_then(|h| self.chunks.get_string(&h).ok());
-                    j_str_or_null(&mut m, "error_message", err_s.as_deref());
-                    j_ints(
-                        &mut m,
-                        &[
-                            ("timestamp_ms", s.timestamp_ms as i64),
-                            ("input_tokens", s.input_tokens as i64),
-                            ("output_tokens", s.output_tokens as i64),
-                        ],
-                    );
-                    j_f64s(&mut m, &[("latency_ms", s.latency_ms), ("cost_usd", s.cost_usd)]);
-                    let ph_s = s.prompt_head_hash.map(|h| hex_encode(&h));
-                    j_str_or_null(&mut m, "prompt_head_hash", ph_s.as_deref());
-                    let out_s = s.output_blob.and_then(|h| self.chunks.get_string(&h).ok());
-                    j_str_or_null(&mut m, "output_text", out_s.as_deref());
-                    for (ak, av) in self.resolve_attrs(s.attrs_blob) {
-                        m.insert(concat2("attrs.", &ak), av);
+    fn sql_cells(&self, row: &SqlRow, cols: &[&str], budget: &mut usize) -> Result<Vec<JsonValue>> {
+        let string = |s: &str| JsonValue::String(s.to_string());
+        let interned = |id: u32| string(self.strings.resolve(id));
+        let int = |v: u64| JsonValue::Int(v as i64);
+        let mut attrs: Option<BTreeMap<String, JsonValue>> = None;
+        let mut cells = Vec::with_capacity(cols.len());
+        for &col in cols {
+            // A stored text, or an attribute of the blob.
+            let mut text = None;
+            let mut attr = None;
+            let cell = match row {
+                SqlRow::Span(s) => match col {
+                    "span_id" => string(&s.span_id),
+                    "trace_id" => interned(s.trace_id_str),
+                    "name" => interned(s.name_id),
+                    "kind" => interned(s.kind_id),
+                    "status" => interned(s.status_id),
+                    "parent_span_id" => {
+                        s.parent_span_id.as_deref().map_or(JsonValue::Null, string)
                     }
-                    out.push(m);
+                    "model" => s.model_id.map_or(JsonValue::Null, interned),
+                    "tool_name" => s.tool_name_id.map_or(JsonValue::Null, interned),
+                    "timestamp_ms" => int(s.timestamp_ms),
+                    "input_tokens" => int(s.input_tokens),
+                    "output_tokens" => int(s.output_tokens),
+                    "latency_ms" => JsonValue::Float(s.latency_ms),
+                    "cost_usd" => JsonValue::Float(s.cost_usd),
+                    "prompt_head_hash" => s
+                        .prompt_head_hash
+                        .map_or(JsonValue::Null, |h| JsonValue::String(hex_encode(&h))),
+                    _ => {
+                        match col {
+                            "error_message" => text = s.error_blob,
+                            "output_text" => text = s.output_blob,
+                            _ => attr = col.strip_prefix("attrs.").map(|k| (k, s.attrs_blob)),
+                        }
+                        JsonValue::Null
+                    }
+                },
+                SqlRow::Memory(m) => match col {
+                    "id" => string(&m.id),
+                    "user_id" => interned(m.user_id_str),
+                    "content" => {
+                        text = Some(m.content_blob);
+                        // The value of an unreadable blob.
+                        string("")
+                    }
+                    "valid_from_ms" => int(m.valid_from_ms),
+                    "ingested_at_ms" => int(m.ingested_at_ms),
+                    "valid_until_ms" => m.valid_until_ms.map_or(JsonValue::Null, int),
+                    "importance" => JsonValue::Float(m.importance as f64),
+                    "active" => JsonValue::Bool(m.valid_until_ms.is_none()),
+                    _ => JsonValue::Null,
+                },
+                SqlRow::Vector(v) => {
+                    let stored = self.vector_pool.get(&v.vec_hash);
+                    match col {
+                        "id" => string(&v.id),
+                        "namespace" => interned(v.namespace_id),
+                        "dim" => int(stored.map_or(0, |sv| sv.dim as u64)),
+                        "norm" => JsonValue::Float(stored.map_or(0.0, |sv| sv.norm as f64)),
+                        _ => {
+                            if col == "text" {
+                                text = v.text_blob;
+                            } else {
+                                attr = Some((col, v.metadata_blob));
+                            }
+                            JsonValue::Null
+                        }
+                    }
                 }
-                Ok(out)
+                SqlRow::Values(m) => m.get(col).cloned().unwrap_or(JsonValue::Null),
+            };
+            let cell = if let Some(hash) = text {
+                if self.blob_raw_len(hash) > *budget {
+                    return Err(sql_text_too_large());
+                }
+                self.chunks.get_string(&hash).map_or(cell, JsonValue::String)
+            } else if let Some((key, blob)) = attr {
+                if attrs.is_none() {
+                    attrs = Some(self.resolve_attrs_bounded(blob)?);
+                }
+                match attrs.as_ref().and_then(|attrs| attrs.get(key)) {
+                    Some(value) => {
+                        // Charge every column that names the attribute, before it is copied.
+                        charge_sql_text(budget, value)?;
+                        cells.push(value.clone());
+                        continue;
+                    }
+                    None => JsonValue::Null,
+                }
+            } else {
+                cell
+            };
+            charge_sql_text(budget, &cell)?;
+            cells.push(cell);
+        }
+        Ok(cells)
+    }
+
+    /// All attributes of one row. They are dropped with the row, so they have a limit of their own
+    /// and do not count toward what the query keeps.
+    #[inline(never)]
+    fn resolve_attrs_bounded(
+        &self,
+        blob: Option<[u8; 32]>,
+    ) -> Result<BTreeMap<String, JsonValue>> {
+        let Some(hash) = blob else {
+            return Ok(BTreeMap::new());
+        };
+        if self.blob_raw_len(hash) > MAX_SQL_TEXT_BYTES {
+            return Err(sql_text_too_large());
+        }
+        let Ok(s) = self.chunks.get_string(&hash) else {
+            return Ok(BTreeMap::new());
+        };
+        check_decoded_json_size(&s, MAX_SQL_TEXT_BYTES)?;
+        Ok(parse_attrs(&s))
+    }
+
+    /// Is a column of one row not NULL? For COUNT(column), which does not need the stored text.
+    #[inline(never)]
+    fn sql_cell_present(&self, row: &SqlRow, col: &str) -> Result<bool> {
+        Ok(match (row, col) {
+            (SqlRow::Span(s), "error_message") => s.error_blob.is_some(),
+            (SqlRow::Span(s), "output_text") => s.output_blob.is_some(),
+            (SqlRow::Memory(_), "content") => true,
+            (SqlRow::Vector(v), "text") => v.text_blob.is_some(),
+            _ => {
+                // The value is dropped here, so it does not count toward what the query keeps.
+                let cells = self.sql_cells(row, &[col], &mut { MAX_SQL_TEXT_BYTES })?;
+                !matches!(cells[0], JsonValue::Null)
             }
+        })
+    }
+
+    /// Rows of a table in table order. Their columns are loaded by [`Self::sql_cells`].
+    #[inline(never)]
+    fn materialize_table(&self, table: &str) -> Result<Vec<SqlRow<'_>>> {
+        match table.to_ascii_lowercase().as_str() {
+            "spans" => Ok(self.spans.iter().map(SqlRow::Span).collect()),
             "memories" => {
                 let mkeys = self.memories.sorted_str_keys();
                 let mut out = Vec::with_capacity(mkeys.len());
                 for mk in mkeys {
                     let mem = &self.memories[mk];
-                    let mut m = BTreeMap::new();
-                    let content = self.chunks.get_string(&mem.content_blob).unwrap_or_default();
-                    j_strs(
-                        &mut m,
-                        &[
-                            ("id", &mem.id),
-                            ("user_id", self.strings.resolve(mem.user_id_str)),
-                            ("content", &content),
-                        ],
-                    );
-                    j_ints(
-                        &mut m,
-                        &[
-                            ("valid_from_ms", mem.valid_from_ms as i64),
-                            ("ingested_at_ms", mem.ingested_at_ms as i64),
-                        ],
-                    );
-                    j_set(
-                        &mut m,
-                        "valid_until_ms",
-                        mem.valid_until_ms
-                            .map(|v| JsonValue::Int(v as i64))
-                            .unwrap_or(JsonValue::Null),
-                    );
-                    j_f64(&mut m, "importance", mem.importance as f64);
-                    j_bool(&mut m, "active", mem.valid_until_ms.is_none());
-                    out.push(m);
+                    out.push(SqlRow::Memory(mem));
                 }
                 Ok(out)
             }
@@ -4843,27 +4981,7 @@ impl TrajectEdgeDb {
                 let vkeys = self.vectors.sorted_str_keys();
                 let mut out = Vec::with_capacity(vkeys.len());
                 for vk in vkeys {
-                    let vdoc = &self.vectors[vk];
-                    let mut m = BTreeMap::new();
-                    j_strs(
-                        &mut m,
-                        &[
-                            ("id", &vdoc.id),
-                            ("namespace", self.strings.resolve(vdoc.namespace_id)),
-                        ],
-                    );
-                    let (dim, norm) = self
-                        .vector_pool
-                        .get(&vdoc.vec_hash)
-                        .map_or((0, 0.0), |sv| (sv.dim, sv.norm as f64));
-                    j_int(&mut m, "dim", dim as i64);
-                    j_f64(&mut m, "norm", norm);
-                    let txt = vdoc.text_blob.and_then(|h| self.chunks.get_string(&h).ok());
-                    j_str_or_null(&mut m, "text", txt.as_deref());
-                    for (mk, mv) in self.resolve_attrs(vdoc.metadata_blob) {
-                        m.entry(mk).or_insert(mv);
-                    }
-                    out.push(m);
+                    out.push(SqlRow::Vector(&self.vectors[vk]));
                 }
                 Ok(out)
             }
@@ -4893,7 +5011,7 @@ impl TrajectEdgeDb {
                             ("max_val", sf.max_val as f64),
                         ],
                     );
-                    out.push(m);
+                    out.push(SqlRow::Values(m));
                 }
                 Ok(out)
             }
@@ -4919,7 +5037,7 @@ impl TrajectEdgeDb {
                         ("kv_cache_reuse_ratio", kv.kv_cache_reuse_ratio),
                     ],
                 );
-                Ok(vec![m])
+                Ok(vec![SqlRow::Values(m)])
             }
             "agent_loops" => {
                 let loops = self.detect_agent_loops(3);
@@ -4940,7 +5058,7 @@ impl TrajectEdgeDb {
                             ("start_index", lp.start_index as i64),
                         ],
                     );
-                    out.push(m);
+                    out.push(SqlRow::Values(m));
                 }
                 Ok(out)
             }
@@ -4963,7 +5081,7 @@ impl TrajectEdgeDb {
                     ],
                 );
                 j_f64(&mut m, "dedup_ratio", d.dedup_ratio);
-                Ok(vec![m])
+                Ok(vec![SqlRow::Values(m)])
             }
             _ => Err(DbError::QueryExec("unknown edge table".into())),
         }
@@ -5723,7 +5841,7 @@ impl TrajectEdgeDb {
             } else if sq8.len() == dim as usize {
                 let decoded: Vec<f32> = sq8
                     .iter()
-                    .map(|&q| min_val + (q as f32) * scale)
+                    .map(|&q| decode_sq8(min_val, scale, q))
                     .collect();
                 RabitQ4Code::encode(&decoded, norm)
             } else {
@@ -6143,6 +6261,7 @@ impl TrajectEdgeDb {
             self.install_snapshot(&nw.snapshot.path, None)?
         } else {
             let _guard = WriterLock::acquire(path)?;
+            remove_stale_snapshot_temps(path);
             // Standalone exports still rename over the supplied directory entry.
             self.install_snapshot(path, None)?
         };
@@ -6158,20 +6277,21 @@ impl TrajectEdgeDb {
         static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
         let bytes = self.to_bytes()?;
         let pid = std::process::id();
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(
-            ".{}.tedge.tmp.{}.{}",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("edge"),
-            pid,
-            seq
-        );
-        let tmp_path = path.with_file_name(tmp_name);
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+        let mut retries = 16;
+        let (tmp_path, mut file) = loop {
+            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let mut tmp_name = snapshot_temp_prefix(path);
+            tmp_name.push(format!("{pid}.{seq}"));
+            let tmp_path = path.with_file_name(tmp_name);
+            match fs::OpenOptions::new().write(true).create_new(true).open(&tmp_path) {
+                Ok(file) => break (tmp_path, file),
+                // An earlier process with this id can have left the name behind.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && retries > 0 => {
+                    retries -= 1;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
         let write_res = (|| -> Result<()> {
             file.write_all(&bytes)?;
             file.sync_all()?;
@@ -6307,7 +6427,14 @@ impl TrajectEdgeDb {
                 continue;
             }
             let val = json::parse(trimmed)?;
-            let span = parse_span_from_json(&val)?;
+            let mut span = parse_span_from_json(&val)?;
+            // An export holds a hash without messages when the conversation could not be read.
+            // Store such a span without the link, or half of the file would be imported.
+            if let Some(hash) = &span.prompt_head_hash
+                && !self.merkle_nodes.contains_key(&parse_hash32(hash)?)
+            {
+                span.prompt_head_hash = None;
+            }
             self.ingest_span(span)?;
             count += 1;
         }
@@ -6563,6 +6690,7 @@ impl TrajectEdgeDb {
         } else {
             WriterLock::acquire(wal_path)?
         };
+        remove_stale_snapshot_temps(&snapshot.path);
 
         let existing = snapshot.path.try_exists()? && fs::metadata(&snapshot.path)?.len() > 0;
         let mut db = if existing {
@@ -7010,14 +7138,15 @@ impl TrajectEdgeDb {
 
     /// Export uncommitted micro-WAL bytes (`TEDW\x01` + `TDWF`/`TEWE` frames) for browser
     /// OPFS/IndexedDB incremental persistence or remote replication.
-    pub fn export_wal_bytes(&self) -> Vec<u8> {
+    ///
+    /// An empty result means that there are no frames. If the WAL file of a persistent handle
+    /// cannot be read, the read error is returned instead.
+    pub fn export_wal_bytes(&self) -> Result<Vec<u8>> {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(ref nw) = self.native_wal
-            && let Ok(bytes) = read_file_bounded(&nw.wal.path, WAL_LIMIT)
-        {
-            return bytes;
+        if let Some(ref nw) = self.native_wal {
+            return read_file_bounded(&nw.wal.path, WAL_LIMIT);
         }
-        self.wal_buf.clone()
+        Ok(self.wal_buf.clone())
     }
 
     /// Replay a micro-WAL byte stream (`TEDW\x01` with `TDWF` or encrypted `TEWE` v1 frames).
@@ -9271,7 +9400,8 @@ impl TrajectEdgeDb {
     }
 
     /// Return bounded children (for internal nodes) or leaf entries (for leaf nodes) matching
-    /// `parent_hashes`. Unknown hashes are ignored and batch/response counts are strictly bounded.
+    /// `parent_hashes`. Unknown hashes are ignored and batch/response counts are strictly bounded:
+    /// only the first 256 distinct hashes are looked up, so split a longer list.
     pub fn prolly_children_for_hashes(&self, parent_hashes: &[[u8; 32]]) -> Vec<ProllyNodeDetail> {
         self.prolly_sync_tree().children_for_hashes(parent_hashes)
     }
@@ -9531,11 +9661,22 @@ impl TrajectEdgeDb {
         let post_first = j_opt_hash32(val, "post_compaction_first_hash")?;
         let compaction_seq = match j_strict_opt_u32(val, "compaction_seq")? {
             Some(v) => v,
-            None => self
-                .compaction_ledger
-                .edges_for_trace(trace_id, tenant_id)
-                .map_or(0, |v| v.len() as u32)
-                .saturating_add(1),
+            None => {
+                // Sorted by sequence number.
+                let edges = self
+                    .compaction_ledger
+                    .edges_for_trace(trace_id, tenant_id)
+                    .unwrap_or_default();
+                let highest = if self.wal_replaying {
+                    // Frames without a number were logged when the default was count plus one.
+                    edges.len() as u32
+                } else {
+                    edges.last().map_or(0, |e| e.compaction_seq)
+                };
+                highest.checked_add(1).ok_or_else(|| {
+                    inv_arg("compaction_seq is exhausted for this trace; pass an unused value")
+                })?
+            }
         };
         let pre_tokens = match j_strict_opt_u64(val, "pre_tokens")? {
             Some(v) => v,
@@ -9601,9 +9742,12 @@ impl TrajectEdgeDb {
             self.admit(growth)?;
             let log = self.wal_enabled && !self.wal_replaying;
             if log {
+                // Log the resolved number, so that a replay does not derive it again.
+                let mut request = obj.clone();
+                j_int(&mut request, "compaction_seq", compaction_seq.into());
                 self.append_wal_frame_no_checkpoint(
                     WAL_OP_COMPACTION_SUMMARY,
-                    val.to_canonical_string().as_bytes(),
+                    JsonValue::Object(request).to_canonical_string().as_bytes(),
                 )?;
             }
             self.compaction_ledger.commit_turn(trace_id, tenant_id, turn);
@@ -9775,7 +9919,8 @@ impl TrajectEdgeDb {
         Ok(JsonValue::Object(m))
     }
 
-    /// Return deterministic Prolly-Tree `(key, hash)` entries (`cturn:`, `cedge:`) for compaction sync.
+    /// Return deterministic Prolly-Tree `(key, hash)` entries (`cturn:`, `cedge:`, `ctrace:`,
+    /// `cowner:`) for compaction sync.
     pub fn compaction_prolly_entries(&self) -> Vec<(String, [u8; 32])> {
         self.compaction_ledger.prolly_entries()
     }
@@ -9805,9 +9950,12 @@ impl TrajectEdgeDb {
         let mut pending = self.compaction_ledger.clone();
         let merged = pending.merge_pending(&incoming)?;
         self.admit(pending.encoded_bytes().saturating_sub(self.compaction_ledger.encoded_bytes()))?;
+        // A new owner of a known turn changes the root without counting as merged. Log that delta
+        // too, or replay would lose the owner. The roots are compared only when that decides.
         let log = self.wal_enabled
             && !self.wal_replaying
-            && (merged > 0 || pending.trace_owners() != self.compaction_ledger.trace_owners());
+            && (merged > 0
+                || pending.prolly_root_hash() != self.compaction_ledger.prolly_root_hash());
         if log {
             self.append_wal_frame_no_checkpoint(WAL_OP_COMPACTION_DELTA, delta_bytes)?;
         }
@@ -10288,20 +10436,20 @@ impl TrajectEdgeDb {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let mut next = self.flight_recorder.clone();
-            let acked = next.ack_uploaded(clip_id);
             if self.recorder_dirty || !self.wal_enabled {
+                let mut next = self.flight_recorder.clone();
+                let acked = next.ack_uploaded(clip_id);
                 self.commit_recorder(next, WAL_OP_FLIGHT_POLICY)?;
                 return Ok(acked);
             }
-            let size = next.durable_bytes()?;
+            let size = self.flight_recorder.durable_bytes_after_ack(&clip_id)?;
             if self.ordinary_bytes() + size > MAX_EDGE_SNAPSHOT_BYTES as u64
                 && size > self.capacity.recorder_bytes
             {
                 return Err(too_large("edge store full: recorder ACK budget exceeded"));
             }
             self.append_wal_frame_no_checkpoint(WAL_OP_FLIGHT_ACK, &clip_id)?;
-            self.flight_recorder = next;
+            let acked = self.flight_recorder.ack_uploaded(clip_id);
             self.capacity.recorder_bytes = size;
             self.maybe_auto_checkpoint();
             Ok(acked)
@@ -10569,6 +10717,43 @@ fn j_strict_opt_str<'a>(val: &'a JsonValue, k: &str) -> Result<Option<&'a str>> 
     }
 }
 
+/// Refuse a trajectory step that uses pattern syntax of the server.
+#[inline(never)]
+fn refuse_server_operator(step: &str) -> Result<()> {
+    let b = step.as_bytes();
+    let is_open = |c: &u8| matches!(c, b'(' | b'{');
+    let found = if b.windows(2).any(|w| w == b">>") {
+        ">>"
+    } else if let Some(at) = b.iter().position(|c| is_open(c) || *c == b':')
+        && is_open(&b[at])
+    {
+        &step[at..=at]
+    } else if ends_with_repeat_count(b) {
+        "{"
+    } else {
+        return Ok(());
+    };
+    Err(qparse(&concat2(
+        &concat2("operator '", found),
+        "' is not supported in an edge trajectory; use steps such as llm -> tool:bash, and write \
+         a name with ( or { as name:... or tool:...",
+    )))
+}
+
+/// `{3}`, `{>=3}` or `{==3}` at the end, with optional spaces inside.
+fn ends_with_repeat_count(step: &[u8]) -> bool {
+    let Some(rest) = step.strip_suffix(b"}") else {
+        return false;
+    };
+    let Some(open) = rest.iter().rposition(|c| *c == b'{') else {
+        return false;
+    };
+    let count = rest[open + 1..].trim_ascii();
+    let count = count.strip_prefix(b"==").or(count.strip_prefix(b">=")).unwrap_or(count);
+    let digits = count.trim_ascii();
+    !digits.is_empty() && digits.iter().all(u8::is_ascii_digit)
+}
+
 #[inline(never)]
 fn parse_rehydrate_mode(mode: &str) -> Result<EdgeRehydrateMode> {
     let trimmed = mode.trim();
@@ -10592,6 +10777,10 @@ fn parse_rehydrate_mode(mode: &str) -> Result<EdgeRehydrateMode> {
 #[inline(never)]
 fn parse_frame_modality(s: &str, camera_id: u8) -> Result<FrameModality> {
     let lower = s.trim().to_ascii_lowercase();
+    // Before the prefixes: "cam" would leave "era" as the index.
+    if lower == "camera" {
+        return Ok(FrameModality::Camera(camera_id));
+    }
     if let Some(rest) = lower
         .strip_prefix("camera:")
         .or_else(|| lower.strip_prefix("camera_"))
@@ -10603,7 +10792,6 @@ fn parse_frame_modality(s: &str, camera_id: u8) -> Result<FrameModality> {
         return Ok(FrameModality::Camera(idx));
     }
     match lower.as_str() {
-        "camera" => Ok(FrameModality::Camera(camera_id)),
         "lidar" => Ok(FrameModality::Lidar),
         "can_bus" | "canbus" | "can" => Ok(FrameModality::CanBus),
         "imu" => Ok(FrameModality::Imu),
@@ -11580,6 +11768,42 @@ pub(crate) fn compute_merkle_node_hash(parent: Option<[u8; 32]>, role: &str, con
 
 // ── WAL & Sync JSON / Binary Serialization Helpers ───────────────────────────────────────────────
 
+/// Start of the temporary file names for a snapshot at `path`; `<process id>.<counter>` follows.
+#[cfg(not(target_arch = "wasm32"))]
+fn snapshot_temp_prefix(path: &Path) -> std::ffi::OsString {
+    let mut prefix = std::ffi::OsString::from(".");
+    prefix.push(path.file_name().unwrap_or("edge".as_ref()));
+    prefix.push(".tedge.tmp.");
+    prefix
+}
+
+/// Remove temporary snapshot files that a killed process left beside `path`. Call it only while
+/// the writer lock of `path` is held: every writer of these names takes that lock first.
+#[cfg(not(target_arch = "wasm32"))]
+fn remove_stale_snapshot_temps(path: &Path) {
+    let prefix = snapshot_temp_prefix(path);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let is_number = |part: &[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_digit);
+    for entry in fs::read_dir(parent).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let ours = name
+            .as_encoded_bytes()
+            .strip_prefix(prefix.as_encoded_bytes())
+            .and_then(|rest| {
+                let dot = rest.iter().position(|b| *b == b'.')?;
+                Some((&rest[..dot], &rest[dot + 1..]))
+            })
+            .is_some_and(|(pid, seq)| is_number(pid) && is_number(seq));
+        // `file_type` does not follow symlinks, so only regular files are removed.
+        if ours && entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 // The file sync doesn't persist the rename. Recovery can also see a rename left by
 // an interrupted checkpoint, so it needs the same barrier before clearing a stale WAL.
 #[cfg(all(unix, not(target_arch = "wasm32")))]
@@ -11762,15 +11986,6 @@ fn encode_wal_span_payload(
 #[inline(never)]
 pub(crate) fn j_set(m: &mut BTreeMap<String, JsonValue>, k: &str, v: JsonValue) {
     m.insert(k.to_string(), v);
-}
-
-#[inline(never)]
-fn j_str_or_null(m: &mut BTreeMap<String, JsonValue>, k: &str, v: Option<&str>) {
-    j_set(
-        m,
-        k,
-        v.map_or(JsonValue::Null, |s| JsonValue::String(s.to_string())),
-    );
 }
 
 #[inline(never)]
@@ -12389,6 +12604,12 @@ pub(crate) fn parse_span_from_json(val: &JsonValue) -> Result<EdgeSpan> {
         .and_then(JsonValue::as_array)
         .map(parse_messages_arr)
         .filter(|m| !m.is_empty());
+    // Messages decide the link themselves: the hash is built from them.
+    let prompt_head_hash = if messages.is_some() {
+        None
+    } else {
+        j_strict_opt_str(val, "prompt_head_hash")?.filter(|s| !s.is_empty())
+    };
     Ok(EdgeSpan {
         span_id: meta.span_id.unwrap_or_default(),
         trace_id: j_opt_s(val, "trace_id").unwrap_or_default(),
@@ -12406,7 +12627,7 @@ pub(crate) fn parse_span_from_json(val: &JsonValue) -> Result<EdgeSpan> {
         input_tokens: meta.input_tokens,
         output_tokens: meta.output_tokens,
         cost_usd: meta.cost_usd,
-        prompt_head_hash: None,
+        prompt_head_hash: prompt_head_hash.map(str::to_string),
         output_text: meta.output_text,
         messages,
         attrs: meta.attrs,
@@ -12737,6 +12958,84 @@ struct SqlPred {
     val: JsonValue,
 }
 
+/// Limit for the text and attribute values that one query keeps.
+const MAX_SQL_TEXT_BYTES: usize = 128 * 1024 * 1024;
+
+enum SqlRow<'a> {
+    Span(&'a InternalSpan),
+    Memory(&'a InternalMemory),
+    Vector(&'a InternalVectorDoc),
+    /// Tables without stored text: all columns.
+    Values(BTreeMap<String, JsonValue>),
+}
+
+#[inline(never)]
+fn sql_text_too_large() -> DbError {
+    too_large("edge SQL query keeps more than 128 MiB of text; add LIMIT or select fewer columns")
+}
+
+/// The fields of a stored JSON object, or none if the text is not one.
+#[inline(never)]
+fn parse_attrs(json: &str) -> BTreeMap<String, JsonValue> {
+    match json::parse(json) {
+        Ok(JsonValue::Object(fields)) => fields,
+        _ => BTreeMap::new(),
+    }
+}
+
+/// Refuse stored JSON whose decoded values would take more than `limit` bytes, at the rates of
+/// [`charge_sql_text`]. Works on the text, because compact JSON can need many times its size.
+#[inline(never)]
+fn check_decoded_json_size(json: &str, limit: usize) -> Result<()> {
+    let mut size = json.len();
+    let mut in_string = false;
+    let mut bytes = json.bytes();
+    while let Some(b) = bytes.next() {
+        match b {
+            b'"' => in_string = !in_string,
+            b'\\' => {
+                bytes.next();
+            }
+            _ if in_string => {}
+            b'{' => size += 320,
+            b':' => size += 48,
+            b'[' | b',' => size += 24,
+            _ => {}
+        }
+        // Checked for each byte, so the sum cannot overflow.
+        if size > limit {
+            return Err(sql_text_too_large());
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn charge_sql_text(budget: &mut usize, cell: &JsonValue) -> Result<()> {
+    // Nested values cost far more in memory than as text: a slot for each element, and a tree node
+    // for each object.
+    let len = match cell {
+        JsonValue::String(s) => s.len(),
+        JsonValue::Array(items) => {
+            for item in items {
+                charge_sql_text(budget, item)?;
+            }
+            items.len() * 24
+        }
+        JsonValue::Object(fields) => {
+            let mut keys = 320;
+            for (key, value) in fields {
+                charge_sql_text(budget, value)?;
+                keys += key.len() + 48;
+            }
+            keys
+        }
+        _ => return Ok(()),
+    };
+    *budget = budget.checked_sub(len).ok_or_else(sql_text_too_large)?;
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 struct ParsedSql {
     select_star: bool,
@@ -13060,8 +13359,8 @@ fn parse_edge_sql(sql: &str) -> Result<ParsedSql> {
                         p += 1;
                         if n.contains('.') {
                             JsonValue::Float(
-                                n.parse::<f64>()
-                                    .map_err(|_| qparse("invalid float literal"))?,
+                                crate::codec::float::parse_f64(n)
+                                    .ok_or_else(|| qparse("invalid float literal"))?,
                             )
                         } else {
                             JsonValue::Int(
@@ -13151,8 +13450,7 @@ fn parse_edge_sql(sql: &str) -> Result<ParsedSql> {
     })
 }
 
-fn eval_sql_pred(row: &BTreeMap<String, JsonValue>, pred: &SqlPred) -> bool {
-    let val = row.get(&pred.col).unwrap_or(&JsonValue::Null);
+fn eval_sql_pred(val: &JsonValue, pred: &SqlPred) -> bool {
     let cmp = || {
         if matches!(val, JsonValue::Bool(_))
             && let Some((a, b)) = crate::codec::json::bool_as_number(val, &pred.val)
@@ -13224,14 +13522,15 @@ fn cmp_json_values(a: &JsonValue, b: &JsonValue) -> std::cmp::Ordering {
 }
 
 fn eval_select_agg(
-    filtered: &[BTreeMap<String, JsonValue>],
+    filtered: &[Vec<JsonValue>],
     idxs: &[usize],
     item: &SqlSelectItem,
+    col: usize,
 ) -> JsonValue {
     match item.agg {
         None => idxs
             .first()
-            .and_then(|&i| filtered[i].get(&item.expr))
+            .and_then(|&i| filtered[i].get(col))
             .cloned()
             .unwrap_or(JsonValue::Null),
         Some(SqlAgg::Count) => {
@@ -13240,7 +13539,7 @@ fn eval_select_agg(
             } else {
                 let c = idxs
                     .iter()
-                    .filter(|&&i| !matches!(filtered[i].get(&item.expr), None | Some(JsonValue::Null)))
+                    .filter(|&&i| !matches!(filtered[i].get(col), None | Some(JsonValue::Null)))
                     .count();
                 JsonValue::Int(c as i64)
             }
@@ -13249,7 +13548,7 @@ fn eval_select_agg(
             let mut sum = 0.0f64;
             let mut has_val = false;
             for &i in idxs {
-                if let Some(v) = filtered[i].get(&item.expr).and_then(JsonValue::as_f64) {
+                if let Some(v) = filtered[i].get(col).and_then(JsonValue::as_f64) {
                     sum += v;
                     has_val = true;
                 }
@@ -13264,7 +13563,7 @@ fn eval_select_agg(
             let mut sum = 0.0f64;
             let mut cnt = 0u64;
             for &i in idxs {
-                if let Some(v) = filtered[i].get(&item.expr).and_then(JsonValue::as_f64) {
+                if let Some(v) = filtered[i].get(col).and_then(JsonValue::as_f64) {
                     sum += v;
                     cnt += 1;
                 }
@@ -13277,14 +13576,14 @@ fn eval_select_agg(
         }
         Some(SqlAgg::Min) => idxs
             .iter()
-            .filter_map(|&i| filtered[i].get(&item.expr))
+            .filter_map(|&i| filtered[i].get(col))
             .filter(|v| !matches!(v, JsonValue::Null))
             .min_by(|a, b| cmp_json_values(a, b))
             .cloned()
             .unwrap_or(JsonValue::Null),
         Some(SqlAgg::Max) => idxs
             .iter()
-            .filter_map(|&i| filtered[i].get(&item.expr))
+            .filter_map(|&i| filtered[i].get(col))
             .filter(|v| !matches!(v, JsonValue::Null))
             .max_by(|a, b| cmp_json_values(a, b))
             .cloned()
@@ -13297,6 +13596,23 @@ fn eval_select_agg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoded_json_size_is_known_before_decoding() {
+        let list = format!(r#"{{"o":[{}]}}"#, vec![r#"{"a":1}"#; 1_000].join(","));
+        for text in ["null", "7", r#""plain""#, "[1,2,3]", r#"{"a":{"b":[[],{}]},"c":"d"}"#, &list] {
+            let mut budget = usize::MAX;
+            charge_sql_text(&mut budget, &json::parse(text).unwrap()).unwrap();
+            let charged = usize::MAX - budget;
+            // Never less than the decoded value is charged, and at most its text more.
+            assert!(check_decoded_json_size(text, charged + text.len() + 48).is_ok(), "{text}");
+            assert!(charged == 0 || check_decoded_json_size(text, charged - 1).is_err(), "{text}");
+        }
+        // Inside a string these bytes are text.
+        let quoted = r#"["{[:,\"{[:,\\"]"#;
+        assert!(check_decoded_json_size(quoted, quoted.len() + 24).is_ok());
+        assert!(check_decoded_json_size(quoted, quoted.len() + 23).is_err());
+    }
 
     /// A level-1 passphrase snapshot decrypts with the reader steps of the release before the
     /// KDF block: version 1 and flags 0 are required, the 32-byte header is the additional
@@ -13620,7 +13936,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            db.match_trajectory("llm -> tool:motor_move"),
+            db.match_trajectory("llm -> tool:motor_move").unwrap(),
             vec!["tr-good".to_string()]
         );
         let loops = db.detect_agent_loops(3);
@@ -13989,7 +14305,7 @@ mod tests {
         src.add_memory_edge("m2", "relates_to", "m1").unwrap();
         src.ingest_sensor_frame("ep-1", 3000, "imu", vec![0.1, 0.2, 9.81, 0.0]).unwrap();
 
-        let wal_bytes = src.export_wal_bytes();
+        let wal_bytes = src.export_wal_bytes().unwrap();
         assert!(wal_bytes.starts_with(&EDGE_WAL_MAGIC));
         assert_eq!(wal_bytes[4], EDGE_WAL_VERSION);
         let ws = src.wal_stats();
@@ -14046,7 +14362,7 @@ mod tests {
         assert!(ck.snapshot_bytes > 14);
         assert_eq!(ck.wal_frames_cleared, 13);
         assert_eq!(ck.total_checkpoints, 1);
-        assert!(src.export_wal_bytes().is_empty());
+        assert!(src.export_wal_bytes().unwrap().is_empty());
         assert_eq!(src.wal_stats().frames_since_checkpoint, 0);
     }
 
@@ -14262,6 +14578,166 @@ mod tests {
         assert_eq!(err.error_code(), "ERR_CORRUPTION");
         assert_eq!(victim.stats().spans, 0);
         assert_eq!(victim.stats().blobs, 0);
+    }
+
+    #[test]
+    fn camera_modality_forms_agree() {
+        for (text, camera_id, want) in
+            [("camera", 0, 0), (" Camera ", 7, 7), ("camera:3", 7, 3), ("camera_3", 7, 3), ("cam4", 7, 4)]
+        {
+            assert_eq!(
+                parse_frame_modality(text, camera_id).unwrap(),
+                FrameModality::Camera(want),
+                "{text}"
+            );
+        }
+        for text in ["camera:x", "camera:300", "camera:", "camerax"] {
+            let err = parse_frame_modality(text, 7).unwrap_err();
+            assert!(matches!(err, DbError::InvalidArgument(_)), "{text}: {err}");
+        }
+    }
+
+    fn db_with_compaction_turns(count: usize) -> (TrajectEdgeDb, Vec<String>) {
+        let mut db = TrajectEdgeDb::new();
+        db.enable_wal(true);
+        let mut head = None;
+        let mut turns = Vec::new();
+        for i in 0..count {
+            let hash = db
+                .record_compaction_turn("t", "default", head, "user", &format!("turn {i}"), None)
+                .unwrap();
+            head = Some(hash);
+            turns.push(hex_encode(&hash));
+        }
+        (db, turns)
+    }
+
+    /// Request for an edge over one turn; `seq` is empty or `"compaction_seq":N,`.
+    fn compaction_edge_request(turn: &str, summary: &str, seq: &str) -> String {
+        format!(
+            r#"{{"kind":"edge","trace_id":"t",{seq}"compacted_turn_hashes":["{turn}"],"summary_content":"{summary}"}}"#
+        )
+    }
+
+    fn compaction_edge_seqs(db: &TrajectEdgeDb) -> Vec<(u32, [u8; 32])> {
+        db.compaction_ledger
+            .edges_for_trace("t", "default")
+            .unwrap()
+            .iter()
+            .map(|e| (e.compaction_seq, e.edge_id))
+            .collect()
+    }
+
+    #[test]
+    fn default_compaction_seq_follows_the_highest_number() {
+        for (explicit, want) in [(&[2][..], 3), (&[1, 3][..], 4)] {
+            let (mut db, turns) = db_with_compaction_turns(3);
+            for (i, seq) in explicit.iter().enumerate() {
+                db.record_compaction_json(&compaction_edge_request(
+                    &turns[i],
+                    &format!("s {i}"),
+                    &format!(r#""compaction_seq":{seq},"#),
+                ))
+                .unwrap();
+            }
+            let request = compaction_edge_request(&turns[2], "s last", "");
+            let reply = json::parse(&db.record_compaction_json(&request).unwrap()).unwrap();
+            assert_eq!(reply.get("compaction_seq").and_then(JsonValue::as_i64), Some(want));
+            let mut copy = TrajectEdgeDb::new();
+            copy.apply_wal_bytes(&db.export_wal_bytes().unwrap()).unwrap();
+            assert_eq!(compaction_edge_seqs(&copy), compaction_edge_seqs(&db));
+        }
+
+        // The highest number leaves none for a default.
+        let (mut db, turns) = db_with_compaction_turns(2);
+        let seq = format!(r#""compaction_seq":{},"#, u32::MAX);
+        db.record_compaction_json(&compaction_edge_request(&turns[0], "s one", &seq)).unwrap();
+        let before = db.wal_stats().bytes_since_checkpoint;
+        let err = db
+            .record_compaction_json(&compaction_edge_request(&turns[1], "s two", ""))
+            .unwrap_err();
+        assert!(err.to_string().contains("compaction_seq is exhausted"), "{err}");
+        assert_eq!(db.wal_stats().bytes_since_checkpoint, before);
+    }
+
+    #[test]
+    fn old_summary_frame_without_seq_replays_with_its_original_number() {
+        let (mut db, turns) = db_with_compaction_turns(3);
+        db.record_compaction_json(&compaction_edge_request(&turns[0], "s one", r#""compaction_seq":3,"#))
+            .unwrap();
+        // Frames as earlier versions wrote them: the raw request, without the resolved number.
+        for (turn, summary, seq) in
+            [(&turns[1], "s two", ""), (&turns[2], "s three", r#""compaction_seq":4,"#)]
+        {
+            let request = compaction_edge_request(turn, summary, seq);
+            db.append_wal_frame(WAL_OP_COMPACTION_SUMMARY, request.as_bytes()).unwrap();
+        }
+        let mut copy = TrajectEdgeDb::new();
+        copy.apply_wal_bytes(&db.export_wal_bytes().unwrap()).unwrap();
+        let seqs: Vec<u32> = compaction_edge_seqs(&copy).iter().map(|(seq, _)| *seq).collect();
+        assert_eq!(seqs, [2, 3, 4]);
+    }
+
+    #[test]
+    fn wide_vector_survives_wal_replay() {
+        let mut db = TrajectEdgeDb::new();
+        db.enable_wal(true);
+        db.upsert_vector("a", "", &[2e38, -2e38], None, BTreeMap::new()).unwrap();
+        let mut copy = TrajectEdgeDb::new();
+        copy.apply_wal_bytes(&db.export_wal_bytes().unwrap()).unwrap();
+        copy.upsert_vector("b", "", &[1.0, 0.0], None, BTreeMap::new()).unwrap();
+        let hits = copy.search_vectors(&[1.0, -1.0], None, 1);
+        assert_eq!(hits[0].id, "a");
+        assert!(hits[0].score > 0.99999, "{}", hits[0].score);
+    }
+
+    #[test]
+    fn rewriting_a_wide_vector_repairs_an_old_pool_entry() {
+        let wide = [2e38f32, -2e38];
+        let query = [1.0f32, -1.0];
+        let mut db = TrajectEdgeDb::new();
+        db.upsert_vector("a", "", &wide, None, BTreeMap::new()).unwrap();
+        for i in 0..70 {
+            db.upsert_vector(&format!("w{i:02}"), "", &wide, None, BTreeMap::new()).unwrap();
+        }
+        db.upsert_vector("b", "", &[1.0, 0.0], None, BTreeMap::new()).unwrap();
+        // The entry as earlier versions stored it.
+        let entry = db.vector_pool.vectors.get_mut(&hash_f32_slice(&wide)).unwrap();
+        entry.scale = f32::INFINITY;
+        entry.sq8 = vec![0, 0];
+        entry.rabitq4 = RabitQ4Code::default();
+        let mut db = TrajectEdgeDb::from_bytes(&db.to_bytes().unwrap()).unwrap();
+
+        // Unusable entries are left out and take no slot of the approximate first pass.
+        for hits in [db.search_vectors(&query, None, 100), db.search_vectors_rabitq4(&query, None, 1)] {
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].id, "b");
+            assert!((hits[0].score - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-3);
+        }
+        for metric in [EdgeDistanceMetric::Dot, EdgeDistanceMetric::L2] {
+            assert_eq!(db.search_vectors_with_metric(&query, None, 100, metric).len(), 1);
+        }
+
+        // A repair counts references and bytes as any repeated vector does.
+        let rewrite = |db: &mut TrajectEdgeDb, id: &str, vector: &[f32]| {
+            let pool = |db: &TrajectEdgeDb| {
+                let entry = &db.vector_pool.vectors[&hash_f32_slice(vector)];
+                (entry.ref_count, db.vector_pool.total_refs, db.vector_pool.logical_bytes)
+            };
+            let before = pool(db);
+            db.upsert_vector(id, "", vector, None, BTreeMap::new()).unwrap();
+            let after = pool(db);
+            (after.0 - before.0, after.1 - before.1, after.2 - before.2)
+        };
+        let stored_bytes = db.vector_pool.stored_bytes;
+        let repaired = rewrite(&mut db, "a", &wide);
+        assert_eq!(repaired, rewrite(&mut db, "b", &[1.0, 0.0]));
+        assert_eq!(db.vector_pool.stored_bytes, stored_bytes);
+        let hits = db.search_vectors(&query, None, 100);
+        assert_eq!(hits.len(), 72);
+        assert_eq!((hits[0].id.as_str(), hits[71].id.as_str()), ("a", "b"));
+        assert!(hits[0].score > 0.99999, "{}", hits[0].score);
+        assert_eq!(db.search_vectors_rabitq4(&query, None, 1)[0].id, "a");
     }
 
     #[cfg(all(unix, not(target_arch = "wasm32")))]
@@ -14690,7 +15166,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let wal_session1 = s1.export_wal_bytes();
+        let wal_session1 = s1.export_wal_bytes().unwrap();
 
         // Session 2: open fresh, replay session 1 WAL, enable WAL, write step3, export combined WAL
         let mut s2 = TrajectEdgeDb::new();
@@ -14705,7 +15181,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let wal_combined = s2.export_wal_bytes();
+        let wal_combined = s2.export_wal_bytes().unwrap();
         // Single TEDW\x01 header at start and ALL 3 frames preserved!
         assert!(wal_combined.starts_with(&EDGE_WAL_MAGIC));
         assert_eq!(wal_combined[4], EDGE_WAL_VERSION);
@@ -14874,7 +15350,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let mut wal_with_bad_verified_frame = src.export_wal_bytes();
+        let mut wal_with_bad_verified_frame = src.export_wal_bytes().unwrap();
 
         let bad_payload = b"corrupt-inner-op-payload";
         let mut hdr = [0u8; EDGE_WAL_FRAME_HEADER_BYTES];
@@ -15298,7 +15774,7 @@ mod tests {
                 let mut exact: Vec<(f64, &str)> = raw_vecs
                     .iter()
                     .map(|(id, v, vn)| {
-                        (score_f32_slices(v, *vn, q, qn, EdgeDistanceMetric::Cosine), id.as_str())
+                        (score_f32_slices(v, *vn, q, f64::from(qn), EdgeDistanceMetric::Cosine), id.as_str())
                     })
                     .collect();
                 exact.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
@@ -15339,7 +15815,8 @@ mod tests {
         edge_db.upsert_vector("z", "t", &[0.0; 17], None, BTreeMap::new()).unwrap();
         edge_db.upsert_vector("a", "t", &[1.0; 17], None, BTreeMap::new()).unwrap();
         let odd_hits = edge_db.search_vectors_rabitq4(&[1.0; 17], Some("t"), 2);
-        assert_eq!(odd_hits.len(), 2);
+        // The zero vector has no cosine.
+        assert_eq!(odd_hits.len(), 1);
         assert_eq!(odd_hits[0].id, "a");
         assert!(edge_db.search_vectors_rabitq4(&[f32::NAN; 17], Some("t"), 2).is_empty());
     }
@@ -16291,7 +16768,7 @@ mod tests {
             })
             .unwrap();
         }
-        let wal_101_150 = db.export_wal_bytes();
+        let wal_101_150 = db.export_wal_bytes().unwrap();
         assert_eq!(&wal_101_150[0..4], &EDGE_WAL_MAGIC);
         assert_eq!(wal_101_150[4], EDGE_WAL_VERSION_PAIRED);
         assert_eq!(&wal_101_150[5..9], &EDGE_WAL_PAIR_MAGIC);
@@ -16334,7 +16811,7 @@ mod tests {
             })
             .unwrap();
         }
-        let x_wal = x.export_wal_bytes();
+        let x_wal = x.export_wal_bytes().unwrap();
 
         let mut y = TrajectEdgeDb::new();
         y.set_edge_format_level(EDGE_FORMAT_LEVEL_WAL_PAIRING).unwrap();
@@ -16376,7 +16853,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let x_low_wal = x_fresh.export_wal_bytes();
+        let x_low_wal = x_fresh.export_wal_bytes().unwrap();
         let mut y_probe2 = TrajectEdgeDb::from_bytes(&y_snap).unwrap();
         let low_err = y_probe2.apply_wal_bytes(&x_low_wal).unwrap_err();
         assert_eq!(low_err.error_code(), "ERR_CORRUPTION", "{low_err:?}");
@@ -16390,7 +16867,7 @@ mod tests {
         let _ = single_src.put_blob(b"frame-1").unwrap();
         let _ = single_src.put_blob(b"frame-2").unwrap();
         let _ = single_src.put_blob(b"frame-3").unwrap();
-        let full_wal = single_src.export_wal_bytes();
+        let full_wal = single_src.export_wal_bytes().unwrap();
         assert_eq!(full_wal[4], EDGE_WAL_VERSION);
         // Extract raw TDWF frames after TEDW\x01
         let mut off = 5;
@@ -16434,7 +16911,7 @@ mod tests {
         for i in 1..=6u64 {
             let _ = legacy_high.put_blob(format!("hi-{i}").as_bytes()).unwrap();
         }
-        let legacy_high_wal = legacy_high.export_wal_bytes();
+        let legacy_high_wal = legacy_high.export_wal_bytes().unwrap();
         let mut y_probe4 = TrajectEdgeDb::from_bytes(&y_snap).unwrap();
         let leg_high_err = y_probe4.apply_wal_bytes(&legacy_high_wal).unwrap_err();
         assert_eq!(leg_high_err.error_code(), "ERR_CORRUPTION", "{leg_high_err:?}");
@@ -16460,7 +16937,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let wal = db.export_wal_bytes();
+        let wal = db.export_wal_bytes().unwrap();
         assert_eq!(&wal[0..4], &EDGE_WAL_MAGIC);
         assert_eq!(wal[4], EDGE_WAL_VERSION);
         assert_ne!(wal.get(5..9), Some(EDGE_WAL_PAIR_MAGIC.as_slice()));
@@ -16475,7 +16952,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let wal_ab = db.export_wal_bytes();
+        let wal_ab = db.export_wal_bytes().unwrap();
         let mut replayed = TrajectEdgeDb::from_bytes(&snap_mid).unwrap();
         let rep = replayed.apply_wal_bytes(&wal_ab).unwrap();
         assert_eq!(rep.frames_replayed, 1);
@@ -16525,7 +17002,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let wal_ab = db.export_wal_bytes();
+        let wal_ab = db.export_wal_bytes().unwrap();
         let mut replayed = TrajectEdgeDb::from_bytes(&snap_mid).unwrap();
         let rep = replayed.apply_wal_bytes(&wal_ab).unwrap();
         assert_eq!(rep.frames_replayed, 1);
@@ -16553,7 +17030,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let cfg_wal = cfg.export_wal_bytes();
+        let cfg_wal = cfg.export_wal_bytes().unwrap();
         let mut cfg_reopen = TrajectEdgeDb::from_bytes(&snap_2ckpt).unwrap();
         let crep = cfg_reopen.apply_wal_bytes(&cfg_wal).unwrap();
         assert_eq!(crep.frames_replayed, 1);
@@ -16813,7 +17290,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let wal_b = reopened.export_wal_bytes();
+        let wal_b = reopened.export_wal_bytes().unwrap();
         assert_eq!(wal_b[4], EDGE_WAL_VERSION_PAIRED);
 
         let mut reopened2 = TrajectEdgeDb::from_bytes(&snap_mid).unwrap();
@@ -16833,7 +17310,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let wal_bc = reopened2.export_wal_bytes();
+        let wal_bc = reopened2.export_wal_bytes().unwrap();
         let mut reopened3 = TrajectEdgeDb::from_bytes(&snap_mid2).unwrap();
         let rep3 = reopened3.apply_wal_bytes(&wal_bc).unwrap();
         assert_eq!(rep3.frames_replayed, 1);
@@ -16852,7 +17329,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let wal_v1 = legacy.export_wal_bytes();
+        let wal_v1 = legacy.export_wal_bytes().unwrap();
         assert_eq!(wal_v1[4], EDGE_WAL_VERSION);
 
         // 2a. Open v1.12.0 snap+WAL -> bind_wal_identity -> saveToOpfs (no checkpoint, old TEDW\x01 WAL on disk) -> reopen!
@@ -16876,7 +17353,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let wal_v2_a = reopen_a.export_wal_bytes();
+        let wal_v2_a = reopen_a.export_wal_bytes().unwrap();
         assert_eq!(wal_v2_a[4], EDGE_WAL_VERSION_PAIRED);
         let mut reopen_a2 = TrajectEdgeDb::from_bytes(&snap_v2_a).unwrap();
         assert_eq!(reopen_a2.apply_wal_bytes(&wal_v2_a).unwrap().frames_replayed, 1);
@@ -16892,7 +17369,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let wal_v2_b = upg_a.export_wal_bytes();
+        let wal_v2_b = upg_a.export_wal_bytes().unwrap();
         assert_eq!(wal_v2_b[4], EDGE_WAL_VERSION_PAIRED);
         let mut reopen_b = TrajectEdgeDb::from_bytes(&snap_v2_a).unwrap();
         assert_eq!(reopen_b.apply_wal_bytes(&wal_v2_b).unwrap().frames_replayed, 1);
@@ -17180,7 +17657,7 @@ mod tests {
         })
         .unwrap();
         let l1_mid_snap = l1.to_bytes().unwrap();
-        let l1_wal = l1.export_wal_bytes();
+        let l1_wal = l1.export_wal_bytes().unwrap();
         v112_parse_plaintext_snapshot(&l1_mid_snap)
             .expect("v1.12.0 reader must accept mid-WAL level-1 snapshot");
         assert_eq!(
@@ -17221,7 +17698,7 @@ mod tests {
             "v1.12.0 reader must fail closed on mid-WAL level-2 snapshot: {mid_err}"
         );
 
-        let l2_wal = l2.export_wal_bytes();
+        let l2_wal = l2.export_wal_bytes().unwrap();
         let wal_err = v112_parse_wal(&l2_wal).unwrap_err();
         assert_eq!(wal_err.error_code(), "ERR_CORRUPTION", "{wal_err:?}");
         assert!(

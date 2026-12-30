@@ -1,6 +1,8 @@
 //! Consolidated integration test harness: cluster, Raft, coordinator, DST, and CDC suites.
 
 mod cluster_http_common;
+#[path = "support/pg_mirror_live.rs"]
+mod pg_mirror_live;
 #[path = "support/ports.rs"]
 mod ports;
 #[path = "support/postgres.rs"]
@@ -40,6 +42,20 @@ mod e2e_cdc_live_wal_lag_metrics;
 mod e2e_cdc_live_pinned_gucs_parity;
 #[path = "e2e_cdc_live_rename_column_attnum.rs"]
 mod e2e_cdc_live_rename_column_attnum;
+#[path = "e2e_cdc_live_keys_and_schema_history.rs"]
+mod e2e_cdc_live_keys_and_schema_history;
+#[path = "e2e_cdc_live_start_checks.rs"]
+mod e2e_cdc_live_start_checks;
+#[path = "e2e_cdc_live_table_copies.rs"]
+mod e2e_cdc_live_table_copies;
+#[path = "e2e_cdc_live_partitions.rs"]
+mod e2e_cdc_live_partitions;
+#[path = "e2e_cdc_live_replay.rs"]
+mod e2e_cdc_live_replay;
+#[path = "e2e_cdc_live_oversize_rows.rs"]
+mod e2e_cdc_live_oversize_rows;
+#[path = "e2e_cdc_sink_versioned_deletes.rs"]
+mod e2e_cdc_sink_versioned_deletes;
 #[path = "e2e_cluster_bench_node_metrics.rs"]
 mod e2e_cluster_bench_node_metrics;
 // Compiles examples/multinode_cluster_bench.rs, which requires the `full` feature.
@@ -98,6 +114,12 @@ mod e2e_automatic_span_split;
 mod e2e_coord_consistent_row_shape;
 #[path = "e2e_coord_route_parity.rs"]
 mod e2e_coord_route_parity;
+#[path = "e2e_coordinator_alias_lists_and_per_sample.rs"]
+mod e2e_coordinator_alias_lists_and_per_sample;
+#[path = "e2e_coordinator_voice_turn_arrays.rs"]
+mod e2e_coordinator_voice_turn_arrays;
+#[path = "e2e_coordinator_lerobot_export.rs"]
+mod e2e_coordinator_lerobot_export;
 #[path = "e2e_coordinator_arrow_schema_merge.rs"]
 mod e2e_coordinator_arrow_schema_merge;
 #[path = "e2e_pass_pow_k_and_leaderboard.rs"]
@@ -158,3 +180,6 @@ mod e2e_multiraft_export_invalid_filename;
 mod e2e_coordinator_clock_merge;
 #[path = "e2e_rights_refusal_text_matching.rs"]
 mod e2e_rights_refusal_text_matching;
+
+#[path = "coordinator_span_batch_validation.rs"]
+mod coordinator_span_batch_validation;

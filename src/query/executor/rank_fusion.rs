@@ -92,8 +92,13 @@ pub(super) fn calls(stmt: &SelectStmt) -> HashMap<String, Vec<Expr>> {
 }
 
 pub(super) fn value(ctx: &EvalContext, args: &[Expr], row: &RowMap) -> Option<f64> {
+    value_of(ctx, &format!("{args:?}"), row)
+}
+
+/// Fused score of `row` for a call by its key in [`calls`].
+pub(super) fn value_of(ctx: &EvalContext, call: &str, row: &RowMap) -> Option<f64> {
     let cache = ctx.extras.as_deref()?.ranked_rrf.as_deref()?;
-    let values = cache.get(&format!("{args:?}"))?;
+    let values = cache.get(call)?;
     let i = row.get(ROW_INDEX)?.as_u64()? as usize;
     values.get(i).copied()
 }

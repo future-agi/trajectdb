@@ -51,7 +51,7 @@ use crate::query::executor::{
 use crate::query::spill::{
     blake3_join_partition, canonicalize_join_key, encode_join_key_bytes, AggInput, AggKind,
     ExternalGraceHashJoin, ExternalMergeSort, ExternalSpillGroupBy, GraceJoinType, JoinKeyAtom,
-    SortSpec, SpillGroupAcc,
+    sum_result_sort_keys, SortSpec, SpillGroupAcc,
 };
 
 type ShardIpcResult = std::result::Result<Vec<u8>, (u16, String)>;
@@ -865,7 +865,20 @@ impl ShuffleExchange {
             return Err((400, "shuffle join query references no physical tables".into()));
         }
 
-        let has_wildcard = stmt_has_wildcard(sel);
+        let has_physical_alias = |tref: &TableRef, raw: Option<&str>, aliases: &[String]| {
+            if aliases.is_empty() || matches!(tref, TableRef::Subquery(_)) {
+                return false;
+            }
+            let name = raw
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_else(|| table_ref_canonical_name(tref).to_ascii_lowercase());
+            !sel.ctes.iter().any(|c| c.name.eq_ignore_ascii_case(&name))
+        };
+        let has_wildcard = stmt_has_wildcard(sel)
+            || has_physical_alias(&sel.from, sel.from_raw_name.as_deref(), &sel.from_column_aliases)
+            || sel.joins.iter().any(|j| {
+                has_physical_alias(&j.table, j.table_raw_name.as_deref(), &j.column_aliases)
+            });
         let needed_cols: Option<Vec<String>> = if has_wildcard {
             None
         } else {
@@ -3971,42 +3984,99 @@ pub fn execute_multiway_shuffle_select(
         local_tables.insert(crate::query::namespace::cte_key(&cte.name), (cte_res.columns, rows));
     }
 
-    let resolve_tref = |tref: &TableRef, raw: Option<&str>, tmap: &ShuffleTableMap|
+    let resolve_tref = |tref: &TableRef,
+                        raw: Option<&str>,
+                        aliases: &[String],
+                        tmap: &ShuffleTableMap|
      -> std::result::Result<ShuffleTableData, (u16, String)> {
         if let TableRef::Subquery(sub) = tref {
             let sub_res =
                 execute_multiway_shuffle_select(sub, tmap, join_cfg, start, qctx)?;
+            if !aliases.is_empty() && aliases.len() != sub_res.columns.len() {
+                return Err((
+                    400,
+                    format!(
+                        "derived table specifies {} column alias(es) but query returned {} column(s)",
+                        aliases.len(),
+                        sub_res.columns.len()
+                    ),
+                ));
+            }
+            let columns = if aliases.is_empty() {
+                sub_res.columns.clone()
+            } else {
+                aliases.to_vec()
+            };
             let rows: Vec<BTreeMap<String, JsonValue>> = sub_res
                 .rows
                 .into_iter()
                 .map(|vals| {
                     let mut m = BTreeMap::new();
-                    for (c, v) in sub_res.columns.iter().zip(vals) {
+                    for (c, v) in columns.iter().zip(vals) {
                         m.insert(c.clone(), v);
                     }
                     m
                 })
                 .collect();
-            return Ok((sub_res.columns, rows));
+            return Ok((columns, rows));
         }
         let key = table_ref_canonical_name(tref);
         if key.eq_ignore_ascii_case("__dual__") {
             return Ok((Vec::new(), vec![BTreeMap::new()]));
         }
         let active_db = qctx.and_then(|q| q.active_database.as_deref()).unwrap_or("default");
-        crate::query::executor::lookup_shuffle_source_in_db(tmap, &key, raw, active_db)
-            .cloned()
-            .ok_or_else(|| {
-                (
+        let (mut columns, mut rows) = crate::query::executor::lookup_shuffle_source_in_db(
+            tmap, &key, raw, active_db,
+        )
+        .cloned()
+        .ok_or_else(|| {
+            (
+                400,
+                format!("unknown table or materialized view '{key}'"),
+            )
+        })?;
+        if !aliases.is_empty() {
+            if aliases.len() != columns.len() {
+                return Err((
                     400,
-                    format!("unknown table or materialized view '{key}'"),
-                )
-            })
+                    format!(
+                        "table alias specifies {} column alias(es) but table returned {} column(s)",
+                        aliases.len(),
+                        columns.len()
+                    ),
+                ));
+            }
+            let old_columns = columns.clone();
+            columns = aliases.to_vec();
+            for row in &mut rows {
+                let mut renamed = BTreeMap::new();
+                for (old, new) in old_columns.iter().zip(aliases.iter()) {
+                    let value = row
+                        .remove(old)
+                        .or_else(|| {
+                            let key = row
+                                .keys()
+                                .find(|k| k.eq_ignore_ascii_case(old))
+                                .cloned()?;
+                            row.remove(&key)
+                        })
+                        .unwrap_or(JsonValue::Null);
+                    renamed.insert(new.clone(), value);
+                }
+                *row = renamed;
+            }
+        }
+        Ok((columns, rows))
     };
 
     let active_db = qctx.and_then(|q| q.active_database.as_deref()).unwrap_or("default");
     let (mut default_cols, mut source_rows) =
-        resolve_tref(&sel.from, sel.from_raw_name.as_deref(), &local_tables)?;
+        resolve_tref(
+            &sel.from,
+            sel.from_raw_name.as_deref(),
+            &sel.from_column_aliases,
+            &local_tables,
+        )?;
     let effective_implicit_alias = |tref: &TableRef, raw: Option<&str>| -> Option<String> {
         if let Some(name) = raw
             && !name.starts_with("system.")
@@ -4046,7 +4116,12 @@ pub fn execute_multiway_shuffle_select(
     }
 
     for jc in &sel.joins {
-        let (r_cols, r_rows) = resolve_tref(&jc.table, jc.table_raw_name.as_deref(), &local_tables)?;
+        let (r_cols, r_rows) = resolve_tref(
+            &jc.table,
+            jc.table_raw_name.as_deref(),
+            &jc.column_aliases,
+            &local_tables,
+        )?;
         let l_pad_cols = default_cols.clone();
         for c in &r_cols {
             if !default_cols.contains(c) {
@@ -6662,7 +6737,7 @@ impl DistributedSpillAggregator {
         self.group_by.spill_dir_path()
     }
 
-    fn row_to_agg_inputs(&self, row: &[JsonValue]) -> Vec<AggInput> {
+    fn row_to_agg_inputs(&self, row: &[JsonValue]) -> Result<Vec<AggInput>> {
         let mut inputs = Vec::with_capacity(self.cfg.aggs.len());
         for spec in &self.cfg.aggs {
             let val = spec
@@ -6686,26 +6761,7 @@ impl DistributedSpillAggregator {
                             .and_then(|v| v.as_i64())
                             .unwrap_or(0)
                             .max(0) as u64;
-                        match val {
-                            JsonValue::Int(i) => AggInput::Partial(SpillGroupAcc::Avg {
-                                int_sum: i as i128,
-                                float_sum: 0.0,
-                                float_comp: 0.0,
-                                count: cnt,
-                            }),
-                            JsonValue::Float(f) => AggInput::Partial(SpillGroupAcc::Avg {
-                                int_sum: 0,
-                                float_sum: f,
-                                float_comp: 0.0,
-                                count: cnt,
-                            }),
-                            _ => AggInput::Partial(SpillGroupAcc::Avg {
-                                int_sum: 0,
-                                float_sum: 0.0,
-                                float_comp: 0.0,
-                                count: cnt,
-                            }),
-                        }
+                        AggInput::Partial(SpillGroupAcc::partial_avg(&val, cnt)?)
                     }
                     AggKind::CountDistinct => AggInput::CountDistinct(val),
                     AggKind::AnyValue => AggInput::AnyValue(val),
@@ -6726,7 +6782,7 @@ impl DistributedSpillAggregator {
             };
             inputs.push(inp);
         }
-        inputs
+        Ok(inputs)
     }
 
     fn ingest_row(&mut self, row: &[JsonValue]) -> Result<()> {
@@ -6734,7 +6790,7 @@ impl DistributedSpillAggregator {
         for &ci in &self.cfg.group_key_col_indices {
             gkey.push(row.get(ci).cloned().unwrap_or(JsonValue::Null));
         }
-        let inputs = self.row_to_agg_inputs(row);
+        let inputs = self.row_to_agg_inputs(row)?;
         self.group_by.push(gkey, inputs)
     }
 
@@ -6894,16 +6950,43 @@ impl DistributedSpillAggregator {
         }
 
         let sort_budget = (self.cfg.memory_limit_bytes / 2).max(16 * 1024);
-        let mut sorter =
-            ExternalMergeSort::new(&self.cfg.spill_dir, self.cfg.order_by.clone(), sort_budget)
-                .with_limit_offset(limit, offset)
-                .with_key_ring(self.cfg.key_ring.clone());
+        // A `SUM` can be an integer, a float or the text of a wide integer. Rows are sorted on
+        // extra columns that order all three by value, and lose them again on output.
+        let width = out_cols.len();
+        let mut sum_cols: Vec<usize> = Vec::new();
+        let mut specs = Vec::with_capacity(self.cfg.order_by.len());
+        for spec in &self.cfg.order_by {
+            let agg = spec
+                .col_idx
+                .checked_sub(self.cfg.group_key_names.len())
+                .and_then(|i| self.cfg.aggs.get(i));
+            if agg.is_some_and(|a| a.kind == AggKind::Sum) {
+                for key in 0..2 {
+                    let mut key_spec = *spec;
+                    key_spec.col_idx = width + 2 * sum_cols.len() + key;
+                    specs.push(key_spec);
+                }
+                sum_cols.push(spec.col_idx);
+            } else {
+                specs.push(*spec);
+            }
+        }
+        let mut sorter = ExternalMergeSort::new(&self.cfg.spill_dir, specs, sort_budget)
+            .with_limit_offset(limit, offset)
+            .with_key_ring(self.cfg.key_ring.clone());
 
         let gb_stats = self.group_by.finish_each(|mut gkey, aggs| {
             gkey.extend(aggs);
+            for &col in &sum_cols {
+                let keys = sum_result_sort_keys(gkey.get(col).unwrap_or(&JsonValue::Null));
+                gkey.extend(keys);
+            }
             sorter.push(gkey)
         })?;
-        let sort_stats = sorter.finish_each(on_row)?;
+        let sort_stats = sorter.finish_each(|mut row| {
+            row.truncate(width);
+            on_row(row)
+        })?;
 
         let metrics = DistributedShuffleMetrics {
             strategy: None,

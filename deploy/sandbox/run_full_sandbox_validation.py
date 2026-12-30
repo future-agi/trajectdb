@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import concurrent.futures
+import itertools
 import json
 import math
 import os
@@ -64,6 +65,10 @@ GATE_F_SQL_READ_TIMEOUT_SECS: float = 15.0
 GATE_F_MAINT_OP_TIMEOUT_SECS: float = 30.0
 GATE_F_RSS_SAMPLE_TIMEOUT_SECS: float = 2.0
 GATE_F_RSS_SAMPLE_INTERVAL_SECS: float = 2.0
+# With --cluster-url, reader pods may answer from a state that is several seconds old.
+GATE_F_CLUSTER_VISIBILITY_SECS: float = 30.0
+GATE_F_PRIMARY_READ_HEADERS: Dict[str, str] = {"X-TrajectDB-Read-Preference": "primary"}
+GATE_F_NEEDLES: int = 5
 GATE_F_MAX_WORKER_OP_TIMEOUT_SECS: float = max(
     GATE_F_HTTP_WRITE_TIMEOUT_SECS,
     GATE_F_TCP_CONNECT_TIMEOUT_SECS + GATE_F_TCP_OP_TIMEOUT_SECS,
@@ -380,10 +385,11 @@ def http_json(
     payload: Optional[Any] = None,
     api_key: Optional[str] = None,
     timeout: float = 30.0,
+    extra_headers: Optional[Dict[str, str]] = None,
 ) -> Tuple[int, Any, str]:
     url = f"{base_url.rstrip('/')}{path}"
     data = None
-    headers: Dict[str, str] = {}
+    headers: Dict[str, str] = dict(extra_headers or {})
     if payload is not None:
         if isinstance(payload, (bytes, bytearray)):
             data = bytes(payload)
@@ -418,6 +424,7 @@ def sql_query(
     sql: str,
     api_key: Optional[str] = None,
     timeout: float = 30.0,
+    extra_headers: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     status, parsed, raw = http_json(
         base_url,
@@ -426,6 +433,7 @@ def sql_query(
         {"query": sql},
         api_key=api_key,
         timeout=timeout,
+        extra_headers=extra_headers,
     )
     if status != 200:
         safe_raw = raw[:600].replace(api_key, "[REDACTED]") if api_key else raw[:600]
@@ -462,6 +470,19 @@ def row_value(row: Any, columns: List[str], col_name: str, default_idx: int = 0)
         if default_idx < len(row):
             return row[default_idx]
     return row
+
+
+def count_value(res: Dict[str, Any], column: str) -> int:
+    """The number in `column` of the first row. Alias the count, because its default name varies."""
+    rows = extract_rows(res)
+    if not rows:
+        raise RuntimeError(f"query returned no rows while reading {column}")
+    columns = [str(c) for c in (res.get("columns") or [])]
+    value = row_value(rows[0], columns, column, 0)
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(f"query returned a non-integer {column}: {value!r}") from exc
 
 
 def wait_for_health(
@@ -808,7 +829,9 @@ def evaluate_suite_passed(gate_results: List["GateResult"]) -> bool:
 
 
 def resolve_migrations_dir(sandbox: SandboxManager, requested: Optional[str]) -> Tuple[Path, bool]:
-    if requested:
+    if requested is not None:
+        if not requested.strip():
+            raise FileNotFoundError("--migrations-dir is empty; pass a path or leave the flag out")
         p = Path(requested).expanduser().resolve()
         if not p.is_dir():
             raise FileNotFoundError(f"--migrations-dir does not exist: {p}")
@@ -1138,8 +1161,11 @@ for mode_name, comp in modes:
     assert len(ts_rows) == 1 and ts_rows[0][0] == f"ext-sess-{mode_name}", f"{mode_name} trace_sessions mismatch: {ts_rows}"
 
     # 4. Query `spans_per_session` MV / rollup table over Native TCP
-    sps_rows = c.execute("SELECT count() FROM spans_per_session")
-    assert sps_rows is not None and len(sps_rows) >= 1, f"{mode_name} spans_per_session failed: {sps_rows}"
+    # count() returns a row for an empty table too, so read the rollup of the seeded spans.
+    sps_rows = c.execute(
+        f"SELECT countMerge(span_count) AS cnt FROM spans_per_session WHERE project_id = '{project_id}'"
+    )
+    assert sps_rows and int(sps_rows[0][0]) >= 1, f"{mode_name} spans_per_session is empty: {sps_rows}"
 
     # 5. Insert & query `trajectory_items` over Native TCP (FixedString(32) + LowCardinality(String)!)
     item_hash = (f"{mode_name:0<32}"[:32])
@@ -1199,7 +1225,7 @@ for mode_name, comp in modes:
         "spans_queried": len(sp_rows),
         "traces_verified": len(tr_rows),
         "trace_sessions_verified": len(ts_rows),
-        "spans_per_session_rows": int(sps_rows[0][0]),
+        "spans_per_session_span_count": int(sps_rows[0][0]),
         "trajectory_items_verified": len(ti_rows),
         "trace_dict_value": dict_rows[0][0],
         "custom_table_alter_ops": 5,
@@ -1984,6 +2010,87 @@ def run_gate_d(sandbox: SandboxManager, bin_path: Path) -> GateResult:
 # ── Gate E: Unified Atomic BLAKE3 Backup -> Verify -> Restore ─────────────────
 
 
+# (label, sql) pairs that run on the source before the backup and on the restored server.
+GATE_E_STATE_QUERIES: Tuple[Tuple[str, str], ...] = (
+    (
+        "definitions",
+        "SELECT database, name, engine, sorting_key, partition_key, primary_key, create_table_query "
+        "FROM system.tables WHERE database != 'system' ORDER BY database, name",
+    ),
+    ("migrations", "SELECT version, name, checksum FROM system.migrations ORDER BY version"),
+    (
+        "spans",
+        "SELECT trace_id, span_id, name, model, user_id, input_tokens, output_tokens, cost_usd, output_text, "
+        "start_ns, duration_ms, release_channel FROM spans ORDER BY span_id",
+    ),
+    ("scores", "SELECT trace_id, name, value, comment FROM scores ORDER BY name"),
+    (
+        "trace_sessions",
+        "SELECT project_id, trace_session_id, external_session_id, first_seen, is_deleted "
+        "FROM trace_sessions FINAL ORDER BY trace_session_id",
+    ),
+    ("traces", "SELECT id, project_id, name, session_id FROM traces FINAL ORDER BY id"),
+    (
+        "spans_per_session",
+        "SELECT trace_session_id, countMerge(span_count) AS cnt, sumMerge(total_tokens_sum) AS tokens "
+        "FROM spans_per_session GROUP BY trace_session_id ORDER BY trace_session_id",
+    ),
+    ("backup_evo_tbl", "SELECT id, label, dc_region FROM backup_evo_tbl ORDER BY id"),
+)
+
+
+GateEState = Dict[str, List[Dict[str, Any]]]
+
+
+def read_gate_e_state(run_sql: Callable[[str], Dict[str, Any]]) -> GateEState:
+    """Rows as {column: value}, because the server may answer with lists or with objects."""
+    state: GateEState = {}
+    for label, sql in GATE_E_STATE_QUERIES:
+        res = run_sql(sql)
+        columns = [str(c) for c in (res.get("columns") or [])]
+        rows = extract_rows(res)
+        if any(not isinstance(row, dict) and len(row) != len(columns) for row in rows):
+            raise RuntimeError(f"Gate E cannot name the columns of {label}: {columns}")
+        state[label] = [dict(row) if isinstance(row, dict) else dict(zip(columns, row)) for row in rows]
+    return state
+
+
+def check_gate_e_source(state: GateEState) -> None:
+    """Refuse a source where a lost or changed object would compare as equal."""
+    for label, rows in state.items():
+        if not rows:
+            raise RuntimeError(f"Gate E source has no rows in {label}; the comparison would prove nothing")
+    if sum(int(row["cnt"]) for row in state["spans_per_session"]) < 1:
+        raise RuntimeError("Gate E source rollup spans_per_session counts 0 spans before the backup")
+    for row in state["definitions"]:
+        # The server reports no DDL for some of its own Native tables, but always for these two.
+        native = str(row["engine"]).startswith("Native") and row["name"] not in ("spans", "scores")
+        if not row["create_table_query"] and not native:
+            raise RuntimeError(f"Gate E source reports no create_table_query for {row['name']}")
+
+
+def compare_gate_e_state(source: GateEState, restored: GateEState) -> None:
+    """Raise on the first difference and name the objects or the row that differ."""
+    before = {f"{row['database']}.{row['name']}": row for row in source["definitions"]}
+    after = {f"{row['database']}.{row['name']}": row for row in restored["definitions"]}
+    problems = {
+        "missing": sorted(set(before) - set(after)),
+        "extra": sorted(set(after) - set(before)),
+        "changed": sorted(name for name in set(before) & set(after) if before[name] != after[name]),
+    }
+    if any(problems.values()):
+        listed = ", ".join(f"{kind} {names}" for kind, names in problems.items() if names)
+        raise RuntimeError(f"Restored definitions differ from the source: {listed}")
+    for label, rows in source.items():
+        if restored[label] != rows:
+            pairs = itertools.zip_longest(rows, restored[label])
+            want, got = next((w, g) for w, g in pairs if w != g)
+            raise RuntimeError(
+                f"Restored {label} differ from the source ({len(restored[label])} rows, expected {len(rows)}): "
+                f"{got} != {want}"
+            )
+
+
 def run_gate_e(
     sandbox: SandboxManager,
     bin_path: Path,
@@ -2126,36 +2233,9 @@ def run_gate_e(
         src_sql("OPTIMIZE TABLE spans FINAL")
         src_sql("OPTIMIZE TABLE backup_evo_tbl FINAL")
 
-        # Capture source baseline counts & checksums
-        src_spans_cnt = int(
-            row_value(extract_rows(src_sql("SELECT count() FROM spans"))[0], [], "count", 0)
-        )
-        src_scores_cnt = int(
-            row_value(extract_rows(src_sql("SELECT count() FROM scores"))[0], [], "count", 0)
-        )
-        src_evo_rows = extract_rows(
-            src_sql("SELECT id, label, dc_region FROM backup_evo_tbl ORDER BY id ASC")
-        )
-        src_migs_cnt = len(
-            extract_rows(src_sql("SELECT version FROM system.migrations"))
-        )
-        src_spans_rows = extract_rows(
-            src_sql("SELECT name, model, input_tokens, output_tokens, cost_usd FROM spans ORDER BY name ASC")
-        )
-        src_scores_rows = extract_rows(
-            src_sql("SELECT name, value, comment FROM scores ORDER BY name ASC")
-        )
-        src_sessions_rows = extract_rows(
-            src_sql(
-                f"SELECT external_session_id, is_deleted FROM trace_sessions FINAL "
-                f"WHERE project_id = '{proj_id}' ORDER BY external_session_id ASC"
-            )
-        )
-        src_sps_rows = extract_rows(
-            src_sql(
-                f"SELECT countMerge(span_count) AS cnt FROM spans_per_session WHERE project_id = '{proj_id}'"
-            )
-        )
+        # Capture the source state. The backup must not start from an empty one.
+        source_state = read_gate_e_state(src_sql)
+        check_gate_e_source(source_state)
 
         # 6. Run live `trajectdb backup --url ... --out ...`
         b_t0 = time.monotonic()
@@ -2209,7 +2289,7 @@ def run_gate_e(
         sandbox.stop_proc(src_proc)
         src_proc = None
 
-        # 9. Boot fresh server from restored dir and assert 100% row & schema equality!
+        # 9. Boot fresh server from restored dir and compare it with the source
         dst_proc, dst_log = sandbox.spawn(
             "gate_e_restored",
             [
@@ -2233,18 +2313,9 @@ def run_gate_e(
         )
         wait_for_health(dst_url, timeout_secs=20.0, proc=dst_proc, log_path=dst_log)
 
-        dst_spans_cnt = int(
-            row_value(extract_rows(dst_sql("SELECT count() FROM spans"))[0], [], "count", 0)
-        )
-        dst_scores_cnt = int(
-            row_value(extract_rows(dst_sql("SELECT count() FROM scores"))[0], [], "count", 0)
-        )
-        dst_evo_rows = extract_rows(
-            dst_sql("SELECT id, label, dc_region FROM backup_evo_tbl ORDER BY id ASC")
-        )
-        dst_migs_cnt = len(
-            extract_rows(dst_sql("SELECT version FROM system.migrations"))
-        )
+        # Read the restored state before the view probe below adds its span.
+        restored_state = read_gate_e_state(dst_sql)
+        compare_gate_e_state(source_state, restored_state)
         dst_ext = extract_rows(
             dst_sql("SELECT name, release_channel FROM spans WHERE name = 'backup_span_0'")
         )
@@ -2256,56 +2327,18 @@ def run_gate_e(
                 f"SELECT dictGetOrDefault('trace_dict', 'name', '{tr_id}', 'missing')",
             )
         )
-        dst_tables_res = dst_sql("SELECT name FROM system.tables")
-        dst_table_cols = dst_tables_res.get("columns", [])
-        dst_table_names = [
-            str(row_value(r, dst_table_cols, "name", 0)) for r in extract_rows(dst_tables_res)
-        ]
-        dst_spans_rows = extract_rows(
-            dst_sql("SELECT name, model, input_tokens, output_tokens, cost_usd FROM spans ORDER BY name ASC")
-        )
-        dst_scores_rows = extract_rows(
-            dst_sql("SELECT name, value, comment FROM scores ORDER BY name ASC")
-        )
-        dst_sessions_rows = extract_rows(
-            dst_sql(
-                f"SELECT external_session_id, is_deleted FROM trace_sessions FINAL "
-                f"WHERE project_id = '{proj_id}' ORDER BY external_session_id ASC"
-            )
-        )
         dst_sps_before_rows = extract_rows(
             dst_sql(
                 f"SELECT countMerge(span_count) AS cnt FROM spans_per_session WHERE project_id = '{proj_id}'"
             )
         )
 
-        if dst_spans_cnt != src_spans_cnt:
-            raise RuntimeError(f"Restored spans count mismatch: {dst_spans_cnt} != {src_spans_cnt}")
-        if dst_spans_rows != src_spans_rows:
-            raise RuntimeError(f"Restored spans content mismatch: {dst_spans_rows} != {src_spans_rows}")
-        if dst_scores_cnt != src_scores_cnt:
-            raise RuntimeError(f"Restored scores count mismatch: {dst_scores_cnt} != {src_scores_cnt}")
-        if dst_scores_rows != src_scores_rows:
-            raise RuntimeError(f"Restored scores content mismatch: {dst_scores_rows} != {src_scores_rows}")
-        if dst_sessions_rows != src_sessions_rows or not dst_sessions_rows:
-            raise RuntimeError(f"Restored trace_sessions mismatch: {dst_sessions_rows} != {src_sessions_rows}")
-        if dst_sps_before_rows != src_sps_rows:
-            raise RuntimeError(f"Restored spans_per_session mismatch: {dst_sps_before_rows} != {src_sps_rows}")
-        if dst_evo_rows != src_evo_rows:
-            raise RuntimeError(f"Restored evolved custom table mismatch: {dst_evo_rows} != {src_evo_rows}")
-        if dst_migs_cnt != src_migs_cnt:
-            raise RuntimeError(f"Restored migrations count mismatch: {dst_migs_cnt} != {src_migs_cnt}")
         if "canary-e" not in json.dumps(dst_ext) or "stable" not in json.dumps(dst_ext_default):
             raise RuntimeError(
                 f"Restored spans extension column mismatch: explicit={dst_ext}, default={dst_ext_default}"
             )
         if "backup-verified-trace" not in json.dumps(dst_dict):
             raise RuntimeError(f"Restored dictionary lookup mismatch: {dst_dict}")
-        if "spans_per_session" not in dst_table_names:
-            raise RuntimeError(f"Restored catalog missing MV target table spans_per_session: {dst_table_names}")
-        if "spans_per_session_mv" not in dst_table_names:
-            raise RuntimeError(f"Restored catalog missing materialized view spans_per_session_mv: {dst_table_names}")
-
         # Verify restored materialized view still fires on newly ingested spans.
         before_mv_cnt = (
             int(row_value(dst_sps_before_rows[0], [], "cnt", 0)) if dst_sps_before_rows else 0
@@ -2340,11 +2373,12 @@ def run_gate_e(
 
         metrics.update(
             {
-                "spans_equal": dst_spans_cnt,
-                "scores_equal": dst_scores_cnt,
-                "trace_sessions_equal": len(dst_sessions_rows),
-                "custom_table_rows_equal": len(dst_evo_rows),
-                "migrations_equal": dst_migs_cnt,
+                "definitions_equal": len(restored_state["definitions"]),
+                "spans_equal": len(restored_state["spans"]),
+                "scores_equal": len(restored_state["scores"]),
+                "trace_sessions_equal": len(restored_state["trace_sessions"]),
+                "custom_table_rows_equal": len(restored_state["backup_evo_tbl"]),
+                "migrations_equal": len(restored_state["migrations"]),
                 "spans_extension_restored": True,
                 "dictionary_restored": True,
                 "mv_restored": True,
@@ -2353,8 +2387,12 @@ def run_gate_e(
             }
         )
         details.append(
-            f"100% equality verified after restore: {dst_spans_cnt} spans, {dst_scores_cnt} scores, "
-            f"{len(dst_evo_rows)} evolved .ctseg rows, {dst_migs_cnt} migrations, spans extensions, MV & dictionary"
+            "Restored server equals the source in names, engines, keys and reported DDL of "
+            f"{metrics['definitions_equal']} tables, views and dictionaries (the DDL of a view leaves out its "
+            f"WHERE filter), and in all seeded rows: {metrics['spans_equal']} spans, {metrics['scores_equal']} "
+            f"scores, {metrics['trace_sessions_equal']} sessions, {len(restored_state['traces'])} traces, "
+            f"{metrics['custom_table_rows_equal']} evolved .ctseg rows, {metrics['migrations_equal']} migrations. "
+            "The spans extension and the dictionary answer, and the restored view counts a new span"
         )
         return GateResult(
             gate="E",
@@ -2384,6 +2422,29 @@ def run_gate_e(
 # ── Gate F: Sustained Concurrent Stress & RSS Stability Soak ──────────────────
 
 
+def summarize_rss(
+    samples: List[Tuple[float, float]], warmup_cutoff: float, max_growth_mb: float
+) -> Dict[str, Any]:
+    """RSS figures of one process from its (elapsed seconds, MiB) samples.
+
+    The steady-state baseline is the first sample after the midpoint, when the initial compaction, the
+    FST index and the query arenas have warmed up.
+    """
+    values = [mb for _, mb in samples]
+    steady = [mb for elapsed, mb in samples if elapsed >= warmup_cutoff]
+    baseline = steady[0] if len(steady) >= 2 else None
+    return {
+        "initial_mb": values[0] if values else None,
+        "peak_mb": max(values) if values else None,
+        "final_mb": values[-1] if values else None,
+        "baseline_mb": baseline,
+        "growth_mb": round(steady[-1] - baseline, 2) if baseline is not None else None,
+        "ceiling_mb": round(max(1536.0, baseline + max_growth_mb * 2.0), 2) if baseline is not None else None,
+        "sample_count": len(values),
+        "post_warmup_sample_count": len(steady),
+    }
+
+
 def run_gate_f(
     sandbox: SandboxManager,
     bin_path: Path,
@@ -2398,10 +2459,12 @@ def run_gate_f(
     rss_sample_interval_secs: float = GATE_F_RSS_SAMPLE_INTERVAL_SECS,
     maintenance_interval_secs: Optional[float] = None,
     skip_native_tcp: bool = False,
+    skip_rss_check: bool = False,
 ) -> GateResult:
     t0 = time.monotonic()
     details: List[str] = []
     metrics: Dict[str, Any] = {}
+    rss_title_suffix = " (RSS not measured)" if skip_rss_check else ""
     proc: Optional[subprocess.Popen[bytes]] = None
     try:
         if soak_secs <= 0:
@@ -2413,7 +2476,7 @@ def run_gate_f(
                 f"rss_sample_interval_secs must be positive, got {rss_sample_interval_secs}"
             )
         min_soak_for_rss = rss_sample_interval_secs * 3.0
-        if soak_secs < min_soak_for_rss:
+        if soak_secs < min_soak_for_rss and not skip_rss_check:
             raise ValueError(
                 f"soak_secs={soak_secs} is too short to collect at least 2 post-warmup RSS "
                 f"samples at rss_sample_interval_secs={rss_sample_interval_secs} "
@@ -2428,7 +2491,13 @@ def run_gate_f(
             raise ValueError(
                 f"worker_join_timeout_secs must be positive, got {join_timeout_secs}"
             )
-        if cluster_url and not (cluster_health_url and cluster_health_url.strip()):
+        if skip_rss_check and not cluster_url:
+            raise ValueError("--skip-rss-check requires --cluster-url")
+        # One URL per server process. A list without any URL must not pass as "every target is fine".
+        health_targets = list(
+            dict.fromkeys(url.strip() for url in (cluster_health_url or "").split(",") if url.strip())
+        )
+        if cluster_url and not skip_rss_check and not health_targets:
             metrics["rss_source"] = "cluster_health_url"
             metrics["rss_sample_count"] = 0
             metrics["rss_post_warmup_sample_count"] = 0
@@ -2489,16 +2558,20 @@ def run_gate_f(
         # Pre-seed a realistic warmup baseline & run 1 compaction so RSS baseline reflects
         # warmed-up engine buffers, FST index, and block cache before measuring leak growth.
         models = ("gpt-4o", "claude-3-7-sonnet", "gemini-2-5-pro")
+        # The tag keeps the counts of this run apart from older data and from other writers in a cluster.
+        run_tag = uuid.uuid4().hex[:8]
+        needles = [f"soak_needle_{run_tag}_{i}" for i in range(GATE_F_NEEDLES)]
         warmup_spans = 0
+        warmup_hits = {needle: 0 for needle in needles}
         for b in range(20):
             tid = str(uuid.uuid4())
             batch = [
                 make_span_dict(
-                    f"soak_warmup_{j}",
+                    f"soak_warmup_{j}_{run_tag}",
                     trace_id=tid,
                     model=models[(b + j) % len(models)],
                     user_id=f"soak-user-{j % 10}",
-                    output_text=f"soak_needle_alpha_{(b + j) % 5} agent step completed cleanly",
+                    output_text=f"{needles[(b + j) % GATE_F_NEEDLES]} agent step completed cleanly",
                 )
                 for j in range(10)
             ]
@@ -2506,12 +2579,44 @@ def run_gate_f(
             if st_w not in (200, 201, 202):
                 raise RuntimeError(f"Soak warmup failed ({st_w}): {raw_w}")
             warmup_spans += len(batch)
+            for j in range(len(batch)):
+                warmup_hits[needles[(b + j) % GATE_F_NEEDLES]] += 1
+
+        def read_count(sql: str, primary: bool = False) -> int:
+            """Run a query with a `count() AS n` column. No row at all is a count of 0."""
+            res = sql_query(
+                base_url,
+                sql,
+                api_key=api_key,
+                timeout=GATE_F_SQL_READ_TIMEOUT_SECS,
+                extra_headers=GATE_F_PRIMARY_READ_HEADERS if primary else None,
+            )
+            return count_value(res, "n") if extract_rows(res) else 0
+
+        def settled_count(read: Callable[[], int], floor: int) -> int:
+            """Read until the count reaches `floor`. Only a cluster gets time for that."""
+            deadline = time.monotonic() + (GATE_F_CLUSTER_VISIBILITY_SECS if cluster_url else 0.0)
+            while True:
+                count = read()
+                if count >= floor or time.monotonic() >= deadline:
+                    return count
+                time.sleep(0.25)
+
+        def needle_sql(needle: str) -> str:
+            return f"SELECT count() AS n FROM spans WHERE SEARCH_TEXT('{needle}')"
+
+        def too_few(what: str, count: int, floor: int) -> RuntimeError:
+            return RuntimeError(f"{what} found {count} rows, expected at least {floor}")
+
         # Routine compaction: no FINAL. `OPTIMIZE TABLE spans FINAL` is the operator full LWW
         # reconcile; a cluster coordinator (`cluster_url`) refuses it.
         sql_query(base_url, "OPTIMIZE TABLE spans", api_key=api_key, timeout=GATE_F_MAINT_OP_TIMEOUT_SECS)
         sql_query(base_url, "OPTIMIZE TABLE soak_events FINAL", api_key=api_key, timeout=GATE_F_MAINT_OP_TIMEOUT_SECS)
         sql_query(base_url, "SELECT model, count(), sum(input_tokens) FROM spans GROUP BY model LIMIT 10", api_key=api_key)
-        sql_query(base_url, "SELECT count() FROM spans WHERE SEARCH_TEXT('soak_needle_alpha_0')", api_key=api_key)
+        for needle, floor in warmup_hits.items():
+            hits = settled_count(lambda needle=needle: read_count(needle_sql(needle)), floor)
+            if hits < floor:
+                raise too_few(f"SEARCH_TEXT {needle} after the warmup compaction", hits, floor)
 
         has_driver, _ = check_clickhouse_driver_available()
         has_uv = shutil.which("uv") is not None
@@ -2533,24 +2638,22 @@ def run_gate_f(
                     "(or pass --skip-native-tcp to explicitly run HTTP-only soak)"
                 )
 
-        cluster_health_no_rss_gauge = [False]
-        if cluster_url:
-            assert cluster_health_url is not None
-            rss_source = "cluster_health_url"
-            health_endpoint = cluster_health_url.strip()
-
-            def sample_current_rss_mb() -> Optional[float]:
-                val, reason = probe_cluster_rss_mb(health_endpoint)
-                if reason == "no_rss_gauge":
-                    cluster_health_no_rss_gauge[0] = True
-                return val
+        local_pid = proc.pid if proc is not None else None
+        rss_targets = health_targets if cluster_url else ["local process"]
+        if skip_rss_check:
+            rss_source, rss_targets = "skipped", []
         else:
-            assert proc is not None
-            rss_source = "local_pid"
-            local_pid = proc.pid
+            rss_source = "cluster_health_url" if cluster_url else "local_pid"
+        targets_without_gauge: set[str] = set()
 
-            def sample_current_rss_mb() -> Optional[float]:
+        def sample_current_rss_mb(target: str) -> Optional[float]:
+            if not cluster_url:
+                assert local_pid is not None
                 return sample_rss_mb(local_pid)
+            val, reason = probe_cluster_rss_mb(target)
+            if reason == "no_rss_gauge":
+                targets_without_gauge.add(target)
+            return val
 
         stop_event = threading.Event()
         stats_lock = threading.Lock()
@@ -2567,7 +2670,7 @@ def run_gate_f(
             "optimize_ops": 0,
             "check_table_ops": 0,
         }
-        rss_samples_mb: List[Tuple[float, float]] = []
+        rss_samples_mb: Dict[str, List[Tuple[float, float]]] = {target: [] for target in rss_targets}
         soak_start_ref = [time.monotonic()]
 
         def http_writer_worker(wid: int) -> None:
@@ -2579,11 +2682,11 @@ def run_gate_f(
                 model = models[(wid + seq) % len(models)]
                 batch = [
                     make_span_dict(
-                        f"soak_step_{j}",
+                        f"soak_step_{j}_{run_tag}",
                         trace_id=batch_trace_id,
                         model=model,
                         user_id=f"soak-user-{(wid * 10 + j) % 20}",
-                        output_text=f"soak_needle_alpha_{(seq + j) % 5} agent step completed cleanly",
+                        output_text=f"{needles[(seq + j) % GATE_F_NEEDLES]} agent step completed cleanly",
                     )
                     for j in range(5)
                 ]
@@ -2707,49 +2810,42 @@ def run_gate_f(
                     except Exception:
                         pass
 
+        # Each query of the readers with the lowest count that a healthy server can return.
+        reader_checks: List[Tuple[str, str, str, int]] = [
+            (
+                "sql_read_ops",
+                f"spans of model {models[0]}",
+                f"SELECT model, count() AS n, sum(input_tokens) FROM spans WHERE model = '{models[0]}' "
+                "GROUP BY model LIMIT 10",
+                1,
+            ),
+            ("sql_read_ops", "soak_events", "SELECT count() AS n FROM soak_events", 1),
+        ]
+        needle_checks: List[Tuple[str, str, str, int]] = [
+            ("search_text_ops", f"SEARCH_TEXT {needle}", needle_sql(needle), floor)
+            for needle, floor in warmup_hits.items()
+        ]
+
         def reader_worker(rid: int) -> None:
             seq = 0
             while not stop_event.is_set():
                 seq += 1
                 op_t0 = time.monotonic()
                 try:
-                    mode = seq % 3
-                    if mode == 0:
-                        sql_query(
-                            base_url,
-                            "SELECT model, count(), sum(input_tokens) FROM spans WHERE model = 'gpt-4o' GROUP BY model LIMIT 10",
-                            api_key=api_key,
-                            timeout=GATE_F_SQL_READ_TIMEOUT_SECS,
-                        )
-                        elapsed_ms = (time.monotonic() - op_t0) * 1000.0
-                        with stats_lock:
-                            counters["sql_read_ops"] += 1
-                            read_lat_ms.append(elapsed_ms)
-                    elif mode == 1:
-                        token = f"soak_needle_alpha_{seq % 5}"
-                        res = sql_query(
-                            base_url,
-                            f"SELECT count() FROM spans WHERE SEARCH_TEXT('{token}')",
-                            api_key=api_key,
-                            timeout=GATE_F_SQL_READ_TIMEOUT_SECS,
-                        )
-                        if not extract_rows(res):
-                            raise RuntimeError(f"Empty SEARCH_TEXT result for {token}")
-                        elapsed_ms = (time.monotonic() - op_t0) * 1000.0
-                        with stats_lock:
-                            counters["search_text_ops"] += 1
-                            read_lat_ms.append(elapsed_ms)
+                    if seq % 3 == 1:
+                        counter, what, sql, floor = needle_checks[seq % len(needle_checks)]
                     else:
-                        sql_query(
-                            base_url,
-                            "SELECT count() FROM soak_events",
-                            api_key=api_key,
-                            timeout=GATE_F_SQL_READ_TIMEOUT_SECS,
-                        )
-                        elapsed_ms = (time.monotonic() - op_t0) * 1000.0
-                        with stats_lock:
-                            counters["sql_read_ops"] += 1
-                            read_lat_ms.append(elapsed_ms)
+                        counter, what, sql, floor = reader_checks[0 if seq % 3 == 0 else 1]
+                    count = read_count(sql)
+                    if count < floor and cluster_url:
+                        # A reader pod may lag. The primary decides whether the rows are gone.
+                        count = read_count(sql, primary=True)
+                    if count < floor:
+                        raise too_few(what, count, floor)
+                    elapsed_ms = (time.monotonic() - op_t0) * 1000.0
+                    with stats_lock:
+                        counters[counter] += 1
+                        read_lat_ms.append(elapsed_ms)
                 except Exception as e:
                     with stats_lock:
                         errors.append(f"reader_{rid}: {e}")
@@ -2812,13 +2908,19 @@ def run_gate_f(
                     next_run = time.monotonic() + interval
                 stop_event.wait(poll_step)
 
+        def record_rss(target: str) -> None:
+            mb = sample_current_rss_mb(target)
+            if mb is not None:
+                elapsed = round(time.monotonic() - soak_start_ref[0], 3)
+                with stats_lock:
+                    rss_samples_mb[target].append((elapsed, mb))
+
         def rss_sampler() -> None:
             while not stop_event.is_set():
-                mb = sample_current_rss_mb()
-                if mb is not None:
-                    elapsed = round(time.monotonic() - soak_start_ref[0], 3)
-                    with stats_lock:
-                        rss_samples_mb.append((elapsed, mb))
+                for target in rss_targets:
+                    if stop_event.is_set():
+                        break
+                    record_rss(target)
                 stop_event.wait(rss_sample_interval_secs)
 
         threads: List[threading.Thread] = []
@@ -2853,9 +2955,10 @@ def run_gate_f(
         threads.append(
             threading.Thread(target=maintenance_worker, name="maintenance", daemon=True)
         )
-        threads.append(
-            threading.Thread(target=rss_sampler, name="rss_sampler", daemon=True)
-        )
+        if rss_targets:
+            threads.append(
+                threading.Thread(target=rss_sampler, name="rss_sampler", daemon=True)
+            )
 
         soak_start = time.monotonic()
         soak_start_ref[0] = soak_start
@@ -2893,43 +2996,57 @@ def run_gate_f(
                 with stats_lock:
                     errors.append(f"post-soak maintenance: {e}")
 
-        end_mb = sample_current_rss_mb()
-        if end_mb is not None:
-            with stats_lock:
-                rss_samples_mb.append((round(time.monotonic() - soak_start, 3), end_mb))
+        # Compare what the server acknowledged with what it returns now. A worker that still runs could
+        # change both numbers, and a write that timed out for the client may still be stored, so only
+        # a lower count is a loss.
+        final_counts: Dict[str, Optional[int]] = {
+            "spans_counted": None, "search_text_hits": None, "soak_events_counted": None,
+        }
+        count_floors = {
+            "spans_counted": counters["spans_written"], "search_text_hits": counters["spans_written"],
+        }
+        if not hung_workers:
+            from_primary = bool(cluster_url)
+            final_reads: Dict[str, Callable[[], int]] = {
+                "spans_counted": lambda: read_count(
+                    f"SELECT count() AS n FROM spans WHERE name LIKE 'soak_%_{run_tag}'", from_primary
+                ),
+                # Every span carries exactly one needle.
+                "search_text_hits": lambda: sum(read_count(needle_sql(n), from_primary) for n in needles),
+            }
+            if not cluster_url:
+                final_reads["soak_events_counted"] = lambda: read_count("SELECT count() AS n FROM soak_events")
+                count_floors["soak_events_counted"] = 1 + counters["custom_rows_written"]
+            try:
+                for name, read in final_reads.items():
+                    final_counts[name] = settled_count(read, count_floors[name])
+            except Exception as e:
+                with stats_lock:
+                    errors.append(f"post-soak count: {e}")
+
+        for target in rss_targets:
+            record_rss(target)
 
         with stats_lock:
             counters_snap = dict(counters)
             errors_snap = list(errors)
             write_lat_snap = list(write_lat_ms)
             read_lat_snap = list(read_lat_ms)
-            rss_samples_snap = list(rss_samples_mb)
+            rss_samples_snap = {target: list(samples) for target, samples in rss_samples_mb.items()}
 
         total_writes = counters_snap["http_write_ops"] + counters_snap["tcp_write_ops"]
         total_reads = counters_snap["sql_read_ops"] + counters_snap["search_text_ops"]
-        # Steady-state baseline is measured at the midpoint (50% elapsed) after initial
-        # compaction, FST index, and concurrent query arenas have warmed up.
         warmup_cutoff = soak_secs * 0.50
-        all_rss_vals = [mb for _, mb in rss_samples_snap]
-        post_warmup_vals = [mb for el, mb in rss_samples_snap if el >= warmup_cutoff]
-        if all_rss_vals:
-            rss_initial: Optional[float] = all_rss_vals[0]
-            rss_peak: Optional[float] = max(all_rss_vals)
-            rss_final: Optional[float] = all_rss_vals[-1]
-        else:
-            rss_initial = None
-            rss_peak = None
-            rss_final = None
-        if len(post_warmup_vals) >= 2:
-            rss_baseline: Optional[float] = post_warmup_vals[0]
-            rss_growth: Optional[float] = round(post_warmup_vals[-1] - rss_baseline, 2)
-            rss_hard_ceiling_mb: Optional[float] = round(
-                max(1536.0, rss_baseline + max_rss_growth_mb * 2.0), 2
-            )
-        else:
-            rss_baseline = None
-            rss_growth = None
-            rss_hard_ceiling_mb = None
+        rss_by_target = {
+            target: summarize_rss(samples, warmup_cutoff, max_rss_growth_mb)
+            for target, samples in rss_samples_snap.items()
+        }
+        # The top-level figures are those of the process that grew most.
+        rss_worst = max(
+            rss_by_target.values(),
+            key=lambda r: float("-inf") if r["growth_mb"] is None else r["growth_mb"],
+            default=summarize_rss([], warmup_cutoff, max_rss_growth_mb),
+        )
 
         metrics.update(
             {
@@ -2950,19 +3067,23 @@ def run_gate_f(
                 "read_p99_ms": percentile(read_lat_snap, 99),
                 "optimize_ops": counters_snap["optimize_ops"],
                 "check_table_ops": counters_snap["check_table_ops"],
+                **final_counts,
                 "error_count": len(errors_snap),
                 "hung_worker_count": len(hung_workers),
                 "hung_workers": hung_workers,
                 "rss_source": rss_source,
-                "rss_cold_initial_mb": rss_initial,
-                "rss_midpoint_baseline_mb": rss_baseline,
-                "rss_peak_mb": rss_peak,
-                "rss_final_mb": rss_final,
-                "rss_steady_state_growth_mb": rss_growth,
+                "rss_cold_initial_mb": rss_worst["initial_mb"],
+                "rss_midpoint_baseline_mb": rss_worst["baseline_mb"],
+                "rss_peak_mb": rss_worst["peak_mb"],
+                "rss_final_mb": rss_worst["final_mb"],
+                "rss_steady_state_growth_mb": rss_worst["growth_mb"],
                 "rss_max_allowed_growth_mb": max_rss_growth_mb,
-                "rss_hard_ceiling_mb": rss_hard_ceiling_mb,
-                "rss_sample_count": len(rss_samples_snap),
-                "rss_post_warmup_sample_count": len(post_warmup_vals),
+                "rss_hard_ceiling_mb": rss_worst["ceiling_mb"],
+                "rss_sample_count": min((r["sample_count"] for r in rss_by_target.values()), default=0),
+                "rss_post_warmup_sample_count": min(
+                    (r["post_warmup_sample_count"] for r in rss_by_target.values()), default=0
+                ),
+                "rss_targets": rss_by_target,
             }
         )
 
@@ -2980,39 +3101,38 @@ def run_gate_f(
             failure_reasons.append("Gate F soak executed 0 write operations")
         if total_reads == 0:
             failure_reasons.append("Gate F soak executed 0 read operations")
-        if not all_rss_vals:
-            if cluster_url and cluster_health_no_rss_gauge[0]:
+        for name, count in final_counts.items():
+            if count is not None and count < count_floors[name]:
                 failure_reasons.append(
-                    f"No RSS memory samples collected from --cluster-health-url ({cluster_health_url}): "
+                    f"Acknowledged rows are missing after the soak: {name}={count}, expected at least "
+                    f"{count_floors[name]} (spans_written={counters_snap['spans_written']}, "
+                    f"custom_rows_written={counters_snap['custom_rows_written']})"
+                )
+        for target, rss in rss_by_target.items():
+            source_desc = f"--cluster-health-url ({target})" if cluster_url else "sample_rss_mb"
+            if target in targets_without_gauge and not rss["sample_count"]:
+                failure_reasons.append(
+                    f"No RSS memory samples collected from {source_desc}: "
                     f"server exports no RSS gauge — memory check not run"
                 )
-            else:
-                source_desc = (
-                    f"--cluster-health-url ({cluster_health_url})"
-                    if cluster_url
-                    else "sample_rss_mb"
-                )
+            elif not rss["sample_count"]:
                 failure_reasons.append(
                     f"No RSS memory samples collected during soak ({source_desc} returned no values); "
                     f"cannot verify RSS stability bound"
                 )
-        elif len(post_warmup_vals) < 2:
-            failure_reasons.append(
-                f"Insufficient post-warmup RSS samples ({len(post_warmup_vals)} collected after "
-                f"midpoint {warmup_cutoff:.2f}s; need at least 2 to measure steady-state growth)"
-            )
-        elif (
-            rss_growth is not None
-            and rss_peak is not None
-            and rss_hard_ceiling_mb is not None
-            and (rss_growth > max_rss_growth_mb or rss_peak > rss_hard_ceiling_mb)
-        ):
-            failure_reasons.append(
-                f"RSS stability bound exceeded: steady_state_growth={rss_growth} MB "
-                f"(limit {max_rss_growth_mb} MB), peak={rss_peak} MB "
-                f"(ceiling {rss_hard_ceiling_mb:.1f} MB), midpoint_baseline={rss_baseline} MB, "
-                f"final={rss_final} MB"
-            )
+            elif rss["growth_mb"] is None:
+                failure_reasons.append(
+                    f"Insufficient post-warmup RSS samples from {source_desc} "
+                    f"({rss['post_warmup_sample_count']} collected after "
+                    f"midpoint {warmup_cutoff:.2f}s; need at least 2 to measure steady-state growth)"
+                )
+            elif rss["growth_mb"] > max_rss_growth_mb or rss["peak_mb"] > rss["ceiling_mb"]:
+                failure_reasons.append(
+                    f"RSS stability bound exceeded by {source_desc}: steady_state_growth={rss['growth_mb']} MB "
+                    f"(limit {max_rss_growth_mb} MB), peak={rss['peak_mb']} MB "
+                    f"(ceiling {rss['ceiling_mb']:.1f} MB), midpoint_baseline={rss['baseline_mb']} MB, "
+                    f"final={rss['final_mb']} MB"
+                )
         if proc is not None and proc.poll() is not None:
             failure_reasons.append(
                 f"Soak server process exited prematurely with code {proc.returncode}"
@@ -3023,20 +3143,26 @@ def run_gate_f(
 
         details.append(
             f"{counters_snap['spans_written']} spans ({metrics['spans_per_sec']} spans/s), "
-            f"{total_reads} reads ({metrics['read_ops_per_sec']} reads/s), 0 errors"
+            f"{total_reads} reads ({metrics['read_ops_per_sec']} reads/s), 0 errors, "
+            f"{final_counts['spans_counted']} spans counted after the soak"
         )
         details.append(
             f"Write P50/P99: {metrics['write_p50_ms']}/{metrics['write_p99_ms']} ms | "
             f"Read P50/P99: {metrics['read_p50_ms']}/{metrics['read_p99_ms']} ms"
         )
-        details.append(
-            f"RSS ({rss_source}) midpoint-baseline={rss_baseline} MB, peak={rss_peak} MB, "
-            f"final={rss_final} MB (steady-state growth={rss_growth:+.2f} MB <= {max_rss_growth_mb} MB, "
-            f"{len(post_warmup_vals)} post-warmup samples)"
-        )
+        if skip_rss_check:
+            details.append("RSS not measured (--skip-rss-check)")
+        for target, rss in rss_by_target.items():
+            details.append(
+                f"RSS ({target if cluster_url else rss_source}) midpoint-baseline={rss['baseline_mb']} MB, "
+                f"peak={rss['peak_mb']} MB, final={rss['final_mb']} MB (steady-state "
+                f"growth={rss['growth_mb']:+.2f} MB <= {max_rss_growth_mb} MB, "
+                f"{rss['post_warmup_sample_count']} post-warmup samples)"
+            )
         gate_f_title = (
             f"Sustained {soak_secs}s Concurrent Stress, Maintenance & RSS Stability Soak"
             + (" (HTTP only; Native TCP skipped)" if tcp_writer_skipped else "")
+            + rss_title_suffix
         )
         return GateResult(
             gate="F",
@@ -3049,7 +3175,7 @@ def run_gate_f(
     except Exception as e:
         return GateResult(
             gate="F",
-            title=f"Sustained {soak_secs}s Concurrent Stress & RSS Stability Soak",
+            title=f"Sustained {soak_secs}s Concurrent Stress & RSS Stability Soak{rss_title_suffix}",
             passed=False,
             duration_secs=round(time.monotonic() - t0, 3),
             metrics=metrics,
@@ -3528,7 +3654,9 @@ def write_reports(report_base: Optional[str], report: Dict[str, Any]) -> Tuple[O
 
 
 def resolve_binary(bin_arg: Optional[str]) -> Path:
-    if bin_arg:
+    if bin_arg is not None:
+        if not bin_arg.strip():
+            raise FileNotFoundError("--bin is empty; pass a path or leave the flag out")
         explicit = Path(bin_arg).expanduser()
         if not explicit.exists():
             raise FileNotFoundError(f"Explicit --bin path does not exist: {explicit}")
@@ -3601,7 +3729,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--cluster-health-url",
         default=None,
-        help="Cluster health/metrics URL (required in --cluster-url mode; polled unauthenticated on /metrics for process RSS)",
+        help="Comma-separated health/metrics URLs, one per server process (required in --cluster-url mode unless "
+        "--skip-rss-check is set; polled unauthenticated on /metrics for process RSS)",
+    )
+    parser.add_argument(
+        "--skip-rss-check",
+        action="store_true",
+        help="With --cluster-url only: run Gate F without the memory check, for servers that export no RSS gauge",
     )
     parser.add_argument(
         "--api-key",
@@ -3612,6 +3746,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        if args.skip_rss_check and not args.cluster_url:
+            raise ValueError("--skip-rss-check requires --cluster-url")
         if args.cluster_url:
             if args.gates is None:
                 selected_gates = ["F"]
@@ -3674,6 +3810,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 api_key=args.api_key,
                 cluster_health_url=args.cluster_health_url,
                 skip_native_tcp=args.skip_native_tcp,
+                skip_rss_check=args.skip_rss_check,
             ),
             "G": lambda: run_gate_g(sandbox, bin_path, migrations_dir),
         }

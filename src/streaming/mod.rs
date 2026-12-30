@@ -307,6 +307,39 @@ pub fn parse_host_port(addr: &str, default_port: Option<u16>) -> Result<(String,
     Ok((s.to_string(), port))
 }
 
+/// How far a failed endpoint connection got. [`DbError`] alone cannot tell an address that is down
+/// from a peer that answered and then failed.
+#[derive(Debug)]
+pub(crate) enum EndpointConnectError {
+    /// The host name did not resolve to any address.
+    Resolve(String),
+    /// There was no TCP connection: refused, unreachable, or not made before the deadline.
+    Connect(DbError),
+    /// The peer accepted the TCP connection and then sent no data until the deadline. An unfinished
+    /// TLS handshake counts as silence too, because its messages carry no data.
+    Silent(DbError),
+    /// Anything else: endpoint policy, configuration, cancellation, a fault of this machine, or a
+    /// peer that did answer.
+    Other(DbError),
+}
+
+impl From<DbError> for EndpointConnectError {
+    fn from(err: DbError) -> Self {
+        Self::Other(err)
+    }
+}
+
+impl From<EndpointConnectError> for DbError {
+    fn from(err: EndpointConnectError) -> Self {
+        match err {
+            EndpointConnectError::Resolve(msg) => DbError::Http(msg),
+            EndpointConnectError::Connect(e)
+            | EndpointConnectError::Silent(e)
+            | EndpointConnectError::Other(e) => e,
+        }
+    }
+}
+
 /// Resolve `host:port` ONCE and validate EVERY resolved IP against SSRF policy so DNS rebinding
 /// or dual-record responses can never connect to a private/loopback/metadata IP.
 pub fn resolve_and_validate_socket_addrs(
@@ -314,29 +347,40 @@ pub fn resolve_and_validate_socket_addrs(
     port: u16,
     policy: &NetworkEndpointPolicy,
 ) -> Result<Vec<SocketAddr>> {
+    resolve_endpoint(host, port, policy).map_err(DbError::from)
+}
+
+/// [`resolve_and_validate_socket_addrs`] with a separate error for a name that does not resolve.
+fn resolve_endpoint(
+    host: &str,
+    port: u16,
+    policy: &NetworkEndpointPolicy,
+) -> std::result::Result<Vec<SocketAddr>, EndpointConnectError> {
     validate_endpoint_host_syntax_and_policy(host, port, policy)?;
     let addrs: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()
-        .map_err(|e| DbError::Http(format!("DNS resolve failed for '{host}:{port}': {e}")))?
+        .map_err(|e| {
+            EndpointConnectError::Resolve(format!("DNS resolve failed for '{host}:{port}': {e}"))
+        })?
         .collect();
     if addrs.is_empty() {
-        return Err(DbError::Http(format!(
+        return Err(EndpointConnectError::Resolve(format!(
             "DNS resolve returned no addresses for '{host}:{port}'"
         )));
     }
     // Permanently block link-local / cloud metadata resolved IPs EVEN when private brokers are allowed.
     for sa in &addrs {
         if is_permanently_blocked_ssrf_ip(sa.ip()) {
-            return Err(DbError::PermissionDenied(format!(
+            return Err(EndpointConnectError::Other(DbError::PermissionDenied(format!(
                 "SSRF protection permanently blocked resolved link-local/metadata IP '{}' for host '{host}'",
                 sa.ip()
-            )));
+            ))));
         }
         if !policy.allow_private_endpoints_for_test && is_forbidden_ssrf_ip(sa.ip()) {
-            return Err(DbError::PermissionDenied(format!(
+            return Err(EndpointConnectError::Other(DbError::PermissionDenied(format!(
                 "SSRF protection blocked resolved private/loopback/metadata IP '{}' for host '{host}'",
                 sa.ip()
-            )));
+            ))));
         }
     }
     Ok(addrs)
@@ -381,36 +425,78 @@ pub fn connect_validated_stream_with_deadline_cancel(
     cancel: Option<&AtomicBool>,
     policy: &NetworkEndpointPolicy,
 ) -> Result<MaybeTlsStream> {
+    connect_endpoint(EndpointConnectParams {
+        host,
+        port,
+        use_tls,
+        tls_server_name,
+        tls_cfg,
+        deadline,
+        cancel,
+        policy,
+    })
+    .map_err(DbError::from)
+}
+
+/// Target, TLS settings and limits of one outbound connection.
+pub(crate) struct EndpointConnectParams<'a> {
+    pub host: &'a str,
+    pub port: u16,
+    pub use_tls: bool,
+    pub tls_server_name: Option<&'a str>,
+    pub tls_cfg: Option<&'a TlsClientConfig>,
+    pub deadline: Instant,
+    pub cancel: Option<&'a AtomicBool>,
+    pub policy: &'a NetworkEndpointPolicy,
+}
+
+/// [`connect_validated_stream_with_deadline_cancel`] that reports how far a failed attempt got.
+pub(crate) fn connect_endpoint(
+    params: EndpointConnectParams<'_>,
+) -> std::result::Result<MaybeTlsStream, EndpointConnectError> {
+    let EndpointConnectParams {
+        host,
+        port,
+        use_tls,
+        tls_server_name,
+        tls_cfg,
+        deadline,
+        cancel,
+        policy,
+    } = params;
+    let cancelled =
+        || EndpointConnectError::Other(DbError::QueryCancelled("connection cancelled".into()));
+    let connect_timed_out = || {
+        EndpointConnectError::Connect(DbError::Timeout(format!(
+            "TCP connect to '{host}:{port}' exceeded deadline"
+        )))
+    };
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-        return Err(DbError::QueryCancelled("connection cancelled".into()));
+        return Err(cancelled());
     }
     if Instant::now() >= deadline {
-        return Err(DbError::Timeout(format!(
-            "TCP connect to '{host}:{port}' exceeded deadline"
-        )));
+        return Err(connect_timed_out());
     }
-    let addrs = resolve_and_validate_socket_addrs(host, port, policy)?;
+    let addrs = resolve_endpoint(host, port, policy)?;
     let mut tcp_opt = None;
     let mut last_err = None;
     for sa in addrs {
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Err(DbError::QueryCancelled("connection cancelled".into()));
+            return Err(cancelled());
         }
         if is_permanently_blocked_ssrf_ip(sa.ip())
             || (!policy.allow_private_endpoints_for_test && is_forbidden_ssrf_ip(sa.ip()))
         {
-            return Err(DbError::PermissionDenied(format!(
+            return Err(EndpointConnectError::Other(DbError::PermissionDenied(format!(
                 "SSRF protection blocked connection to {}",
                 sa.ip()
-            )));
+            ))));
         }
         let Some(rem) = deadline
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
         else {
-            return Err(DbError::Timeout(format!(
-                "TCP connect to '{host}:{port}' exceeded deadline"
-            )));
+            return Err(connect_timed_out());
         };
         match TcpStream::connect_timeout(&sa, rem.max(Duration::from_millis(1))) {
             Ok(s) => {
@@ -425,7 +511,7 @@ pub fn connect_validated_stream_with_deadline_cancel(
     }
     let tcp = tcp_opt.ok_or_else(|| {
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return DbError::QueryCancelled("connection cancelled".into());
+            return cancelled();
         }
         if Instant::now() >= deadline
             || last_err.as_ref().is_some_and(|e| {
@@ -435,30 +521,47 @@ pub fn connect_validated_stream_with_deadline_cancel(
                 )
             })
         {
-            return DbError::Timeout(format!(
+            return EndpointConnectError::Connect(DbError::Timeout(format!(
                 "TCP connect to '{host}:{port}' timed out: {}",
                 last_err
                     .map(|e| e.to_string())
                     .unwrap_or_else(|| "deadline exceeded".into())
-            ));
+            )));
         }
-        DbError::Http(format!(
+        // Other errors, such as no free file descriptor or local port, belong to this machine and
+        // say nothing about the address.
+        let address_down = last_err.as_ref().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::HostUnreachable
+                    | std::io::ErrorKind::NetworkUnreachable
+            )
+        });
+        let err = DbError::Http(format!(
             "TCP connect to '{host}:{port}' failed: {}",
             last_err
                 .map(|e| e.to_string())
                 .unwrap_or_else(|| "timeout".into())
-        ))
+        ));
+        if address_down {
+            EndpointConnectError::Connect(err)
+        } else {
+            EndpointConnectError::Other(err)
+        }
     })?;
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-        return Err(DbError::QueryCancelled("connection cancelled".into()));
+        return Err(cancelled());
     }
     let Some(rem_after_connect) = deadline
         .checked_duration_since(Instant::now())
         .filter(|d| !d.is_zero())
     else {
-        return Err(DbError::Timeout(format!(
+        return Err(EndpointConnectError::Silent(DbError::Timeout(format!(
             "connection to '{host}:{port}' exceeded deadline"
-        )));
+        ))));
     };
     let sock_timeout = rem_after_connect.max(Duration::from_millis(1));
     let _ = tcp.set_nodelay(true);
@@ -471,6 +574,10 @@ pub fn connect_validated_stream_with_deadline_cancel(
             None => TlsClientConfig::from_pem_files(None, None, None)?,
         };
         tls.connect_with_deadline_cancel(sni, tcp, deadline, cancel)
+            .map_err(|e| match e {
+                DbError::Timeout(_) => EndpointConnectError::Silent(e),
+                other => EndpointConnectError::Other(other),
+            })
     } else {
         Ok(MaybeTlsStream::Plain(tcp))
     }

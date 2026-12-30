@@ -65,7 +65,7 @@ spec:
       containers:
         - name: trajectdb
           # Pin to immutable @sha256:<digest> in release CI
-          image: ghcr.io/future-agi/trajectdb:v1.14.2
+          image: ghcr.io/future-agi/trajectdb:v1.14.4
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
@@ -116,7 +116,9 @@ spec:
             - name: health
               containerPort: 8081
           # Guaranteed QoS (requests == limits) prevents CFS throttling on hot ingest paths;
-          # petabyte capacity lives in S3-primary while local NVMe serves hot WAL & LRU cache.
+          # petabyte capacity lives in S3-primary while the local NVMe volume holds the WAL and local
+          # state. Object-store reads are cached in RAM only (TRAJECTDB_BLOCK_CACHE_MB), unless
+          # --nvme-cache-dir names a directory on its own volume, never one under /data.
           resources:
             requests:
               cpu: "4"

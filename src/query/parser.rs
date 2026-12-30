@@ -172,6 +172,9 @@ fn parse_query_inner(
 
     let (tokens, double_quoted_positions) =
         tokenize_query_with_dialect_with_double_quotes(sql, dialect)?;
+    let read_query_mode = allow_view_ddl
+        && crate::query::executor::is_direct_read_context()
+        && is_top_level_read_sql(trimmed);
     let mut p = Parser {
         create_database,
         tokens,
@@ -182,6 +185,8 @@ fn parse_query_inner(
         in_where_or_on: false,
         position_not_in: HashSet::new(),
         in_needle: false,
+        read_query_mode,
+        total_set_ops: 0,
     };
     let stmt = p.parse_statement()?;
     if matches!(p.peek(), Token::Semicolon) {
@@ -194,6 +199,28 @@ fn parse_query_inner(
         )));
     }
     Ok(stmt)
+}
+
+/// Returns `true` when `sql` starts with a top-level read query (`SELECT`, `WITH`,
+/// parenthesized `SELECT`/set-op, or `EXPLAIN ...` wrapping one of those).
+fn is_top_level_read_sql(sql: &str) -> bool {
+    let mut cur = skip_ws_and_comments(sql);
+    loop {
+        if let Some(rest) = eat_header_kw(cur, "EXPLAIN") {
+            let rest = eat_header_kw(rest, "ESTIMATE")
+                .or_else(|| eat_header_kw(rest, "ANALYZE"))
+                .or_else(|| eat_header_kw(rest, "PLAN"))
+                .or_else(|| eat_header_kw(rest, "PIPELINE"))
+                .or_else(|| eat_header_kw(rest, "SYNTAX"))
+                .or_else(|| eat_header_kw(rest, "AST"))
+                .unwrap_or(rest);
+            cur = skip_ws_and_comments(rest);
+            continue;
+        }
+        return cur.starts_with('(')
+            || eat_header_kw(cur, "SELECT").is_some()
+            || eat_header_kw(cur, "WITH").is_some();
+    }
 }
 
 /// Skip leading whitespace and SQL comments (`-- ...` and `/* ... */`) and return the remaining slice.
@@ -446,6 +473,68 @@ struct Parser<'a> {
     in_where_or_on: bool,
     position_not_in: HashSet<(usize, bool, usize)>,
     in_needle: bool,
+    /// True only when parsing top-level direct read SQL outside DML/DDL, stored views,
+    /// leader trials, and replicated apply.
+    read_query_mode: bool,
+    /// Cumulative count of `UNION`/`INTERSECT`/`EXCEPT` operators across all chains,
+    /// parenthesized subqueries, and CTEs within this parse.
+    total_set_ops: usize,
+}
+
+/// Table engine named by `ENGINE = name(args)`; the first `leading_literals` arguments are string
+/// literals. Only the `MergeTree` family is known, each with an optional `Replicated` or `Shared`
+/// prefix, and any other name is an error. `Replicated*` takes a path and a replica name before
+/// its own arguments. `Shared*` may leave them out, so they are skipped only when both are
+/// written as string literals. A replicated log entry keeps the earlier reading, which searched
+/// the name for a known engine, took every other name for `MergeTree`, and skipped the two
+/// arguments for `Replicated*` alone.
+fn clickhouse_engine_spec(
+    name: &str,
+    args: &[String],
+    leading_literals: usize,
+) -> Result<ClickHouseTableEngineSpec> {
+    const SPECIAL: [&str; 5] = [
+        "replacingmergetree",
+        "aggregatingmergetree",
+        "summingmergetree",
+        "versionedcollapsingmergetree",
+        "collapsingmergetree",
+    ];
+    let low = name.to_ascii_lowercase();
+    let replicated = low.starts_with("replicated");
+    let (family, skip_two) = if super::lexer::log_entry_reading() {
+        let family = SPECIAL.into_iter().find(|f| low.contains(f));
+        (family.unwrap_or("mergetree"), replicated)
+    } else {
+        let shared = low.strip_prefix("shared");
+        let family = low.strip_prefix("replicated").or(shared).unwrap_or(&low);
+        if family != "mergetree" && !SPECIAL.contains(&family) {
+            return Err(DbError::QueryParse(format!(
+                "unknown table ENGINE '{name}' (expected a MergeTree family engine)"
+            )));
+        }
+        (family, replicated || (shared.is_some() && leading_literals >= 2))
+    };
+    let own = args.get(if skip_two { 2 } else { 0 }..).unwrap_or_default();
+    let sign_col = || own.first().cloned().unwrap_or_else(|| "sign".into());
+    Ok(match family {
+        "replacingmergetree" => ClickHouseTableEngineSpec::ReplacingMergeTree {
+            version_col: own.first().cloned(),
+            is_deleted_col: own.get(1).cloned(),
+        },
+        "aggregatingmergetree" => ClickHouseTableEngineSpec::AggregatingMergeTree,
+        "summingmergetree" => ClickHouseTableEngineSpec::SummingMergeTree { cols: own.to_vec() },
+        "versionedcollapsingmergetree" => {
+            ClickHouseTableEngineSpec::VersionedCollapsingMergeTree {
+                sign_col: sign_col(),
+                version_col: own.get(1).cloned().unwrap_or_else(|| "version".into()),
+            }
+        }
+        "collapsingmergetree" => ClickHouseTableEngineSpec::CollapsingMergeTree {
+            sign_col: sign_col(),
+        },
+        _ => ClickHouseTableEngineSpec::MergeTree,
+    })
 }
 
 impl Parser<'_> {
@@ -2652,10 +2741,21 @@ impl Parser<'_> {
                     user_id = Some(self.expect_str_or_ident()?);
                 } else if self.eat_kw("AS") {
                     let _ = self.eat_kw("OF");
-                    if let Token::IntLit(ts) = self.advance()
-                        && ts >= 0 {
+                    if crate::query::executor::log_entry_keeps_earlier_sql() {
+                        // A migration in a replicated log entry is parsed as when it was written.
+                        if let Token::IntLit(ts) = self.advance()
+                            && ts >= 0
+                        {
                             as_of_ns = Some(ts as u64);
                         }
+                    } else {
+                        let ts = self.expect_i64("RECALL MEMORY AS OF")?;
+                        as_of_ns = Some(u64::try_from(ts).map_err(|_| {
+                            DbError::QueryParse(format!(
+                                "RECALL MEMORY AS OF expects Unix nanoseconds, found {ts}"
+                            ))
+                        })?);
+                    }
                 } else if self.eat_kw("LIMIT") {
                     if let Token::IntLit(i) = self.advance() {
                         limit = i.clamp(1, 1000) as usize;
@@ -3598,7 +3698,12 @@ impl Parser<'_> {
                 };
                 let Some(op) = op else { break };
                 set_ops_count += 1;
-                if set_ops_count > MAX_SET_OPS {
+                if self.read_query_mode {
+                    self.total_set_ops += 1;
+                }
+                if set_ops_count > MAX_SET_OPS
+                    || (self.read_query_mode && self.total_set_ops > MAX_SET_OPS)
+                {
                     return Err(DbError::QueryParse(
                         "excessive chained UNION/INTERSECT/EXCEPT set operations (max 32)".into(),
                     ));
@@ -3948,7 +4053,12 @@ impl Parser<'_> {
             };
             let Some(op) = op else { break };
             set_ops += 1;
-            if set_ops > MAX_SET_OPS {
+            if self.read_query_mode {
+                self.total_set_ops += 1;
+            }
+            if set_ops > MAX_SET_OPS
+                || (self.read_query_mode && self.total_set_ops > MAX_SET_OPS)
+            {
                 return Err(DbError::QueryParse(
                     "excessive chained UNION/INTERSECT/EXCEPT set operations (max 32)".into(),
                 ));
@@ -5202,6 +5312,7 @@ impl Parser<'_> {
                     let _ = matches!(self.peek(), Token::Eq).then(|| self.advance());
                     let eng_name = self.expect_str_or_ident()?;
                     let mut eng_args: Vec<String> = Vec::new();
+                    let mut leading_literals = 0usize;
                     if matches!(self.peek(), Token::LParen) {
                         self.advance();
                         if !matches!(self.peek(), Token::RParen) {
@@ -5221,6 +5332,11 @@ impl Parser<'_> {
                                         }
                                     }
                                 } else {
+                                    if matches!(self.peek(), Token::StringLit(_))
+                                        && leading_literals == eng_args.len()
+                                    {
+                                        leading_literals += 1;
+                                    }
                                     eng_args.push(self.expect_str_or_ident()?);
                                 }
                                 if matches!(self.peek(), Token::Comma) {
@@ -5236,45 +5352,11 @@ impl Parser<'_> {
                             ));
                         }
                     }
-                    let eng_low = eng_name.to_ascii_lowercase();
-                    // Replicated*MergeTree engines take (zk_path, replica_name, ...) as their first 2 args.
-                    let param_offset = if eng_low.starts_with("replicated") { 2 } else { 0 };
-                    engine = Some(if eng_low.contains("replacingmergetree") {
-                        ClickHouseTableEngineSpec::ReplacingMergeTree {
-                            version_col: eng_args.get(param_offset).cloned(),
-                            is_deleted_col: eng_args.get(param_offset + 1).cloned(),
-                        }
-                    } else if eng_low.contains("aggregatingmergetree") {
-                        ClickHouseTableEngineSpec::AggregatingMergeTree
-                    } else if eng_low.contains("summingmergetree") {
-                        let cols = if eng_args.len() > param_offset {
-                            eng_args[param_offset..].to_vec()
-                        } else {
-                            Vec::new()
-                        };
-                        ClickHouseTableEngineSpec::SummingMergeTree { cols }
-                    } else if eng_low.contains("versionedcollapsingmergetree") {
-                        let sign_col = eng_args
-                            .get(param_offset)
-                            .cloned()
-                            .unwrap_or_else(|| "sign".into());
-                        let version_col = eng_args
-                            .get(param_offset + 1)
-                            .cloned()
-                            .unwrap_or_else(|| "version".into());
-                        ClickHouseTableEngineSpec::VersionedCollapsingMergeTree {
-                            sign_col,
-                            version_col,
-                        }
-                    } else if eng_low.contains("collapsingmergetree") {
-                        let sign_col = eng_args
-                            .get(param_offset)
-                            .cloned()
-                            .unwrap_or_else(|| "sign".into());
-                        ClickHouseTableEngineSpec::CollapsingMergeTree { sign_col }
-                    } else {
-                        ClickHouseTableEngineSpec::MergeTree
-                    });
+                    engine = Some(clickhouse_engine_spec(
+                        &eng_name,
+                        &eng_args,
+                        leading_literals,
+                    )?);
                 } else if self.eat_kw("ORDER") {
                     has_ch_table_clause = true;
                     self.expect_kw("BY")?;
@@ -6101,6 +6183,7 @@ impl Parser<'_> {
                     let mut codec: Option<String> = None;
                     let mut comment: Option<String> = None;
                     let mut col_ttl: Option<String> = None;
+                    let mut remove: Vec<String> = Vec::new();
                     let mut mod_count = 0usize;
                     loop {
                         if mod_count >= MAX_COL_MODIFIERS {
@@ -6131,7 +6214,7 @@ impl Parser<'_> {
                         } else if self.eat_kw("COMMENT") {
                             comment = Some(self.expect_str_or_ident()?);
                         } else if self.eat_kw("REMOVE") {
-                            let _ = self.expect_str_or_ident()?;
+                            remove.push(self.expect_str_or_ident()?.to_ascii_uppercase());
                         } else if self.eat_kw("FIRST") {
                             // Accepted
                         } else if self.eat_kw("AFTER") {
@@ -6151,6 +6234,7 @@ impl Parser<'_> {
                         codec,
                         comment,
                         ttl: col_ttl,
+                        remove,
                     }
                 }
             } else if self.eat_kw("REMOVE") {
@@ -8059,10 +8143,16 @@ impl Parser<'_> {
                         if matches!(self.peek(), Token::Star) {
                             self.advance();
                             args.push(Expr::Column("*".into()));
-                        } else if is_higher_order
+                        } else if is_higher_order && !self.read_query_mode
                             && let Some(lam) = self.try_parse_lambda()?
                         {
                             args.push(lam);
+                        } else if is_higher_order && self.read_query_mode && args.is_empty() {
+                            if let Some(lam) = self.try_parse_lambda_for_read_arg0()? {
+                                args.push(lam);
+                            } else {
+                                args.push(self.parse_expr()?);
+                            }
                         } else {
                             args.push(self.parse_expr()?);
                         }
@@ -8569,6 +8659,23 @@ impl Parser<'_> {
         Ok(Expr::Column(full_name))
     }
 
+    /// In top-level read queries, higher-order array/map functions accept a lambda only in
+    /// argument slot 0 and only when another data argument follows (`,` after the lambda body).
+    /// A lone argument or chained JSON arrow path (e.g. `arraySum(attributes->'scores')`)
+    /// rewinds and parses as JSON extraction via `parse_expr()`.
+    fn try_parse_lambda_for_read_arg0(&mut self) -> Result<Option<Expr>> {
+        let saved_pos = self.pos;
+        let saved_nodes = self.expr_nodes;
+        match self.try_parse_lambda() {
+            Ok(Some(lam)) if matches!(self.peek(), Token::Comma) => Ok(Some(lam)),
+            Ok(_) | Err(_) => {
+                self.pos = saved_pos;
+                self.expr_nodes = saved_nodes;
+                Ok(None)
+            }
+        }
+    }
+
     fn try_parse_lambda(&mut self) -> Result<Option<Expr>> {
         // Single-parameter lambda: `x -> expr` or `` `x` -> expr ``
         if let Token::Ident(param) | Token::QuotedIdent(param) = self.peek().clone()
@@ -9009,6 +9116,8 @@ pub(crate) fn parse_table_ref_str(raw: &str) -> Result<(TableRef, Option<String>
         in_where_or_on: false,
         position_not_in: HashSet::new(),
         in_needle: false,
+        read_query_mode: false,
+        total_set_ops: 0,
     };
     let res = p.parse_table_ref_with_raw()?;
     if !matches!(p.peek(), Token::Eof) {
@@ -9039,6 +9148,8 @@ pub(crate) fn parse_expr_str(raw: &str) -> Result<Expr> {
         in_where_or_on: false,
         position_not_in: HashSet::new(),
         in_needle: false,
+        read_query_mode: false,
+        total_set_ops: 0,
     };
     let expr = p.parse_expr()?;
     if !matches!(p.peek(), Token::Eof) {
@@ -9069,6 +9180,8 @@ pub(crate) fn parse_order_by_item_str(raw: &str) -> Result<OrderByItem> {
         in_where_or_on: false,
         position_not_in: HashSet::new(),
         in_needle: false,
+        read_query_mode: false,
+        total_set_ops: 0,
     };
     let item = p.parse_single_order_by_item()?;
     if !matches!(p.peek(), Token::Eof) {
@@ -11073,6 +11186,8 @@ mod first_arg_linear_and_needle_depth_tests {
             in_where_or_on: false,
             position_not_in: HashSet::new(),
             in_needle: false,
+            read_query_mode: false,
+            total_set_ops: 0,
         };
         assert!(p.parse_expr().is_err());
         assert!(p

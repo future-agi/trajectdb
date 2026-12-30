@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 
 use crate::codec::json::{self, JsonValue};
-use crate::engine::{DbConfig, TrajectDb};
+use crate::engine::{DEFAULT_TX_SESSION, DbConfig, TrajectDb, TxSessionStatus};
 use crate::error::{DbError, Result};
 use crate::model::ids::{SpanId, TraceId};
 use crate::model::span::Span;
@@ -136,6 +136,9 @@ pub struct TrajectDbHandle {
     db: Option<TrajectDb>,
     mode: HandleMode,
     save_lock: std::sync::Mutex<()>,
+    /// Every engine call holds this for read. A save of a `.tdb` handle holds it for write, so
+    /// that no workspace file changes while it is packed. Taken after `save_lock`.
+    pack_gate: std::sync::RwLock<()>,
     closed: bool,
 }
 
@@ -160,6 +163,7 @@ impl TrajectDbHandle {
                 db: Some(db),
                 mode: HandleMode::Memory { work_dir },
                 save_lock: std::sync::Mutex::new(()),
+                pack_gate: std::sync::RwLock::new(()),
                 closed: false,
             });
         }
@@ -187,6 +191,7 @@ impl TrajectDbHandle {
                     bundle,
                 },
                 save_lock: std::sync::Mutex::new(()),
+                pack_gate: std::sync::RwLock::new(()),
                 closed: false,
             });
         }
@@ -198,6 +203,7 @@ impl TrajectDbHandle {
             db: Some(db),
             mode: HandleMode::Directory,
             save_lock: std::sync::Mutex::new(()),
+            pack_gate: std::sync::RwLock::new(()),
             closed: false,
         })
     }
@@ -208,9 +214,21 @@ impl TrajectDbHandle {
             .ok_or_else(|| DbError::InvalidArgument("TrajectDbHandle already closed".into()))
     }
 
+    /// The engine together with a read guard that holds off the pack of a `.tdb` save. Bind the
+    /// guard for the whole engine call, and take it only once per call: a second read on the same
+    /// thread can wait forever behind a waiting save.
+    fn gated_db(&self) -> Result<(std::sync::RwLockReadGuard<'_, ()>, &TrajectDb)> {
+        let gate = self.pack_gate.read().unwrap_or_else(|e| e.into_inner());
+        Ok((gate, self.db_ref()?))
+    }
+
     fn save(&self) -> Result<()> {
         let _guard = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
         let db = self.db_ref()?;
+        // Only a `.tdb` handle packs its workspace; other saves neither wait for running calls
+        // nor hold back new ones.
+        let _gate = matches!(self.mode, HandleMode::SingleFile { .. })
+            .then(|| self.pack_gate.write().unwrap_or_else(|e| e.into_inner()));
         db.flush()?;
         db.custom_tables().flush_all()?;
         if let HandleMode::SingleFile { bundle, work_dir } = &self.mode {
@@ -397,7 +415,8 @@ pub unsafe extern "C" fn trajectdb_query_json(
         let h = unsafe { &*handle };
         // SAFETY: Caller guarantees `sql` is NULL or a valid NUL-terminated C string for this call.
         let sql_str = unsafe { cstr_to_str(sql, "sql")? };
-        let qr = h.db_ref()?.query(sql_str)?;
+        let (_gate, db) = h.gated_db()?;
+        let qr = db.query(sql_str)?;
         Ok(qr.to_json().to_canonical_string())
     }));
     match res {
@@ -456,7 +475,18 @@ pub unsafe extern "C" fn trajectdb_ingest_spans_json(
             }
         }
         let count = spans.len();
-        h.db_ref()?.ingest_spans(spans)?;
+        let (_gate, db) = h.gated_db()?;
+        // SQL calls share the default transaction session, but this path stores spans directly,
+        // so a later ROLLBACK could not remove them.
+        if db.tx_session_status_in(DEFAULT_TX_SESSION)? == TxSessionStatus::Active {
+            return Err(DbError::InvalidArgument(
+                "SQLSTATE 0A000: feature not supported — trajectdb_ingest_spans_json is \
+                 non-transactional and refused inside an active transaction; use SQL INSERT INTO \
+                 spans, or COMMIT or ROLLBACK first"
+                    .into(),
+            ));
+        }
+        db.ingest_spans(spans)?;
         let mut out = BTreeMap::new();
         out.insert("ingested".into(), JsonValue::Int(count as i64));
         Ok(JsonValue::Object(out).to_canonical_string())
@@ -553,16 +583,22 @@ pub unsafe extern "C" fn trajectdb_build_ivf_json(
             .and_then(|v| v.as_i64())
             .map(|d| d as usize)
             .unwrap_or(inferred_dim);
-        let metric = match obj
-            .get("metric")
-            .and_then(|v| v.as_str())
-            .unwrap_or("cosine")
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "l2" => DistanceMetric::L2,
-            "dot" => DistanceMetric::Dot,
-            _ => DistanceMetric::Cosine,
+        let metric = match obj.get("metric") {
+            None | Some(JsonValue::Null) => DistanceMetric::Cosine,
+            Some(JsonValue::String(raw)) => {
+                let name = raw.trim().to_ascii_lowercase();
+                match name.as_str() {
+                    "cosine" => DistanceMetric::Cosine,
+                    "l2" | "euclidean" => DistanceMetric::L2,
+                    "dot" | "ip" => DistanceMetric::Dot,
+                    _ => {
+                        return Err(DbError::InvalidArgument(format!(
+                            "unknown IVF metric '{name}': use cosine, l2 (euclidean) or dot (ip)"
+                        )));
+                    }
+                }
+            }
+            Some(_) => return Err(DbError::InvalidArgument("'metric' must be a string".into())),
         };
         let nlist = obj
             .get("nlist")
@@ -581,9 +617,16 @@ pub unsafe extern "C" fn trajectdb_build_ivf_json(
             ..IvfBuildConfig::default()
         };
         let raw_slice = has_any_raw_id.then_some(raw_ids.as_slice());
-        let sum = h.db_ref()?.build_ivf_vector_index_with_raw_ids(&items, raw_slice, &cfg)?;
+        let (_gate, db) = h.gated_db()?;
+        let sum = db.build_ivf_vector_index_with_raw_ids(&items, raw_slice, &cfg)?;
         let mut out = BTreeMap::new();
+        let metric_name = match sum.metric {
+            DistanceMetric::Cosine => "cosine",
+            DistanceMetric::L2 => "l2",
+            DistanceMetric::Dot => "dot",
+        };
         out.insert("dim".into(), JsonValue::Int(sum.dim as i64));
+        out.insert("metric".into(), JsonValue::String(metric_name.into()));
         out.insert("total_vectors".into(), JsonValue::Int(sum.total_vectors as i64));
         out.insert("nlist".into(), JsonValue::Int(sum.nlist as i64));
         out.insert("ram_bytes".into(), JsonValue::Int(sum.ram_bytes as i64));
@@ -684,7 +727,7 @@ pub unsafe extern "C" fn trajectdb_vector_search_json(
                 ));
             }
         };
-        let db = h.db_ref()?;
+        let (_gate, db) = h.gated_db()?;
         let Some(outcome) = db.search_vector_index(&q, k, nprobe, tenant_id, require_ivf)? else {
             let reason = db.ivf_unavailable_reason()?.unwrap_or("ivf_not_attached");
             return Err(DbError::NotFound(format!(
@@ -768,7 +811,8 @@ pub unsafe extern "C" fn trajectdb_stats_json(handle: *mut TrajectDbHandle) -> *
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<String> {
         // SAFETY: Caller guarantees non-null `handle` is live for the duration of this call.
         let h = unsafe { &*handle };
-        let stats = h.db_ref()?.stats()?;
+        let (_gate, db) = h.gated_db()?;
+        let stats = db.stats()?;
         Ok(stats.to_json().to_canonical_string())
     }));
     match res {
@@ -851,6 +895,83 @@ mod tests {
     use super::*;
     use std::ffi::CString;
 
+    fn take_string(ptr: *mut c_char) -> String {
+        assert!(!ptr.is_null(), "call failed: {:?}", last_error_text());
+        // SAFETY: `ptr` is a non-null NUL-terminated string returned by a `trajectdb_*_json` call.
+        let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
+        // SAFETY: `ptr` was returned by a `trajectdb_*_json` call and is freed once.
+        unsafe { trajectdb_free_string(ptr) };
+        s
+    }
+
+    fn last_error_text() -> Option<String> {
+        let e = trajectdb_last_error();
+        // SAFETY: a non-null result is a NUL-terminated thread-local string.
+        (!e.is_null()).then(|| unsafe { CStr::from_ptr(e) }.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn save_holds_off_an_ingest_that_starts_during_the_pack() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_ffi_save_gate_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = CString::new(dir.join("a.tdb").to_str().unwrap()).unwrap();
+        // SAFETY: `path` is a valid NUL-terminated string.
+        let h = unsafe { trajectdb_open(path.as_ptr()) };
+        assert!(!h.is_null(), "{:?}", last_error_text());
+        let span = |name: &str| {
+            CString::new(format!(
+                r#"{{"trace_id":"{}","name":"{name}"}}"#,
+                TraceId::new_random().to_hex()
+            ))
+            .unwrap()
+        };
+        let first = span("first");
+        // SAFETY: `h` is live and `first` is a valid C string.
+        take_string(unsafe { trajectdb_ingest_spans_json(h, first.as_ptr()) });
+
+        let done = Arc::new(AtomicBool::new(false));
+        let worker = Arc::new(Mutex::new(None));
+        let (hook_done, hook_worker) = (done.clone(), worker.clone());
+        let second = span("second");
+        let addr = h as usize;
+        let _hook = crate::storage::bundle::on_before_pack_reads(move || {
+            let flag = hook_done.clone();
+            *hook_worker.lock().unwrap() = Some(std::thread::spawn(move || {
+                // SAFETY: the handle stays open until this thread is joined.
+                let reply = take_string(unsafe {
+                    trajectdb_ingest_spans_json(addr as *mut TrajectDbHandle, second.as_ptr())
+                });
+                flag.store(true, Ordering::SeqCst);
+                reply
+            }));
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while !hook_done.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!hook_done.load(Ordering::SeqCst), "the ingest ran during the pack");
+        });
+        // SAFETY: `h` is live.
+        let rc = unsafe { trajectdb_save(h) };
+        let save_error = last_error_text();
+        let worker = worker.lock().unwrap().take().expect("the hook ran");
+        assert_eq!(worker.join().unwrap(), r#"{"ingested":1}"#);
+        assert_eq!(rc, 0, "{save_error:?}");
+        let sql = CString::new("SELECT COUNT(*) AS n FROM spans").unwrap();
+        // SAFETY: `h` is live and `sql` is a valid C string.
+        let reply = take_string(unsafe { trajectdb_query_json(h, sql.as_ptr()) });
+        assert!(reply.contains(r#""rows":[{"n":2}]"#), "{reply}");
+        // SAFETY: `h` is live and closed once.
+        assert_eq!(unsafe { trajectdb_close(h) }, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_ffi_build_ivf_empty_string_ids_produce_deterministic_zero() {
         let dir = std::env::temp_dir().join(format!(
@@ -906,5 +1027,101 @@ mod tests {
         // SAFETY: `handle` is a live pointer from `trajectdb_open` and closed exactly once.
         unsafe { trajectdb_close(handle) };
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn build_summary(req: &str) -> (String, *mut TrajectDbHandle, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_ffi_ivf_metric_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path_c = CString::new(dir.to_string_lossy().as_ref()).unwrap();
+        // SAFETY: The path pointer is a live NUL-terminated CString for this call.
+        let handle = unsafe { trajectdb_open(path_c.as_ptr()) };
+        assert!(!handle.is_null(), "trajectdb_open failed");
+        let req_c = CString::new(req).unwrap();
+        // SAFETY: The handle is live and the request pointer is a live NUL-terminated CString.
+        let ptr = unsafe { trajectdb_build_ivf_json(handle, req_c.as_ptr()) };
+        assert!(!ptr.is_null(), "build failed: {}", last_error_string());
+        // SAFETY: The successful build returned a valid owned NUL-terminated string pointer.
+        let summary = unsafe { std::ffi::CStr::from_ptr(ptr) }
+            .to_str()
+            .unwrap()
+            .to_string();
+        // SAFETY: `ptr` was returned by the FFI allocator and is freed exactly once.
+        unsafe { trajectdb_free_string(ptr) };
+        (summary, handle, dir)
+    }
+
+    fn last_error_string() -> String {
+        // SAFETY: The FFI error accessor returns a valid process-local NUL-terminated string.
+        unsafe { std::ffi::CStr::from_ptr(trajectdb_last_error()) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    #[test]
+    fn test_ffi_build_ivf_metric_aliases_match_rest() {
+        for metric in ["l2", "euclidean", "EUCLIDEAN"] {
+            let req = format!(r#"{{"metric":"{metric}","nlist":1,"nprobe":1,"items":[{{"trace_id":"00000000000000000000000000000001","vector":[10.0,0.0]}},{{"trace_id":"00000000000000000000000000000002","vector":[1.0,1.0]}}]}}"#);
+            let (summary, handle, dir) = build_summary(&req);
+            assert_eq!(json::parse(&summary).unwrap().get("metric").and_then(|v| v.as_str()), Some("l2"));
+            let q = CString::new(r#"{"vector":[1.0,0.0],"k":1,"nprobe":1}"#).unwrap();
+            // SAFETY: The handle is live and the query pointer is a live NUL-terminated CString.
+            let ptr = unsafe { trajectdb_vector_search_json(handle, q.as_ptr()) };
+            assert!(!ptr.is_null(), "search failed: {}", last_error_string());
+            // SAFETY: The successful search returned a valid owned NUL-terminated string pointer.
+            let result = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
+            // SAFETY: `ptr` and `handle` are live FFI objects, each released exactly once.
+            unsafe { trajectdb_free_string(ptr); trajectdb_close(handle) };
+            let parsed = json::parse(&result).unwrap();
+            assert_eq!(parsed.get("hits").and_then(|v| v.as_array()).unwrap().len(), 1);
+            assert_eq!(parsed.get("hits").and_then(|v| v.as_array()).and_then(|a| a.first()).and_then(|v| v.get("trace_id")).and_then(|v| v.as_str()), Some("00000000000000000000000000000002"));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        for metric in ["dot", "ip"] {
+            let req = format!(r#"{{"metric":"{metric}","nlist":1,"nprobe":1,"items":[{{"trace_id":"00000000000000000000000000000001","vector":[1.0,0.0]}},{{"trace_id":"00000000000000000000000000000002","vector":[5.0,5.0]}}]}}"#);
+            let (summary, handle, dir) = build_summary(&req);
+            assert_eq!(json::parse(&summary).unwrap().get("metric").and_then(|v| v.as_str()), Some("dot"));
+            let q = CString::new(r#"{"vector":[1.0,0.0],"k":1,"nprobe":1}"#).unwrap();
+            // SAFETY: The handle is live and the query pointer is a live NUL-terminated CString.
+            let ptr = unsafe { trajectdb_vector_search_json(handle, q.as_ptr()) };
+            assert!(!ptr.is_null(), "search failed: {}", last_error_string());
+            // SAFETY: The successful search returned a valid owned NUL-terminated string pointer.
+            let result = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
+            // SAFETY: `ptr` and `handle` are live FFI objects, each released exactly once.
+            unsafe { trajectdb_free_string(ptr); trajectdb_close(handle) };
+            let parsed = json::parse(&result).unwrap();
+            assert_eq!(parsed.get("hits").and_then(|v| v.as_array()).and_then(|a| a.first()).and_then(|v| v.get("trace_id")).and_then(|v| v.as_str()), Some("00000000000000000000000000000002"));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let (summary, handle, dir) = build_summary(r#"{"nlist":1,"nprobe":1,"items":[{"vector":[1.0,0.0]},{"vector":[0.0,1.0]}]}"#);
+        assert_eq!(json::parse(&summary).unwrap().get("metric").and_then(|v| v.as_str()), Some("cosine"));
+        // SAFETY: `handle` is a live pointer from `build_summary` and is closed exactly once.
+        unsafe { trajectdb_close(handle) };
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_ffi_build_ivf_refuses_unknown_or_non_string_metric() {
+        let (_summary, handle, dir) = build_summary(r#"{"metric":"cosine","nlist":1,"nprobe":1,"items":[{"trace_id":"00000000000000000000000000000001","vector":[1.0,0.0]},{"trace_id":"00000000000000000000000000000002","vector":[0.0,1.0]}]}"#);
+        for bad in [r#"{"metric":"manhattan","nlist":1,"items":[{"vector":[1.0,0.0]}]}"#, r#"{"metric":2,"nlist":1,"items":[{"vector":[1.0,0.0]}]}"#] {
+            let req = CString::new(bad).unwrap();
+            // SAFETY: The handle is live and the request pointer is a live NUL-terminated CString.
+            let ptr = unsafe { trajectdb_build_ivf_json(handle, req.as_ptr()) };
+            assert!(ptr.is_null(), "invalid metric unexpectedly built");
+            assert!(last_error_string().contains("metric"));
+        }
+        let q = CString::new(r#"{"vector":[1.0,0.0],"k":1,"require_index":"ivf"}"#).unwrap();
+        // SAFETY: The handle is live and the query pointer is a live NUL-terminated CString.
+        let ptr = unsafe { trajectdb_vector_search_json(handle, q.as_ptr()) };
+        assert!(!ptr.is_null(), "existing index was replaced after invalid build");
+        // SAFETY: `ptr` and `handle` are live FFI objects, each released exactly once.
+        unsafe { trajectdb_free_string(ptr); trajectdb_close(handle) };
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

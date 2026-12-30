@@ -2736,12 +2736,55 @@ fn aws_uri_encode(s: &str) -> String {
     out
 }
 
+/// Longest entity body looked for after `&`: a zero-padded numeric reference fits easily, and
+/// the bound keeps text with many bare `&` linear.
+const MAX_XML_ENTITY_BYTES: usize = 32;
+
+/// Decode the five named XML entities and decimal/hexadecimal character references in one pass.
+///
+/// Decoded text is never decoded again, so an escaped entity such as `&amp;lt;` yields the
+/// literal `&lt;`. Anything that is not a valid entity stays as written.
 fn xml_unescape(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let tail = &rest[amp + 1..];
+        let end = tail.bytes().take(MAX_XML_ENTITY_BYTES + 1).position(|b| b == b';');
+        match end.and_then(|e| decode_xml_entity(&tail[..e]).map(|c| (e, c))) {
+            Some((e, c)) => {
+                out.push(c);
+                rest = &tail[e + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_xml_entity(entity: &str) -> Option<char> {
+    match entity {
+        "amp" => return Some('&'),
+        "lt" => return Some('<'),
+        "gt" => return Some('>'),
+        "quot" => return Some('"'),
+        "apos" => return Some('\''),
+        _ => {}
+    }
+    let number = entity.strip_prefix('#')?;
+    let (digits, radix) = match number.strip_prefix('x') {
+        Some(hex) => (hex, 16),
+        None => (number, 10),
+    };
+    // `from_str_radix` also accepts a leading `+`, which a character reference cannot have.
+    if !digits.chars().all(|c| c.is_digit(radix)) {
+        return None;
+    }
+    u32::from_str_radix(digits, radix).ok().and_then(char::from_u32)
 }
 
 fn parse_s3_credentials_file(raw: &str) -> Result<S3Credentials> {
@@ -3861,6 +3904,8 @@ mod tests {
                         }
                         Err(error) => panic!("accept failed: {error}"),
                     };
+                    // Windows: an accepted socket inherits the listener's non-blocking mode.
+                    sock.set_nonblocking(false).unwrap();
                     let mut raw = Vec::new();
                     let mut buf = [0u8; 1024];
                     loop {
@@ -5000,5 +5045,34 @@ mod tests {
 
         stop.store(true, Ordering::Release);
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn xml_entities_decode_once_in_a_single_pass() {
+        for (input, want) in [
+            ("plain/key.tseg", "plain/key.tseg"),
+            ("&amp;&lt;&gt;&quot;&apos;", "&<>\"'"),
+            ("city=O&#39;Fallon/a&#34;b&#x2F;c&#x2f;d", "city=O'Fallon/a\"b/c/d"),
+            ("pad&#0000039;&#x1F600;", "pad'\u{1F600}"),
+            // An escaped entity is text and must not be decoded a second time.
+            ("a&amp;lt;b", "a&lt;b"),
+            ("a&amp;amp;b", "a&amp;b"),
+            ("a&#38;lt;b", "a&lt;b"),
+            ("a&amp;#39;b", "a&#39;b"),
+            // Not entities: kept as written.
+            ("a&b", "a&b"),
+            ("a&", "a&"),
+            ("a&;b", "a&;b"),
+            ("a&nbsp;b", "a&nbsp;b"),
+            ("&#;&#x;&#+39;&#x+27;&#xZZ;", "&#;&#x;&#+39;&#x+27;&#xZZ;"),
+            ("&#xD800;&#x110000;&#99999999999;", "&#xD800;&#x110000;&#99999999999;"),
+            ("a & b &lt; c", "a & b < c"),
+            ("\u{e9}&\u{e9}\u{e9};&amp;\u{e9}", "\u{e9}&\u{e9}\u{e9};&\u{e9}"),
+        ] {
+            assert_eq!(xml_unescape(input), want, "input {input:?}");
+        }
+        // The entity search stops at its bound even inside multi-byte text.
+        let long = format!("&{}", "\u{e9}".repeat(200));
+        assert_eq!(xml_unescape(&long), long);
     }
 }

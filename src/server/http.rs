@@ -13,7 +13,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -3089,6 +3089,20 @@ const HEALTH_HEADER_TIMEOUT: Duration = Duration::from_millis(1500);
 const HEALTH_MAX_HEADER_BYTES: usize = 8192;
 const HEALTH_METRICS_WORKERS: usize = 2;
 const HEALTH_METRICS_QUEUE: usize = 16;
+#[cfg(unix)]
+const HEALTH_READY_WORKERS: usize = 2;
+#[cfg(unix)]
+const HEALTH_READY_QUEUE: usize = 16;
+#[cfg(unix)]
+const HEALTH_READY_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[cfg(unix)]
+struct HealthReadyJob {
+    stream: TcpStream,
+    query: String,
+    accept_encoding: Option<String>,
+    is_head: bool,
+}
 
 struct HealthMetricsJob {
     stream: TcpStream,
@@ -3208,6 +3222,66 @@ fn serialize_health_response(mut resp: HttpResponse, is_head: bool) -> Vec<u8> {
     out
 }
 
+/// The readiness answer of a server that is draining or still starting, or `None` once it serves.
+fn starting_or_draining_response(draining: &AtomicBool, ready: &AtomicBool) -> Option<HttpResponse> {
+    let message = if draining.load(Ordering::Acquire) {
+        "draining: shutting down gracefully"
+    } else if !ready.load(Ordering::Acquire) {
+        "starting: opening database and mounting storage"
+    } else {
+        return None;
+    };
+    Some(HttpResponse::error_json(503, message).with_header("Retry-After", "5"))
+}
+
+/// The answer to `/readyz` and `/ready` on the health listener. May read span chunks.
+fn build_ready_response(
+    db_slot: &std::sync::OnceLock<TrajectDb>,
+    draining: &AtomicBool,
+    ready: &AtomicBool,
+) -> HttpResponse {
+    if let Some(resp) = starting_or_draining_response(draining, ready) {
+        resp
+    } else if let Some(db) = db_slot.get().filter(|db| db.is_multi_raft_apply_halted()) {
+        HttpResponse::error_json(
+            503,
+            &crate::cluster::multi_raft::apply_halted_readiness_message(db),
+        )
+    } else if let Some(reason) = db_slot.get().and_then(db_not_ready_reason) {
+        HttpResponse::error_json(503, &format!("not ready: {reason}"))
+    } else if let Some(reason) = db_slot.get().and_then(|db| db.write_fault_reason()) {
+        HttpResponse::error_json(503, &format!("not ready: writes refused: {reason}"))
+            .with_header("Retry-After", "10")
+    } else {
+        let extra = db_slot
+            .get()
+            .map(db_ready_extra_fields)
+            .unwrap_or_default();
+        HttpResponse::json(200, format!("{{\"status\":\"ready\"{extra}}}"))
+    }
+}
+
+#[cfg(unix)]
+fn serve_health_ready_job(
+    job: HealthReadyJob,
+    db_slot: &std::sync::OnceLock<TrajectDb>,
+    draining: &AtomicBool,
+    ready: &AtomicBool,
+) {
+    let _ = job.stream.set_nonblocking(false);
+    let _ = job.stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let mut resp = build_ready_response(db_slot, draining, ready);
+    if !job.is_head
+        && let Some(enc) = negotiate_response_encoding(job.accept_encoding.as_deref(), &job.query)
+    {
+        maybe_compress_http_response(&mut resp, enc);
+    }
+    let wire = serialize_health_response(resp, job.is_head);
+    let mut stream = job.stream;
+    let _ = stream.write_all(&wire);
+    let _ = stream.flush();
+}
+
 fn serve_health_metrics_job(
     job: HealthMetricsJob,
     db_slot: &std::sync::OnceLock<TrajectDb>,
@@ -3317,7 +3391,9 @@ fn run_health_probe_listener(
     }
 
     // Bounded offload pool strictly for `/metrics` scrapes AFTER full HTTP headers arrive.
-    // `/health`, `/healthz`, `/ping`, `/readyz`, `/ready` are served inline lock-free in O(1)!
+    // `/health`, `/healthz` and `/ping` are served inline lock-free in O(1), and so are `/readyz`
+    // and `/ready` while the server starts or drains. Otherwise readiness may have to read span
+    // chunks, so it runs on its own bounded pool below and never holds up `/healthz`.
     let (m_tx, m_rx) = mpsc::sync_channel::<HealthMetricsJob>(HEALTH_METRICS_QUEUE);
     let m_rx = Arc::new(Mutex::new(m_rx));
     let mut m_workers = Vec::with_capacity(HEALTH_METRICS_WORKERS);
@@ -3345,6 +3421,35 @@ fn run_health_probe_listener(
             })
         {
             m_workers.push(j);
+        }
+    }
+
+    let (r_tx, r_rx) = mpsc::sync_channel::<HealthReadyJob>(HEALTH_READY_QUEUE);
+    let r_rx = Arc::new(Mutex::new(r_rx));
+    let mut r_workers = Vec::with_capacity(HEALTH_READY_WORKERS);
+    for wi in 0..HEALTH_READY_WORKERS {
+        let rx_w = r_rx.clone();
+        let db_w = db_slot.clone();
+        let dr_w = draining.clone();
+        let rd_w = ready.clone();
+        if let Ok(j) = thread::Builder::new()
+            .name(format!("trajectdb-health-ready-w{wi}"))
+            .spawn(move || loop {
+                let item = {
+                    let Ok(lock) = rx_w.lock() else { break; };
+                    lock.recv()
+                };
+                match item {
+                    Ok(job) => {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            serve_health_ready_job(job, &db_w, &dr_w, &rd_w);
+                        }));
+                    }
+                    Err(_) => break,
+                }
+            })
+        {
+            r_workers.push(j);
         }
     }
 
@@ -3449,50 +3554,38 @@ fn run_health_probe_listener(
                         }
                         continue;
                     }
-                    let mut resp = match path.as_str() {
-                        "/health" | "/healthz" | "/ping" => {
-                            HttpResponse::json(200, "{\"status\":\"ok\"}".into())
+                    let is_ready_probe = path == "/readyz" || path == "/ready";
+                    // Starting or draining is answered here, without touching the database.
+                    let not_serving = if is_ready_probe {
+                        starting_or_draining_response(&draining, &ready)
+                    } else {
+                        None
+                    };
+                    if is_ready_probe && not_serving.is_none() {
+                        let taken = remove_conn(&mut conns, &mut per_ip_counts, i);
+                        let job = HealthReadyJob {
+                            stream: taken.stream,
+                            query,
+                            accept_encoding,
+                            is_head,
+                        };
+                        if let Err(
+                            mpsc::TrySendError::Full(rejected)
+                            | mpsc::TrySendError::Disconnected(rejected),
+                        ) = r_tx.try_send(job)
+                        {
+                            let resp = HttpResponse::error_json(503, "ready probe concurrency limit reached")
+                                .with_header("Retry-After", "1");
+                            let wire = serialize_health_response(resp, rejected.is_head);
+                            let mut stream = rejected.stream;
+                            let _ = stream.write_all(&wire);
                         }
-                        "/readyz" | "/ready" => {
-                            if draining.load(Ordering::Acquire) {
-                                HttpResponse::error_json(
-                                    503,
-                                    "draining: shutting down gracefully",
-                                )
-                                .with_header("Retry-After", "5")
-                            } else if !ready.load(Ordering::Acquire) {
-                                HttpResponse::error_json(
-                                    503,
-                                    "starting: opening database and mounting storage",
-                                )
-                                .with_header("Retry-After", "5")
-                            } else if let Some(db) = db_slot
-                                .get()
-                                .filter(|db| db.is_multi_raft_apply_halted())
-                            {
-                                HttpResponse::error_json(
-                                    503,
-                                    &crate::cluster::multi_raft::apply_halted_readiness_message(db),
-                                )
-                            } else if let Some(reason) =
-                                db_slot.get().and_then(db_not_ready_reason)
-                            {
-                                HttpResponse::error_json(503, &format!("not ready: {reason}"))
-                            } else if let Some(reason) =
-                                db_slot.get().and_then(|db| db.write_fault_reason())
-                            {
-                                HttpResponse::error_json(
-                                    503,
-                                    &format!("not ready: writes refused: {reason}"),
-                                )
-                                .with_header("Retry-After", "10")
-                            } else {
-                                let extra = db_slot
-                                    .get()
-                                    .map(db_ready_extra_fields)
-                                    .unwrap_or_default();
-                                HttpResponse::json(200, format!("{{\"status\":\"ready\"{extra}}}"))
-                            }
+                        continue;
+                    }
+                    let mut resp = match (not_serving, path.as_str()) {
+                        (Some(resp), _) => resp,
+                        (None, "/health" | "/healthz" | "/ping") => {
+                            HttpResponse::json(200, "{\"status\":\"ok\"}".into())
                         }
                         _ => HttpResponse::error_json(
                             404,
@@ -3624,6 +3717,18 @@ fn run_health_probe_listener(
     }
 
     conns.clear();
+    drop(r_tx);
+    // A readiness worker may be inside a long span chunk check. Shutdown waits about a second for
+    // it, then leaves the thread to finish on its own.
+    let ready_deadline = Instant::now() + HEALTH_READY_JOIN_TIMEOUT;
+    for j in r_workers {
+        while !j.is_finished() && Instant::now() < ready_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if j.is_finished() {
+            let _ = j.join();
+        }
+    }
     drop(m_tx);
     for j in m_workers {
         let _ = j.join();
@@ -4394,34 +4499,7 @@ fn handle_health_probe_connection(
     }
     let mut resp = match path.as_str() {
         "/health" | "/healthz" | "/ping" => HttpResponse::json(200, "{\"status\":\"ok\"}".into()),
-        "/readyz" | "/ready" => {
-            if draining.load(Ordering::Acquire) {
-                HttpResponse::error_json(503, "draining: shutting down gracefully")
-                    .with_header("Retry-After", "5")
-            } else if !ready.load(Ordering::Acquire) {
-                HttpResponse::error_json(503, "starting: opening database and mounting storage")
-                    .with_header("Retry-After", "5")
-            } else if let Some(db) = db_slot
-                .get()
-                .filter(|db| db.is_multi_raft_apply_halted())
-            {
-                HttpResponse::error_json(
-                    503,
-                    &crate::cluster::multi_raft::apply_halted_readiness_message(db),
-                )
-            } else if let Some(reason) = db_slot.get().and_then(db_not_ready_reason) {
-                HttpResponse::error_json(503, &format!("not ready: {reason}"))
-            } else if let Some(reason) = db_slot.get().and_then(|db| db.write_fault_reason()) {
-                HttpResponse::error_json(503, &format!("not ready: writes refused: {reason}"))
-                    .with_header("Retry-After", "10")
-            } else {
-                let extra = db_slot
-                    .get()
-                    .map(db_ready_extra_fields)
-                    .unwrap_or_default();
-                HttpResponse::json(200, format!("{{\"status\":\"ready\"{extra}}}"))
-            }
-        }
+        "/readyz" | "/ready" => build_ready_response(db_slot, draining, ready),
         _ => HttpResponse::error_json(404, "probe listener serves /healthz, /readyz, /metrics only"),
     };
     if !is_head
@@ -4452,6 +4530,9 @@ fn append_server_prometheus_metrics_with_role(
     }
     if !body.contains("trajectdb_raft_peer_term_refused_total") {
         body.push_str(&crate::cluster::multi_raft::raft_peer_trust_prometheus_metrics());
+    }
+    if !body.contains("trajectdb_raft_listener_connections") {
+        body.push_str(&crate::cluster::raft_net::admission_prometheus_metrics());
     }
     if !body.contains("trajectdb_multi_raft_peer_auth_mode")
         && let Some(mode) = crate::cluster::multi_raft::multi_raft_peer_auth_mode_metric()
@@ -4850,6 +4931,119 @@ pub fn db_ready_extra_fields(db: &TrajectDb) -> String {
     }
 }
 
+/// Longest wait of a readiness probe for the first span chunk check of a database, which another
+/// probe is running.
+const SPAN_CHUNK_READY_WAIT: Duration = Duration::from_millis(200);
+const SPAN_CHUNK_READY_FAILED: &str = "span chunk health check failed";
+
+/// Runs one span chunk check at a time per database, so probes that arrive during a long check do
+/// not each occupy a thread with the same work.
+#[derive(Default)]
+struct SpanChunkReadyGate {
+    state: Mutex<SpanChunkReadyState>,
+    done: Condvar,
+}
+
+#[derive(Default)]
+struct SpanChunkReadyState {
+    running: bool,
+    /// Outcome of the last finished check: `Some(None)` when it found nothing wrong.
+    last: Option<Option<String>>,
+}
+
+/// The check that a probe is running. Dropping it publishes `outcome`, so a check that panics is
+/// recorded as failed and the next probe can start another one.
+struct SpanChunkReadyRun<'a> {
+    gate: &'a SpanChunkReadyGate,
+    outcome: Option<String>,
+}
+
+impl Drop for SpanChunkReadyRun<'_> {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.running = false;
+        state.last = Some(self.outcome.take());
+        drop(state);
+        self.gate.done.notify_all();
+    }
+}
+
+type SpanChunkReadyGateEntry = (Weak<RwLock<crate::engine::DbInner>>, Arc<SpanChunkReadyGate>);
+
+/// One gate per open database. The weak reference never keeps a closed database open.
+static SPAN_CHUNK_READY_GATES: Mutex<Vec<SpanChunkReadyGateEntry>> = Mutex::new(Vec::new());
+
+fn span_chunk_ready_gate(db: &TrajectDb) -> Arc<SpanChunkReadyGate> {
+    let mut gates = SPAN_CHUNK_READY_GATES.lock().unwrap_or_else(|e| e.into_inner());
+    gates.retain(|(weak, _)| weak.strong_count() != 0);
+    if let Some((_, gate)) = gates
+        .iter()
+        .find(|(weak, _)| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(&db.inner)))
+    {
+        return Arc::clone(gate);
+    }
+    let gate = Arc::new(SpanChunkReadyGate::default());
+    gates.push((Arc::downgrade(&db.inner), Arc::clone(&gate)));
+    gate
+}
+
+/// [`TrajectDb::span_chunks_not_ready_reason`], run by at most one probe per database at a time.
+/// The probe that starts the check runs it on its own thread and returns its result. A probe that
+/// arrives meanwhile returns the result of the check before it, or, when there is none yet, waits
+/// up to [`SPAN_CHUNK_READY_WAIT`] and then reports not ready.
+fn gated_span_chunks_not_ready_reason(db: &TrajectDb) -> Option<String> {
+    let gate = span_chunk_ready_gate(db);
+    let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+    if state.running {
+        if state.last.is_none() {
+            state = gate
+                .done
+                .wait_timeout_while(state, SPAN_CHUNK_READY_WAIT, |s| s.last.is_none())
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        return state
+            .last
+            .clone()
+            .unwrap_or_else(|| Some("span chunk check is still running".to_string()));
+    }
+    state.running = true;
+    drop(state);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut run = SpanChunkReadyRun {
+            gate: &gate,
+            outcome: Some(SPAN_CHUNK_READY_FAILED.to_string()),
+        };
+        #[cfg(test)]
+        run_span_chunk_check_test_hook(db);
+        run.outcome = db.span_chunks_not_ready_reason();
+        run.outcome.clone()
+    }))
+    .unwrap_or_else(|_| Some(SPAN_CHUNK_READY_FAILED.to_string()))
+}
+
+#[cfg(test)]
+type SpanChunkCheckTestHook = Arc<dyn Fn() + Send + Sync>;
+
+/// Hooks that run at the start of the gated check, keyed by the address of the database.
+#[cfg(test)]
+static SPAN_CHUNK_CHECK_TEST_HOOKS: Mutex<Vec<(usize, SpanChunkCheckTestHook)>> =
+    Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn run_span_chunk_check_test_hook(db: &TrajectDb) {
+    let key = Arc::as_ptr(&db.inner) as usize;
+    let hook = SPAN_CHUNK_CHECK_TEST_HOOKS
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, hook)| Arc::clone(hook));
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// Why `db` should report `/readyz` not ready, besides draining and startup: a degraded audit
 /// ledger, missing/truncated referenced span chunk files, or saved OIDC settings that have kept
 /// failing to reload on a read-only node.
@@ -4857,7 +5051,7 @@ pub fn db_not_ready_reason(db: &TrajectDb) -> Option<String> {
     if let Some(problem) = db.audit_logger().checkpoint_problem() {
         return Some(format!("audit ledger degraded: {problem}"));
     }
-    if let Some(chunk_err) = db.span_chunks_not_ready_reason() {
+    if let Some(chunk_err) = gated_span_chunks_not_ready_reason(db) {
         return Some(chunk_err);
     }
     db.oidc_settings_reload_degraded().then(|| {
@@ -6002,6 +6196,31 @@ pub(crate) fn read_http_request_from_reader_raw(
     first_line_timeout: Duration,
     is_keepalive_idle: bool,
 ) -> std::result::Result<Option<ParsedHttpRequest>, (u16, String)> {
+    read_http_request_checked(reader, first_line_timeout, is_keepalive_idle, |_| Ok(()))
+}
+
+/// Time in which `bytes` arrive on the slowest accepted link, up to 300 s.
+pub(crate) fn upload_time(bytes: usize) -> Duration {
+    Duration::from_secs((bytes / MIN_UPLOAD_BYTES_PER_SEC) as u64)
+        .min(Duration::from_secs(MAX_BODY_DEADLINE_SECS))
+}
+
+/// Time a request body may take after its headers: 15 s to 300 s depending on its length, for
+/// large cross-region voice and video uploads. A chunked body gets 60 s.
+pub(crate) fn request_body_budget(content_length: Option<usize>) -> Duration {
+    content_length
+        .map_or(Duration::from_secs(60), |bytes| upload_time(bytes) + Duration::from_secs(15))
+        .min(Duration::from_secs(MAX_BODY_DEADLINE_SECS))
+}
+
+/// Run the listener's access check on the normalized, merged headers before
+/// sending a provisional response or reading a request body.
+pub(crate) fn read_http_request_checked(
+    reader: &mut BufReader<MaybeTlsStream>,
+    first_line_timeout: Duration,
+    is_keepalive_idle: bool,
+    check: impl FnOnce(&HashMap<String, String>) -> std::result::Result<(), (u16, String)>,
+) -> std::result::Result<Option<ParsedHttpRequest>, (u16, String)> {
     let first_deadline = Instant::now() + first_line_timeout;
     let request_line = match read_bounded_line(reader, MAX_HTTP_REQUEST_LINE_BYTES, first_deadline) {
         Ok(line) => line,
@@ -6165,6 +6384,8 @@ pub(crate) fn read_http_request_from_reader_raw(
         ));
     }
 
+    check(&headers)?;
+
     // Honor `Expect: 100-continue` so curl / urllib3 / large media uploads don't stall for 1 second!
     if headers
         .get("expect")
@@ -6174,12 +6395,7 @@ pub(crate) fn read_http_request_from_reader_raw(
         let _ = reader.get_mut().flush();
     }
 
-    // Throughput-based body deadline (min 15s, up to 300s for large cross-region voice/video uploads!)
-    let body_secs = seen_content_length
-        .map(|cl| (cl / MIN_UPLOAD_BYTES_PER_SEC + 15) as u64)
-        .unwrap_or(60)
-        .clamp(15, MAX_BODY_DEADLINE_SECS);
-    let body_deadline = Instant::now() + Duration::from_secs(body_secs);
+    let body_deadline = Instant::now() + request_body_budget(seen_content_length);
 
     let mut body = Vec::new();
     if is_valid_chunked {
@@ -7397,6 +7613,25 @@ mod http_admission_limit_tests {
             value(&body, "trajectdb_http_admission_dropped_total")
                 > value(&before, "trajectdb_http_admission_dropped_total")
         );
+    }
+
+    /// `/metrics` carries the connection families of the Raft peer listeners once.
+    #[test]
+    fn raft_listener_metrics_render_once() {
+        use crate::cluster::raft_net::{NetworkedRaftNode, RaftNetConfig};
+        let node =
+            NetworkedRaftNode::spawn(RaftNetConfig::new(1, "127.0.0.1:0", HashMap::new())).unwrap();
+        let mut body = String::new();
+        append_server_prometheus_metrics(&mut body, false);
+        append_server_prometheus_metrics(&mut body, false);
+        for family in
+            ["trajectdb_raft_listener_connections", "trajectdb_raft_listener_closed_total"]
+        {
+            let count = |start: String| body.lines().filter(|l| l.starts_with(&start)).count();
+            assert_eq!(count(format!("# TYPE {family} ")), 1, "{family}:\n{body}");
+            assert!(count(format!("{family}{{listener=\"catalog\",")) >= 2, "{family}:\n{body}");
+        }
+        node.stop();
     }
 
     /// A-3: closing the queue for shutdown closes waiting new connections at once and
@@ -8662,5 +8897,239 @@ mod internal_dremel_auth_tests {
             !head.contains("Invalid:Name"),
             "malformed header name must be omitted: {head}"
         );
+    }
+}
+
+/// The span chunk check behind `/readyz`: one probe runs it at a time, returns its own result, and
+/// never holds up `/healthz`.
+#[cfg(test)]
+mod span_chunk_ready_gate_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct Fixture {
+        dir: std::path::PathBuf,
+        db: TrajectDb,
+    }
+
+    impl Fixture {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_ready_gate_{tag}_{}",
+                crate::model::ids::SpanId::new_random().to_hex()
+            ));
+            let db = TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+            let fixture = Self { dir, db };
+            fixture.ingest_one();
+            fixture.db.flush().unwrap();
+            fixture
+        }
+
+        fn ingest_one(&self) {
+            self.db
+                .ingest_spans(vec![crate::model::span::Span {
+                    trace_id: crate::model::ids::TraceId::new_random(),
+                    span_id: crate::model::ids::SpanId::new_random(),
+                    output_text: "a payload that is stored as a content-addressed chunk ".repeat(64),
+                    start_ns: 1_700_000_000_000_000_000,
+                    end_ns: 1_700_000_000_100_000_000,
+                    ..Default::default()
+                }])
+                .unwrap();
+        }
+
+        fn key(&self) -> usize {
+            Arc::as_ptr(&self.db.inner) as usize
+        }
+
+        fn set_hook(&self, hook: SpanChunkCheckTestHook) {
+            SPAN_CHUNK_CHECK_TEST_HOOKS.lock().unwrap().push((self.key(), hook));
+        }
+
+        fn clear_hook(&self) {
+            let key = self.key();
+            SPAN_CHUNK_CHECK_TEST_HOOKS.lock().unwrap().retain(|(k, _)| *k != key);
+        }
+
+        /// Checks stop at the returned gate until it is opened; `started` counts them.
+        fn block_checks(&self) -> (Arc<(Mutex<bool>, Condvar)>, Arc<AtomicUsize>) {
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+            let started = Arc::new(AtomicUsize::new(0));
+            let (g, s) = (Arc::clone(&gate), Arc::clone(&started));
+            self.set_hook(Arc::new(move || {
+                s.fetch_add(1, Ordering::SeqCst);
+                let open = g.0.lock().unwrap();
+                let _open = g
+                    .1
+                    .wait_timeout_while(open, Duration::from_secs(60), |open| !*open)
+                    .unwrap();
+            }));
+            (gate, started)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.clear_hook();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn open(gate: &(Mutex<bool>, Condvar)) {
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+    }
+
+    fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !ok() {
+            assert!(Instant::now() < deadline, "timed out: {what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn get(addr: &str, path: &str) -> (u16, String, Duration) {
+        let begun = Instant::now();
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        write!(s, "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).unwrap();
+        let status = raw.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+        (status, raw, begun.elapsed())
+    }
+
+    #[test]
+    fn healthz_answers_while_first_readyz_chunk_check_runs() {
+        let fx = Fixture::new("health_port");
+        let (gate, started) = fx.block_checks();
+        let mut cfg = HttpServerConfig::new("127.0.0.1:0");
+        cfg.health_bind_addr = Some("127.0.0.1:0".into());
+        let srv = spawn_server_with_config(fx.db.clone(), cfg).unwrap();
+        let health = srv.health_addr.clone().unwrap();
+        thread::scope(|scope| {
+            let first = scope.spawn(|| get(&health, "/readyz"));
+            wait_for("the check starts", || started.load(Ordering::SeqCst) == 1);
+            for _ in 0..5 {
+                let (status, _, took) = get(&health, "/healthz");
+                assert_eq!(status, 200);
+                assert!(took < Duration::from_secs(1), "{took:?}");
+            }
+            let (status, body, took) = get(&health, "/readyz");
+            assert_eq!(status, 503);
+            assert!(body.contains("span chunk check is still running"), "{body}");
+            assert!(took < Duration::from_secs(1), "{took:?}");
+            open(&gate);
+            let (status, body, _) = first.join().unwrap();
+            assert_eq!(status, 200, "{body}");
+        });
+        assert_eq!(get(&health, "/readyz").0, 200);
+        srv.stop();
+    }
+
+    #[test]
+    fn concurrent_main_port_readyz_uses_one_worker() {
+        let fx = Fixture::new("main_port");
+        let srv = spawn_server(fx.db.clone(), "127.0.0.1:0", 4).unwrap();
+        assert_eq!(get(&srv.addr, "/readyz").0, 200);
+        fx.ingest_one();
+        let (gate, started) = fx.block_checks();
+        thread::scope(|scope| {
+            let begun = Instant::now();
+            let probes: Vec<_> = (0..16).map(|_| scope.spawn(|| get(&srv.addr, "/readyz"))).collect();
+            wait_for("15 probes answer", || {
+                probes.iter().filter(|p| p.is_finished()).count() == 15
+            });
+            assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", begun.elapsed());
+            assert_eq!(started.load(Ordering::SeqCst), 1, "one probe runs the check");
+            let (status, _, took) = get(&srv.addr, "/healthz");
+            assert_eq!(status, 200);
+            assert!(took < Duration::from_secs(1), "{took:?}");
+            open(&gate);
+            for probe in probes {
+                assert_eq!(probe.join().unwrap().0, 200);
+            }
+        });
+        srv.stop();
+    }
+
+    /// The probe that runs the check answers with what it found, not with the previous result.
+    #[test]
+    fn single_probe_reports_chunks_lost_since_the_last_one() {
+        let fx = Fixture::new("fresh");
+        assert_eq!(db_not_ready_reason(&fx.db), None);
+        let mut packs = Vec::new();
+        for entry in std::fs::read_dir(fx.dir.join("chunks")).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if name.starts_with("pack_") && name.ends_with(".pak") {
+                packs.push((path.clone(), std::fs::read(&path).unwrap()));
+                std::fs::write(&path, b"").unwrap();
+            }
+        }
+        assert!(!packs.is_empty());
+        assert!(db_not_ready_reason(&fx.db).is_some(), "one probe must see the loss");
+        for (path, bytes) in packs {
+            std::fs::write(path, bytes).unwrap();
+        }
+        assert_eq!(db_not_ready_reason(&fx.db), None, "one probe must see the repair");
+    }
+
+    #[test]
+    fn panicking_check_reports_not_ready_and_the_next_one_runs() {
+        let fx = Fixture::new("panic");
+        assert_eq!(db_not_ready_reason(&fx.db), None);
+        fx.set_hook(Arc::new(|| panic!("injected check failure")));
+        assert_eq!(db_not_ready_reason(&fx.db).as_deref(), Some(SPAN_CHUNK_READY_FAILED));
+        assert_eq!(db_not_ready_reason(&fx.db).as_deref(), Some(SPAN_CHUNK_READY_FAILED));
+        fx.clear_hook();
+        assert_eq!(db_not_ready_reason(&fx.db), None);
+    }
+
+    /// The gate does not keep a database open: its folder can be opened again at once.
+    #[test]
+    fn gate_does_not_hold_a_closed_database() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_ready_gate_reopen_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        for _ in 0..3 {
+            let db = TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+            assert_eq!(db_not_ready_reason(&db), None);
+            let weak = Arc::downgrade(&db.inner);
+            drop(db);
+            assert_eq!(weak.strong_count(), 0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Draining is answered by the listener itself, even while both readiness workers are busy,
+    /// and shutdown does not wait for a check that does not end. Only Unix has these workers.
+    #[cfg(unix)]
+    #[test]
+    fn draining_and_shutdown_do_not_wait_for_a_running_check() {
+        let fx = Fixture::new("drain");
+        let (gate, started) = fx.block_checks();
+        let mut cfg = HttpServerConfig::new("127.0.0.1:0");
+        cfg.health_bind_addr = Some("127.0.0.1:0".into());
+        let srv = spawn_server_with_config(fx.db.clone(), cfg).unwrap();
+        let health = srv.health_addr.clone().unwrap();
+        let addr = health.clone();
+        let stuck = thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            write!(s, "GET /readyz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+            let _ = s.read_to_string(&mut String::new());
+        });
+        wait_for("the check starts", || started.load(Ordering::SeqCst) == 1);
+        srv.begin_drain();
+        let (status, body, took) = get(&health, "/readyz");
+        assert_eq!(status, 503);
+        assert!(body.contains("draining"), "{body}");
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        let begun = Instant::now();
+        srv.stop();
+        assert!(begun.elapsed() < Duration::from_secs(20), "{:?}", begun.elapsed());
+        open(&gate);
+        stuck.join().unwrap();
     }
 }

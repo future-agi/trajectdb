@@ -305,6 +305,15 @@ MINE DPO PAIRS MIN_MARGIN 0.30;
 MINE GRPO GROUPS MIN_STD 0.15;
 ```
 
+### Live GRPO Stream Rollout Assembly
+
+`GET` and `POST /api/v1/training/grpo/stream`, and the Arrow Flight training stream with `mode = "grpo"`, return one rollout per trace. The server builds it from all stored RL signals of the trace when a trainer asks for a batch, so the order in which steps and rewards arrive does not matter. Two rewarded sibling spans without signals stay two rollouts.
+
+* A run is left out as a whole when it has no reward, when its steps name different policies, or when one step does not clearly belong to the tenant. `SHOW TRAINING STREAM STATS` and the stream statistics count the last case as `incomplete`.
+* `DELETE USER`, `PURGE TRACE`, `DELETE FROM spans` and retention take the affected runs out of the stream at once. `DELETE FROM spans` and retention keep the stored signals, so after a restart a run can come back from its signals alone. Use `PURGE TRACE` or `DELETE USER` to remove them too.
+* A resume cursor covers the tokens and rewards of the runs it has passed. When these change, or after an upgrade from 1.14.3 or earlier, the request with the old cursor fails. Start again without `cursor_token`.
+* The number of runs and signal keys per tenant is [limited](../reference/limits.md).
+
 ### Exporting Clean SFT / DPO / GRPO Training Datasets
 
 Use SQL joins with `FORMAT JSONEachRow` (over ClickHouse HTTP `POST /`) or `POST /api/v1/export/parquet` to stream training-ready JSONL/Parquet directly to your training cluster. Check the joined rows before export. Append the `FORMAT JSONEachRow` suffix only on ClickHouse HTTP; omit it on the JSON API, as in the example below.

@@ -2,6 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use trajectdb::codec::{json, varint};
+use trajectdb::crypto::aead::KeyRing;
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::model::eval::EvalScore;
 use trajectdb::model::ids::{SpanId, TraceId};
@@ -53,6 +54,366 @@ fn query_base_scores(db: &TrajectDb) -> (i64, f64) {
         qr.rows[0][0].as_i64().unwrap(),
         qr.rows[0][1].as_f64().unwrap(),
     )
+}
+
+/// Path of a file of view `view` below `mv_states`.
+fn mv_file(dir: &TempDirGuard, view: &str, ext: &str) -> PathBuf {
+    dir.0.join("mv_states").join(format!("{view}.{ext}"))
+}
+
+/// Offsets of the frames in a view log: an 8-byte file header, then per frame a sequence (8),
+/// a payload length (4), a checksum (4) and the payload.
+fn mv_wal_frames(raw: &[u8]) -> Vec<usize> {
+    let mut offsets = Vec::new();
+    let mut at = 8;
+    while at + 16 <= raw.len() {
+        offsets.push(at);
+        at += 16 + u32::from_le_bytes(raw[at + 8..at + 12].try_into().unwrap()) as usize;
+    }
+    assert_eq!(at, raw.len(), "the log must end with a whole frame");
+    offsets
+}
+
+/// Flip a payload byte of the frame with number `frame` and leave later frames intact.
+fn damage_mv_wal_frame(dir: &TempDirGuard, view: &str, frame: usize) {
+    let path = mv_file(dir, view, "wal");
+    let mut raw = fs::read(&path).expect("read view log");
+    let frames = mv_wal_frames(&raw);
+    assert!(frame + 1 < frames.len(), "{view}: {} frames", frames.len());
+    raw[frames[frame] + 16] ^= 0xFF;
+    fs::write(&path, &raw).expect("write damaged view log");
+}
+
+/// Flip a payload byte of the state file, so that its checksum fails.
+fn damage_mv_checkpoint(dir: &TempDirGuard, view: &str) {
+    let path = mv_file(dir, view, "bin");
+    let mut raw = fs::read(&path).expect("read view state");
+    let at = raw.len() / 2;
+    raw[at] ^= 0xFF;
+    fs::write(&path, &raw).expect("write damaged view state");
+}
+
+fn quarantined_files(dir: &TempDirGuard, view: &str, ext: &str) -> usize {
+    fs::read_dir(dir.0.join("mv_states"))
+        .unwrap()
+        .filter(|e| {
+            let name = e.as_ref().unwrap().file_name();
+            name.to_string_lossy().starts_with(&format!("{view}.{ext}.corrupt."))
+        })
+        .count()
+}
+
+fn assert_refuses_reads(db: &TrajectDb, sql: &str, phase: &str) {
+    let err = db.query(sql).map(|r| r.rows).expect_err(phase).to_string();
+    assert!(err.contains("corrupted or incomplete state"), "{phase}: {err}");
+}
+
+fn text(s: &str) -> json::JsonValue {
+    json::JsonValue::String(s.into())
+}
+
+const EVENTS_MV: &str = "MATERIALIZED VIEW mv_events ENGINE = AggregatingMergeTree() ORDER BY k";
+const EVENTS_SELECT: &str = "AS SELECT k, count() AS cnt, sum(v) AS total FROM events GROUP BY k";
+const READ_EVENTS_MV: &str = "SELECT k, cnt, total FROM mv_events ORDER BY k";
+
+fn events_row(k: &str, cnt: i64, total: f64) -> Vec<json::JsonValue> {
+    vec![text(k), json::JsonValue::Int(cnt), json::JsonValue::Float(total)]
+}
+
+/// A table with a view whose state file holds the first insert and whose log holds one frame
+/// for each of the three later ones.
+fn events_with_logged_inserts(dir: &TempDirGuard) -> TrajectDb {
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    db.query("CREATE TABLE events (k String, v Int64) ENGINE = MergeTree ORDER BY k").unwrap();
+    db.query(&format!("CREATE {EVENTS_MV} {EVENTS_SELECT}")).unwrap();
+    db.query("INSERT INTO events VALUES ('a', 10), ('b', 1)").unwrap();
+    db.flush().unwrap();
+    for row in ["('a', 20)", "('b', 7)", "('c', 3)"] {
+        db.query(&format!("INSERT INTO events VALUES {row}")).unwrap();
+    }
+    db
+}
+
+fn ingest_span_batches(dir: &TempDirGuard, key_ring: Option<KeyRing>) {
+    let mut cfg = DbConfig::new(&dir.0);
+    // Reach the background flush that moves the replay position of the views, and stay below
+    // the number of batches after which a view writes its state file.
+    cfg.span_memtable_flush_rows = 10;
+    cfg.key_ring = key_ring;
+    let db = TrajectDb::open(cfg).unwrap();
+    db.query(
+        "CREATE MATERIALIZED VIEW span_mv ENGINE = AggregatingMergeTree() ORDER BY model AS \
+         SELECT model, count() AS cnt FROM spans GROUP BY model",
+    )
+    .unwrap();
+    for batch in 0..5u8 {
+        let spans = (0..3u8)
+            .map(|n| Span {
+                trace_id: TraceId([batch * 10 + n + 1; 16]),
+                span_id: SpanId([batch * 10 + n + 1; 8]),
+                name: "s".into(),
+                model: "m1".into(),
+                start_ns: 1_765_700_000_000_000_000 + u64::from(batch * 10 + n),
+                end_ns: 1_765_700_000_000_000_500 + u64::from(batch * 10 + n),
+                ..Default::default()
+            })
+            .collect();
+        db.ingest_spans(spans).unwrap();
+    }
+    let position = dir.0.join("mv_watermark.lsn");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline
+        && fs::read_to_string(&position)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            < 10
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+const READ_SPAN_MV: &str = "SELECT model, cnt FROM span_mv";
+
+#[test]
+fn mv_wal_midfile_payload_corruption_marks_view_incomplete_instead_of_silent_truncation() {
+    let dir = TempDirGuard::new("tdb_mv_wal_midfile");
+    ingest_span_batches(&dir, None);
+    damage_mv_wal_frame(&dir, "span_mv", 1);
+    for open in ["first open", "second open"] {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        assert_eq!(
+            db.query("SELECT count() FROM spans").unwrap().rows,
+            vec![vec![json::JsonValue::Int(15)]],
+            "{open}"
+        );
+        assert_refuses_reads(&db, READ_SPAN_MV, open);
+        assert_eq!(quarantined_files(&dir, "span_mv", "wal"), 1, "{open}");
+    }
+}
+
+#[test]
+fn mv_wal_midfile_length_overrun_with_keyring_fails_closed() {
+    let dir = TempDirGuard::new("tdb_mv_wal_overrun");
+    let key_ring = KeyRing::new(1, [0x5A; 32]);
+    ingest_span_batches(&dir, Some(key_ring.clone()));
+    let path = mv_file(&dir, "span_mv", "wal");
+    let mut raw = fs::read(&path).unwrap();
+    let second = mv_wal_frames(&raw)[1];
+    raw[second + 8..second + 12].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+    fs::write(&path, &raw).unwrap();
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.key_ring = Some(key_ring);
+    assert!(TrajectDb::open(cfg).is_err(), "a damaged log with a master key must stop the open");
+    assert_eq!(fs::read(&path).unwrap(), raw, "the damaged log must stay as it was");
+}
+
+#[test]
+fn mv_wal_genuine_torn_tail_still_recovers_positive_control() {
+    let dir = TempDirGuard::new("tdb_mv_wal_torn");
+    ingest_span_batches(&dir, None);
+    let path = mv_file(&dir, "span_mv", "wal");
+    let intact = fs::read(&path).unwrap();
+    // A partial header, a frame without its end, and a file that grew before its data came.
+    let last = *mv_wal_frames(&intact).last().unwrap();
+    for tail in [&[1, 2, 3, 4, 5][..], &intact[last..intact.len() - 3], &[0; 4096]] {
+        fs::write(&path, [&intact[..], tail].concat()).unwrap();
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        assert_eq!(
+            db.query(READ_SPAN_MV).unwrap().rows,
+            vec![vec![text("m1"), json::JsonValue::Int(15)]],
+            "tail of {} bytes",
+            tail.len()
+        );
+        assert_eq!(quarantined_files(&dir, "span_mv", "wal"), 0);
+    }
+}
+
+#[test]
+fn scores_mv_corrupt_plaintext_checkpoint_marks_incomplete_and_refuses_reads() {
+    let dir = TempDirGuard::new("tdb_mv_score_state");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        db.query(SC_MV_DDL).unwrap();
+        post_score(&db, &score_json("s1", 0.5, 1_000));
+        post_score(&db, &score_json("s2", 1.0, 1_000));
+        db.flush().unwrap();
+        assert_eq!(query_sc_mv(&db), (2, 1.5));
+    }
+    damage_mv_checkpoint(&dir, "sc_mv");
+    let read = "SELECT name, countMerge(c) FROM sc_mv GROUP BY name";
+    for open in ["first open", "second open"] {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        assert_refuses_reads(&db, read, open);
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    // New scores do not lift the refusal, and neither does a restart after them.
+    post_score(&db, &score_json("s3", 2.0, 1_000));
+    assert_refuses_reads(&db, read, "after another score");
+    let rebuild = SC_MV_DDL
+        .replace("CREATE MATERIALIZED", "CREATE OR REPLACE MATERIALIZED")
+        .replace("ORDER BY name", "ORDER BY name POPULATE");
+    db.query(&rebuild).unwrap();
+    assert_eq!(query_sc_mv(&db), (3, 3.5));
+    drop(db);
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    assert_eq!(query_sc_mv(&db), (3, 3.5));
+}
+
+/// A rebuild from the table would leave out the updated row and count the row from before the
+/// view, so the view refuses reads and is not rebuilt by itself.
+#[test]
+fn custom_table_mv_corrupt_checkpoint_refuses_reads_until_rebuilt() {
+    let dir = TempDirGuard::new("tdb_mv_custom_state");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        db.query("CREATE TABLE events (k String, v Int64) ENGINE = MergeTree ORDER BY k").unwrap();
+        db.query("INSERT INTO events VALUES ('before', 5)").unwrap();
+        db.query(&format!("CREATE {EVENTS_MV} {EVENTS_SELECT}")).unwrap();
+        db.query("INSERT INTO events VALUES ('a', 10), ('b', 7)").unwrap();
+        db.query("ALTER TABLE events UPDATE v = 11 WHERE k = 'a'").unwrap();
+        db.flush().unwrap();
+        assert_eq!(
+            db.query(READ_EVENTS_MV).unwrap().rows,
+            vec![events_row("a", 1, 10.0), events_row("b", 1, 7.0)]
+        );
+    }
+    damage_mv_checkpoint(&dir, "mv_events");
+    for open in ["first open", "second open"] {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        assert_refuses_reads(&db, READ_EVENTS_MV, open);
+        assert_eq!(quarantined_files(&dir, "mv_events", "bin"), 1, "{open}");
+        db.query("INSERT INTO events VALUES ('c', 1)").unwrap();
+        assert_refuses_reads(&db, READ_EVENTS_MV, open);
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    db.query(&format!("CREATE OR REPLACE {EVENTS_MV} POPULATE {EVENTS_SELECT}")).unwrap();
+    let rebuilt = vec![
+        events_row("a", 1, 11.0),
+        events_row("b", 1, 7.0),
+        events_row("before", 1, 5.0),
+        events_row("c", 2, 2.0),
+    ];
+    assert_eq!(db.query(READ_EVENTS_MV).unwrap().rows, rebuilt);
+    drop(db);
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    assert_eq!(db.query(READ_EVENTS_MV).unwrap().rows, rebuilt);
+}
+
+#[test]
+fn custom_table_mv_damaged_wal_keeps_checkpoint_and_exact_totals() {
+    for damaged in ["first frame", "second frame", "file header"] {
+        let dir = TempDirGuard::new("tdb_mv_custom_wal");
+        drop(events_with_logged_inserts(&dir));
+        match damaged {
+            "first frame" => damage_mv_wal_frame(&dir, "mv_events", 0),
+            "second frame" => damage_mv_wal_frame(&dir, "mv_events", 1),
+            _ => {
+                let path = mv_file(&dir, "mv_events", "wal");
+                let mut raw = fs::read(&path).unwrap();
+                raw[0] ^= 0xFF;
+                fs::write(&path, raw).unwrap();
+            }
+        }
+        let exact = vec![events_row("a", 2, 30.0), events_row("b", 2, 8.0), events_row("c", 1, 3.0)];
+        for open in 1..=2 {
+            let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+            assert_eq!(db.query(READ_EVENTS_MV).unwrap().rows, exact, "{damaged}, open {open}");
+            assert_eq!(quarantined_files(&dir, "mv_events", "wal"), 1);
+        }
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        db.query("INSERT INTO events VALUES ('c', 4)").unwrap();
+        drop(db);
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        assert_eq!(
+            db.query(READ_EVENTS_MV).unwrap().rows[2],
+            events_row("c", 2, 7.0),
+            "{damaged}, after another insert"
+        );
+    }
+}
+
+#[test]
+fn custom_table_mv_damaged_wal_after_update_or_delete_refuses_reads() {
+    for change in [
+        "ALTER TABLE events UPDATE v = 100 WHERE k = 'b'",
+        "ALTER TABLE events DELETE WHERE k = 'b'",
+        "DELETE FROM events WHERE k = 'b'",
+        "TRUNCATE TABLE events",
+    ] {
+        let dir = TempDirGuard::new("tdb_mv_custom_wal_changed");
+        let db = events_with_logged_inserts(&dir);
+        db.query(change).unwrap();
+        drop(db);
+        damage_mv_wal_frame(&dir, "mv_events", 0);
+        for open in 1..=3 {
+            let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+            assert_refuses_reads(&db, READ_EVENTS_MV, &format!("{change}, open {open}"));
+            if open == 2 {
+                // Later rows do not close the gap.
+                db.query("INSERT INTO events VALUES ('d', 1)").unwrap();
+            }
+        }
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        db.query(&format!("CREATE OR REPLACE {EVENTS_MV} POPULATE {EVENTS_SELECT}")).unwrap();
+        let base = db
+            .query("SELECT k, count() AS cnt, sum(v) AS total FROM events GROUP BY k ORDER BY k")
+            .unwrap()
+            .rows;
+        let view = db.query(READ_EVENTS_MV).unwrap().rows;
+        assert_eq!(view.len(), base.len(), "{change}");
+        for (v, b) in view.iter().zip(&base) {
+            assert_eq!(v[0], b[0], "{change}");
+            assert_eq!(v[1].as_i64(), b[1].as_i64(), "{change}");
+            assert_eq!(v[2].as_f64(), b[2].as_f64(), "{change}");
+        }
+    }
+}
+
+#[test]
+fn read_only_open_with_damaged_mv_wal_refuses_only_that_view() {
+    let dir = TempDirGuard::new("tdb_mv_read_only");
+    {
+        let db = events_with_logged_inserts(&dir);
+        db.query(SC_MV_DDL).unwrap();
+        for (id, value) in [("s1", 0.5), ("s2", 1.0), ("s3", 2.0)] {
+            post_score(&db, &score_json(id, value, 1_000));
+        }
+    }
+    let read_only = || {
+        let mut cfg = DbConfig::new(&dir.0);
+        cfg.read_only = true;
+        TrajectDb::open(cfg)
+    };
+    let tables = |db: &TrajectDb| {
+        ["scores", "events"].map(|t| db.query(&format!("SELECT count() FROM {t}")).unwrap().rows)
+    };
+    let healthy = {
+        let db = read_only().unwrap();
+        assert_eq!(query_sc_mv(&db), (3, 3.5));
+        tables(&db)
+    };
+    damage_mv_wal_frame(&dir, "sc_mv", 1);
+    let files = || -> Vec<(PathBuf, Vec<u8>)> {
+        let mut files: Vec<_> = fs::read_dir(dir.0.join("mv_states"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.is_file())
+            .map(|p| (p.clone(), fs::read(p).unwrap()))
+            .collect();
+        files.sort();
+        files
+    };
+    let before = files();
+    let db = read_only().expect("a damaged frame must not stop a read-only open");
+    assert_refuses_reads(&db, "SELECT name, countMerge(c) FROM sc_mv GROUP BY name", "read-only");
+    assert_eq!(db.query(READ_EVENTS_MV).unwrap().rows.len(), 3);
+    assert_eq!(tables(&db), healthy);
+    drop(db);
+    assert_eq!(files(), before, "a read-only open writes nothing");
+
+    damage_mv_checkpoint(&dir, "sc_mv");
+    assert!(read_only().is_err(), "a damaged state file still stops a read-only open");
 }
 
 #[test]

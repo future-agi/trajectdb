@@ -5889,7 +5889,8 @@ fn test_multiraft_refused_bad_input_phrases_do_not_halt_and_survive_restart() {
             "branches/merge with {phrase:?} must advance commit_index past {before_merge}"
         );
 
-        // 2. DELETE /v1/namespaces/<encoded> (admin key)
+        // 2. DELETE /v1/namespaces/<encoded> (admin key): the leader refuses the invalid name
+        // before the log.
         let before_ns = max_commit_index(&nodes);
         let ns_receipt = router
             .propose_local_http_write_quorum(
@@ -5910,9 +5911,10 @@ fn test_multiraft_refused_bad_input_phrases_do_not_halt_and_survive_restart() {
             Some(400),
             "DELETE /v1/namespaces/{encoded} must return HTTP 400"
         );
-        assert!(
-            ns_receipt.index > before_ns && max_commit_index(&nodes) > before_ns,
-            "DELETE /v1/namespaces/{encoded} must advance commit_index past {before_ns}"
+        assert_eq!(
+            max_commit_index(&nodes),
+            before_ns,
+            "DELETE /v1/namespaces/{encoded} must not enter the Raft log"
         );
 
         // 3. ALTER TABLE scores DELETE WHERE name = '<phrase>'
@@ -6028,11 +6030,42 @@ fn test_multiraft_missing_name_phrases_leader_continues_and_repairs_followers() 
         "PROVE TRACE 'key ring is locked'",
     ];
     let statements = [
-        "SYSTEM RELOAD DICTIONARY 'read-only replica'",
-        "SYSTEM RELOAD DICTIONARY 'key ring is locked'",
+        "OPTIMIZE TABLE \"read-only replica\"",
+        "OPTIMIZE TABLE \"key ring is locked\"",
+    ];
+    let refresh_statements = [
         "REFRESH MATERIALIZED VIEW 'read-only replica'",
         "REFRESH MATERIALIZED VIEW 'keyring is locked'",
     ];
+    // The leader looks up the dictionary of a reload before the append.
+    let assert_reloads_refused_before_log =
+        |router: &ShardLeaderRouter, leader: &MultiRaftClusterNode| {
+            for name in ["read-only replica", "key ring is locked"] {
+                let before_commit = leader.shard_status(0).unwrap().commit_index;
+                let body = format!(r#"{{"query":"SYSTEM RELOAD DICTIONARY '{name}'"}}"#);
+                let err = router
+                    .propose_local_http_write_quorum(
+                        0,
+                        "POST".into(),
+                        "/api/v1/query".into(),
+                        String::new(),
+                        body.as_bytes(),
+                        admin_headers(),
+                        None,
+                        Duration::from_secs(5),
+                    )
+                    .expect_err("the reload of a missing dictionary must be refused");
+                assert!(
+                    matches!(&err, DbError::NotFound(m) if m.contains(name)),
+                    "expected NotFound for the reload of {name:?}, got {err:?}"
+                );
+                assert_eq!(
+                    leader.shard_status(0).unwrap().commit_index,
+                    before_commit,
+                    "the reload of {name:?} must not enter the Raft log"
+                );
+            }
+        };
 
     // Part 1 (apply level 3): leader shares proposer-side refusals so nobody stops and no
     // snapshot copy is sent.
@@ -6040,6 +6073,7 @@ fn test_multiraft_missing_name_phrases_leader_continues_and_repairs_followers() 
         let dir = make_temp_dir("missing_name_phrases_level3");
         let (nodes, dbs, router) = spawn_three_node_shard_from_dirs(&dir, None, true);
         let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+        assert_reloads_refused_before_log(&router, &nodes[leader_idx]);
 
         for sql in &statements {
             let before_commit = nodes[leader_idx].shard_status(0).unwrap().commit_index;
@@ -6072,6 +6106,34 @@ fn test_multiraft_missing_name_phrases_leader_continues_and_repairs_followers() 
                 receipt.index > before_commit
                     && nodes[leader_idx].shard_status(0).unwrap().commit_index > before_commit,
                 "level 3 missing-name statement `{sql}` must advance commit_index past {before_commit}"
+            );
+        }
+
+        for sql in &refresh_statements {
+            let before_commit = nodes[leader_idx].shard_status(0).unwrap().commit_index;
+            let body = format!(
+                r#"{{"query":{}}}"#,
+                JsonValue::String((*sql).to_string()).to_canonical_string()
+            );
+            assert!(
+                router
+                    .propose_local_http_write_quorum(
+                        0,
+                        "POST".into(),
+                        "/api/v1/query".into(),
+                        String::new(),
+                        body.as_bytes(),
+                        admin_headers(),
+                        None,
+                        Duration::from_secs(5),
+                    )
+                    .is_err(),
+                "missing materialized view must be refused before the log"
+            );
+            assert_eq!(
+                nodes[leader_idx].shard_status(0).unwrap().commit_index,
+                before_commit,
+                "missing materialized view must not advance commit_index"
             );
         }
 
@@ -6165,6 +6227,35 @@ fn test_multiraft_missing_name_phrases_leader_continues_and_repairs_followers() 
             nodes[leader_idx].shard_status(0).unwrap().commit_index,
             before_commit,
             "leader-local missing-name statement `{sql}` must leave commit_index unchanged"
+        );
+    }
+
+    assert_reloads_refused_before_log(&router, &nodes[leader_idx]);
+    for sql in &refresh_statements {
+        let before_commit = nodes[leader_idx].shard_status(0).unwrap().commit_index;
+        let body = format!(
+            r#"{{"query":{}}}"#,
+            JsonValue::String((*sql).to_string()).to_canonical_string()
+        );
+        assert!(
+            router
+                .propose_local_http_write_quorum(
+                    0,
+                    "POST".into(),
+                    "/api/v1/query".into(),
+                    String::new(),
+                    body.as_bytes(),
+                    admin_headers(),
+                    None,
+                    Duration::from_secs(5),
+                )
+                .is_err(),
+            "missing materialized view must be refused at apply level 2 before the log"
+        );
+        assert_eq!(
+            nodes[leader_idx].shard_status(0).unwrap().commit_index,
+            before_commit,
+            "missing materialized view must not advance commit_index at level 2"
         );
     }
 
@@ -14253,5 +14344,88 @@ fn test_level3_prepared_statement_empty_name_three_servers() {
             vec!["keep".to_string()],
             "replica {i}: EXECUTE '' must leave identical rows across all 3 servers"
         );
+    }
+}
+
+/// `REFRESH` of a view that apply would not find is refused before the log at every apply level;
+/// names that apply accepts still work.
+#[test]
+fn refresh_of_a_missing_view_is_refused_before_the_log() {
+    for level in 1..=APPLY_LEVEL_MAX {
+        let dir = make_temp_dir(&format!("refresh_missing_l{level}"));
+        let (nodes, dbs, router) =
+            spawn_three_node_shard_from_dirs_with_apply_level_max(&dir, None, true, Some(level));
+        let (leader, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(10));
+        let ddl = |sql: &str| {
+            router.propose_cmd_with_failover(
+                0,
+                &MultiRaftCmd::execute_ddl(0, sql.to_string(), None),
+                None,
+                Duration::from_secs(10),
+            )
+        };
+        let http = |sql: &str| {
+            let body = format!(
+                r#"{{"query":{}}}"#,
+                JsonValue::String(sql.to_string()).to_canonical_string()
+            );
+            router.propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/api/v1/query".into(),
+                String::new(),
+                body.as_bytes(),
+                BTreeMap::from([
+                    ("x-api-key".into(), "key_admin_super".into()),
+                    ("content-type".into(), "application/json".into()),
+                ]),
+                None,
+                Duration::from_secs(10),
+            )
+        };
+        for sql in [
+            "CREATE MATERIALIZED VIEW m AS SELECT 1 AS x",
+            "CREATE TABLE src (id Int64, v Int64) ENGINE = MergeTree ORDER BY id",
+            "CREATE MATERIALIZED VIEW mv_inc ENGINE = SummingMergeTree ORDER BY id AS SELECT id, sum(v) AS v FROM src GROUP BY id",
+        ] {
+            ddl(sql).unwrap_or_else(|e| panic!("level {level}: {sql}: {e:?}"));
+        }
+        for sql in ["REFRESH MATERIALIZED VIEW M", "REFRESH MATERIALIZED VIEW default.m"] {
+            ddl(sql).unwrap_or_else(|e| panic!("level {level}: {sql}: {e:?}"));
+        }
+        let log_end = || nodes[leader].shard_status(0).unwrap().commit_index;
+        for sql in [
+            "REFRESH MATERIALIZED VIEW no_such_view",
+            "REFRESH MATERIALIZED VIEW default.no_such_view",
+            "REFRESH MATERIALIZED VIEW other_db.v",
+            "REFRESH MATERIALIZED VIEW mv_inc",
+            "EXPLAIN ANALYZE REFRESH MATERIALIZED VIEW no_such_view",
+        ] {
+            let before = log_end();
+            for (via, result) in [("ddl", ddl(sql)), ("http", http(sql))] {
+                assert!(
+                    matches!(result, Err(DbError::NotFound(_))),
+                    "level {level} {via}: {sql}: {result:?}"
+                );
+            }
+            assert_eq!(log_end(), before, "level {level}: {sql} reached the log");
+        }
+        propose_span_and_verify_all_three(
+            &nodes,
+            &dbs,
+            &router,
+            "00000000000000000000000000000932",
+            "0000000000000932",
+            "after_refused_refresh",
+        );
+        for (i, node) in nodes.iter().enumerate() {
+            assert!(!dbs[i].is_multi_raft_apply_halted(), "level {level}: node {i} halted");
+            assert_eq!(node.shard_status(0).unwrap().snapshot_index, 0, "level {level}: node {i}");
+        }
+        for node in &nodes {
+            node.stop();
+        }
+        drop((nodes, dbs, router));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

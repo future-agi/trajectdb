@@ -38,7 +38,7 @@ use crate::codec::lz4;
 use crate::crypto::aead::{is_aead_envelope, validate_named_key_name, zeroize_bytes, KeyRing};
 use crate::crypto::crc32c::{crc32c, crc32c_append};
 use crate::error::{DbError, Result};
-use crate::model::ids::{now_unix_nanos, TraceId};
+use crate::model::ids::now_unix_nanos;
 use crate::model::span::{
     cmp_epoch_f64_with_ns, epoch_i64_to_ns, epoch_u64_to_ns, parse_timestamp_str_to_ns,
 };
@@ -5403,16 +5403,30 @@ struct FlatI64Set {
 
 impl FlatI64Set {
     const EMPTY: i64 = i64::MIN;
+    const SLOT_BYTES: usize = std::mem::size_of::<i64>();
+
+    /// Slot count of a set that [`Self::with_capacity`] sizes for `est` values.
+    #[inline]
+    fn slots_for(est: usize) -> usize {
+        (est.saturating_mul(2)).max(16).next_power_of_two()
+    }
 
     #[inline]
     fn with_capacity(est: usize) -> Self {
-        let cap = (est.saturating_mul(2)).max(16).next_power_of_two();
+        let cap = Self::slots_for(est);
         Self {
             slots: vec![Self::EMPTY; cap],
             mask: cap - 1,
             len: 0,
             has_min: false,
         }
+    }
+
+    /// [`Self::with_capacity`] that first charges the table to `mem`.
+    #[inline]
+    fn with_capacity_charged(est: usize, mem: &CtAtomicMemGuard) -> Result<Self> {
+        mem.reserve(Self::slots_for(est) * Self::SLOT_BYTES)?;
+        Ok(Self::with_capacity(est))
     }
 
     #[inline]
@@ -5423,6 +5437,38 @@ impl FlatI64Set {
             len: 0,
             has_min: false,
         }
+    }
+
+    /// Bytes of the slot table, which is what the `_charged` methods charge.
+    #[inline]
+    fn slot_bytes(&self) -> usize {
+        self.slots.len() * Self::SLOT_BYTES
+    }
+
+    /// [`Self::insert`] that charges the slot table to `mem`. Only an insert that grows the table
+    /// touches `mem`.
+    #[inline(always)]
+    fn insert_charged(&mut self, v: i64, mem: &CtAtomicMemGuard) -> Result<()> {
+        // Same growth rule as `insert`. `EMPTY` is kept in `has_min` and needs no slot.
+        let grows = v != Self::EMPTY
+            && (self.slots.is_empty() || (self.len + 1) * 3 >= self.slots.len() * 2);
+        if grows {
+            return self.insert_growing_charged(v, mem);
+        }
+        self.insert(v);
+        Ok(())
+    }
+
+    /// Insert `v` into a set whose table is about to grow. The new table is charged before it is
+    /// allocated and the old one is given back after the values have moved, so both count while
+    /// both exist.
+    #[cold]
+    fn insert_growing_charged(&mut self, v: i64, mem: &CtAtomicMemGuard) -> Result<()> {
+        let old_bytes = self.slot_bytes();
+        mem.reserve((old_bytes * 2).max(16 * Self::SLOT_BYTES))?;
+        self.insert(v);
+        mem.release(old_bytes);
+        Ok(())
     }
 
     #[inline(always)]
@@ -5560,6 +5606,18 @@ impl FlatI64Set {
                 self.insert(v);
             }
         }
+    }
+
+    /// [`Self::merge_from`] that charges table growth to `mem` like [`Self::insert_charged`].
+    #[inline]
+    fn merge_from_charged(&mut self, other: &Self, mem: &CtAtomicMemGuard) -> Result<()> {
+        self.has_min |= other.has_min;
+        for &v in &other.slots {
+            if v != Self::EMPTY {
+                self.insert_charged(v, mem)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -7522,27 +7580,75 @@ fn epoch_i64_to_hour_of_day(v: i64) -> i64 {
     ts_sec.rem_euclid(86_400) / 3_600
 }
 
+/// [`is_valid_utc_sec_tail`], where a zero offset (`+00:00`, `+0000`, `+00`, or the same with `-`)
+/// may stand in place of `Z`.
+#[inline]
+fn is_valid_utc_or_zero_offset_sec_tail(tail: &[u8]) -> bool {
+    if is_valid_utc_sec_tail(tail) {
+        return true;
+    }
+    let Some(sign_pos) = tail.iter().position(|c| matches!(c, b'+' | b'-')) else {
+        return false;
+    };
+    let (sec, offset) = tail.split_at(sign_pos);
+    matches!(&offset[1..], b"00:00" | b"0000" | b"00")
+        && sec.last().is_some_and(u8::is_ascii_digit)
+        && is_valid_utc_sec_tail(sec)
+}
+
+/// Extract the UTC hour-of-day (`0..=23`) from a UTF-8 timestamp byte slice (ISO-8601 or epoch int
+/// string), aligned with the row evaluator: an offset is applied, a date without a time is
+/// midnight, and text that is not a valid timestamp gives `None`.
+///
+/// Valid UTC text, with or without a zero offset, gives its written hour for every year, also
+/// outside the `i64` nanosecond range.
+/// Inside a replicated-log statement ([`ct_int_expr_legacy`]) any text with date-time separators
+/// gives the hour it writes, so an entry applies the same way on every replica and version.
 #[inline]
 fn timestamp_bytes_to_hour_of_day(b: &[u8]) -> Option<i64> {
-    if b.len() >= 19
+    let two_digits = |i: usize| -> Option<u32> {
+        (b[i].is_ascii_digit() && b[i + 1].is_ascii_digit())
+            .then(|| u32::from(b[i] - b'0') * 10 + u32::from(b[i + 1] - b'0'))
+    };
+    let has_datetime_separators = b.len() >= 19
         && b[4] == b'-'
         && b[7] == b'-'
         && (b[10] == b' ' || b[10] == b'T')
         && b[13] == b':'
-        && b[16] == b':'
-        && b[11].is_ascii_digit()
-        && b[12].is_ascii_digit()
+        && b[16] == b':';
+    if has_datetime_separators
+        && let (Some(century), Some(yy), Some(month), Some(day), Some(hour), Some(minute)) = (
+            two_digits(0),
+            two_digits(2),
+            two_digits(5),
+            two_digits(8),
+            two_digits(11),
+            two_digits(14),
+        )
+        && (1..=days_in_month_ct(i64::from(century * 100 + yy), month)).contains(&day)
+        && hour <= 23
+        && minute <= 59
+        && is_valid_utc_or_zero_offset_sec_tail(&b[17..])
     {
-        let h = ((b[11] - b'0') as i64) * 10 + ((b[12] - b'0') as i64);
-        if (0..=23).contains(&h) {
-            return Some(h);
-        }
+        return Some(i64::from(hour));
+    }
+    let written_hour_rule = ct_int_expr_legacy();
+    if written_hour_rule
+        && has_datetime_separators
+        && let Some(hour) = two_digits(11)
+        && hour <= 23
+    {
+        return Some(i64::from(hour));
     }
     let s = std::str::from_utf8(b).ok()?.trim();
     if let Ok(iv) = s.parse::<i64>() {
         return Some(epoch_i64_to_hour_of_day(iv));
     }
-    None
+    if written_hour_rule {
+        return None;
+    }
+    let ns = crate::query::executor::parse_iso_str_to_unix_ns_signed(s)?;
+    Some(ns.div_euclid(1_000_000_000).rem_euclid(86_400) / 3_600)
 }
 
 fn json_value_to_hour_of_day_with_scale(v: &JsonValue, scale: FastTsScale) -> Option<i64> {
@@ -7597,6 +7703,33 @@ struct WalSegmentCommit {
 const DEFAULT_AUTO_FLUSH_WAL_FRAMES: usize = 1024;
 /// Auto-flush threshold in raw WAL bytes (32 MiB to prevent segment fragmentation on wide tables like `traces`).
 const DEFAULT_AUTO_FLUSH_WAL_BYTES: u64 = 32 * 1024 * 1024;
+/// While automatic flushes keep failing, only the first failure and every one whose number is a
+/// multiple of this is logged.
+const AUTO_FLUSH_FAILURE_LOG_INTERVAL: u64 = 1024;
+/// Auto-flush threshold in estimated heap bytes of one table's memtable. Parsed JSON can take
+/// many times the memory of its text, which the WAL threshold measures.
+const DEFAULT_MEMTABLE_MAX_HEAP_BYTES: u64 = 256 * 1024 * 1024;
+/// Limit of the estimated heap bytes of all memtables of a store, on a host with enough memory
+/// (see [`default_store_memtable_max_heap_bytes`]).
+const DEFAULT_STORE_MEMTABLE_MAX_HEAP_BYTES: u64 = 1024 * 1024 * 1024;
+/// The store limit is checked once more than this many estimated bytes were added since the last
+/// check.
+const DEFAULT_STORE_MEMTABLE_CHECK_STEP_BYTES: u64 = 16 * 1024 * 1024;
+/// Most memtables that one store-wide pass flushes. It bounds the time that the INSERT which runs
+/// the pass is held up when the memory is spread over many small tables; the next INSERT goes on.
+const STORE_MEMTABLE_PASS_MAX_FLUSHES: usize = 32;
+/// A store-wide pass ends when all memtables that it can still flush hold less than this part of
+/// the store limit together. That is so only while tables that cannot be flushed now hold most of
+/// the memory: the other tables then collect some rows before they are flushed again.
+const STORE_MEMTABLE_PASS_MIN_SHARE: u64 = 16;
+/// After an automatic flush of a table failed, the store-wide pass leaves the table alone for
+/// this long.
+const AUTO_FLUSH_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The smaller of [`DEFAULT_STORE_MEMTABLE_MAX_HEAP_BYTES`] and a quarter of the host memory.
+fn default_store_memtable_max_heap_bytes() -> u64 {
+    DEFAULT_STORE_MEMTABLE_MAX_HEAP_BYTES.min(detect_host_ram_bytes() as u64 / 4)
+}
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -9127,6 +9260,381 @@ fn variant_matching_member<'a>(
     })
 }
 
+/// Inclusive range of the whole numbers that a column of type `ty` can hold, or `None` for a
+/// type that stores none. `DateTime` columns hold epoch numbers. A `Decimal` column keeps a whole
+/// number with many digits as an integer, whatever its precision is.
+fn held_int_range(ty: &CustomColType) -> Option<(i128, i128)> {
+    Some(match ty {
+        CustomColType::Int8 => (i8::MIN.into(), i8::MAX.into()),
+        CustomColType::Int16 => (i16::MIN.into(), i16::MAX.into()),
+        CustomColType::Int32 => (i32::MIN.into(), i32::MAX.into()),
+        CustomColType::Int64
+        | CustomColType::Date
+        | CustomColType::Date32
+        | CustomColType::DateTime(_)
+        | CustomColType::DateTime64(_)
+        | CustomColType::DateTime64Tz(_, _)
+        | CustomColType::Decimal { .. } => (i64::MIN.into(), i64::MAX.into()),
+        CustomColType::UInt8 => (0, u8::MAX.into()),
+        CustomColType::UInt16 => (0, u16::MAX.into()),
+        CustomColType::UInt32 => (0, u32::MAX.into()),
+        CustomColType::UInt64 => (0, u64::MAX.into()),
+        CustomColType::UInt128 => (0, i128::MAX),
+        CustomColType::Int128 | CustomColType::Json | CustomColType::Dynamic => {
+            (i128::MIN, i128::MAX)
+        }
+        _ => return None,
+    })
+}
+
+/// Longest text in bytes that a column of type `ty` can hold (`usize::MAX` without a limit), or
+/// `None` for a type that stores no text. Numbers that do not fit a JSON number and `Decimal`
+/// values with more than 15 digits are stored as text, and dates can be.
+fn held_text_len(ty: &CustomColType) -> Option<usize> {
+    match ty {
+        CustomColType::FixedString(n) => Some(*n),
+        CustomColType::Enum8(entries) => entries.iter().map(|(name, _)| name.len()).max(),
+        CustomColType::Enum16(entries) => entries.iter().map(|(name, _)| name.len()).max(),
+        CustomColType::UInt64 => Some(20),
+        CustomColType::UInt128 => Some(39),
+        CustomColType::Int128 => Some(40),
+        CustomColType::String
+        | CustomColType::Decimal { .. }
+        | CustomColType::Uuid
+        | CustomColType::IPv4
+        | CustomColType::IPv6
+        | CustomColType::Date
+        | CustomColType::Date32
+        | CustomColType::DateTime(_)
+        | CustomColType::DateTime64(_)
+        | CustomColType::DateTime64Tz(_, _)
+        | CustomColType::Json
+        | CustomColType::Dynamic
+        | CustomColType::AggregateFunction(_)
+        | CustomColType::SimpleAggregateFunction(_) => Some(usize::MAX),
+        _ => None,
+    }
+}
+
+/// Whether a column of type `ty` holds text of any content, which a number, list or map type
+/// decodes when it reads it.
+fn holds_free_text(ty: &CustomColType) -> bool {
+    matches!(
+        ty,
+        CustomColType::String
+            | CustomColType::FixedString(_)
+            | CustomColType::Uuid
+            | CustomColType::IPv4
+            | CustomColType::IPv6
+            | CustomColType::Enum8(_)
+            | CustomColType::Enum16(_)
+            | CustomColType::Json
+            | CustomColType::Dynamic
+            | CustomColType::AggregateFunction(_)
+            | CustomColType::SimpleAggregateFunction(_)
+    )
+}
+
+/// Whether reading the fractional numbers of a column of type `old` as `new` can lose digits.
+fn float_type_change_can_cut(old: &CustomColType, new: &CustomColType) -> bool {
+    match (old, new) {
+        (_, CustomColType::Float64) => false,
+        (CustomColType::Float32, CustomColType::Float32) => false,
+        (
+            CustomColType::Decimal { precision: old_p, scale: old_s },
+            CustomColType::Decimal { precision, scale },
+        ) => old_p > precision || old_s > scale,
+        (
+            CustomColType::Float32
+            | CustomColType::Float64
+            | CustomColType::Decimal { .. }
+            | CustomColType::Json
+            | CustomColType::Dynamic,
+            _,
+        ) => true,
+        _ => false,
+    }
+}
+
+/// Types that together hold what a `Variant` of `members` can hold. A value of a kind without a
+/// member is stored unchanged, so for each such kind any value of it can be there.
+fn variant_held_types(members: &[CustomColType]) -> Vec<CustomColType> {
+    let any = || Box::new(CustomColType::Dynamic);
+    let mut held = members.to_vec();
+    for (value, ty) in [
+        (JsonValue::Int(0), CustomColType::Int64),
+        (JsonValue::Float(0.5), CustomColType::Float64),
+        (JsonValue::String(String::new()), CustomColType::String),
+        (JsonValue::Array(Vec::new()), CustomColType::Array(any())),
+        (
+            JsonValue::Object(BTreeMap::new()),
+            CustomColType::Map(Box::new(CustomColType::String), any()),
+        ),
+    ] {
+        if variant_matching_member(members, &value).is_none() {
+            held.push(ty);
+        }
+    }
+    held
+}
+
+/// Whether a list or map type has fractional numbers in it. As text, such a list loses `NaN` and
+/// infinity.
+fn holds_floats_in_container(ty: &CustomColType) -> bool {
+    match ty {
+        CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+            holds_floats_in_container(inner)
+        }
+        CustomColType::Vector(_) => true,
+        CustomColType::Array(_) | CustomColType::Tuple(_) | CustomColType::Map(_, _) => {
+            contains_ieee_float_col(ty) || any_list_element(ty, holds_floats_in_container)
+        }
+        _ => false,
+    }
+}
+
+fn any_list_element(ty: &CustomColType, test: fn(&CustomColType) -> bool) -> bool {
+    match ty {
+        CustomColType::Map(_, value) => test(value),
+        _ => held_list_elements(ty).iter().any(test),
+    }
+}
+
+/// The names of an enum type.
+fn enum_names(ty: &CustomColType) -> Option<Vec<&str>> {
+    match ty {
+        CustomColType::Enum8(entries) => Some(entries.iter().map(|(n, _)| n.as_str()).collect()),
+        CustomColType::Enum16(entries) => Some(entries.iter().map(|(n, _)| n.as_str()).collect()),
+        _ => None,
+    }
+}
+
+/// Element types of the lists that a column of type `ty` can hold.
+fn held_list_elements(ty: &CustomColType) -> &[CustomColType] {
+    match ty {
+        CustomColType::Array(elem) => std::slice::from_ref(&**elem),
+        CustomColType::Tuple(elems) => elems,
+        CustomColType::Vector(_) => &[CustomColType::Float64],
+        _ if holds_free_text(ty) => &[CustomColType::Dynamic],
+        _ => &[],
+    }
+}
+
+/// Value type of the maps that a column of type `ty` can hold. Map keys are stored unchanged.
+fn held_map_value(ty: &CustomColType) -> Option<&CustomColType> {
+    match ty {
+        CustomColType::Map(_, value) => Some(value),
+        _ if holds_free_text(ty) => Some(&CustomColType::Dynamic),
+        _ => None,
+    }
+}
+
+/// Whether the element types of a list, taken position by position for a tuple, satisfy `cuts`.
+fn any_list_element_pair(
+    old: &CustomColType,
+    new: &CustomColType,
+    cuts: fn(&CustomColType, &CustomColType) -> bool,
+) -> bool {
+    match (old, new) {
+        (CustomColType::Tuple(olds), CustomColType::Tuple(news)) => {
+            olds.iter().zip(news).any(|(o, n)| cuts(o, n))
+        }
+        _ => held_list_elements(old)
+            .iter()
+            .any(|o| held_list_elements(new).iter().any(|n| cuts(o, n))),
+    }
+}
+
+/// Whether [`CustomColType::coerce_value_for_segment_evolution`] of `new` can cut a value that a
+/// column of type `old` holds. Used inside a `Variant` member, where the caller did not ask for
+/// a narrower type.
+fn read_as_type_can_cut(old: &CustomColType, new: &CustomColType) -> bool {
+    match (old, new) {
+        (_, CustomColType::Nullable(n) | CustomColType::LowCardinality(n)) => {
+            read_as_type_can_cut(old, n)
+        }
+        (_, CustomColType::Variant(members)) => variant_members_can_cut(old, members),
+        (CustomColType::Nullable(o) | CustomColType::LowCardinality(o), _) => {
+            read_as_type_can_cut(o, new)
+        }
+        (CustomColType::Variant(members), _) => {
+            variant_held_types(members).iter().any(|o| read_as_type_can_cut(o, new))
+        }
+        (_, CustomColType::FixedString(max)) => {
+            // Any other value is written out as text first.
+            held_text_len(old).is_none_or(|len| len > *max)
+                || held_int_range(old).is_some()
+        }
+        // An enum value is stored by its name, so more names change nothing.
+        (_, CustomColType::Enum8(_) | CustomColType::Enum16(_)) => {
+            match (enum_names(old), enum_names(new)) {
+                (Some(old), Some(new)) => !old.iter().all(|name| new.contains(name)),
+                _ => true,
+            }
+        }
+        (_, CustomColType::Bool) => !matches!(old, CustomColType::Bool),
+        (
+            _,
+            CustomColType::Array(_) | CustomColType::Tuple(_) | CustomColType::Vector(_),
+        ) => any_list_element_pair(old, new, read_as_type_can_cut),
+        (_, CustomColType::Map(_, n)) => {
+            held_map_value(old).is_some_and(|o| read_as_type_can_cut(o, n))
+        }
+        // JSON keeps every value. Text keeps numbers and lists, except `NaN` and infinity in a list.
+        (_, CustomColType::Json | CustomColType::Dynamic) => false,
+        (_, CustomColType::String) => holds_floats_in_container(old),
+        // A `Decimal` value can be a text with any number of digits, which a number type rounds.
+        (CustomColType::Decimal { .. }, _) => held_int_range(new).is_some() || is_float_type(new),
+        _ if is_float_type(new) || matches!(new, CustomColType::Decimal { .. }) => {
+            // Whole numbers up to this limit are exact as a fractional number.
+            let limit: i128 = match new {
+                CustomColType::Float32 => 1 << 24,
+                CustomColType::Decimal { precision, scale } => {
+                    let digits = 10i128
+                        .checked_pow(u32::from(precision.saturating_sub(*scale)))
+                        .unwrap_or(i128::MAX);
+                    let rounded = if *scale <= 12 { 10i128.pow(u32::from(*scale)) } else { 1 };
+                    ((1 << 53) / rounded).min(digits)
+                }
+                _ => 1 << 53,
+            };
+            holds_free_text(old)
+                || held_int_range(old).is_some_and(|(lo, hi)| lo < -limit || hi > limit)
+                || float_type_change_can_cut(old, new)
+        }
+        _ => held_int_range(new).is_some_and(|(new_lo, new_hi)| {
+            holds_free_text(old)
+                || held_int_range(old).is_some_and(|(lo, hi)| lo < new_lo || hi > new_hi)
+                || float_type_change_can_cut(old, new)
+        }),
+    }
+}
+
+fn is_float_type(ty: &CustomColType) -> bool {
+    matches!(ty, CustomColType::Float32 | CustomColType::Float64)
+}
+
+/// Whether a `Variant` of `members` can cut a value that a column of type `old` holds. The read
+/// takes the first member of the value's kind ([`variant_matching_member`]); a kind without a
+/// member is kept as it is.
+fn variant_members_can_cut(old: &CustomColType, members: &[CustomColType]) -> bool {
+    match old {
+        CustomColType::Nullable(o) | CustomColType::LowCardinality(o) => {
+            return variant_members_can_cut(o, members);
+        }
+        CustomColType::Variant(old_members) => {
+            return variant_held_types(old_members)
+                .iter()
+                .any(|o| variant_members_can_cut(o, members));
+        }
+        _ => {}
+    }
+    // One value of each kind finds the member that takes that kind.
+    let first = |probe: JsonValue| variant_matching_member(members, &probe);
+    let int_cut = held_int_range(old).is_some_and(|(lo, hi)| {
+        // A number above `i64::MAX` is no `JsonValue::Int`, so it matches no member.
+        let (lo, hi) = (lo.max(i64::MIN.into()), hi.min(i64::MAX.into()));
+        first(JsonValue::Int(0))
+            .and_then(held_int_range)
+            .is_some_and(|(new_lo, new_hi)| lo < new_lo || hi > new_hi)
+    });
+    let float_cut = first(JsonValue::Float(0.5))
+        .is_some_and(|member| float_type_change_can_cut(old, member));
+    let text_cut = held_text_len(old).is_some_and(|len| {
+        matches!(
+            first(JsonValue::String(String::new())),
+            Some(CustomColType::FixedString(max)) if len > *max
+        )
+    });
+    // Text stays text in a `Variant`, so only a type that holds real lists and maps counts here.
+    let holds_containers =
+        !holds_free_text(old) || matches!(old, CustomColType::Json | CustomColType::Dynamic);
+    let list_cut = holds_containers
+        && first(JsonValue::Array(Vec::new()))
+            .is_some_and(|member| any_list_element_pair(old, member, read_as_type_can_cut));
+    let map_cut = holds_containers
+        && matches!(
+            (held_map_value(old), first(JsonValue::Object(BTreeMap::new()))),
+            (Some(o), Some(CustomColType::Map(_, n))) if read_as_type_can_cut(o, n)
+        );
+    int_cut || float_cut || text_cut || list_cut || map_cut
+}
+
+/// Whether changing a column from `old` to `new` can cut stored values because a `Variant` in
+/// `new` lists a member that is too narrow before one that fits. Only the two types decide. A
+/// narrower type outside a `Variant` is what the statement asks for, so it does not count.
+fn declared_variant_rule_can_cut(old: &CustomColType, new: &CustomColType) -> bool {
+    match (old, new) {
+        (_, CustomColType::Nullable(n) | CustomColType::LowCardinality(n)) => {
+            declared_variant_rule_can_cut(old, n)
+        }
+        (_, CustomColType::Variant(members)) => variant_members_can_cut(old, members),
+        (CustomColType::Nullable(o) | CustomColType::LowCardinality(o), _) => {
+            declared_variant_rule_can_cut(o, new)
+        }
+        (CustomColType::Variant(members), _) => {
+            variant_held_types(members).iter().any(|o| declared_variant_rule_can_cut(o, new))
+        }
+        (_, CustomColType::Array(_) | CustomColType::Tuple(_)) => {
+            any_list_element_pair(old, new, declared_variant_rule_can_cut)
+        }
+        (_, CustomColType::Map(_, n)) => {
+            held_map_value(old).is_some_and(|o| declared_variant_rule_can_cut(o, n))
+        }
+        _ => false,
+    }
+}
+
+/// Refuse a type change after which a `Variant` column would cut values it already holds
+/// ([`declared_variant_rule_can_cut`]). `held` is the current type of the column, followed by the
+/// other types under which its values are stored: `MODIFY COLUMN` rewrites nothing, and a read
+/// converts a value straight from the type it was written with. Called for a direct `ALTER` and by
+/// the shard leader before the statement enters the Raft log, never for a committed entry.
+pub(crate) fn reject_cutting_variant_type_change(
+    table: &str,
+    column: &str,
+    held: &[CustomColType],
+    new: &CustomColType,
+) -> Result<()> {
+    if held.first() == Some(new) {
+        return Ok(());
+    }
+    let Some(position) = held.iter().position(|old| declared_variant_rule_can_cut(old, new)) else {
+        return Ok(());
+    };
+    let earlier = if position == 0 {
+        String::new()
+    } else {
+        format!(
+            "; rows written before an earlier type change are still stored as that type until \
+             OPTIMIZE TABLE {table} FINAL rewrites them"
+        )
+    };
+    Err(DbError::InvalidArgument(format!(
+        "cannot change column '{column}' of table '{table}' from {} to {}: stored values are read \
+         as the first Variant member of their kind, and a member listed first is too narrow for \
+         values this column can hold; put the widest member first, for example \
+         Variant(Int64, UInt8, String), and use Dynamic as the element type of a list or map of \
+         mixed values{earlier}",
+        held[position].to_ch_type_str(),
+        new.to_ch_type_str()
+    )))
+}
+
+/// The type of column `idx` of `state`, followed by the other types its segments store it as.
+fn stored_types_of_column(state: &TableState, idx: usize) -> Vec<CustomColType> {
+    let column = &state.schema.columns[idx];
+    let mut held = vec![column.col_type.clone()];
+    for segment in &state.segments {
+        if let Some(entry) = segment.cols_by_id.get(&column.col_id)
+            && !held.contains(&entry.col_type)
+        {
+            held.push(entry.col_type.clone());
+        }
+    }
+    held
+}
+
 #[inline]
 fn contains_ieee_float_col(ty: &CustomColType) -> bool {
     match ty {
@@ -9883,15 +10391,7 @@ pub fn eval_default_expr_at(expr: &str, now_ns: u64) -> JsonValue {
         return JsonValue::Int(now_ns as i64);
     }
     if lower == "generateuuidv4()" {
-        let hex = TraceId::new_random().to_hex();
-        return JsonValue::String(format!(
-            "{}-{}-{}-{}-{}",
-            &hex[0..8],
-            &hex[8..12],
-            &hex[12..16],
-            &hex[16..20],
-            &hex[20..32]
-        ));
+        return JsonValue::String(crate::storage::iceberg_catalog::generate_uuid_v4());
     }
     if trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2 {
         return JsonValue::String(trimmed[1..trimmed.len() - 1].replace("''", "'"));
@@ -9919,10 +10419,117 @@ pub fn eval_default_expr_at(expr: &str, now_ns: u64) -> JsonValue {
     JsonValue::String(trimmed.to_string())
 }
 
+/// `true` when `expr` is `toUnixTimestamp64Nano`, `toUnixTimestamp64Micro` or
+/// `toUnixTimestamp64Milli` directly around one `now(...)` or `now64(...)` call: the value is the
+/// clock in the unit of the outer function, which [`eval_default_expr_at`] returns.
+fn is_unix_timestamp64_of_now(expr: &str) -> bool {
+    ["toUnixTimestamp64Nano", "toUnixTimestamp64Micro", "toUnixTimestamp64Milli"]
+        .into_iter()
+        .find_map(|function| strip_wrapper(expr.trim(), function))
+        .map(str::trim)
+        .is_some_and(|arg| {
+            strip_wrapper(arg, "now").is_some() || strip_wrapper(arg, "now64").is_some()
+        })
+}
+
+/// Parse a `DEFAULT` expression; `None` when it does not parse. An `INSERT` or a scan needs the
+/// same expression once per row, so each thread keeps the parsed form of the last few.
+fn parse_default_expr(expr: &str) -> Option<std::rc::Rc<crate::query::ast::Expr>> {
+    type Parsed = Option<std::rc::Rc<crate::query::ast::Expr>>;
+    const MAX_KEPT: usize = 16;
+    thread_local! {
+        static KEPT: std::cell::RefCell<HashMap<String, Parsed>> =
+            std::cell::RefCell::new(HashMap::new());
+    }
+    let parse = || crate::query::parser::parse_expr_str(expr).ok().map(std::rc::Rc::new);
+    // A migration statement, and a pool worker that acts for one, parses SQL text with the
+    // earlier rules, so its result is neither kept nor taken from here.
+    if !crate::query::lexer::backtick_quoted_ident_enabled() {
+        return parse();
+    }
+    KEPT.with_borrow_mut(|kept| {
+        if let Some(parsed) = kept.get(expr) {
+            return parsed.clone();
+        }
+        if kept.len() >= MAX_KEPT {
+            kept.clear();
+        }
+        let parsed = parse();
+        kept.insert(expr.to_string(), parsed.clone());
+        parsed
+    })
+}
+
+/// Evaluate a per-row `DEFAULT` expression, with an error when it has no value of its own (it
+/// reads another column, calls a function without a value here, does not parse, or gives `NULL`).
+///
+/// An expression that calls `toUnixTimestamp` or `toUnixTimestamp64*` is evaluated in full, with
+/// the function's argument and the arithmetic around the call. Clock functions, among them
+/// `CURRENT_TIMESTAMP()`, read the clock once per call, as they do once per query. Every other
+/// expression, and one that [`is_unix_timestamp64_of_now`] accepts, takes its value from
+/// [`eval_default_expr_at`]. So does every expression inside a Multi-Raft entry (pool workers
+/// included): all replicas and builds apply an entry the same way, and no expression is refused
+/// there.
+fn eval_default_expr_checked(expr: &str) -> Result<JsonValue> {
+    if crate::cluster::apply_level::forwarded_apply_level().is_some()
+        || !expr.to_ascii_lowercase().contains("tounixtimestamp")
+        || is_unix_timestamp64_of_now(expr)
+    {
+        return Ok(eval_default_expr_at(expr, now_unix_nanos()));
+    }
+    parse_default_expr(expr)
+        .and_then(|parsed| {
+            let with_clock = crate::query::executor::fold_query_clock_consts(
+                crate::query::ast::Expr::clone(&parsed),
+                now_unix_nanos() as i64,
+            );
+            crate::query::executor::eval_stateless_insert_expr(&with_clock)
+        })
+        .filter(|value| !matches!(value, JsonValue::Null))
+        .ok_or_else(|| {
+            DbError::InvalidArgument(format!(
+                "DEFAULT expression {expr} has no value of its own: it reads another column, uses \
+                 a function that is not supported in a DEFAULT, or gives NULL; supply the column \
+                 or change its DEFAULT"
+            ))
+        })
+}
+
+/// [`eval_default_expr_checked`] for column `col_name`, which an `INSERT` row or a bulk load
+/// leaves out. The error names the column.
+fn eval_omitted_default_expr(col_name: &str, expr: &str) -> Result<JsonValue> {
+    eval_default_expr_checked(expr).map_err(|err| match err {
+        DbError::InvalidArgument(msg) => {
+            DbError::InvalidArgument(format!("column '{col_name}': {msg}"))
+        }
+        other => other,
+    })
+}
+
+/// Refuse a bulk load that leaves out a column whose `DEFAULT` expression has no value of its
+/// own. `is_supplied` tells for a position in `schema.columns` whether the load has that column.
+/// Bulk loaders call it before they flush buffered rows or reserve a segment id.
+fn check_omitted_default_exprs(
+    schema: &CustomTableSchema,
+    is_supplied: impl Fn(usize) -> bool,
+) -> Result<()> {
+    for (ci, col) in schema.columns.iter().enumerate() {
+        if let Some(expr) = &col.default_expr
+            && !is_supplied(ci)
+        {
+            eval_omitted_default_expr(&col.name, expr)?;
+        }
+    }
+    Ok(())
+}
+
 /// Evaluate a dynamic per-row `DEFAULT` expression (such as `now()`, `now64(6)`,
-/// `toUnixTimestamp64Nano(now64(9, 'UTC'))`, `generateUUIDv4()`, or literal).
+/// `toUnixTimestamp64Nano(now64(9, 'UTC'))`, `generateUUIDv4()`, or literal). An expression
+/// without a value of its own (for example one that reads another column), which an `INSERT` that
+/// leaves the column out refuses, gives the value of [`eval_default_expr_at`].
 pub fn eval_default_expr(expr: &str) -> JsonValue {
-    eval_default_expr_at(expr, now_unix_nanos())
+    eval_default_expr_checked(expr)
+        .unwrap_or_else(|_| eval_default_expr_at(expr, now_unix_nanos()))
 }
 
 /// Column insertion position for [`CustomTableStore::add_column`].
@@ -11526,6 +12133,9 @@ impl CtCompactStrKeySet {
         }
     }
 
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.other.iter().fold(self.len().saturating_mul(40), |n, s| n.saturating_add(s.len()))
+    }
     #[inline]
     pub fn len(&self) -> usize {
         self.hex32_lower.len() + self.other.len()
@@ -12291,6 +12901,59 @@ pub struct CustomColDef {
     pub encryption: Option<ColumnEncryption>,
 }
 
+/// Column properties that `ALTER TABLE ... MODIFY COLUMN` changes next to the type and a new
+/// default. A default-constructed value leaves all of them as they are.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ColumnPropertyChange {
+    /// New `CODEC(...)`.
+    pub codec: Option<String>,
+    /// New `COMMENT`.
+    pub comment: Option<String>,
+    /// New `MATERIALIZED` expression.
+    pub materialized_expr: Option<String>,
+    /// New `ALIAS` expression.
+    pub alias_expr: Option<String>,
+    pub remove_default: bool,
+    pub remove_codec: bool,
+    pub remove_comment: bool,
+    pub remove_materialized: bool,
+    pub remove_alias: bool,
+}
+
+impl ColumnPropertyChange {
+    fn apply(self, col: &mut CustomColDef) {
+        if self.remove_default {
+            col.default_value = None;
+            col.default_expr = None;
+        }
+        if self.remove_codec {
+            col.codec = None;
+        }
+        if self.remove_comment {
+            col.comment = None;
+        }
+        if self.remove_materialized {
+            col.materialized_expr = None;
+        }
+        if self.remove_alias {
+            col.alias_expr = None;
+        }
+        // An empty text clears the property, as in `CREATE TABLE`.
+        if self.codec.is_some() {
+            col.codec = self.codec.filter(|s| !s.trim().is_empty());
+        }
+        if self.comment.is_some() {
+            col.comment = self.comment.filter(|s| !s.is_empty());
+        }
+        if self.materialized_expr.is_some() {
+            col.materialized_expr = self.materialized_expr;
+        }
+        if self.alias_expr.is_some() {
+            col.alias_expr = self.alias_expr;
+        }
+    }
+}
+
 impl CustomColDef {
     pub fn new(name: impl Into<String>, col_type: CustomColType) -> Self {
         Self {
@@ -12736,6 +13399,63 @@ impl CustomColDef {
         } else {
             JsonValue::Null
         }
+    }
+
+    /// Value that a bulk load stores in every row when its input leaves this column out: the
+    /// `DEFAULT` when one is declared, `NULL` for a nullable, `MATERIALIZED` or `ALIAS` column,
+    /// and the type's default value otherwise. Same order as [`coerce_custom_rows_for_schema`]
+    /// applies to a row of a plain `INSERT`.
+    fn omitted_insert_value(&self) -> JsonValue {
+        if self.default_expr.is_some() || self.default_value.is_some() {
+            self.materialize_default()
+        } else if self.col_type.is_nullable()
+            || self.materialized_expr.is_some()
+            || self.alias_expr.is_some()
+        {
+            JsonValue::Null
+        } else {
+            self.col_type.type_default_value()
+        }
+    }
+
+    /// Refuse a bulk load of `row_count` rows that leaves this column out when the column's
+    /// default is an array or object that, stored for every row, exceeds the size limit of one
+    /// segment column (for example a wide `Vector` over many rows).
+    fn check_omitted_insert_size(&self, row_count: usize) -> Result<()> {
+        let value = self.omitted_insert_value();
+        // One encoding byte, then a record of the same size for each row.
+        let per_row = |record: usize| record.saturating_mul(row_count).saturating_add(1);
+        let bytes = match &value {
+            JsonValue::Array(_) => {
+                let one_row =
+                    encode_json_column_with_profile(&[&value], CompressionProfile::Fast, false);
+                per_row(one_row.len() - 1)
+            }
+            JsonValue::Object(_) => {
+                let text = per_row(value.to_canonical_string().len().saturating_add(4));
+                // Objects are stored as text per row only when `encode_map_shredded_column` does
+                // not take them. It keeps equal rows of a tile once, so one tile gives the size.
+                let tile = if text > MAX_CTSEG_BLOCK_UNCOMPRESSED_BYTES
+                    && row_count <= crate::codec::bp128::MAX_BP128_ROWS
+                {
+                    let rows = vec![&value; row_count.min(CT_TILE_ROWS)];
+                    encode_map_shredded_column(&rows, CompressionProfile::Fast, true)
+                } else {
+                    None
+                };
+                tile.map_or(text, |t| t.len().saturating_mul(row_count.div_ceil(CT_TILE_ROWS)))
+            }
+            _ => return Ok(()),
+        };
+        if bytes > MAX_CTSEG_BLOCK_UNCOMPRESSED_BYTES {
+            return Err(DbError::InvalidArgument(format!(
+                "bulk load of {row_count} rows leaves out column '{}', whose default value needs \
+                 {bytes} bytes and exceeds the 256 MiB limit of one segment column; supply the \
+                 column or split the input into smaller loads",
+                self.name
+            )));
+        }
+        Ok(())
     }
 
     pub fn to_json(&self) -> JsonValue {
@@ -14537,6 +15257,10 @@ impl StagedCustomTableRefresh {
     }
 }
 
+/// Raft step ordinals are numbered `statement * RAFT_STEPS_PER_STATEMENT + action` within a log
+/// entry (see `next_raft_apply_step`).
+const RAFT_STEPS_PER_STATEMENT: u32 = 1024;
+
 /// Map a Raft step ordinal loaded from `manifest.json` or a table WAL frame.
 ///
 /// Current builds number steps `statement * 1024 + action`, so every step they persist is at
@@ -14544,7 +15268,7 @@ impl StagedCustomTableRefresh {
 /// write call from 1; it cannot be compared with current ordinals, so it is read as `u32::MAX`
 /// and covers every write to this table in that entry.
 fn normalize_persisted_raft_step(raw_step: u32) -> u32 {
-    if raw_step > 0 && raw_step < 1024 {
+    if raw_step > 0 && raw_step < RAFT_STEPS_PER_STATEMENT {
         u32::MAX
     } else {
         raw_step
@@ -14837,6 +15561,12 @@ impl TableManifest {
                 })
             })
             .collect::<Result<Vec<u64>>>()?;
+        let mut listed = HashSet::with_capacity(active_seg_ids.len());
+        if let Some(seg_id) = active_seg_ids.iter().find(|&&seg_id| !listed.insert(seg_id)) {
+            return Err(DbError::Corruption(format!(
+                "custom table manifest.json lists segment {seg_id} more than once in 'active_seg_ids'"
+            )));
+        }
         let next_seg_id = v
             .get("next_seg_id")
             .and_then(|x| x.as_u64())
@@ -14994,6 +15724,11 @@ struct TableState {
     schema: CustomTableSchema,
     col_types: HashMap<String, CustomColType>,
     memtable: Vec<StoredRow>,
+    /// [`estimate_memtable_bytes`] of `memtable`. Changes with every change of `memtable`.
+    memtable_heap_bytes: u64,
+    /// When the last automatic flush of this table failed, if none succeeded since. Shared by
+    /// all copies of the state, because a flush that fails publishes none.
+    last_flush_failure: Arc<Mutex<Option<std::time::Instant>>>,
     tde_encrypted_memtable: bool,
     shredded_memtable_col_ids: HashSet<u32>,
     segments: Vec<CtsegMeta>,
@@ -15016,6 +15751,11 @@ struct TableState {
     clean_deduped_level2: bool,
     applied_raft_indices: BTreeMap<u32, u64>,
     applied_raft_steps: BTreeMap<u32, (u64, u32)>,
+    /// Raft `(raft_index, step_ordinal)` of the last schema change per shard, saved in the same
+    /// catalog record as the schema. An `ALTER TABLE` entry that runs again after a restart
+    /// continues behind the actions it already saved. Node-local: not part of a snapshot, and not
+    /// an applied position of the table's rows.
+    schema_raft_steps: BTreeMap<u32, (u64, u32)>,
     applied_op_ids: HashMap<String, usize>,
     applied_op_id_order: VecDeque<String>,
     update_seq_ranges: Vec<(u64, u64)>,
@@ -15076,6 +15816,7 @@ impl TableState {
         } else {
             clean_deduped || segments_empty
         };
+        let memtable_heap_bytes = estimate_memtable_bytes(&memtable);
         Self {
             retired_files: Vec::new(),
             defer_wal_reset: false,
@@ -15083,6 +15824,8 @@ impl TableState {
             schema,
             col_types,
             memtable,
+            memtable_heap_bytes,
+            last_flush_failure: Arc::default(),
             tde_encrypted_memtable: false,
             shredded_memtable_col_ids: HashSet::new(),
             segments,
@@ -15096,6 +15839,7 @@ impl TableState {
             clean_deduped_level2: effective_clean && segments_empty,
             applied_raft_indices: BTreeMap::new(),
             applied_raft_steps: BTreeMap::new(),
+            schema_raft_steps: BTreeMap::new(),
             applied_op_ids: HashMap::new(),
             applied_op_id_order: VecDeque::new(),
             update_seq_ranges: Vec::new(),
@@ -15132,6 +15876,21 @@ impl TableState {
         disk_rows + self.memtable.len()
     }
 
+    fn set_last_flush_failure(&self, at: Option<std::time::Instant>) {
+        *self
+            .last_flush_failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = at;
+    }
+
+    /// Whether an automatic flush of this table failed less than [`AUTO_FLUSH_RETRY_PAUSE`] ago.
+    fn flush_failed_recently(&self) -> bool {
+        self.last_flush_failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|at| at.elapsed() < AUTO_FLUSH_RETRY_PAUSE)
+    }
+
     fn record_applied_op_id(&mut self, op_id: String, row_count: usize) {
         const MAX_APPLIED_OP_IDS: usize = 16_384;
         if self.applied_op_ids.contains_key(&op_id) {
@@ -15153,6 +15912,12 @@ impl TableState {
             .collect()
     }
 
+    /// Whether this table already ran the row change of this step.
+    ///
+    /// A schema change that a later action or statement of the same entry saved counts too: an
+    /// UPDATE or DELETE that matched no row saves no step, and its condition can match other rows
+    /// once a column is renamed or dropped. A schema change that runs again saves its own, lower
+    /// step first, so the row changes behind it run again as well.
     fn is_raft_step_applied(&self, shard_id: u32, raft_index: u64, step: u32) -> bool {
         if let Some(&(applied_idx, applied_step)) = self.applied_raft_steps.get(&shard_id)
             && (applied_idx, applied_step) >= (raft_index, step)
@@ -15160,6 +15925,28 @@ impl TableState {
             return true;
         }
         self.applied_raft_indices.get(&shard_id).copied().unwrap_or(0) > raft_index
+            || self
+                .schema_raft_steps
+                .get(&shard_id)
+                .is_some_and(|&(saved_idx, saved_step)| {
+                    saved_idx == raft_index && step <= saved_step
+                })
+    }
+
+    /// Whether the catalog record already holds the schema change of this step, or of a later
+    /// action of the same `ALTER TABLE` statement.
+    ///
+    /// The log index must be equal: a table can hold a higher index of an earlier log, and an
+    /// entry that never ran here must run. The statement must be equal too: a later statement of
+    /// a migration entry can undo an earlier one, which then runs again with the entry.
+    fn schema_raft_step_covered(&self, shard_id: u32, raft_index: u64, step: u32) -> bool {
+        self.schema_raft_steps
+            .get(&shard_id)
+            .is_some_and(|&(saved_idx, saved_step)| {
+                saved_idx == raft_index
+                    && step <= saved_step
+                    && step / RAFT_STEPS_PER_STATEMENT == saved_step / RAFT_STEPS_PER_STATEMENT
+            })
     }
 
     fn record_raft_step(&mut self, shard_id: u32, raft_index: u64, step: u32) {
@@ -15508,6 +16295,19 @@ pub struct CustomTableStore {
     catalog_log: super::catalog_log::CatalogLog,
     root_dir: PathBuf,
     memtable_max_rows: AtomicUsize,
+    /// Estimated heap bytes at which the memtable of one table is flushed.
+    memtable_max_heap_bytes: AtomicU64,
+    /// Limit of the estimated heap bytes of all memtables. See
+    /// [`Self::enforce_store_memtable_limit`].
+    store_memtable_max_heap_bytes: AtomicU64,
+    store_memtable_check_step_bytes: AtomicU64,
+    /// Estimated bytes added to memtables since the store limit was last checked.
+    memtable_bytes_since_check: AtomicU64,
+    /// `true` while an INSERT runs the store-wide memtable pass.
+    store_memtable_pass_running: AtomicBool,
+    /// Automatic flushes that failed since the last flush of any table that succeeded. See
+    /// [`Self::note_auto_flush_failure`].
+    auto_flush_failures: AtomicU64,
     compression_profile: AtomicU8,
     block_cache: Arc<CtBlockCache>,
     remote_store: RwLock<Option<Arc<dyn ObjectStore>>>,
@@ -15524,6 +16324,9 @@ pub struct CustomTableStore {
     /// `read()` before per-table locks (concurrent in normal operation), while `BACKUP` holds
     /// `write()` across `f()` so no `OPTIMIZE`, compaction, flush, or bulk segment ingest can
     /// publish a manifest referencing an uncopied segment while `INSERT` and `SELECT` stay live.
+    /// An `ALTER` or `TRUNCATE` takes `read()` too until its change is published: `BACKUP` writes
+    /// `catalog.json` from the table states it pinned, so their catalog records are written either
+    /// before the pins or after the backup.
     publish_gate: RwLock<()>,
     /// Named encryption keys recorded as retired/shredded in the durable retirement ledger.
     /// Allows WAL replay, flush, and compaction to omit shredded column payloads while keeping
@@ -16357,11 +17160,12 @@ impl CustomTableStore {
         // Fail closed on any catalog.json corruption or I/O error: never silently
         // quarantine the catalog and open with 0 tables. Use `symlink_metadata` so `EACCES`
         // propagates instead of being masked by `Path::exists()`.
-        let (mut entries, mut unavailable_entries) = if path_exists_checked(&catalog_path)? {
-            load_catalog_entries(&catalog_path, key_ring.as_ref(), &catalog_log)?
-        } else {
-            (Vec::new(), HashMap::new())
-        };
+        let (mut entries, mut unavailable_entries, mut saved_schema_steps) =
+            if path_exists_checked(&catalog_path)? {
+                load_catalog_entries(&catalog_path, key_ring.as_ref(), &catalog_log)?
+            } else {
+                (Vec::new(), HashMap::new(), HashMap::new())
+            };
         // A RENAME TABLE commits its catalog record before it moves the table's files. Finish
         // the moves a crash interrupted before any table loads its files (or hold the table
         // unavailable when both names have files, and keep the uncatalogued names of that rename
@@ -16382,6 +17186,7 @@ impl CustomTableStore {
                 )));
             }
             schema.ensure_col_ids();
+            let schema_raft_steps = saved_schema_steps.remove(&schema.name).unwrap_or_default();
             let table_dir = root_dir.join(&schema.name);
             let snap_path = root_dir.join(format!("{}.snap", schema.name));
             let wal_path = root_dir.join(format!("{}.wal", schema.name));
@@ -16504,13 +17309,8 @@ impl CustomTableStore {
                     "[trajectdb] ERROR: holding custom table '{}' unavailable: {reason}",
                     schema.name
                 );
-                let JsonValue::Object(mut item) = schema.to_json() else { unreachable!() };
-                item.insert(
-                    "flushed_through_seq".into(),
-                    JsonValue::Int(catalog_flushed_seq as i64),
-                );
-                unavailable_entries
-                    .insert(schema.name.to_ascii_lowercase(), (reason, JsonValue::Object(item)));
+                let item = catalog_table_entry(&schema, catalog_flushed_seq, &schema_raft_steps);
+                unavailable_entries.insert(schema.name.to_ascii_lowercase(), (reason, item));
                 continue;
             }
             for (sid, (idx, step)) in wal_raft_steps {
@@ -16568,6 +17368,7 @@ impl CustomTableStore {
                 st.clean_deduped && (st.segments.is_empty() || manifest_clean_deduped_level2);
             st.applied_raft_indices = applied_raft_indices;
             st.applied_raft_steps = applied_raft_steps;
+            st.schema_raft_steps = schema_raft_steps;
             st.update_seq_ranges = update_seq_ranges;
             st.manifest_lacks_update_seq_tracking = manifest_lacks_update_seq_tracking;
             st.applied_raft_step_seqs = applied_raft_step_seqs;
@@ -16590,6 +17391,14 @@ impl CustomTableStore {
         Ok(Self {
             root_dir,
             memtable_max_rows: AtomicUsize::new(DEFAULT_MEMTABLE_MAX_ROWS),
+            memtable_max_heap_bytes: AtomicU64::new(DEFAULT_MEMTABLE_MAX_HEAP_BYTES),
+            store_memtable_max_heap_bytes: AtomicU64::new(default_store_memtable_max_heap_bytes()),
+            store_memtable_check_step_bytes: AtomicU64::new(
+                DEFAULT_STORE_MEMTABLE_CHECK_STEP_BYTES,
+            ),
+            memtable_bytes_since_check: AtomicU64::new(0),
+            store_memtable_pass_running: AtomicBool::new(false),
+            auto_flush_failures: AtomicU64::new(0),
             compression_profile: AtomicU8::new(encode_compression_profile_u8(profile)),
             block_cache: Arc::new(CtBlockCache::new(DEFAULT_CTSEG_BLOCK_CACHE_BYTES)),
             remote_store: RwLock::new(None),
@@ -17238,6 +18047,14 @@ impl CustomTableStore {
             catalog_log: super::catalog_log::CatalogLog::new(&root_dir, "tables"),
             root_dir,
             memtable_max_rows: AtomicUsize::new(DEFAULT_MEMTABLE_MAX_ROWS),
+            memtable_max_heap_bytes: AtomicU64::new(DEFAULT_MEMTABLE_MAX_HEAP_BYTES),
+            store_memtable_max_heap_bytes: AtomicU64::new(default_store_memtable_max_heap_bytes()),
+            store_memtable_check_step_bytes: AtomicU64::new(
+                DEFAULT_STORE_MEMTABLE_CHECK_STEP_BYTES,
+            ),
+            memtable_bytes_since_check: AtomicU64::new(0),
+            store_memtable_pass_running: AtomicBool::new(false),
+            auto_flush_failures: AtomicU64::new(0),
             compression_profile: AtomicU8::new(encode_compression_profile_u8(
                 CompressionProfile::Balanced,
             )),
@@ -17855,6 +18672,7 @@ impl CustomTableStore {
                     row.data = Arc::new(cleaned);
                 }
             }
+            edit.memtable_heap_bytes = estimate_memtable_bytes(&edit.memtable);
         }
         Ok(())
     }
@@ -18211,6 +19029,21 @@ impl CustomTableStore {
     pub fn set_memtable_max_rows(&self, max_rows: usize) {
         self.memtable_max_rows
             .store(max_rows.max(1), AtomicOrdering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn set_memtable_max_heap_bytes(&self, max_bytes: u64) {
+        self.memtable_max_heap_bytes
+            .store(max_bytes, AtomicOrdering::Relaxed);
+    }
+
+    /// Set the store-wide memtable limit and how many added bytes pass between two checks.
+    #[cfg(test)]
+    fn set_store_memtable_limit(&self, max_bytes: u64, check_step_bytes: u64) {
+        self.store_memtable_max_heap_bytes
+            .store(max_bytes, AtomicOrdering::Relaxed);
+        self.store_memtable_check_step_bytes
+            .store(check_step_bytes, AtomicOrdering::Relaxed);
     }
 
     /// Create a new user-defined table. Rejects reserved built-in table names
@@ -18665,6 +19498,22 @@ impl CustomTableStore {
         Ok(self.tables.get(table)?.schema.clone())
     }
 
+    /// Every column of a table with its type, followed by the other types under which segments
+    /// still store its values.
+    pub(crate) fn stored_column_types(
+        &self,
+        table: &str,
+    ) -> Result<HashMap<String, Vec<CustomColType>>> {
+        let state = self.tables.get(table)?;
+        Ok(state
+            .schema
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| (c.name.clone(), stored_types_of_column(&state, idx)))
+            .collect())
+    }
+
     /// O(1) by-name temporal-column lookup (exact or ASCII case-insensitive, without cloning
     /// unrelated table schemas), returning `(database_name, columns)`.
     #[allow(clippy::type_complexity)]
@@ -18974,7 +19823,8 @@ impl CustomTableStore {
     /// segment(s) once `memtable_max_rows` (or WAL thresholds) are met.
     /// Materialize dynamic `default_expr` values (`generateUUIDv4()`, `now()`, `now64(...)`,
     /// `toUnixTimestamp64*(...)`) onto omitted columns in `rows` once before Raft replication
-    /// so every replica applies byte-identical values.
+    /// so every replica applies byte-identical values. Fails when a row leaves out a column whose
+    /// expression has no value of its own, so that such a batch is never proposed.
     pub fn materialize_row_defaults(&self, table: &str, rows: &mut [CustomRow]) -> Result<bool> {
         if rows.is_empty() {
             return Ok(false);
@@ -19021,7 +19871,7 @@ impl CustomTableStore {
         for row in rows {
             for &(col_name, col_type, expr) in &dynamic_cols {
                 if !row.contains_key(col_name) {
-                    let raw = eval_default_expr(expr);
+                    let raw = eval_omitted_default_expr(col_name, expr)?;
                     let coerced = col_type.coerce_value(&raw);
                     row.insert(col_name.to_string(), coerced);
                     changed = true;
@@ -19310,6 +20160,7 @@ impl CustomTableStore {
             }
         });
         let count = prepared.len();
+        let batch_heap_bytes = estimate_memtable_bytes(&prepared);
         let coerced_out: Vec<CustomRow> = if capture_coerced {
             prepared.iter().map(|sr| (*sr.data).clone()).collect()
         } else {
@@ -19324,6 +20175,8 @@ impl CustomTableStore {
                     state.wal_bytes = WAL_HEADER_LEN as u64;
                 }
                 state.memtable.extend(prepared);
+                state.memtable_heap_bytes =
+                    state.memtable_heap_bytes.saturating_add(batch_heap_bytes);
                 if let Some((shard_id, raft_index, step)) = raft_step {
                     state.record_raft_step(shard_id, raft_index, step);
                     if let Some((s, e)) = seq_range {
@@ -19346,6 +20199,8 @@ impl CustomTableStore {
                 let memtable_max = self.memtable_max_rows.load(AtomicOrdering::Relaxed).max(1);
                 self.backup_pin_count.load(AtomicOrdering::Acquire) == 0
                     && (state.memtable.len() >= memtable_max
+                        || state.memtable_heap_bytes
+                            >= self.memtable_max_heap_bytes.load(AtomicOrdering::Relaxed)
                         || state.wal_frames >= DEFAULT_AUTO_FLUSH_WAL_FRAMES
                         || state.wal_bytes >= DEFAULT_AUTO_FLUSH_WAL_BYTES)
             },
@@ -19354,9 +20209,27 @@ impl CustomTableStore {
                 let Ok(_publish_guard) = self.publish_gate.try_read() else {
                     return Ok(());
                 };
-                self.flush_state_locked(&actual_table, state, true)
+                let Err(err) = self.flush_state_locked(&actual_table, state, true) else {
+                    return Ok(());
+                };
+                // The batch is already in the WAL and visible, so this flush is optional: when it
+                // fails, the rows stay in memory and a later flush writes them. Replicated apply
+                // does this only for I/O and storage errors, which are never recorded as the
+                // result of a log entry. It returns every other kind, so that the recorded result
+                // of an entry does not change.
+                if crate::cluster::apply_level::is_in_replicated_apply_scope()
+                    && !matches!(err, DbError::Io(_) | DbError::Storage(_))
+                {
+                    return Err(err);
+                }
+                self.note_auto_flush_failure(state, &err);
+                Ok(())
             },
         )?;
+        // The pass flushes other tables, so it runs with no lock of this one held.
+        drop(_writer);
+        drop(lease);
+        self.enforce_store_memtable_limit(batch_heap_bytes);
         Ok(CustomInsertWithSeq {
             inserted: count,
             replayed: false,
@@ -19364,6 +20237,140 @@ impl CustomTableStore {
             seq_range,
             table_uuid,
         })
+    }
+
+    /// Keep the memory of all memtables of this store below its limit. Called after an INSERT
+    /// that added `added_bytes` (estimated) released every lock of its table. Once more than the
+    /// check step was added since the last check, the estimates of all tables are summed, and if
+    /// the sum is above the limit, the largest memtables are flushed until it is below three
+    /// quarters of the limit, at most [`STORE_MEMTABLE_PASS_MAX_FLUSHES`] of them in one pass.
+    ///
+    /// The rows of the INSERT are stored already, so nothing here fails it: errors are only
+    /// logged. It waits for the segment writes of the pass, and after each of them for the WAL
+    /// writes of INSERTs into the same table that started in the meantime. It does not wait for a
+    /// backup or a whole-store maintenance operation, nor for an INSERT, flush, OPTIMIZE or
+    /// schema change that another table is busy with; such a table is left for a later pass. The
+    /// flushes run on a thread of their own, which is outside any replicated log entry, so each
+    /// table is written at the apply level of its own shard and not at the level of the entry
+    /// this thread may be applying.
+    fn enforce_store_memtable_limit(&self, added_bytes: u64) {
+        let unchecked_bytes = self
+            .memtable_bytes_since_check
+            .fetch_add(added_bytes, AtomicOrdering::Relaxed)
+            .saturating_add(added_bytes);
+        let check_step = self
+            .store_memtable_check_step_bytes
+            .load(AtomicOrdering::Relaxed);
+        if unchecked_bytes <= check_step
+            || self.backup_pin_count.load(AtomicOrdering::Acquire) != 0
+            || self
+                .store_memtable_pass_running
+                .swap(true, AtomicOrdering::AcqRel)
+        {
+            return;
+        }
+        struct PassGuard<'a>(&'a AtomicBool);
+        impl Drop for PassGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, AtomicOrdering::Release);
+            }
+        }
+        let _running = PassGuard(&self.store_memtable_pass_running);
+        self.memtable_bytes_since_check
+            .store(0, AtomicOrdering::Relaxed);
+        let limit = self
+            .store_memtable_max_heap_bytes
+            .load(AtomicOrdering::Relaxed);
+        let Some(mut tables) = self.tables.try_memtable_heap_bytes() else {
+            return;
+        };
+        let total = tables
+            .iter()
+            .fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes));
+        if total <= limit {
+            return;
+        }
+        tables.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let stopped_early = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("ct-memtable".into())
+                .spawn_scoped(scope, || {
+                    self.flush_largest_memtables(&tables, total, limit)
+                })
+                .ok()
+                .and_then(|pass| pass.join().ok())
+        });
+        match stopped_early {
+            Some(false) => {}
+            // The next INSERT checks the limit again, however little it adds.
+            Some(true) => {
+                self.memtable_bytes_since_check
+                    .fetch_max(check_step, AtomicOrdering::Relaxed);
+            }
+            None => eprintln!(
+                "[trajectdb] WARN: the flush of the largest custom table memtables (estimated {total} bytes in all, limit {limit}) did not run to its end; it is tried again after later INSERTs"
+            ),
+        }
+    }
+
+    /// Flush `tables`, given with their estimated memtable bytes and largest first, until `total`
+    /// bytes are down to less than three quarters of `limit`. Each table is tried once; one that
+    /// cannot be flushed now is passed over, and the pass ends when the tables left are too small
+    /// to help (see [`STORE_MEMTABLE_PASS_MIN_SHARE`]). Returns `true` when it stopped before
+    /// that because it had tried [`STORE_MEMTABLE_PASS_MAX_FLUSHES`] flushes.
+    fn flush_largest_memtables(
+        &self,
+        tables: &[(String, u64)],
+        mut total: u64,
+        limit: u64,
+    ) -> bool {
+        let mut flushes = 0;
+        // Bytes of the tables that this pass has not come to yet.
+        let mut left = total;
+        for (name, bytes) in tables {
+            if total < limit / 4 * 3
+                || *bytes == 0
+                || left < limit / STORE_MEMTABLE_PASS_MIN_SHARE
+            {
+                return false;
+            }
+            if flushes == STORE_MEMTABLE_PASS_MAX_FLUSHES {
+                return true;
+            }
+            left = left.saturating_sub(*bytes);
+            let Some(lease) = self.tables.try_lease(name) else {
+                continue;
+            };
+            match self.try_flush_slot(name, &lease) {
+                Ok(true) => total = total.saturating_sub(*bytes),
+                Ok(false) => continue,
+                Err(err) => {
+                    // A table dropped in the meantime has no state and needs no flush.
+                    if let Ok(state) = lease.current() {
+                        self.note_auto_flush_failure(&state, &err);
+                    }
+                }
+            }
+            flushes += 1;
+        }
+        false
+    }
+
+    /// Count and log an automatic flush of the table of `state` that failed. Logs the first
+    /// failure and then every [`AUTO_FLUSH_FAILURE_LOG_INTERVAL`]th one; a flush that succeeds
+    /// starts the count again.
+    fn note_auto_flush_failure(&self, state: &TableState, err: &DbError) {
+        state.set_last_flush_failure(Some(std::time::Instant::now()));
+        let table = &state.schema.name;
+        let failures = self
+            .auto_flush_failures
+            .fetch_add(1, AtomicOrdering::Relaxed)
+            .saturating_add(1);
+        if failures == 1 || failures.is_multiple_of(AUTO_FLUSH_FAILURE_LOG_INTERVAL) {
+            eprintln!(
+                "[trajectdb] WARN: automatic flush of custom table '{table}' failed; its rows stay in the memtable until a flush succeeds (automatic flushes failed in a row: {failures}): {err}"
+            );
+        }
     }
 
     /// Ephemeral offline bulk-ingest helper (skips WAL serialization/fsync) for parallel
@@ -19420,7 +20427,9 @@ impl CustomTableStore {
 
         state.next_seq = next_seq;
         let count = prepared.len();
+        let batch_heap_bytes = estimate_memtable_bytes(&prepared);
         state.memtable.extend(prepared);
+        state.memtable_heap_bytes = state.memtable_heap_bytes.saturating_add(batch_heap_bytes);
         if let Some((shard_id, raft_index, step)) = raft_step {
             state.record_raft_step(shard_id, raft_index, step);
         }
@@ -19432,9 +20441,16 @@ impl CustomTableStore {
             state.clean_deduped_level2 = false;
         }
         let memtable_max = self.memtable_max_rows.load(AtomicOrdering::Relaxed).max(1);
-        if state.memtable.len() >= memtable_max {
+        if state.memtable.len() >= memtable_max
+            || state.memtable_heap_bytes
+                >= self.memtable_max_heap_bytes.load(AtomicOrdering::Relaxed)
+        {
             self.flush_state_locked(&actual_table, state, true)?;
         }
+        drop(guard);
+        drop(_publish_guard);
+        drop(lease);
+        self.enforce_store_memtable_limit(batch_heap_bytes);
         Ok(count)
     }
 
@@ -19877,6 +20893,11 @@ impl CustomTableStore {
                 )));
             }
             validate_schema_write_keys(&state.schema, kr.as_ref())?;
+            check_omitted_default_exprs(&state.schema, |ci| {
+                columns
+                    .iter()
+                    .any(|(cname, _)| find_schema_col_index(&state.schema, cname) == Some(ci))
+            })?;
 
             let mut seen = vec![false; state.schema.columns.len()];
             let mut mapped = Vec::with_capacity(columns.len());
@@ -19923,6 +20944,13 @@ impl CustomTableStore {
                 }
                 mapped.push(ci);
             }
+            // Refuse a left-out column whose default does not fit into one segment column before
+            // buffered rows are flushed or a segment id is reserved.
+            for (col, &supplied) in state.schema.columns.iter().zip(&seen) {
+                if !supplied {
+                    col.check_omitted_insert_size(row_count)?;
+                }
+            }
 
             // Flush any buffered memtable rows BEFORE reserving `(seg_id, start_seq, end_seq)`
             // so no `.ctseg` is ever registered with `next_write_seq` above an unflushed WAL/memtable
@@ -19958,6 +20986,8 @@ impl CustomTableStore {
             inp.normalize_null_bm(row_count);
             slot_inputs[ci] = Some(inp);
         }
+        // Array and object defaults of left-out columns: stored as JSON values, not as text.
+        let mut container_defaults: Vec<Option<JsonValue>> = vec![None; n_cols];
         let col_inputs: Vec<BulkColumnInput> = slot_inputs
             .into_iter()
             .enumerate()
@@ -19965,7 +20995,12 @@ impl CustomTableStore {
                 Some(inp) => inp,
                 None => {
                     let col = &schema.columns[ci];
-                    let def = col.materialize_default();
+                    let mut def = col.omitted_insert_value();
+                    if matches!(def, JsonValue::Array(_) | JsonValue::Object(_)) {
+                        // The typed input is only a placeholder here. It is the same for every
+                        // row, so it does not affect the sort below.
+                        container_defaults[ci] = Some(std::mem::replace(&mut def, JsonValue::Null));
+                    }
                     BulkColumnInput::from_default(&def, &col.col_type, row_count)
                 }
             })
@@ -20292,6 +21327,7 @@ impl CustomTableStore {
         let pgm_cands_ref = pgm_candidates.as_slice();
         let schema_ref = &schema;
         let inputs_ref = col_inputs.as_slice();
+        let container_defaults_ref = container_defaults.as_slice();
         let perm_ref = perm.as_slice();
         let kr_ref = kr.as_ref();
 
@@ -20308,6 +21344,15 @@ impl CustomTableStore {
             let preserve_tiled_aead = !matches!(policy, BlockEncPolicy::Plaintext);
             let (raw, raw_zm, raw_zm_mode, non_null_count, col_pgm, col_int_stat, col_int_bloom) =
                 match &inputs_ref[c_idx] {
+                _ if container_defaults_ref[c_idx].is_some() => {
+                    let vals: Vec<&JsonValue> =
+                        std::iter::repeat_n(container_defaults_ref[c_idx].as_ref(), row_count)
+                            .flatten()
+                            .collect();
+                    let (zm, non_null, zm_mode) = compute_zone_map(&vals, &col.col_type);
+                    let r = encode_repeated_json_column(&vals, profile, preserve_tiled_aead);
+                    (r, zm, zm_mode, non_null, None, None, None)
+                }
                 BulkColumnInput::Int64 { values, null_bm } => {
                     let has_nulls = null_bm.is_some();
                     let mut min_v = i64::MAX;
@@ -21447,6 +22492,30 @@ impl CustomTableStore {
         )
     }
 
+    /// [`Self::flush_slot`] for the store-wide memtable pass, which must not wait: flush a
+    /// memtable that holds rows and return `Ok(true)`, or return `Ok(false)` when that is not
+    /// possible now. That is while a backup holds or waits for the publish gate, while an INSERT
+    /// (with its automatic flush), flush, OPTIMIZE or schema change of the table runs, and
+    /// shortly after an automatic flush of the table failed. As after the automatic flush of an
+    /// INSERT, the table's first catalog record of flushed rows is folded into `catalog.json` by
+    /// a later checkpoint: folding it here could wait for a backup, and the record is durable
+    /// without it.
+    fn try_flush_slot(&self, table: &str, slot: &ct_registry::Slot) -> Result<bool> {
+        let cur = slot.current()?;
+        if cur.memtable.is_empty() || cur.flush_failed_recently() {
+            return Ok(false);
+        }
+        drop(cur);
+        let Ok(_publish_guard) = self.publish_gate.try_read() else {
+            return Ok(false);
+        };
+        let flushed = slot.try_rewrite(
+            |state| self.flush_state_locked(table, state, true),
+            || init_wal_file(&self.wal_path(table)),
+        )?;
+        Ok(flushed.is_some())
+    }
+
     /// After an explicit flush (`flush_table`, `flush_all`) wrote a table's first catalog record
     /// of flushed rows, fold the pending catalog records into `catalog.json` at once, so the
     /// checkpoint file itself, and not only a pending record, holds each flushed table's
@@ -22021,8 +23090,8 @@ impl CustomTableStore {
 
     /// RLS-aware variant of [`Self::read_rows_filtered_with_final_ctx`]. When `rls_scope` is
     /// `Some`, pre-decode table/segment row-count checks are skipped, invisible rows are filtered
-    /// before memory charging (or after LWW dedup on `need_lww` tables), and budget errors never
-    /// disclose hidden row or byte counts.
+    /// before memory charging (or after LWW dedup on `need_lww` `ReplacingMergeTree` tables), and
+    /// budget errors never disclose hidden row or byte counts.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn read_rows_filtered_with_final_rls_ctx(
         &self,
@@ -22569,6 +23638,22 @@ impl CustomTableStore {
             .map(|c| c.col_id)
             .collect();
 
+        // Summing and collapsing build one row out of several, so the row policy must drop
+        // invisible rows before they are combined. `ReplacingMergeTree` picks one of the stored
+        // rows: its policy runs after the merge, so that a newer invisible version still hides an
+        // older visible one. Replicated apply runs the policy after the merge for every engine.
+        let pre_merge_row_filter = if !ct_int_expr_legacy()
+            && matches!(
+                state.schema.engine,
+                CustomTableEngine::SummingMergeTree { .. }
+                    | CustomTableEngine::CollapsingMergeTree { .. }
+                    | CustomTableEngine::VersionedCollapsingMergeTree { .. }
+            ) {
+            rls_row_filter
+        } else {
+            None
+        };
+
         let mut combined: Vec<StoredRow> = Vec::new();
         let mut pgm_tiles_skipped = 0u64;
         for seg in &state.segments {
@@ -22613,7 +23698,7 @@ impl CustomTableStore {
                 budget_exempt,
                 None,
                 rls_skip_predecode,
-                None,
+                pre_merge_row_filter,
             )?;
             total_charge.absorb(seg_charged);
             combined.reserve(seg_rows.len());
@@ -22658,6 +23743,11 @@ impl CustomTableStore {
                 &state.schema,
                 lww_materialize_set.as_ref(),
             );
+            if let Some(rf) = pre_merge_row_filter
+                && !rf(&stored.data)
+            {
+                continue;
+            }
             if qctx.is_some() {
                 mem_pending = mem_pending.saturating_add(estimate_custom_row_bytes(&stored.data));
                 if (mem_i + 1).is_multiple_of(256) {
@@ -22831,8 +23921,15 @@ impl CustomTableStore {
             .map(|idx| state.schema.columns[idx].name.clone())
             .unwrap_or_else(|| order_col.to_string());
 
-        // Fallback cleanly for uncompacted LWW tables or undeclared extra order columns.
-        if need_lww || order_col_idx.is_none() {
+        let wide_temporal_read = !legacy_ct_temporal_apply()
+            && crate::query::executor::is_direct_read_context()
+            && order_tkind.can_exceed_i64_ns();
+        let temporal_needs_wide = wide_temporal_read
+            && order_col_idx.is_some_and(|idx| !temporal_order_proven_i64_ns(state, idx, order_tkind));
+
+        // Fallback cleanly for uncompacted LWW tables, undeclared extra order columns, or
+        // temporal columns whose values are not proven within signed 64-bit nanoseconds.
+        if need_lww || order_col_idx.is_none() || temporal_needs_wide {
             drop(guard);
             let mut ext_needed: Option<Vec<String>> = needed_cols.map(|nc| {
                 let mut v = nc.to_vec();
@@ -22865,7 +23962,10 @@ impl CustomTableStore {
                     .get(&order_canonical_name)
                     .unwrap_or(&JsonValue::Null);
                 key_batch = key_batch.saturating_add(48 + estimate_json_val_bytes_depth(v, 0));
-                keyed.push((TopKKey::from_json(v, order_tkind, order_wide), idx));
+                keyed.push((
+                    TopKKey::from_json_read(v, order_tkind, order_wide, wide_temporal_read),
+                    idx,
+                ));
             }
             if key_batch > 0 {
                 key_mem.reserve(key_batch)?;
@@ -24716,7 +25816,7 @@ impl CustomTableStore {
                                             {
                                                 TopKKey::TsNs(ns)
                                             } else {
-                                                TopKKey::Num(f)
+                                                TopKKey::from_f64_read(f)
                                             }
                                         }
                                     };
@@ -25359,8 +26459,19 @@ impl CustomTableStore {
             ord_col_indices.push(idx);
         }
 
-        // Clean fallback for uncompacted LWW tables or undeclared extra order columns.
-        if need_lww || ord_col_indices.iter().any(Option::is_none) {
+        let wide_temporal_read = !legacy_ct_temporal_apply()
+            && crate::query::executor::is_direct_read_context();
+        let temporal_needs_wide = wide_temporal_read
+            && ord_col_indices
+                .iter()
+                .zip(ord_temporal_kinds.iter())
+                .any(|(idx_opt, &tkind)| {
+                    idx_opt.is_some_and(|idx| !temporal_order_proven_i64_ns(state, idx, tkind))
+                });
+
+        // Clean fallback for uncompacted LWW tables, undeclared extra order columns, or
+        // temporal order columns whose values are not proven within signed 64-bit nanoseconds.
+        if need_lww || ord_col_indices.iter().any(Option::is_none) || temporal_needs_wide {
             drop(guard);
             let ext_needed: Option<Vec<String>> = needed_cols.map(|nc| {
                 let mut v = nc.to_vec();
@@ -25397,7 +26508,12 @@ impl CustomTableStore {
                     .map(|((cname, &tkind), &wide)| {
                         let v = r.get(cname).unwrap_or(&JsonValue::Null);
                         row_bytes = row_bytes.saturating_add(estimate_json_val_bytes_depth(v, 0));
-                        TopKKey::from_json(v, tkind, wide)
+                        TopKKey::from_json_read(
+                            v,
+                            tkind,
+                            wide,
+                            wide_temporal_read && tkind.can_exceed_i64_ns(),
+                        )
                     })
                     .collect();
                 key_batch = key_batch.saturating_add(row_bytes);
@@ -26205,7 +27321,7 @@ impl CustomTableStore {
                                         {
                                             TopKKey::TsNs(ns)
                                         } else {
-                                            TopKKey::Num(f)
+                                            TopKKey::from_f64_read(f)
                                         }
                                     }
                                 };
@@ -26422,7 +27538,7 @@ impl CustomTableStore {
                                                 {
                                                     TopKKey::TsNs(ns)
                                                 } else {
-                                                    TopKKey::Num(fv)
+                                                    TopKKey::from_f64_read(fv)
                                                 }
                                             }
                                         },
@@ -31703,7 +32819,9 @@ impl CustomTableStore {
         let kr_ref = kr.as_ref();
         let bc_ref = Some(self.block_cache.as_ref());
 
+        let mem = CtAtomicMemGuard::current();
         let eval_seg = |seg: &CtsegMeta| -> Result<Option<CtCompactStrKeySet>> {
+            mem.check()?;
             let mut file = seg.open_reader()?;
             let mut raw_cache: HashMap<u32, Arc<Vec<u8>>> = HashMap::new();
             let mut keep_ids = HashSet::with_capacity(1);
@@ -31737,14 +32855,17 @@ impl CustomTableStore {
                 |k| match k {
                     CtStrKeyVisit::Bytes(b) => {
                         if !skip_empty || !b.is_empty() {
+                            if !local.contains_bytes(b) && !mem.reserve_ok(40usize.saturating_add(b.len())) { return; }
                             local.insert_bytes(b);
                         }
                     }
                     CtStrKeyVisit::Hex32(u) => {
+                        if !local.contains_u128(u) && !mem.reserve_ok(40) { return; }
                         local.insert_u128(u);
                     }
                 },
             )?;
+            mem.check()?;
             if !ok {
                 return Ok(None);
             }
@@ -31772,7 +32893,8 @@ impl CustomTableStore {
         }
 
         // Fold un-flushed memtable rows.
-        for mr in &state.memtable {
+        for (i, mr) in state.memtable.iter().enumerate() {
+            if i & 1023 == 0 { ct_query_check()?; }
             if !pred_plan.is_empty() && !memtable_row_matches_plan(mr, &state.schema, &pred_plan) {
                 continue;
             }
@@ -31784,6 +32906,7 @@ impl CustomTableStore {
                 JsonValue::Null => {}
                 JsonValue::String(s) => {
                     if !skip_empty || !s.is_empty() {
+                        if !merged.contains_bytes(s.as_bytes()) { mem.reserve(40usize.saturating_add(s.len()))?; }
                         merged.insert_bytes(s.as_bytes());
                     }
                 }
@@ -31919,7 +33042,9 @@ impl CustomTableStore {
         let kr_ref = kr.as_ref();
         let bc_ref = Some(self.block_cache.as_ref());
 
+        let mem = CtAtomicMemGuard::current();
         let eval_seg = |seg: &CtsegMeta| -> Result<Option<CtCompactStrKeySet>> {
+            mem.check()?;
             let mut file = seg.open_reader()?;
             let mut raw_cache: HashMap<u32, Arc<Vec<u8>>> = HashMap::new();
             let mut keep_ids = HashSet::with_capacity(1);
@@ -31953,16 +33078,19 @@ impl CustomTableStore {
                 |k| match k {
                     CtStrKeyVisit::Bytes(b) => {
                         if (!skip_empty || !b.is_empty()) && probe_set.contains_bytes(b) {
+                            if !hits.contains_bytes(b) && !mem.reserve_ok(40usize.saturating_add(b.len())) { return; }
                             hits.insert_bytes(b);
                         }
                     }
                     CtStrKeyVisit::Hex32(u) => {
                         if probe_set.contains_u128(u) {
+                            if !hits.contains_u128(u) && !mem.reserve_ok(40) { return; }
                             hits.insert_u128(u);
                         }
                     }
                 },
             )?;
+            mem.check()?;
             if !ok {
                 return Ok(None);
             }
@@ -31989,7 +33117,8 @@ impl CustomTableStore {
             }
         }
 
-        for mr in &state.memtable {
+        for (i, mr) in state.memtable.iter().enumerate() {
+            if i & 1023 == 0 { ct_query_check()?; }
             if !pred_plan.is_empty() && !memtable_row_matches_plan(mr, &state.schema, &pred_plan) {
                 continue;
             }
@@ -32001,6 +33130,7 @@ impl CustomTableStore {
                 JsonValue::Null => {}
                 JsonValue::String(s) => {
                     if (!skip_empty || !s.is_empty()) && probe_set.contains_bytes(s.as_bytes()) {
+                        if !merged_hits.contains_bytes(s.as_bytes()) { mem.reserve(40usize.saturating_add(s.len()))?; }
                         merged_hits.insert_bytes(s.as_bytes());
                     }
                 }
@@ -32119,6 +33249,13 @@ impl CustomTableStore {
                 }
             }
 
+            fn retained_bytes(&self) -> usize {
+                let count = self.a_u128.iter().chain(&self.b_u128)
+                    .fold(0usize, |n, v| n.saturating_add(v.capacity().saturating_mul(16)));
+                self.a_other.iter().chain(&self.b_other).fold(count, |n, v| {
+                    v.iter().fold(n.saturating_add(v.capacity().saturating_mul(16)), |n, s| n.saturating_add(s.len()))
+                })
+            }
             #[inline]
             fn push_both(&mut self, bytes: &[u8]) {
                 if let Some(u) = parse_hex32_lower_u128(bytes) {
@@ -32133,25 +33270,15 @@ impl CustomTableStore {
                 }
             }
 
+            /// Drop duplicates and the room they took, which `retained_bytes` would count.
             fn dedup_all(&mut self) {
-                for p in 0..SHARDS {
-                    if self.a_u128[p].len() > 1 {
-                        self.a_u128[p].sort_unstable();
-                        self.a_u128[p].dedup();
-                    }
-                    if self.b_u128[p].len() > 1 {
-                        self.b_u128[p].sort_unstable();
-                        self.b_u128[p].dedup();
-                    }
-                    if self.a_other[p].len() > 1 {
-                        self.a_other[p].sort_unstable();
-                        self.a_other[p].dedup();
-                    }
-                    if self.b_other[p].len() > 1 {
-                        self.b_other[p].sort_unstable();
-                        self.b_other[p].dedup();
-                    }
+                fn dedup<T: Ord>(keys: &mut Vec<T>) {
+                    keys.sort_unstable();
+                    keys.dedup();
+                    keys.shrink_to_fit();
                 }
+                self.a_u128.iter_mut().chain(&mut self.b_u128).for_each(dedup);
+                self.a_other.iter_mut().chain(&mut self.b_other).for_each(dedup);
             }
         }
 
@@ -32255,8 +33382,10 @@ impl CustomTableStore {
         let kr_ref = kr.as_ref();
         let bc_ref = Some(self.block_cache.as_ref());
 
+        let retained = CtAtomicMemGuard::current();
         let eval_seg = |seg: &CtsegMeta, a_ok: bool, b_ok: bool| -> Result<Option<SegSelfJoinShards>> {
             let row_count = seg.row_count as usize;
+            retained.check()?;
             let empty_keep: HashSet<u32> = HashSet::new();
 
             let (a_surviving, b_surviving): (Vec<usize>, Vec<usize>) =
@@ -32273,9 +33402,16 @@ impl CustomTableStore {
                     let legacy_array_temporal =
                         crate::query::executor::array_temporal_norm_legacy_to_pin();
                     let qcheck_opt = crate::query::executor::active_query_check_to_pin();
+                    let budget_pin = current_ct_query_budget();
+                    // LIKE filters check this hook, not the query budget.
+                    let regex_pin = crate::query::regex::current_abort_hook();
                     let (a_res, b_res): (Result<Vec<usize>>, Result<Vec<usize>>) =
                         std::thread::scope(|scope| {
                             let b_handle = scope.spawn(|| -> Result<Vec<usize>> {
+                                let _budget = enter_ct_query_budget(budget_pin);
+                                let _regex_guard = regex_pin.map(|(deadline, cancel, tripped)| {
+                                    crate::query::regex::install_abort_shared(deadline, cancel, tripped)
+                                });
                                 let _epoch_guard =
                                     crate::cluster::apply_level::LegacyEpochCompareScope::enter(
                                         legacy_epoch,
@@ -32628,6 +33764,7 @@ impl CustomTableStore {
             }
 
             shards.dedup_all();
+            retained.reserve(shards.retained_bytes())?;
             Ok(Some(shards))
         };
 
@@ -32695,7 +33832,8 @@ impl CustomTableStore {
         // Fold un-flushed memtable rows into the exact same 16 radix buckets.
         if !state.memtable.is_empty() {
             let mut mem_shards = SegSelfJoinShards::new();
-            for mr in &state.memtable {
+            for (i, mr) in state.memtable.iter().enumerate() {
+                if i & 1023 == 0 { ct_query_check()?; }
                 let match_a = a_plan.is_empty()
                     || memtable_row_matches_plan(mr, &state.schema, &a_plan);
                 let match_b = b_plan.is_empty()
@@ -32723,6 +33861,7 @@ impl CustomTableStore {
                     _ => return Ok(None),
                 }
             }
+            retained.reserve(mem_shards.retained_bytes())?;
             let SegSelfJoinShards {
                 a_u128,
                 a_other,
@@ -32759,7 +33898,8 @@ impl CustomTableStore {
         let b_u128_ref = &shard_b_u128;
         let a_other_ref = &shard_a_other;
         let b_other_ref = &shard_b_other;
-        let shard_counts: Vec<u64> = run_scoped_map(cpu_workers, SHARDS, |p| {
+        let shard_counts: Vec<Result<u64>> = run_scoped_map(cpu_workers, SHARDS, |p| {
+            let mut scratch = CtMemGuard::current();
             let mut count = 0u64;
 
             let a_u = &a_u128_ref[p];
@@ -32772,15 +33912,18 @@ impl CustomTableStore {
                 } else {
                     (b_u, a_u, total_b_u)
                 };
+                scratch.reserve(small_est.saturating_mul(40))?;
                 let mut set: CtFastHashSet<u128> =
                     HashSet::with_capacity_and_hasher(small_est, CtBuildHasher::default());
                 for chunk in small {
-                    for &k in chunk {
+                    for (i, &k) in chunk.iter().enumerate() {
+                        if i & 1023 == 0 { scratch.check()?; }
                         set.insert(k);
                     }
                 }
                 'probe_u128: for chunk in big {
-                    for &k in chunk {
+                    for (i, &k) in chunk.iter().enumerate() {
+                        if i & 1023 == 0 { scratch.check()?; }
                         if set.remove(&k) {
                             count += 1;
                             if set.is_empty() {
@@ -32801,15 +33944,18 @@ impl CustomTableStore {
                 } else {
                     (b_o, a_o, total_b_o)
                 };
+                scratch.reserve(small_est.saturating_mul(40))?;
                 let mut set: CtFastHashSet<&[u8]> =
                     HashSet::with_capacity_and_hasher(small_est, CtBuildHasher::default());
                 for chunk in small {
-                    for k in chunk {
+                    for (i, k) in chunk.iter().enumerate() {
+                        if i & 1023 == 0 { scratch.check()?; }
                         set.insert(k.as_ref());
                     }
                 }
                 'probe_other: for chunk in big {
-                    for k in chunk {
+                    for (i, k) in chunk.iter().enumerate() {
+                        if i & 1023 == 0 { scratch.check()?; }
                         if set.remove(k.as_ref()) {
                             count += 1;
                             if set.is_empty() {
@@ -32820,10 +33966,10 @@ impl CustomTableStore {
                 }
             }
 
-            count
+            Ok(count)
         });
 
-        let total_distinct: u64 = shard_counts.into_iter().sum();
+        let total_distinct: u64 = shard_counts.into_iter().sum::<Result<_>>()?;
         Ok(Some(total_distinct))
     }
 
@@ -32937,6 +34083,19 @@ impl CustomTableStore {
         .map(|opt| opt.map(|(t, _)| t))
     }
 
+    pub(crate) fn load_typed_columns_filtered_for_segs_ctx(
+        &self,
+        table: &str,
+        apply_final: bool,
+        preds: &[CtColPred],
+        col_names: &[String],
+        seg_indices: &[usize],
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> Result<Option<(CtTypedColumnarTable, usize)>> {
+        self.load_typed_columns_filtered_impl(
+            table, apply_final, preds, col_names, Some(seg_indices), qctx,
+        )
+    }
     fn load_typed_columns_filtered_impl(
         &self,
         table: &str,
@@ -33229,6 +34388,7 @@ impl CustomTableStore {
             let next_ref = &next_seg;
             let pgm_ref = &pgm_skipped_atomic;
             let zm_ref = &zm_skipped_atomic;
+            let worker_charge = std::sync::Mutex::new(CtMemoryChargeGuard::new(qctx));
             let worker_parts: Vec<Vec<(usize, Option<CtTypedColumnarTable>)>> =
                 run_ct_workers(seg_workers, |_| {
                     let mut local = Vec::new();
@@ -33253,6 +34413,10 @@ impl CustomTableStore {
                             kr_ref,
                             bc_ref,
                         )?;
+                        if let (Some(_), Some(tbl)) = (qctx, &part) {
+                            worker_charge.lock().unwrap_or_else(|e| e.into_inner())
+                                .reserve(tbl.estimated_bytes())?;
+                        }
                         local.push((idx, part));
                     }
                     if local_skipped > 0 {
@@ -33263,6 +34427,8 @@ impl CustomTableStore {
                     }
                     Ok(local)
                 })?;
+            total_charge.absorb(worker_charge.into_inner()
+                .unwrap_or_else(|e| e.into_inner()).disarm());
             pgm_tiles_skipped = pgm_skipped_atomic.load(AtomicOrdering::Relaxed);
             zm_tiles_skipped = zm_skipped_atomic.load(AtomicOrdering::Relaxed);
             let mut ordered: Vec<Option<Option<CtTypedColumnarTable>>> =
@@ -33278,9 +34444,6 @@ impl CustomTableStore {
                 };
                 if part.row_count == 0 {
                     continue;
-                }
-                if qctx.is_some() {
-                    total_charge.reserve(part.estimated_bytes())?;
                 }
                 if let Some(ref mut dst) = combined {
                     if !dst.append_table(part) {
@@ -33326,14 +34489,19 @@ impl CustomTableStore {
             }
         }
 
+        // The parts are merged now, so each distinct text of a dictionary is there only once.
+        total_charge
+            .release_excess(combined.as_ref().map_or(0, CtTypedColumnarTable::estimated_bytes));
+
         // Fold any un-flushed memtable rows.
         if !state.memtable.is_empty() {
             let out_actual_names: Vec<&str> = out_col_indices
                 .iter()
                 .map(|&ci| state.schema.columns[ci].name.as_str())
                 .collect();
-            let pre_bytes = combined.as_ref().map_or(0, CtTypedColumnarTable::estimated_bytes);
+            let mut pre_bytes = combined.as_ref().map_or(0, CtTypedColumnarTable::estimated_bytes);
             for (mi, row) in state.memtable.iter().enumerate() {
+                if mi & 1023 == 0 { total_charge.check()?; }
                 if !pred_plan.is_empty()
                     && !memtable_row_matches_plan(row, &state.schema, &pred_plan)
                 {
@@ -33346,8 +34514,10 @@ impl CustomTableStore {
                 if !dst.append_memtable_row(row, &out_actual_names) {
                     return Ok(None);
                 }
-                if qctx.is_some() && (mi + 1).is_multiple_of(1024) {
-                    total_charge.check()?;
+                if qctx.is_some() && dst.row_count.is_multiple_of(256) {
+                    let now = dst.estimated_bytes();
+                    total_charge.reserve(now.saturating_sub(pre_bytes))?;
+                    pre_bytes = now;
                 }
             }
             if qctx.is_some() {
@@ -33606,6 +34776,8 @@ impl CustomTableStore {
             };
             mem_template.push(ec);
         }
+        let mut mem_charge = CtMemGuard::current();
+        mem_charge.check()?;
         let prepared_mem_tbl: Option<CtTypedColumnarTable> = if !state.memtable.is_empty() {
             let out_actual_names: Vec<&str> = out_col_indices
                 .iter()
@@ -33615,7 +34787,9 @@ impl CustomTableStore {
                 row_count: 0,
                 cols: mem_template,
             };
-            for row in &state.memtable {
+            let mut charged = 0;
+            for (i, row) in state.memtable.iter().enumerate() {
+                if i & 1023 == 0 { mem_charge.check()?; }
                 if !pred_plan.is_empty()
                     && !memtable_row_matches_plan(row, &state.schema, &pred_plan)
                 {
@@ -33624,8 +34798,14 @@ impl CustomTableStore {
                 if !mem_tbl.append_memtable_row(row, &out_actual_names) {
                     return Ok(false);
                 }
+                if mem_tbl.row_count.is_multiple_of(256) {
+                    let bytes = mem_tbl.estimated_bytes();
+                    mem_charge.reserve(bytes.saturating_sub(charged))?;
+                    charged = bytes;
+                }
             }
             if mem_tbl.row_count > 0 {
+                mem_charge.reserve(mem_tbl.estimated_bytes().saturating_sub(charged))?;
                 Some(mem_tbl)
             } else {
                 None
@@ -33783,6 +34963,8 @@ impl CustomTableStore {
         where
             F: Fn(CtJoinTileBatch<'_>) -> Result<()> + Sync,
         {
+            let mut tile_mem = CtMemGuard::current();
+            tile_mem.check()?;
             let start = t * CT_TILE_ROWS;
             let len = (row_count - start).min(CT_TILE_ROWS);
             let (dense_window, active_sel): (Option<(usize, usize)>, &[u16]) =
@@ -33839,6 +35021,9 @@ impl CustomTableStore {
                 None => active_sel.len(),
             };
             let bm_len = batch_rows.div_ceil(8);
+            // Values or offsets plus validity, excluding borrowed dictionaries.
+            tile_mem.reserve(batch_rows.saturating_mul(8).saturating_add(bm_len)
+                .saturating_mul(out_vidx_ref.len()))?;
             for (ci_out, &vidx) in out_vidx_ref.iter().enumerate() {
                 let view = &views_ref[vidx];
                 scratches[ci_out].ensure_for(view);
@@ -34165,7 +35350,10 @@ impl CustomTableStore {
                         if let Some((r_lo, r_hi)) = dense_window {
                             for (i, r) in (r_lo..r_hi).enumerate() {
                                 match cur.bytes_at(r)? {
-                                    Some(b) => data.extend_from_slice(b),
+                                    Some(b) => {
+                                        tile_mem.reserve(b.len())?;
+                                        data.extend_from_slice(b);
+                                    }
                                     None => {
                                         if nulls.len() < bm_len {
                                             nulls.resize(bm_len, 0u8);
@@ -34180,7 +35368,10 @@ impl CustomTableStore {
                             for (i, &off) in active_sel.iter().enumerate() {
                                 let r = start + (off as usize);
                                 match cur.bytes_at(r)? {
-                                    Some(b) => data.extend_from_slice(b),
+                                    Some(b) => {
+                                        tile_mem.reserve(b.len())?;
+                                        data.extend_from_slice(b);
+                                    }
                                     None => {
                                         if nulls.len() < bm_len {
                                             nulls.resize(bm_len, 0u8);
@@ -35462,9 +36653,11 @@ impl CustomTableStore {
             for col in &mem_tbl.cols {
                 match col {
                     CtTypedCol::DictStr { dict, .. } => {
+                        mem_charge.reserve(dict.len().saturating_mul(std::mem::size_of::<&[u8]>()))?;
                         dict_slice_owners.push(dict.iter().map(|s| s.as_bytes()).collect());
                     }
                     CtTypedCol::PlainStr { offsets, .. } => {
+                        mem_charge.reserve(offsets.len().saturating_mul(4))?;
                         bytes_off_owners.push(offsets.iter().map(|&o| o as u32).collect());
                     }
                     _ => {}
@@ -35583,6 +36776,13 @@ impl CustomTableStore {
             .schema
             .check_owner_access(caller_role, is_admin, caller_tenant)?;
 
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && state.schema_raft_step_covered(shard_id, raft_index, step)
+        {
+            return Ok(());
+        }
+
         if state.schema.columns.iter().any(|c| c.name == col.name) {
             if if_not_exists {
                 return Ok(());
@@ -35615,12 +36815,13 @@ impl CustomTableStore {
         // change (so pre-ALTER WAL frames can never conflict with new/encrypted columns on reopen).
         self.ensure_wal_reset_for_schema_alter(table, state)?;
 
+        let before = state.schema.clone();
         col.col_id = state.schema.next_col_id;
         state.schema.next_col_id = state.schema.next_col_id.saturating_add(1);
         state.schema.columns.insert(insert_idx, col);
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         state.rebuild_col_types();
-        self.persist_entry(state, None)?;
+        self.persist_schema_change(state, before, raft_step)?;
         drop(guard);
         drop(_publish_guard);
         drop(lease);
@@ -35650,6 +36851,13 @@ impl CustomTableStore {
         state
             .schema
             .check_owner_access(caller_role, is_admin, caller_tenant)?;
+
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && state.schema_raft_step_covered(shard_id, raft_index, step)
+        {
+            return Ok(());
+        }
 
         let Some(idx) = state.schema.columns.iter().position(|c| c.name == col_name) else {
             if if_exists {
@@ -35721,6 +36929,7 @@ impl CustomTableStore {
 
         self.ensure_wal_reset_for_schema_alter(table, state)?;
 
+        let before = state.schema.clone();
         let removed = state.schema.columns.remove(idx);
         if !state.schema.dropped_col_ids.contains(&removed.col_id) {
             state.schema.dropped_col_ids.push(removed.col_id);
@@ -35743,7 +36952,7 @@ impl CustomTableStore {
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         state.rebuild_col_types();
         self.block_cache.invalidate_table(table);
-        self.persist_entry(state, None)?;
+        self.persist_schema_change(state, before, raft_step)?;
         drop(guard);
         drop(_publish_guard);
         drop(lease);
@@ -35765,6 +36974,35 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.modify_column_with_properties(
+            table,
+            col_name,
+            new_type,
+            new_default,
+            new_default_expr,
+            ColumnPropertyChange::default(),
+            if_exists,
+            caller_role,
+            is_admin,
+            caller_tenant,
+        )
+    }
+
+    /// [`Self::modify_column`] that also changes or removes other column properties.
+    #[allow(clippy::too_many_arguments)]
+    pub fn modify_column_with_properties(
+        &self,
+        table: &str,
+        col_name: &str,
+        new_type: CustomColType,
+        new_default: Option<JsonValue>,
+        new_default_expr: Option<String>,
+        properties: ColumnPropertyChange,
+        if_exists: bool,
+        caller_role: Option<&str>,
+        is_admin: bool,
+        caller_tenant: Option<&str>,
+    ) -> Result<()> {
         self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let _publish_guard = self
@@ -35777,6 +37015,13 @@ impl CustomTableStore {
             .schema
             .check_owner_access(caller_role, is_admin, caller_tenant)?;
 
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && state.schema_raft_step_covered(shard_id, raft_index, step)
+        {
+            return Ok(());
+        }
+
         let Some(idx) = state.schema.columns.iter().position(|c| c.name == col_name) else {
             if if_exists {
                 return Ok(());
@@ -35786,8 +37031,21 @@ impl CustomTableStore {
             )));
         };
 
+        // A committed entry still applies as before at every level: the leader refuses the
+        // statement before the log, and an entry that is already in a log must give the same
+        // table on every replica.
+        if crate::cluster::apply_level::forwarded_apply_level().is_none() {
+            reject_cutting_variant_type_change(
+                table,
+                col_name,
+                &stored_types_of_column(state, idx),
+                &new_type,
+            )?;
+        }
+
         self.ensure_wal_reset_for_schema_alter(table, state)?;
 
+        let before = state.schema.clone();
         let col = &mut state.schema.columns[idx];
         let col_id = col.col_id;
         let type_changed = col.col_type != new_type;
@@ -35798,6 +37056,7 @@ impl CustomTableStore {
                     crate::cluster::apply_level::LEVEL_JSON_TYPE_CHANGE,
                 );
         col.col_type = new_type;
+        properties.apply(col);
         if new_default.is_some() || new_default_expr.is_some() {
             col.default_value = new_default;
             col.default_expr = new_default_expr;
@@ -35806,14 +37065,7 @@ impl CustomTableStore {
             state.schema.json_fields_col_ids.insert(col_id);
         }
         if type_changed {
-            let new_col_type = &state.schema.columns[idx].col_type;
             for seg in &mut state.segments {
-                if let Some(entry) = seg.cols_by_id.get_mut(&col_id)
-                    && let Some(expected_hash) = entry.long_type_hash
-                {
-                    entry.col_type = resolve_ctseg_long_type(expected_hash, new_col_type)
-                        .unwrap_or(CustomColType::Dynamic);
-                }
                 seg.text_indexes.remove(&col_id);
                 for tidx in seg.text_indexes.values_mut() {
                     if tidx.minute_ts_col_id == Some(col_id) {
@@ -35831,7 +37083,18 @@ impl CustomTableStore {
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         state.rebuild_col_types();
         self.block_cache.invalidate_table(table);
-        self.persist_entry(state, None)?;
+        self.persist_schema_change(state, before, raft_step)?;
+        if type_changed {
+            let new_col_type = &state.schema.columns[idx].col_type;
+            for seg in &mut state.segments {
+                if let Some(entry) = seg.cols_by_id.get_mut(&col_id)
+                    && let Some(expected_hash) = entry.long_type_hash
+                {
+                    entry.col_type = resolve_ctseg_long_type(expected_hash, new_col_type)
+                        .unwrap_or(CustomColType::Dynamic);
+                }
+            }
+        }
         drop(guard);
         drop(_publish_guard);
         drop(lease);
@@ -35863,6 +37126,13 @@ impl CustomTableStore {
         state
             .schema
             .check_owner_access(caller_role, is_admin, caller_tenant)?;
+
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && state.schema_raft_step_covered(shard_id, raft_index, step)
+        {
+            return Ok(());
+        }
 
         let Some(idx) = state.schema.columns.iter().position(|c| c.name == old_name) else {
             if if_exists {
@@ -35898,6 +37168,7 @@ impl CustomTableStore {
 
         self.ensure_wal_reset_for_schema_alter(table, state)?;
 
+        let before = state.schema.clone();
         state.schema.columns[idx].name = new_name.to_string();
         for idx_def in &mut state.schema.indexes {
             if let Some(new_expr) = rewrite_text_index_expr_col(&idx_def.expr, old_name, new_name) {
@@ -35958,7 +37229,7 @@ impl CustomTableStore {
         }
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         state.rebuild_col_types();
-        self.persist_entry(state, None)?;
+        self.persist_schema_change(state, before, raft_step)?;
         drop(guard);
         drop(_publish_guard);
         drop(lease);
@@ -36744,6 +38015,7 @@ impl CustomTableStore {
             st.clean_deduped_level2 = state.clean_deduped_level2;
             st.applied_raft_indices = state.applied_raft_indices.clone();
             st.applied_raft_steps = state.applied_raft_steps.clone();
+            st.schema_raft_steps = state.schema_raft_steps.clone();
             let rows = read_all_rows_evolved_locked(state, true, kr.as_ref())?;
             let committed = self
                 .replace_all_data_in_dir_locked(
@@ -36858,11 +38130,7 @@ impl CustomTableStore {
             self.table_dir(from).display(),
             self.table_dir(to).display()
         );
-        let JsonValue::Object(mut item) = st.schema.to_json() else { unreachable!() };
-        item.insert(
-            "flushed_through_seq".into(),
-            JsonValue::Int(st.flushed_through_seq as i64),
-        );
+        let item = catalog_table_entry(&st.schema, st.flushed_through_seq, &st.schema_raft_steps);
         self.held_rename_sources
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -36870,7 +38138,7 @@ impl CustomTableStore {
         self.corrupt_unavailable_tables
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(to.to_ascii_lowercase(), (reason.clone(), JsonValue::Object(item)));
+            .insert(to.to_ascii_lowercase(), (reason.clone(), item));
         eprintln!("[trajectdb] ERROR: table '{to}' is held unavailable: {reason}");
         DbError::Corruption(format!(
             "table '{to}' is unavailable: {reason}; restart the server to retry the moves"
@@ -36969,6 +38237,10 @@ impl CustomTableStore {
             Err(DbError::NotFound(_)) if if_exists => return Ok(()),
             lease => lease?,
         };
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         if !state.schema.matches_database(database) {
@@ -37005,6 +38277,7 @@ impl CustomTableStore {
             state.record_raft_step(shard_id, raft_index, step);
         }
         state.memtable.clear();
+        state.memtable_heap_bytes = 0;
         state.tde_encrypted_memtable = false;
         state.shredded_memtable_col_ids.clear();
         state.segments.clear();
@@ -37023,6 +38296,7 @@ impl CustomTableStore {
             );
         }
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         if let Err(err) = self.checkpoint_catalog_after_delta() {
             eprintln!(
@@ -37502,10 +38776,19 @@ impl CustomTableStore {
                         || !schema_text_index_specs(&state.schema)
                             .iter()
                             .all(|spec| state.segments[0].text_indexes.contains_key(&spec.col_id)));
+                // A segment written under an earlier type limits the next type change
+                // ([`stored_types_of_column`]), so a direct compaction rewrites it even when it
+                // is the only one. A replica keeps the layout that every build gives an entry.
+                let holds_earlier_type = crate::cluster::apply_level::forwarded_apply_level()
+                    .is_none()
+                    && !self.is_multi_raft_member()
+                    && (0..state.schema.columns.len())
+                        .any(|idx| stored_types_of_column(state, idx).len() > 1);
                 let needs_order_sort = (!state.schema.order_by.is_empty()
                     && state.segments.len() == 1
                     && state.segments[0].row_count >= 2)
-                    || needs_seg_id_or_idx;
+                    || needs_seg_id_or_idx
+                    || holds_earlier_type;
                 if state.segments.is_empty()
                     || (state.segments.len() == 1
                         && !needs_order_sort
@@ -39266,11 +40549,22 @@ impl CustomTableStore {
         self.ensure_master_unlocked_for_catalog_persist()?;
         validate_identifier(&index.name)?;
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         state
             .schema
             .check_owner_access(caller_role, is_admin, caller_tenant)?;
+
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && state.schema_raft_step_covered(shard_id, raft_index, step)
+        {
+            return Ok(());
+        }
 
         if state.schema.indexes.iter().any(|idx| idx.name == index.name) {
             if if_not_exists {
@@ -39281,10 +40575,12 @@ impl CustomTableStore {
                 index.name
             )));
         }
+        let before = state.schema.clone();
         state.schema.indexes.push(index);
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
-        self.persist_entry(state, None)?;
+        self.persist_schema_change(state, before, raft_step)?;
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
     }
@@ -39301,11 +40597,22 @@ impl CustomTableStore {
     ) -> Result<()> {
         self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         state
             .schema
             .check_owner_access(caller_role, is_admin, caller_tenant)?;
+
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && state.schema_raft_step_covered(shard_id, raft_index, step)
+        {
+            return Ok(());
+        }
 
         let Some(pos) = state
             .schema
@@ -39320,7 +40627,10 @@ impl CustomTableStore {
                 "index '{index_name}' not found on table '{table}'"
             )));
         };
+        let before = state.schema.clone();
         let dropped = state.schema.indexes.remove(pos);
+        state.schema.schema_version = state.schema.schema_version.saturating_add(1);
+        self.persist_schema_change(state, before, raft_step)?;
         if let Some(dropped_spec) = text_index_spec_for_def(&dropped, &state.schema) {
             let remaining = schema_text_index_specs(&state.schema);
             if !remaining.iter().any(|s| s.col_id == dropped_spec.col_id) {
@@ -39336,9 +40646,8 @@ impl CustomTableStore {
                 }
             }
         }
-        state.schema.schema_version = state.schema.schema_version.saturating_add(1);
-        self.persist_entry(state, None)?;
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
     }
@@ -39366,6 +40675,13 @@ impl CustomTableStore {
         state
             .schema
             .check_owner_access(caller_role, is_admin, caller_tenant)?;
+
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && state.schema_raft_step_covered(shard_id, raft_index, step)
+        {
+            return Ok(());
+        }
 
         let Some(target_idx) = state
             .schema
@@ -39402,7 +40718,8 @@ impl CustomTableStore {
                 }
             }
         }
-        self.persist_entry(state, None)?;
+        let before = state.schema.clone();
+        self.persist_schema_change(state, before, raft_step)?;
         drop(guard);
         drop(_publish_guard);
         drop(lease);
@@ -39424,6 +40741,12 @@ impl CustomTableStore {
         state
             .schema
             .check_owner_access(caller_role, is_admin, caller_tenant)?;
+        if let Some((shard_id, raft_index, step)) =
+            crate::cluster::multi_raft::next_raft_apply_step()
+            && state.schema_raft_step_covered(shard_id, raft_index, step)
+        {
+            return Ok(());
+        }
         if !state.schema.indexes.iter().any(|idx| idx.name == index_name) {
             if if_exists {
                 return Ok(());
@@ -39448,11 +40771,22 @@ impl CustomTableStore {
         self.ensure_master_unlocked_for_catalog_persist()?;
         validate_identifier(&projection.name)?;
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         state
             .schema
             .check_owner_access(caller_role, is_admin, caller_tenant)?;
+
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && state.schema_raft_step_covered(shard_id, raft_index, step)
+        {
+            return Ok(());
+        }
 
         if state
             .schema
@@ -39468,10 +40802,12 @@ impl CustomTableStore {
                 projection.name
             )));
         }
+        let before = state.schema.clone();
         state.schema.projections.push(projection);
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
-        self.persist_entry(state, None)?;
+        self.persist_schema_change(state, before, raft_step)?;
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
     }
@@ -39488,11 +40824,22 @@ impl CustomTableStore {
     ) -> Result<()> {
         self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         state
             .schema
             .check_owner_access(caller_role, is_admin, caller_tenant)?;
+
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && state.schema_raft_step_covered(shard_id, raft_index, step)
+        {
+            return Ok(());
+        }
 
         let Some(pos) = state
             .schema
@@ -39507,10 +40854,12 @@ impl CustomTableStore {
                 "projection '{projection_name}' not found on table '{table}'"
             )));
         };
+        let before = state.schema.clone();
         state.schema.projections.remove(pos);
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
-        self.persist_entry(state, None)?;
+        self.persist_schema_change(state, before, raft_step)?;
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
     }
@@ -39537,6 +40886,13 @@ impl CustomTableStore {
             .schema
             .check_owner_access(caller_role, is_admin, caller_tenant)?;
 
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && state.schema_raft_step_covered(shard_id, raft_index, step)
+        {
+            return Ok(());
+        }
+
         if !state
             .schema
             .projections
@@ -39551,7 +40907,8 @@ impl CustomTableStore {
             )));
         }
         self.flush_state_locked(table, state, false)?;
-        self.persist_entry(state, None)?;
+        let before = state.schema.clone();
+        self.persist_schema_change(state, before, raft_step)?;
         drop(guard);
         drop(_publish_guard);
         drop(lease);
@@ -39573,6 +40930,12 @@ impl CustomTableStore {
         state
             .schema
             .check_owner_access(caller_role, is_admin, caller_tenant)?;
+        if let Some((shard_id, raft_index, step)) =
+            crate::cluster::multi_raft::next_raft_apply_step()
+            && state.schema_raft_step_covered(shard_id, raft_index, step)
+        {
+            return Ok(());
+        }
         if !state
             .schema
             .projections
@@ -39618,16 +40981,30 @@ impl CustomTableStore {
             ));
         }
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         state
             .schema
             .check_owner_access(caller_role, is_admin, caller_tenant)?;
+
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && state.schema_raft_step_covered(shard_id, raft_index, step)
+        {
+            return Ok(());
+        }
+
         let _ = parse_ttl_for_dialect(trimmed, &state.schema, clickhouse)?;
+        let before = state.schema.clone();
         state.schema.ttl = Some(trimmed.to_string());
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
-        self.persist_entry(state, None)?;
+        self.persist_schema_change(state, before, raft_step)?;
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
     }
@@ -39643,15 +41020,29 @@ impl CustomTableStore {
     ) -> Result<()> {
         self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         state
             .schema
             .check_owner_access(caller_role, is_admin, caller_tenant)?;
+
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && state.schema_raft_step_covered(shard_id, raft_index, step)
+        {
+            return Ok(());
+        }
+
+        let before = state.schema.clone();
         state.schema.ttl = None;
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
-        self.persist_entry(state, None)?;
+        self.persist_schema_change(state, before, raft_step)?;
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
     }
@@ -39675,6 +41066,10 @@ impl CustomTableStore {
             ));
         }
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         state
@@ -39692,6 +41087,7 @@ impl CustomTableStore {
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         self.persist_entry(state, None)?;
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
     }
@@ -39707,6 +41103,10 @@ impl CustomTableStore {
     ) -> Result<()> {
         self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         state
@@ -39720,6 +41120,7 @@ impl CustomTableStore {
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         self.persist_entry(state, None)?;
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
     }
@@ -41050,6 +42451,11 @@ impl CustomTableStore {
         let mut new_metas = Vec::new();
         let mut written_paths: Vec<PathBuf> = Vec::new();
         let mut next_seg_id = state.next_seg_id;
+        // The manifest on disk may list a segment that this state does not know, when a rewrite
+        // stopped after its manifest was saved. An id that already has a file is never used again.
+        while path_exists_checked(&ctseg_path_in(&table_dir, next_seg_id))? {
+            next_seg_id = next_seg_id.saturating_add(1);
+        }
         let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(state);
         let wide_int_numeric = !self.node_local_legacy_wide_int_topk_for_table(state);
         let part_spec = parse_time_partition_spec(&state.schema);
@@ -41118,6 +42524,12 @@ impl CustomTableStore {
                             };
                             written_paths.push(seg_path);
                             new_metas.push(meta);
+                            #[cfg(test)]
+                            if FLUSH_STOP_AFTER_FIRST_SEGMENT.with(|hook| hook.replace(false)) {
+                                return Err(DbError::Storage(
+                                    "flush stopped after its first segment file".into(),
+                                ));
+                            }
                             offset = end;
                         }
                     }
@@ -41212,10 +42624,13 @@ impl CustomTableStore {
         state.clean_deduped = flush_clean;
         state.clean_deduped_level2 = flush_clean;
         state.memtable.clear();
+        state.memtable_heap_bytes = 0;
         state.tde_encrypted_memtable = false;
         state.shredded_memtable_col_ids.clear();
         self.record_flushed_rows_in_catalog(state);
         self.reset_wal_and_snap_after_manifest_commit(table, state, false);
+        state.set_last_flush_failure(None);
+        self.auto_flush_failures.store(0, AtomicOrdering::Relaxed);
         Ok(())
     }
 
@@ -41691,6 +43106,7 @@ impl CustomTableStore {
         state.next_seg_id = next_seg_id;
         self.block_cache.invalidate_table(table);
         state.memtable.clear();
+        state.memtable_heap_bytes = 0;
         state.tde_encrypted_memtable = false;
         state.shredded_memtable_col_ids.clear();
         state.flushed_through_seq = state.next_seq;
@@ -41795,6 +43211,29 @@ impl CustomTableStore {
         self.persist_entry_with_staging(state, previous, None)
     }
 
+    /// Write the catalog record of a schema change made to `state`, together with the Raft step
+    /// that made it, so both are saved or neither is. When the record cannot be written, `before`
+    /// (the schema ahead of the change) and the earlier steps are put back: dropping the edit
+    /// publishes `state` after an error too, and a retry must start from the saved schema.
+    fn persist_schema_change(
+        &self,
+        state: &mut TableState,
+        before: CustomTableSchema,
+        raft_step: Option<(u32, u64, u32)>,
+    ) -> Result<()> {
+        let steps_before = state.schema_raft_steps.clone();
+        if let Some((shard_id, raft_index, step)) = raft_step {
+            state.schema_raft_steps.insert(shard_id, (raft_index, step));
+        }
+        let saved = self.persist_entry(state, None);
+        if saved.is_err() {
+            state.schema = before;
+            state.schema_raft_steps = steps_before;
+            state.rebuild_col_types();
+        }
+        saved
+    }
+
     fn persist_rename_entry(
         &self,
         state: &TableState,
@@ -41849,8 +43288,8 @@ impl CustomTableStore {
         previous: Option<&str>,
         staging_id: Option<&str>,
     ) -> Result<()> {
-        let JsonValue::Object(mut item) = state.schema.to_json() else { unreachable!() };
-        item.insert("flushed_through_seq".into(), JsonValue::Int(state.flushed_through_seq as i64));
+        let item =
+            catalog_table_entry(&state.schema, state.flushed_through_seq, &state.schema_raft_steps);
         let path = self.root_dir.join("catalog.json");
         let kr = self.key_ring_clone();
         if kr.as_ref().is_some_and(KeyRing::is_master_locked) {
@@ -41861,7 +43300,7 @@ impl CustomTableStore {
         if !path.try_exists()? {
             let mut root = BTreeMap::new();
             root.insert("version".into(), JsonValue::Int(2));
-            root.insert("tables".into(), JsonValue::Array(vec![JsonValue::Object(item)]));
+            root.insert("tables".into(), JsonValue::Array(vec![item]));
             return self.catalog_log.checkpoint(&path, root, b"ct:catalog:v1", kr.as_ref());
         }
         if let Some(prev) = previous {
@@ -41869,12 +43308,12 @@ impl CustomTableStore {
                 &state.schema.name,
                 prev,
                 staging_id,
-                JsonValue::Object(item),
+                item,
                 kr.as_ref(),
             )
         } else {
             self.catalog_log
-                .append(&state.schema.name, None, Some(JsonValue::Object(item)), kr.as_ref())
+                .append(&state.schema.name, None, Some(item), kr.as_ref())
         }
     }
 
@@ -41920,15 +43359,11 @@ impl CustomTableStore {
         sorted.sort_by(|a, b| a.schema.name.cmp(&b.schema.name));
         let mut entries = Vec::with_capacity(sorted.len());
         for st in sorted {
-            let mut obj = match st.schema.to_json() {
-                JsonValue::Object(m) => m,
-                _ => BTreeMap::new(),
-            };
-            obj.insert(
-                "flushed_through_seq".into(),
-                JsonValue::Int(st.flushed_through_seq as i64),
-            );
-            entries.push(JsonValue::Object(obj));
+            entries.push(catalog_table_entry(
+                &st.schema,
+                st.flushed_through_seq,
+                &st.schema_raft_steps,
+            ));
         }
         if let Ok(unavail) = self.corrupt_unavailable_tables.read() {
             let mut u_keys: Vec<&String> = unavail.keys().collect();
@@ -42235,13 +43670,21 @@ fn manifest_path_in(table_dir: &Path) -> PathBuf {
     table_dir.join("manifest.json")
 }
 
+/// Optional integer field of `manifest.json`: the CRC32C of all other fields as
+/// [`write_table_manifest`] writes them. Earlier releases do not write it and ignore it on read.
+const MANIFEST_CRC32C_FIELD: &str = "payload_crc32c";
+
 fn write_table_manifest(
     table_dir: &Path,
     table_name: &str,
     manifest: &TableManifest,
     key_ring: Option<&KeyRing>,
 ) -> Result<()> {
-    let payload = manifest.to_json().to_tagged_internal_string();
+    let content = manifest.to_json();
+    let checksum = crc32c(content.to_tagged_internal_string().as_bytes());
+    let JsonValue::Object(mut fields) = content else { unreachable!() };
+    fields.insert(MANIFEST_CRC32C_FIELD.into(), JsonValue::Int(i64::from(checksum)));
+    let payload = JsonValue::Object(fields).to_tagged_internal_string();
     let out_bytes: Vec<u8> = if let Some(kr) = key_ring.filter(|k| k.has_master_key()) {
         let aad = format!("ct:manifest:v1:{table_name}");
         kr.encrypt(aad.as_bytes(), payload.as_bytes())?
@@ -42251,6 +43694,9 @@ fn write_table_manifest(
     atomic_write_bytes(&manifest_path_in(table_dir), &out_bytes)
 }
 
+/// Read and check one table's `manifest.json`. A manifest that carries
+/// [`MANIFEST_CRC32C_FIELD`] must match it; one without it was written by an earlier release and
+/// gets the format checks only.
 fn read_table_manifest(
     manifest_path: &Path,
     table_name: &str,
@@ -42279,12 +43725,25 @@ fn read_table_manifest(
             manifest_path.display()
         ))
     })?;
-    let val = json::parse_tagged_internal(text).map_err(|e| {
+    let mut val = json::parse_tagged_internal(text).map_err(|e| {
         DbError::Corruption(format!(
             "corrupt custom-table manifest metadata for table '{table_name}' at '{}': {e}; restore from backup or inspect/repair the manifest file before restarting",
             manifest_path.display()
         ))
     })?;
+    let stored_checksum = match &mut val {
+        JsonValue::Object(fields) => fields.remove(MANIFEST_CRC32C_FIELD),
+        _ => None,
+    };
+    if let Some(stored) = stored_checksum {
+        let computed = crc32c(val.to_tagged_internal_string().as_bytes());
+        if !matches!(stored, JsonValue::Int(v) if v == i64::from(computed)) {
+            return Err(DbError::Corruption(format!(
+                "corrupt custom-table manifest metadata for table '{table_name}' at '{}': '{MANIFEST_CRC32C_FIELD}' does not match the other fields; restore from backup or inspect/repair the manifest file before restarting (after a repair by hand, delete '{MANIFEST_CRC32C_FIELD}')",
+                manifest_path.display()
+            )));
+        }
+    }
     TableManifest::from_json(&val).map_err(|e| {
         DbError::Corruption(format!(
             "corrupt custom-table manifest metadata for table '{table_name}' at '{}': {e}; restore from backup or inspect/repair the manifest file before restarting",
@@ -45672,12 +47131,62 @@ fn decode_catalog_root(
     })
 }
 
+/// Catalog entry of one table: its schema, the sequence flushed into its directory and, when
+/// Raft entries changed the schema, their steps (`TableState::schema_raft_steps`). Earlier
+/// releases ignore `schema_raft_steps` and leave it out of their next record.
+fn catalog_table_entry(
+    schema: &CustomTableSchema,
+    flushed_through_seq: u64,
+    schema_raft_steps: &BTreeMap<u32, (u64, u32)>,
+) -> JsonValue {
+    let JsonValue::Object(mut item) = schema.to_json() else { unreachable!() };
+    item.insert("flushed_through_seq".into(), JsonValue::Int(flushed_through_seq as i64));
+    if !schema_raft_steps.is_empty() {
+        let steps = schema_raft_steps
+            .iter()
+            .map(|(shard_id, &(raft_index, step))| {
+                let saved = vec![
+                    JsonValue::Int(raft_index as i64),
+                    JsonValue::Int(i64::from(step)),
+                ];
+                (shard_id.to_string(), JsonValue::Array(saved))
+            })
+            .collect();
+        item.insert("schema_raft_steps".into(), JsonValue::Object(steps));
+    }
+    JsonValue::Object(item)
+}
+
+/// Read `schema_raft_steps` of a catalog entry written by [`catalog_table_entry`]. A step that is
+/// not well formed is left out, so its log entry runs again as it does without a saved step.
+fn catalog_entry_schema_raft_steps(item: &JsonValue) -> BTreeMap<u32, (u64, u32)> {
+    let mut steps = BTreeMap::new();
+    if let Some(obj) = item.get("schema_raft_steps").and_then(|x| x.as_object()) {
+        for (k, val) in obj {
+            if let (Ok(shard_id), Some([raft_index, step])) = (k.parse::<u32>(), val.as_array())
+                && let (Some(raft_index), Some(step)) = (raft_index.as_u64(), step.as_u64())
+                && let Ok(step) = u32::try_from(step)
+            {
+                steps.insert(shard_id, (raft_index, step));
+            }
+        }
+    }
+    steps
+}
+
+/// The tables the catalog lists, as open reads them: the schema and flushed sequence of each
+/// usable entry, the entries that must be held unavailable (by lower-case name), and the saved
+/// `schema_raft_steps` of the usable entries that have any (by table name).
 #[allow(clippy::type_complexity)]
 fn load_catalog_entries(
     catalog_path: &Path,
     key_ring: Option<&KeyRing>,
     log: &super::catalog_log::CatalogLog,
-) -> Result<(Vec<(CustomTableSchema, u64)>, HashMap<String, (String, JsonValue)>)> {
+) -> Result<(
+    Vec<(CustomTableSchema, u64)>,
+    HashMap<String, (String, JsonValue)>,
+    HashMap<String, BTreeMap<u32, (u64, u32)>>,
+)> {
     let raw_bytes = fs::read(catalog_path)?;
     let parsed = decode_catalog_root(catalog_path, &raw_bytes, key_ring)?;
     let arr = parsed
@@ -45691,6 +47200,7 @@ fn load_catalog_entries(
         })?;
     let mut list = Vec::new();
     let mut unavailable: HashMap<String, (String, JsonValue)> = HashMap::new();
+    let mut schema_raft_steps = HashMap::new();
     let entries = log.replay(&parsed, arr, key_ring)?;
     for (idx, item) in entries.iter().enumerate() {
         let schema = match CustomTableSchema::from_json(item) {
@@ -45733,9 +47243,13 @@ fn load_catalog_entries(
             .and_then(|x| x.as_u64())
             .unwrap_or(1)
             .max(1);
+        let steps = catalog_entry_schema_raft_steps(item);
+        if !steps.is_empty() {
+            schema_raft_steps.insert(schema.name.clone(), steps);
+        }
         list.push((schema, flushed_seq));
     }
-    Ok((list, unavailable))
+    Ok((list, unavailable, schema_raft_steps))
 }
 
 // =============================================================================
@@ -46215,6 +47729,27 @@ fn encode_json_column_with_profile(
                 buf.extend_from_slice(b);
             }
         }
+    }
+    buf
+}
+
+/// [`encode_json_column_with_profile`] for a column that holds the same value in every row, with
+/// the same bytes as result. An array is converted to text once, into a buffer of the exact size.
+fn encode_repeated_json_column(
+    values: &[&JsonValue],
+    profile: CompressionProfile,
+    preserve_tiled_aead: bool,
+) -> Vec<u8> {
+    if !matches!(values.first(), Some(JsonValue::Array(_))) {
+        return encode_json_column_with_profile(values, profile, preserve_tiled_aead);
+    }
+    // One encoding byte, then the record of the row.
+    let one_row = encode_json_column_with_profile(&values[..1], profile, preserve_tiled_aead);
+    let (encoding, record) = one_row.split_at(1);
+    let mut buf = Vec::with_capacity(1 + record.len() * values.len());
+    buf.extend_from_slice(encoding);
+    for _ in values {
+        buf.extend_from_slice(record);
     }
     buf
 }
@@ -60532,12 +62067,10 @@ fn ctidx_query_implies_substr_disjunction(
             if term_matches_any(&p.to_ascii_lowercase()) {
                 return Ok(true);
             }
-            let expanded = reader.collect_query_terms(query)?;
-            Ok(expanded.iter().all(|(t, _)| term_matches_any(t)))
+            reader.all_expanded_terms_match(query, &term_matches_any)
         }
         CtTextQuery::TokenRegex(_) | CtTextQuery::Fuzzy { .. } => {
-            let expanded = reader.collect_query_terms(query)?;
-            Ok(expanded.iter().all(|(t, _)| term_matches_any(t)))
+            reader.all_expanded_terms_match(query, &term_matches_any)
         }
         CtTextQuery::And(sub) => {
             for sq in sub {
@@ -61455,6 +62988,15 @@ impl RawScalarRef<'_> {
             RawScalarRef::Float(v) => Some(v),
             RawScalarRef::Str(s) => s.parse::<f64>().ok(),
             RawScalarRef::Bool(_) => None,
+        }
+    }
+
+    fn to_json(self) -> JsonValue {
+        match self {
+            RawScalarRef::Int(v) => JsonValue::Int(v),
+            RawScalarRef::Float(v) => JsonValue::Float(v),
+            RawScalarRef::Bool(b) => JsonValue::Bool(b),
+            RawScalarRef::Str(s) => JsonValue::String(s.to_string()),
         }
     }
 }
@@ -63078,10 +64620,156 @@ impl CtTemporalKind {
         crate::query::executor::parse_iso_str_to_unix_ns_signed(t)
     }
 
+    /// Returns `true` when this declared temporal type can store valid instants outside
+    /// signed 64-bit Unix nanoseconds (before 1677-09-21 or after 2262-04-11).
+    #[inline]
+    pub(crate) fn can_exceed_i64_ns(self) -> bool {
+        !matches!(self, Self::None | Self::DateTimePrec(7..=9))
+    }
+
+    /// Checked signed `i128` nanosecond conversion for direct-read sorting and extrema.
+    #[inline]
+    pub(crate) fn i64_to_ns_i128(self, v: i64) -> Option<i128> {
+        match self {
+            Self::None => None,
+            Self::DateDays => {
+                if v.unsigned_abs() < 10_000_000 {
+                    i128::from(v).checked_mul(86_400_000_000_000)
+                } else {
+                    Some(i128::from(scale_epoch_4band_signed(v)))
+                }
+            }
+            Self::DateTimePrec(7..=9) => Some(i128::from(v)),
+            Self::DateTimePrec(p) => {
+                // Years 0000-01-01..=9999-12-31 in ticks at precision `p <= 6`. Integers
+                // outside this tick range (such as constant-folded nanosecond literals from
+                // `toDateTime64(...)` or raw `start_ns` values) fall back to 4-band epoch
+                // scaling just like `i64_to_ns_signed`.
+                let scale = 10_i64.pow(u32::from(p));
+                let min_ticks = -62_167_219_200_i64.saturating_mul(scale);
+                let max_ticks = 253_402_300_800_i64.saturating_mul(scale);
+                if v < min_ticks || v > max_ticks {
+                    return Some(i128::from(scale_epoch_4band_signed(v)));
+                }
+                let factor = 10_i128.pow(9 - u32::from(p));
+                i128::from(v).checked_mul(factor)
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn u64_to_ns_i128(self, u: u64) -> Option<i128> {
+        match self {
+            Self::None => None,
+            Self::DateDays => {
+                if u < 10_000_000 {
+                    i128::from(u).checked_mul(86_400_000_000_000)
+                } else {
+                    epoch_u64_to_ns(u).map(i128::from)
+                }
+            }
+            Self::DateTimePrec(7..=9) => Some(i128::from(u)),
+            Self::DateTimePrec(p) => {
+                let scale = 10_u64.pow(u32::from(p));
+                let max_ticks = 253_402_300_800_u64.saturating_mul(scale);
+                if u > max_ticks {
+                    return epoch_u64_to_ns(u).map(i128::from);
+                }
+                let factor = 10_i128.pow(9 - u32::from(p));
+                i128::from(u).checked_mul(factor)
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn f64_to_ns_i128(self, f: f64) -> Option<i128> {
+        if !f.is_finite() {
+            return None;
+        }
+        match self {
+            Self::None => None,
+            Self::DateDays => {
+                if f.abs() < 10_000_000.0 {
+                    let scaled = f * 86_400_000_000_000.0;
+                    if scaled.is_finite() {
+                        Some(scaled.trunc() as i128)
+                    } else {
+                        None
+                    }
+                } else {
+                    self.f64_to_ns_signed(f).map(i128::from)
+                }
+            }
+            Self::DateTimePrec(7..=9) => Some(f.trunc() as i128),
+            Self::DateTimePrec(p) => {
+                let factor = 10_f64.powi(9 - i32::from(p));
+                let scaled = f * factor;
+                if scaled.is_finite() {
+                    Some(scaled.trunc() as i128)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn str_to_ns_i128(self, s: &str) -> Option<i128> {
+        if !self.is_temporal() {
+            return None;
+        }
+        let t = s.trim();
+        if !t.is_empty()
+            && (t.bytes().all(|b| b.is_ascii_digit())
+                || (t.starts_with('-')
+                    && t.len() > 1
+                    && t[1..].bytes().all(|b| b.is_ascii_digit())))
+        {
+            if let Ok(i) = t.parse::<i64>() {
+                return self.i64_to_ns_i128(i);
+            }
+            if let Ok(u) = t.parse::<u64>() {
+                return self.u64_to_ns_i128(u);
+            }
+            if let Ok(wide) = t.parse::<i128>() {
+                return Some(wide);
+            }
+        }
+        crate::query::executor::parse_iso_str_to_unix_ns_i128(t)
+    }
+
+    #[inline]
+    pub(crate) fn json_to_ns_i128(self, v: &JsonValue) -> Option<i128> {
+        if !self.is_temporal() {
+            return None;
+        }
+        match v {
+            JsonValue::Int(i) => self.i64_to_ns_i128(*i),
+            JsonValue::UInt(u) => self.u64_to_ns_i128(*u),
+            JsonValue::Float(f) => self.f64_to_ns_i128(*f),
+            JsonValue::String(s) => self.str_to_ns_i128(s),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub(crate) fn cmp_str_bytes(self, a: &[u8], b: &[u8]) -> Ordering {
         if legacy_ct_temporal_apply() || !self.is_temporal() {
             return a.cmp(b);
+        }
+        if crate::query::executor::is_direct_read_context() {
+            let na = std::str::from_utf8(a)
+                .ok()
+                .and_then(|s| self.str_to_ns_i128(s));
+            let nb = std::str::from_utf8(b)
+                .ok()
+                .and_then(|s| self.str_to_ns_i128(s));
+            return match (na, nb) {
+                (Some(x), Some(y)) => x.cmp(&y).then_with(|| a.cmp(b)),
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+                (None, None) => a.cmp(b),
+            };
         }
         // Strict total order on `(Option<i64>, &[u8])`: unparseable strings (`None`) sort before
         // parsed signed-ns instants (`Some(ns)`), and equal instants tie-break by raw bytes.
@@ -63889,6 +65577,9 @@ fn bytes_contains_cs_rare(haystack: &[u8], needle: &[u8], r1: usize, r2: usize) 
 
 #[inline]
 fn bytes_contains_ci_ascii_rare(haystack: &[u8], needle: &[u8], r1: usize, r2: usize) -> bool {
+    if needle.len() >= 64 {
+        return crate::codec::like::contains_ascii_ci(haystack, needle);
+    }
     let nlen = needle.len();
     if nlen == 0 {
         return true;
@@ -64171,9 +65862,15 @@ fn ct_sql_like_dp_chars(t: &[char], p: &[char]) -> bool {
             prev[j] = prev[j - 1];
         }
     }
-    for &tc in t {
+    for (i, &tc) in t.iter().enumerate() {
+        if i.is_multiple_of(256) && crate::query::regex::abort_tick(1024) {
+            return false;
+        }
         curr[0] = false;
         for j in 1..=n {
+            if j.is_multiple_of(4096) && crate::query::regex::abort_tick(4096) {
+                return false;
+            }
             curr[j] = if p[j - 1] == '%' {
                 prev[j] || curr[j - 1]
             } else if p[j - 1] == '_' || p[j - 1] == tc {
@@ -67340,6 +69037,10 @@ struct CompiledColCmp<'a> {
     op: CtColCmpOp,
     right: PredColTarget<'a>,
     right_is_temporal: bool,
+    /// At least one side is a declared `UInt64` column, and both sides compare as numbers in
+    /// every stored form (see [`compare_uint64_col_cmp_outcome`]). Decided once per compiled plan;
+    /// always `false` inside a Multi-Raft entry.
+    wide_uint: bool,
 }
 
 struct CompiledCtPlan<'a> {
@@ -67538,26 +69239,30 @@ fn compile_ct_pred_plan<'a>(
                 op,
                 right_col,
             } => {
-                let resolve = |name: &'a str| -> Option<(PredColTarget<'a>, bool)> {
+                let resolve = |name: &'a str| -> Option<(PredColTarget<'a>, bool, bool)> {
                     if let Some(ci) = find_schema_col_index(schema, name) {
+                        let col_type = &schema.columns[ci].col_type;
                         Some((
                             PredColTarget::Declared(ci),
-                            schema.columns[ci].col_type.is_temporal(),
+                            col_type.is_temporal(),
+                            col_type_is_uint64(col_type),
                         ))
                     } else if schema.allow_extra_columns {
-                        Some((PredColTarget::Extra(name), false))
+                        Some((PredColTarget::Extra(name), false, false))
                     } else {
                         None
                     }
                 };
-                let (left, left_is_temporal) = resolve(left_col.as_str())?;
-                let (right, right_is_temporal) = resolve(right_col.as_str())?;
+                let (left, left_is_temporal, left_is_uint64) = resolve(left_col.as_str())?;
+                let (right, right_is_temporal, right_is_uint64) = resolve(right_col.as_str())?;
                 col_cmps.push(CompiledColCmp {
                     left,
                     left_is_temporal,
                     op: *op,
                     right,
                     right_is_temporal,
+                    wide_uint: (left_is_uint64 || right_is_uint64)
+                        && crate::cluster::apply_level::forwarded_apply_level().is_none(),
                 });
             }
             _ => {
@@ -68007,6 +69712,93 @@ fn compare_raw_scalar_col_cmp_outcome(
             ColCmpOutcome::Ordered(x.as_bytes().cmp(y.as_bytes()))
         }
         _ => ColCmpOutcome::Null,
+    }
+}
+
+/// Number read from one side of a column comparison that involves a `UInt64` column.
+#[derive(Clone, Copy)]
+enum UInt64CmpNum {
+    Int(i128),
+    Float(f64),
+}
+
+impl UInt64CmpNum {
+    /// A `UInt64` value above `i64::MAX` is stored as a number or as decimal integer text. Both
+    /// forms read as the same number.
+    #[inline]
+    fn from_text(s: &str) -> Option<Self> {
+        s.trim().parse::<i128>().ok().map(Self::Int)
+    }
+
+    #[inline]
+    fn from_json(v: &JsonValue) -> Option<Self> {
+        match v {
+            JsonValue::Int(i) => Some(Self::Int(i128::from(*i))),
+            JsonValue::UInt(u) => Some(Self::Int(i128::from(*u))),
+            JsonValue::Float(f) => Some(Self::Float(*f)),
+            JsonValue::String(s) => Self::from_text(s),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn from_raw(v: RawScalarRef<'_>) -> Option<Self> {
+        match v {
+            RawScalarRef::Int(i) => Some(Self::Int(i128::from(i))),
+            RawScalarRef::Float(f) => Some(Self::Float(f)),
+            RawScalarRef::Str(s) => Self::from_text(s),
+            RawScalarRef::Bool(_) => None,
+        }
+    }
+
+    /// Exact numeric comparison; `NaN` is unordered against every number.
+    #[inline]
+    fn cmp_outcome(self, other: Self) -> ColCmpOutcome {
+        let ord = match (self, other) {
+            (Self::Int(x), Self::Int(y)) => Some(x.cmp(&y)),
+            (Self::Float(x), Self::Float(y)) => x.partial_cmp(&y),
+            (Self::Int(x), Self::Float(y)) => (!y.is_nan()).then(|| cmp_i128_f64_exact(x, y)),
+            (Self::Float(x), Self::Int(y)) => {
+                (!x.is_nan()).then(|| cmp_i128_f64_exact(y, x).reverse())
+            }
+        };
+        match ord {
+            Some(o) => ColCmpOutcome::Ordered(o),
+            None => ColCmpOutcome::Unordered,
+        }
+    }
+}
+
+/// Compare two column values when at least one column is `UInt64`: every pair that holds numbers,
+/// also as decimal integer text, compares by value. All other pairs follow
+/// [`compare_json_col_cmp_outcome`].
+#[inline]
+fn compare_uint64_col_cmp_outcome(
+    a: &JsonValue,
+    b: &JsonValue,
+    is_temporal: bool,
+) -> ColCmpOutcome {
+    // `Int` and `Float` pairs compare as numbers there already.
+    let is_wide_form = |v: &JsonValue| matches!(v, JsonValue::UInt(_) | JsonValue::String(_));
+    if (is_wide_form(a) || is_wide_form(b))
+        && let (Some(x), Some(y)) = (UInt64CmpNum::from_json(a), UInt64CmpNum::from_json(b))
+    {
+        return x.cmp_outcome(y);
+    }
+    compare_json_col_cmp_outcome(a, b, is_temporal)
+}
+
+/// [`compare_uint64_col_cmp_outcome`] over scalars read from `.ctseg` blocks, so a row compares the
+/// same way in the memtable and in a segment.
+#[inline]
+fn compare_raw_uint64_col_cmp_outcome(
+    a: RawScalarRef<'_>,
+    b: RawScalarRef<'_>,
+    is_temporal: bool,
+) -> ColCmpOutcome {
+    match (UInt64CmpNum::from_raw(a), UInt64CmpNum::from_raw(b)) {
+        (Some(x), Some(y)) => x.cmp_outcome(y),
+        _ => compare_json_col_cmp_outcome(&a.to_json(), &b.to_json(), is_temporal),
     }
 }
 
@@ -72454,7 +74246,21 @@ struct BoundTileColCmp {
     right_view_idx: usize,
     op: CtColCmpOp,
     is_temporal: bool,
+    /// Same flag as [`CompiledColCmp::wide_uint`]. Integer text then compares as a number, and only
+    /// text that is not an integer keeps the text order, so `dict_rank_map` stays empty.
+    wide_uint: bool,
     dict_rank_map: Option<DictRankMap>,
+}
+
+impl BoundTileColCmp {
+    #[inline]
+    fn compare_scalars(&self, a: RawScalarRef<'_>, b: RawScalarRef<'_>) -> ColCmpOutcome {
+        if self.wide_uint {
+            compare_raw_uint64_col_cmp_outcome(a, b, self.is_temporal)
+        } else {
+            compare_raw_scalar_col_cmp_outcome(a, b, self.is_temporal)
+        }
+    }
 }
 
 struct BoundTilePlan<'a> {
@@ -72773,12 +74579,17 @@ impl<'a> BoundTilePlan<'a> {
                 break;
             };
             let is_temporal = c.left_is_temporal || c.right_is_temporal;
-            let dict_rank_map = DictRankMap::try_build(&views[lv], &views[rv], c.op, is_temporal);
+            let dict_rank_map = if c.wide_uint {
+                None
+            } else {
+                DictRankMap::try_build(&views[lv], &views[rv], c.op, is_temporal)
+            };
             col_cmps.push(BoundTileColCmp {
                 left_view_idx: lv,
                 right_view_idx: rv,
                 op: c.op,
                 is_temporal,
+                wide_uint: c.wide_uint,
                 dict_rank_map,
             });
         }
@@ -72986,12 +74797,17 @@ impl<'a> BoundTilePlan<'a> {
                 break;
             };
             let is_temporal = c.left_is_temporal || c.right_is_temporal;
-            let dict_rank_map = DictRankMap::try_build(&views[lv], &views[rv], c.op, is_temporal);
+            let dict_rank_map = if c.wide_uint {
+                None
+            } else {
+                DictRankMap::try_build(&views[lv], &views[rv], c.op, is_temporal)
+            };
             col_cmps.push(BoundTileColCmp {
                 left_view_idx: lv,
                 right_view_idx: rv,
                 op: c.op,
                 is_temporal,
+                wide_uint: c.wide_uint,
                 dict_rank_map,
             });
         }
@@ -75135,13 +76951,15 @@ fn eval_bound_plan_on_tile<'a>(
             }
             continue;
         }
-        if matches!(
-            (lv, rv),
-            (
-                CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_),
-                CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_)
+        if !cmp.wide_uint
+            && matches!(
+                (lv, rv),
+                (
+                    CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_),
+                    CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_)
+                )
             )
-        ) {
+        {
             let l_dict = lv.dict_entries().unwrap();
             let r_dict = rv.dict_entries().unwrap();
             let mut lc_buf = [0u32; 128];
@@ -75286,7 +77104,7 @@ fn eval_bound_plan_on_tile<'a>(
                     (
                         CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_),
                         CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_),
-                    ) => {
+                    ) if !cmp.wide_uint => {
                         match (lv.dict_bytes_at(row)?, rv.dict_bytes_at(row)?) {
                             (Some(bl), Some(br)) => {
                                 if cmp.is_temporal
@@ -75380,7 +77198,7 @@ fn eval_bound_plan_on_tile<'a>(
                         }
                         if same_col {
                             match read_scalar(lv, &mut str_cursors[cmp.left_view_idx], row)? {
-                                Some(a) => compare_raw_scalar_col_cmp_outcome(a, a, cmp.is_temporal),
+                                Some(a) => cmp.compare_scalars(a, a),
                                 None => ColCmpOutcome::Null,
                             }
                         } else if cmp.left_view_idx < cmp.right_view_idx {
@@ -75389,9 +77207,7 @@ fn eval_bound_plan_on_tile<'a>(
                                 read_scalar(lv, &mut lo[cmp.left_view_idx], row)?,
                                 read_scalar(rv, &mut hi[0], row)?,
                             ) {
-                                (Some(a), Some(b)) => {
-                                    compare_raw_scalar_col_cmp_outcome(a, b, cmp.is_temporal)
-                                }
+                                (Some(a), Some(b)) => cmp.compare_scalars(a, b),
                                 _ => ColCmpOutcome::Null,
                             }
                         } else {
@@ -75400,9 +77216,7 @@ fn eval_bound_plan_on_tile<'a>(
                                 read_scalar(lv, &mut hi[0], row)?,
                                 read_scalar(rv, &mut lo[cmp.right_view_idx], row)?,
                             ) {
-                                (Some(a), Some(b)) => {
-                                    compare_raw_scalar_col_cmp_outcome(a, b, cmp.is_temporal)
-                                }
+                                (Some(a), Some(b)) => cmp.compare_scalars(a, b),
                                 _ => ColCmpOutcome::Null,
                             }
                         }
@@ -76233,6 +78047,39 @@ pub(crate) fn estimate_custom_row_bytes(row: &CustomRow) -> usize {
     bytes
 }
 
+/// Keys and values that one leaf node of a `BTreeMap` has room for.
+const MAP_LEAF_ENTRIES: usize = 11;
+/// Heap bytes of one leaf node of a [`CustomRow`] or JSON object map (632), allocated for
+/// [`MAP_LEAF_ENTRIES`] entries even when it holds one.
+const MAP_LEAF_BYTES: usize =
+    MAP_LEAF_ENTRIES * (std::mem::size_of::<String>() + std::mem::size_of::<JsonValue>()) + 16;
+
+/// Estimated heap bytes that `rows` hold while they are in a memtable, counted at every nesting
+/// depth: the map nodes of each row and each JSON object, the elements of each array, and the
+/// text of keys and strings. Query budgets use [`estimate_custom_row_bytes`] instead, which
+/// counts less for small nested objects.
+fn estimate_memtable_bytes(rows: &[StoredRow]) -> u64 {
+    fn map_bytes(map: &CustomRow) -> usize {
+        map.iter().fold(
+            map.len().div_ceil(MAP_LEAF_ENTRIES).saturating_mul(MAP_LEAF_BYTES),
+            |sum, (key, value)| sum.saturating_add(key.len()).saturating_add(value_bytes(value)),
+        )
+    }
+    fn value_bytes(value: &JsonValue) -> usize {
+        match value {
+            JsonValue::String(s) => s.len(),
+            JsonValue::Array(items) => items.iter().fold(
+                items.len().saturating_mul(std::mem::size_of::<JsonValue>()),
+                |sum, item| sum.saturating_add(value_bytes(item)),
+            ),
+            JsonValue::Object(map) => map_bytes(map),
+            _ => 0,
+        }
+    }
+    rows.iter()
+        .fold(0u64, |sum, row| sum.saturating_add(map_bytes(&row.data) as u64))
+}
+
 /// Conservative lower bound on live heap + BTree node bytes of a materialized [`CustomRow`] with
 /// `out_col_count` columns. Always strictly <= [`estimate_custom_row_bytes`], used to fail fast
 /// before reading/decoding a huge segment that cannot fit in `max_query_memory_bytes`.
@@ -76246,7 +78093,8 @@ fn min_custom_row_bytes(out_col_count: usize) -> usize {
 /// Optional row-level visibility scope for custom-table scans. When present, pre-decode
 /// row-count checks are skipped, `ResourceExhausted` messages are redacted to avoid disclosing
 /// hidden row or byte counts, and `row_filter` (when provided) drops invisible rows before
-/// memory charging on non-LWW scans (and after LWW deduplication on LWW scans).
+/// memory charging on non-LWW scans, before the merge on summing and collapsing engines, and
+/// after LWW deduplication on LWW scans.
 pub(crate) struct CtRlsScope<'a> {
     pub(crate) row_filter: Option<&'a (dyn Fn(&CustomRow) -> bool + Sync)>,
 }
@@ -76836,10 +78684,12 @@ fn memtable_row_matches_plan(
         let lv = memtable_row_resolve_target(mr, schema, &cmp.left);
         let rv = memtable_row_resolve_target(mr, schema, &cmp.right);
         let is_ts = cmp.left_is_temporal || cmp.right_is_temporal;
-        let ok = cmp
-            .op
-            .matches_outcome(compare_json_col_cmp_outcome(lv.as_ref(), rv.as_ref(), is_ts));
-        if !ok {
+        let outcome = if cmp.wide_uint {
+            compare_uint64_col_cmp_outcome(lv.as_ref(), rv.as_ref(), is_ts)
+        } else {
+            compare_json_col_cmp_outcome(lv.as_ref(), rv.as_ref(), is_ts)
+        };
+        if !cmp.op.matches_outcome(outcome) {
             return false;
         }
     }
@@ -77647,10 +79497,21 @@ impl CtGlobalAcc {
                     if tk.is_temporal() {
                         let replace = match *iva {
                             None => true,
-                            Some(cur) => match (tk.i64_to_ns_signed(ib), tk.i64_to_ns_signed(cur)) {
-                                (Some(bn), Some(an)) => (bn, ib) < (an, cur),
-                                _ => ib < cur,
-                            },
+                            Some(cur) => {
+                                let pair = if !legacy_ct_temporal_apply()
+                                    && crate::query::executor::is_direct_read_context()
+                                {
+                                    tk.i64_to_ns_i128(ib).zip(tk.i64_to_ns_i128(cur))
+                                } else {
+                                    tk.i64_to_ns_signed(ib)
+                                        .map(i128::from)
+                                        .zip(tk.i64_to_ns_signed(cur).map(i128::from))
+                                };
+                                match pair {
+                                    Some((bn, an)) => (bn, ib) < (an, cur),
+                                    None => ib < cur,
+                                }
+                            }
                         };
                         if replace {
                             *iva = Some(ib);
@@ -77715,10 +79576,21 @@ impl CtGlobalAcc {
                     if tk.is_temporal() {
                         let replace = match *iva {
                             None => true,
-                            Some(cur) => match (tk.i64_to_ns_signed(ib), tk.i64_to_ns_signed(cur)) {
-                                (Some(bn), Some(an)) => (bn, ib) > (an, cur),
-                                _ => ib > cur,
-                            },
+                            Some(cur) => {
+                                let pair = if !legacy_ct_temporal_apply()
+                                    && crate::query::executor::is_direct_read_context()
+                                {
+                                    tk.i64_to_ns_i128(ib).zip(tk.i64_to_ns_i128(cur))
+                                } else {
+                                    tk.i64_to_ns_signed(ib)
+                                        .map(i128::from)
+                                        .zip(tk.i64_to_ns_signed(cur).map(i128::from))
+                                };
+                                match pair {
+                                    Some((bn, an)) => (bn, ib) > (an, cur),
+                                    None => ib > cur,
+                                }
+                            }
                         };
                         if replace {
                             *iva = Some(ib);
@@ -77805,10 +79677,19 @@ impl CtGlobalAcc {
                 } else if temporal_kind.is_temporal()
                     && let (Some(iv), Some(s)) = (int_val, str_val)
                 {
-                    match (
-                        temporal_kind.i64_to_ns_signed(*iv),
-                        temporal_kind.str_to_ns_signed(s),
-                    ) {
+                    let wide_read = !legacy_ct_temporal_apply()
+                        && crate::query::executor::is_direct_read_context();
+                    let in_opt = if wide_read {
+                        temporal_kind.i64_to_ns_i128(*iv)
+                    } else {
+                        temporal_kind.i64_to_ns_signed(*iv).map(i128::from)
+                    };
+                    let sn_opt = if wide_read {
+                        temporal_kind.str_to_ns_i128(s)
+                    } else {
+                        temporal_kind.str_to_ns_signed(s).map(i128::from)
+                    };
+                    match (in_opt, sn_opt) {
                         (Some(_), None) => JsonValue::String(s.clone()),
                         (Some(in_ns), Some(sn_ns))
                             if sn_ns < in_ns
@@ -77841,10 +79722,19 @@ impl CtGlobalAcc {
                 } else if temporal_kind.is_temporal()
                     && let (Some(iv), Some(s)) = (int_val, str_val)
                 {
-                    match (
-                        temporal_kind.i64_to_ns_signed(*iv),
-                        temporal_kind.str_to_ns_signed(s),
-                    ) {
+                    let wide_read = !legacy_ct_temporal_apply()
+                        && crate::query::executor::is_direct_read_context();
+                    let in_opt = if wide_read {
+                        temporal_kind.i64_to_ns_i128(*iv)
+                    } else {
+                        temporal_kind.i64_to_ns_signed(*iv).map(i128::from)
+                    };
+                    let sn_opt = if wide_read {
+                        temporal_kind.str_to_ns_i128(s)
+                    } else {
+                        temporal_kind.str_to_ns_signed(s).map(i128::from)
+                    };
+                    match (in_opt, sn_opt) {
                         (Some(in_ns), Some(sn_ns))
                             if sn_ns > in_ns
                                 || (sn_ns == in_ns && s.as_str() > iv.to_string().as_str()) =>
@@ -86511,10 +88401,11 @@ fn execute_segment_vectorized_agg(
                             )
                     }
                     CtBlockView::Float64 { .. } | CtBlockView::Float64Alp(_) => {
-                        matches!(
-                            ent.and_then(|e| e.zone_map.as_ref()),
-                            Some(ZoneMapRange::Float { min, max }) if !min.is_nan() && !max.is_nan()
-                        )
+                        !temporal_kind.is_temporal()
+                            && matches!(
+                                ent.and_then(|e| e.zone_map.as_ref()),
+                                Some(ZoneMapRange::Float { min, max }) if !min.is_nan() && !max.is_nan()
+                            )
                     }
                     CtBlockView::PlainStr { .. }
                     | CtBlockView::ChunkedStr(_)
@@ -120800,32 +122691,48 @@ fn compute_bm25_corpus_stats_ctidx(
     let mut total_tokens: u64 = readers.iter().map(|r| r.total_tokens()).sum();
 
     let workers = ct_seg_io_workers(&non_empty_segs);
-    let per_seg_dfs: Vec<Vec<(String, u64)>> = if readers.len() >= 2 && workers >= 2 {
-        let r_slice = readers.as_slice();
-        let q_ref = &scoring_query;
-        let raw = run_scoped_map(workers, r_slice.len(), |i| {
-            r_slice[i].collect_query_terms(q_ref)
-        });
+    // Each term list keeps its own memory reservation until it is merged into `global_dfs`.
+    let term_entry_bytes = |term: &String| std::mem::size_of::<(String, u64)>() + term.capacity();
+    let collect_seg_dfs = |i: usize| -> Result<(Vec<(String, u64)>, CtMemGuard)> {
+        let seg_list = readers[i].collect_query_terms(&scoring_query)?;
+        let mut seg_mem = CtMemGuard::current();
+        seg_mem.reserve(seg_list.iter().map(|(term, _)| term_entry_bytes(term)).sum())?;
+        Ok((seg_list, seg_mem))
+    };
+    let per_seg_dfs: Vec<(Vec<(String, u64)>, CtMemGuard)> = if readers.len() >= 2 && workers >= 2 {
+        let raw = run_scoped_map(workers, readers.len(), collect_seg_dfs);
         let mut out = Vec::with_capacity(raw.len());
         for item in raw {
             out.push(item?);
         }
         out
     } else {
-            let mut out = Vec::with_capacity(readers.len());
-            for r in &readers {
-                out.push(r.collect_query_terms(&scoring_query)?);
-            }
-            out
-        };
+        let mut out = Vec::with_capacity(readers.len());
+        for i in 0..readers.len() {
+            out.push(collect_seg_dfs(i)?);
+        }
+        out
+    };
 
+    let mut dfs_mem = CtMemGuard::current();
     let mut global_dfs: HashMap<String, u64> = HashMap::new();
-    for seg_list in per_seg_dfs {
-        for (term, df) in seg_list {
+    for (seg_list, _seg_mem) in per_seg_dfs {
+        let mut mem_batch = 0usize;
+        for (idx, (term, df)) in seg_list.into_iter().enumerate() {
+            if (idx & 255) == 0 {
+                dfs_mem.reserve(mem_batch)?;
+                mem_batch = 0;
+            }
             if df > 0 {
-                *global_dfs.entry(term).or_insert(0) += df;
+                let new_bytes = term_entry_bytes(&term);
+                let slot = global_dfs.entry(term).or_insert_with(|| {
+                    mem_batch += new_bytes;
+                    0
+                });
+                *slot += df;
             }
         }
+        dfs_mem.reserve(mem_batch)?;
     }
 
     let mut scoring_term_set: HashSet<String> = HashSet::new();
@@ -124261,6 +126168,7 @@ fn extract_segment_typed_table(
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
 ) -> Result<Option<CtTypedColumnarTable>> {
+    ct_query_check()?;
     let row_count = seg.row_count as usize;
     if row_count == 0 {
         return Ok(Some(CtTypedColumnarTable {
@@ -124501,6 +126409,7 @@ fn extract_segment_typed_table(
                     if t >= tile_end {
                         break;
                     }
+                    ct_query_check()?;
                     if zm_alive_ref.is_some_and(|alive| !alive[t]) {
                         local.push((t, Vec::new()));
                         continue;
@@ -124548,6 +126457,7 @@ fn extract_segment_typed_table(
                 .take(tile_end)
                 .skip(tile_start)
             {
+                ct_query_check()?;
                 if zm_alive_ref.is_some_and(|alive| !alive[t]) {
                     // Dead zone-map tile: keep the empty selection.
                     continue;
@@ -124693,6 +126603,7 @@ fn extract_segment_typed_table(
             let views_ref = &all_views;
             let per_col_workers = (extract_workers / out_view_indices.len()).max(1);
             run_ct_tasks(out_view_indices.len(), extract_workers, |idx| {
+                ct_query_check()?;
                 let v = &views_ref[out_view_indices[idx]];
                 extract_typed_col_from_view(
                     v,
@@ -124706,6 +126617,7 @@ fn extract_segment_typed_table(
         } else {
             let mut out = Vec::with_capacity(out_view_indices.len());
             for &vidx in &out_view_indices {
+                ct_query_check()?;
                 out.push(extract_typed_col_from_view(
                     &all_views[vidx],
                     row_count,
@@ -125017,6 +126929,9 @@ enum TopKKey {
     /// bounds). Primary `Ord` compares only instants (falling back to raw when both are `None`);
     /// equal-instant ties are broken in Pass 2 via `cmp_topk_key_temporal_tiebreak`.
     Temporal(Option<i64>, Option<TemporalRawTie>),
+    /// Direct-read wide temporal sort key covering dates outside signed 64-bit nanoseconds
+    /// (e.g. `DateTime64(3)` years up to `9999-12-31` and pre-1677 `Date32`).
+    TemporalWide(Option<i128>, Option<TemporalRawTie>),
     Str(String),
 }
 
@@ -125030,7 +126945,7 @@ impl TopKKey {
             | TopKKey::Int128(_)
             | TopKKey::UInt128(_)
             | TopKKey::Num(_) => 2,
-            TopKKey::TsNs(_) | TopKKey::Temporal(_, _) => 3,
+            TopKKey::TsNs(_) | TopKKey::Temporal(_, _) | TopKKey::TemporalWide(_, _) => 3,
             TopKKey::Str(_) => 4,
         }
     }
@@ -125064,6 +126979,24 @@ impl TopKKey {
         } else {
             TopKKey::UInt128(v)
         }
+    }
+
+    /// Sort key of a float that a Top-K scan reads. `-0.0` and `0.0` are equal numbers, as in every
+    /// other sort, so both give the key `0.0` and the next sort column decides between the rows.
+    /// Row keys and zone-map bounds use this same rule.
+    ///
+    /// A statement applied from a replicated log keeps the raw key, so an entry picks the same rows
+    /// on every replica and version. The stored row order also keeps it (see
+    /// [`Self::from_json_layout`]).
+    #[inline]
+    fn from_f64_read(f: f64) -> Self {
+        if f == 0.0
+            && !(ct_int_expr_legacy()
+                || crate::cluster::apply_level::forwarded_apply_level().is_some())
+        {
+            return TopKKey::Num(0.0);
+        }
+        TopKKey::Num(f)
     }
 
     #[inline]
@@ -125113,7 +127046,7 @@ impl TopKKey {
                 if let Some(ns) = tkind.f64_to_ns_u64(f) {
                     return TopKKey::TsNs(ns);
                 }
-                TopKKey::Num(f)
+                TopKKey::from_f64_read(f)
             }
             Some(RawScalarRef::Str(s)) => {
                 if let Some(ns) = tkind.str_to_ns_u64(s) {
@@ -125167,6 +127100,24 @@ impl TopKKey {
         }
     }
 
+    fn from_json_read(
+        val: &JsonValue,
+        tkind: CtTemporalKind,
+        wide: CtWideIntKind,
+        wide_temporal: bool,
+    ) -> Self {
+        if wide_temporal && !legacy_ct_temporal_apply() && tkind.is_temporal() {
+            return match val {
+                JsonValue::Null => TopKKey::Null,
+                other => TopKKey::TemporalWide(
+                    tkind.json_to_ns_i128(other),
+                    Some(TemporalRawTie::from_json(other)),
+                ),
+            };
+        }
+        Self::from_json(val, tkind, wide)
+    }
+
     fn from_json(val: &JsonValue, tkind: CtTemporalKind, wide: CtWideIntKind) -> Self {
         if !legacy_ct_temporal_apply() && tkind.is_temporal() {
             return match val {
@@ -125198,7 +127149,7 @@ impl TopKKey {
                 if let Some(ns) = tkind.f64_to_ns_u64(*f) {
                     return TopKKey::TsNs(ns);
                 }
-                TopKKey::Num(*f)
+                TopKKey::from_f64_read(*f)
             }
             JsonValue::String(s) => {
                 if let Some(ns) = tkind.str_to_ns_u64(s) {
@@ -125270,7 +127221,7 @@ impl TopKKey {
                     }
                     Some(TopKKey::TsNs(if desc { hi } else { lo }))
                 } else {
-                    Some(TopKKey::Num(v))
+                    Some(TopKKey::from_f64_read(v))
                 }
             }
             ZoneMapRange::Str { min, max } => {
@@ -125408,6 +127359,15 @@ impl Ord for TopKKey {
                     _ => Ordering::Equal,
                 },
             },
+            (TopKKey::TemporalWide(na, ra), TopKKey::TemporalWide(nb, rb)) => match (na, nb) {
+                (Some(x), Some(y)) => x.cmp(y),
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+                (None, None) => match (ra, rb) {
+                    (Some(a), Some(b)) => a.cmp(b),
+                    _ => Ordering::Equal,
+                },
+            },
             (TopKKey::Str(a), TopKKey::Str(b)) => a.cmp(b),
             _ => self.tag_rank().cmp(&other.tag_rank()),
         }
@@ -125417,12 +127377,54 @@ impl Ord for TopKKey {
 #[inline]
 fn cmp_topk_key_temporal_tiebreak(a: &TopKKey, b: &TopKKey, desc: bool) -> Ordering {
     match (a, b) {
-        (TopKKey::Temporal(_, Some(ra)), TopKKey::Temporal(_, Some(rb))) => {
+        (TopKKey::Temporal(_, Some(ra)), TopKKey::Temporal(_, Some(rb)))
+        | (TopKKey::TemporalWide(_, Some(ra)), TopKKey::TemporalWide(_, Some(rb))) => {
             let ord = ra.cmp(rb);
             if desc { ord.reverse() } else { ord }
         }
         _ => Ordering::Equal,
     }
+}
+
+/// Returns `true` only when every stored value of `col_idx` is proven to stay within signed
+/// 64-bit Unix nanoseconds so the `i64`-threshold storage Top-K engine is order-exact.
+fn temporal_order_proven_i64_ns(
+    state: &TableState,
+    col_idx: usize,
+    tkind: CtTemporalKind,
+) -> bool {
+    if !tkind.can_exceed_i64_ns() {
+        return true;
+    }
+    let col_name = state.schema.columns[col_idx].name.as_str();
+    let mem_fits_i64 = state.memtable.iter().all(|row| match row.data.get(col_name) {
+        None | Some(JsonValue::Null) => true,
+        Some(v) => tkind
+            .json_to_ns_i128(v)
+            .is_some_and(|ns| i64::try_from(ns).is_ok()),
+    });
+    if !mem_fits_i64 {
+        return false;
+    }
+    let col_id = state.schema.columns[col_idx].col_id;
+    state.segments.iter().all(|seg| {
+        seg.cols_by_id.get(&col_id).is_none_or(|e| {
+            if e.non_null_count == 0 || e.temporal_zm_mode == TemporalZmMode::CanonicalNs {
+                return true;
+            }
+            if e.temporal_zm_mode == TemporalZmMode::RawTicks
+                && let Some(ZoneMapRange::Int { min, max }) = &e.zone_map
+            {
+                return tkind
+                    .i64_to_ns_i128(*min)
+                    .is_some_and(|ns| i64::try_from(ns).is_ok())
+                    && tkind
+                        .i64_to_ns_i128(*max)
+                        .is_some_and(|ns| i64::try_from(ns).is_ok());
+            }
+            false
+        })
+    })
 }
 
 impl PartialOrd for TopKKey {
@@ -130420,7 +132422,7 @@ fn coerce_custom_rows_for_schema(
                     col.prepare_insert_value_with_options(effective, enforce_non_nullable_float)?;
                 row.insert(col.name.clone(), coerced);
             } else if let Some(ref expr) = col.default_expr {
-                let raw = eval_default_expr(expr);
+                let raw = eval_omitted_default_expr(&col.name, expr)?;
                 let coerced =
                     col.prepare_insert_value_with_options(&raw, enforce_non_nullable_float)?;
                 row.insert(col.name.clone(), coerced);
@@ -131359,6 +133361,10 @@ fn decode_wal_segment_commit(
 thread_local! {
     static REWRITE_STARTED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static WAL_APPENDED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    /// When set, the next flush of a time-partitioned table on this thread stops right after its
+    /// first segment file, before the manifest and without removing that file, as a process that
+    /// ends at this point does. Reset by the flush that stops.
+    static FLUSH_STOP_AFTER_FIRST_SEGMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Runs on this thread after `fold_catalog` folded the pending catalog records into
     /// `catalog.json`.
     static CATALOG_FOLDED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
@@ -131947,7 +133953,7 @@ pub(crate) fn scrub_custom_tables_dir_with_shredded(
     let catalog_log = super::catalog_log::CatalogLog::new(&custom_root, "tables");
     if catalog_path.exists() {
         match load_catalog_entries(&catalog_path, key_ring, &catalog_log) {
-            Ok((list, unavailable)) => {
+            Ok((list, unavailable, _)) => {
                 for (mut schema, _) in list {
                     schema.ensure_col_ids();
                     schemas_by_table.insert(schema.name.clone(), schema);
@@ -135716,6 +137722,194 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The leader fills omitted `DEFAULT` columns before it proposes an entry: with the value of
+    /// the whole expression, or not at all when the expression reads another column.
+    #[test]
+    fn leader_fill_evaluates_the_argument_before_the_log() {
+        let dir = temp_test_dir("leader_default_fill");
+        let store = CustomTableStore::open(&dir).unwrap();
+        let int_default = |name: &str, expr: &str| {
+            CustomColDef::new(name, CustomColType::Int64).with_default_expr(expr)
+        };
+        for (name, columns) in [
+            (
+                "d",
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    int_default("a", "toUnixTimestamp64Nano('2020-01-01 00:00:00')"),
+                    int_default("m", "toUnixTimestamp64Micro('2020-01-01 00:00:00')"),
+                    int_default("s", "toUnixTimestamp('2020-01-01 00:00:00') + 1"),
+                    int_default(
+                        "t",
+                        "toUnixTimestamp64Nano(CURRENT_TIMESTAMP() + INTERVAL 1 DAY) + 5",
+                    ),
+                ],
+            ),
+            (
+                "e",
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("ts", CustomColType::DateTime64(9)),
+                    int_default("n", "toUnixTimestamp64Nano(ts)"),
+                ],
+            ),
+        ] {
+            let schema = CustomTableSchema::new(
+                name,
+                columns,
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            store.create_table(schema, false).unwrap();
+        }
+
+        let mut rows = vec![CustomRow::from([("id".into(), JsonValue::Int(1))])];
+        assert!(store.materialize_row_defaults("d", &mut rows).unwrap());
+        assert_eq!(rows[0].get("a"), Some(&JsonValue::Int(1_577_836_800_000_000_000)));
+        assert_eq!(rows[0].get("m"), Some(&JsonValue::Int(1_577_836_800_000_000)));
+        assert_eq!(rows[0].get("s"), Some(&JsonValue::Int(1_577_836_801)));
+        // The clock is read again for every fill, also when the expression was parsed before.
+        for fill in 1..=2 {
+            let before_ns = now_unix_nanos() as i64;
+            let mut rows = vec![CustomRow::from([("id".into(), JsonValue::Int(1))])];
+            store.materialize_row_defaults("d", &mut rows).unwrap();
+            let after_ns = now_unix_nanos() as i64;
+            let t = rows[0].get("t").and_then(JsonValue::as_i64).unwrap();
+            let clock_ns = t - 5 - 86_400_000_000_000;
+            assert!((before_ns..=after_ns).contains(&clock_ns), "fill {fill}: t = {t}");
+        }
+
+        let without_n = CustomRow::from([
+            ("id".into(), JsonValue::Int(1)),
+            ("ts".into(), JsonValue::String("2020-01-01 00:00:00".into())),
+        ]);
+        match store.materialize_row_defaults("e", &mut [without_n.clone()]) {
+            Err(DbError::InvalidArgument(msg)) => assert!(msg.contains("column 'n'"), "{msg}"),
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+        let mut with_n = [without_n];
+        with_n[0].insert("n".into(), JsonValue::Int(5));
+        store.materialize_row_defaults("e", &mut with_n).unwrap();
+        assert_eq!(with_n[0].get("n"), Some(&JsonValue::Int(5)));
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Both bulk loaders refuse to leave out a column whose `DEFAULT` reads another column, before
+    /// anything is flushed or reserved.
+    #[test]
+    fn bulk_loaders_refuse_a_default_with_a_column_argument() {
+        let dir = temp_test_dir("bulk_column_default");
+        let store = CustomTableStore::open(&dir).unwrap();
+        for (name, first, order_by) in [
+            ("g", CustomColDef::new("id", CustomColType::Int64), vec!["id".to_string()]),
+            ("h", CustomColDef::new("data", CustomColType::Json), vec![]),
+        ] {
+            let schema = CustomTableSchema::new(
+                name,
+                vec![
+                    first,
+                    CustomColDef::new("k", CustomColType::Int64),
+                    CustomColDef::new("n", CustomColType::Int64)
+                        .with_default_expr("toUnixTimestamp64Nano(k)"),
+                ],
+                CustomTableEngine::MergeTree,
+                order_by,
+            );
+            store.create_table(schema, false).unwrap();
+        }
+        // One buffered row per table, which supplies `n`: a refused load must not flush it.
+        let buffered = |key: &str, value: JsonValue| {
+            vec![CustomRow::from([
+                (key.to_string(), value),
+                ("k".into(), JsonValue::Int(7)),
+                ("n".into(), JsonValue::Int(3)),
+            ])]
+        };
+        store.insert_rows("g", buffered("id", JsonValue::Int(0))).unwrap();
+        store
+            .insert_rows("h", buffered("data", JsonValue::Object(BTreeMap::new())))
+            .unwrap();
+        let int_col = |name: &str, value: i64| {
+            (name.to_string(), BulkColumnInput::Int64 { values: vec![value], null_bm: None })
+        };
+        // (next segment id, segments, memtable rows) of both tables
+        let write_states = || {
+            ["g", "h"].map(|table| {
+                let st = store.tables.get(table).unwrap();
+                (st.next_seg_id, st.segments.len(), st.memtable.len())
+            })
+        };
+
+        let before = write_states();
+        assert!(before.iter().all(|&(_, segments, rows)| (segments, rows) == (0, 1)));
+        let line: &[u8] = br#"{"a":1}"#;
+        for res in [
+            store.ingest_columnar_segment_no_wal("g", 1, vec![int_col("id", 1), int_col("k", 7)]),
+            store.ingest_ndjson_json_column_no_wal("h", "data", &[line]),
+        ] {
+            match res {
+                Err(DbError::InvalidArgument(msg)) => assert!(msg.contains("column 'n'"), "{msg}"),
+                other => panic!("expected InvalidArgument, got {other:?}"),
+            }
+        }
+        assert_eq!(write_states(), before);
+        for table in ["g", "h"] {
+            assert_eq!(store.scan_rows(table, false).unwrap().len(), 1, "{table}");
+        }
+
+        // The same load is accepted once it brings the column.
+        store
+            .ingest_columnar_segment_no_wal(
+                "g",
+                1,
+                vec![int_col("id", 1), int_col("k", 7), int_col("n", 5)],
+            )
+            .unwrap();
+        let rows = store.scan_rows("g", false).unwrap();
+        assert_eq!(rows.len(), 2);
+        let loaded = rows.iter().find(|r| r.get("id") == Some(&JsonValue::Int(1))).unwrap();
+        assert_eq!(loaded.get("n"), Some(&JsonValue::Int(5)));
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Inside a Multi-Raft entry of any level a `toUnixTimestamp64*` default stays the clock,
+    /// also on pool workers, and no default is refused.
+    #[test]
+    fn default_evaluator_is_unchanged_inside_raft_entry() {
+        use crate::cluster::apply_level::{APPLY_LEVEL_MAX, ApplyLevelScope};
+
+        const EXPR: &str = "toUnixTimestamp64Nano('2020-01-01 00:00:00')";
+        let is_clock = |value: Result<JsonValue>, before_ns: i64| {
+            let value = value.unwrap().as_i64().unwrap();
+            (before_ns..=now_unix_nanos() as i64).contains(&value)
+        };
+        for level in 1..=APPLY_LEVEL_MAX {
+            let _level = ApplyLevelScope::enter(level);
+            assert_eq!(eval_default_expr_at(EXPR, 42), JsonValue::Int(42), "level {level}");
+            for expr in [EXPR, "toUnixTimestamp64Nano(ts)"] {
+                let before_ns = now_unix_nanos() as i64;
+                assert!(is_clock(eval_default_expr_checked(expr), before_ns), "level {level}");
+                let on_workers = run_scoped_map(4, 16, |_| eval_default_expr_checked(expr));
+                assert!(
+                    on_workers.into_iter().all(|value| is_clock(value, before_ns)),
+                    "level {level}"
+                );
+            }
+        }
+        // An entry without a stamped level behaves the same.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 9, || {
+            let before_ns = now_unix_nanos() as i64;
+            assert!(is_clock(eval_default_expr_checked(EXPR), before_ns));
+        });
+        // Outside an entry the argument decides.
+        assert_eq!(
+            eval_default_expr_checked(EXPR).unwrap(),
+            JsonValue::Int(1_577_836_800_000_000_000)
+        );
+    }
+
     #[test]
     fn test_ingest_columnar_segment_no_wal_roundtrip_sort_zm_pgm_nulls() {
         let dir = temp_test_dir("bulk_col_ingest_roundtrip");
@@ -135890,6 +138084,152 @@ mod tests {
         drop(guard);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A bulk load that leaves out a wide `Vector` over too many rows is refused before anything
+    /// is flushed or reserved; the same load with few rows stores the type's default value.
+    #[test]
+    fn bulk_ingest_refuses_oversized_omitted_vector_default() {
+        let dir = temp_test_dir("bulk_omitted_vector");
+        let store = CustomTableStore::open(&dir).unwrap();
+        let vector_col = || CustomColDef::new("e", CustomColType::Vector(1536));
+        for (name, first, order_by) in [
+            ("v", CustomColDef::new("id", CustomColType::Int64), vec!["id".to_string()]),
+            ("w", CustomColDef::new("data", CustomColType::Json), vec![]),
+        ] {
+            let schema = CustomTableSchema::new(
+                name,
+                vec![first, vector_col()],
+                CustomTableEngine::MergeTree,
+                order_by,
+            );
+            store.create_table(schema, false).unwrap();
+        }
+        // One buffered row per table: a refused load must leave it in the memtable.
+        store
+            .insert_rows("v", vec![CustomRow::from([("id".into(), JsonValue::Int(-1))])])
+            .unwrap();
+        store
+            .insert_rows(
+                "w",
+                vec![CustomRow::from([("data".into(), JsonValue::Object(BTreeMap::new()))])],
+            )
+            .unwrap();
+        // (next segment id, next write sequence, segments, memtable rows, pending segments)
+        let write_state = |table: &str| {
+            let st = store.tables.get(table).unwrap();
+            (
+                st.next_seg_id,
+                st.next_seq,
+                st.segments.len(),
+                st.memtable.len(),
+                st.pending_staged_start_seqs.len(),
+            )
+        };
+        let ids = |n: usize| {
+            vec![(
+                "id".to_string(),
+                BulkColumnInput::Int64 { values: (0..n as i64).collect(), null_bm: None },
+            )]
+        };
+        let line: &[u8] = b"{}";
+
+        // The text of 1,536 zeros is 6,145 bytes, so 100,000 rows need more than 600 MB.
+        let before = (write_state("v"), write_state("w"));
+        let refused = [
+            store.ingest_columnar_segment("v", 100_000, ids(100_000)),
+            store.ingest_ndjson_json_column_no_wal("w", "data", &vec![line; 100_000]),
+        ];
+        for res in refused {
+            match res {
+                Err(DbError::InvalidArgument(msg)) => {
+                    assert!(msg.contains("column 'e'"), "{msg}");
+                }
+                other => panic!("expected InvalidArgument, got {other:?}"),
+            }
+        }
+        assert_eq!((write_state("v"), write_state("w")), before);
+
+        store.ingest_columnar_segment("v", 10, ids(10)).unwrap();
+        store
+            .ingest_ndjson_json_column_no_wal("w", "data", &[line; 10])
+            .unwrap();
+        let zeros = JsonValue::Array(vec![JsonValue::Float(0.0); 1536]);
+        for table in ["v", "w"] {
+            let rows = store.scan_rows(table, false).unwrap();
+            assert_eq!(rows.len(), 11, "{table}");
+            assert!(rows.iter().all(|r| r.get("e") == Some(&zeros)), "{table}");
+        }
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The size check for a left-out column counts what a segment stores: one text record per row
+    /// for an array, and one copy per tile for an object that the per-tile encoding takes.
+    #[test]
+    fn omitted_container_default_size_follows_the_stored_encoding() {
+        let assert_refused = |col: &CustomColDef, rows: usize| {
+            match col.check_omitted_insert_size(rows) {
+                Err(DbError::InvalidArgument(msg)) => {
+                    assert!(msg.contains(&format!("column '{}'", col.name)), "{msg}");
+                }
+                other => panic!("{rows} rows: expected InvalidArgument, got {other:?}"),
+            }
+        };
+        // `[1,2]` takes 4 + 5 bytes per row: 29,826,161 rows need 268,435,450 of the 268,435,456
+        // bytes, and one row more needs 268,435,459.
+        let array = CustomColDef::new("a", CustomColType::Array(Box::new(CustomColType::Int64)))
+            .with_default(JsonValue::Array(vec![JsonValue::Int(1), JsonValue::Int(2)]));
+        array.check_omitted_insert_size(29_826_161).unwrap();
+        assert_refused(&array, 29_826_162);
+
+        // As text, one million of these maps would take over 300 MB.
+        let map = |value: String| {
+            CustomColDef::new(
+                "m",
+                CustomColType::Map(Box::new(CustomColType::String), Box::new(CustomColType::String)),
+            )
+            .with_default(JsonValue::Object(BTreeMap::from([(
+                "k".to_string(),
+                JsonValue::String(value),
+            )])))
+        };
+        map("x".repeat(300)).check_omitted_insert_size(1_000_000).unwrap();
+        // The per-tile encoding takes at most 33,554,432 rows. Above that `{"k":"v"}` is stored as
+        // 4 + 9 bytes per row, 520 MB for 40 million rows.
+        assert_refused(&map("v".to_string()), 40_000_000);
+    }
+
+    /// The encoder for a column of equal rows gives the same bytes as the general encoder.
+    #[test]
+    fn repeated_json_column_has_the_bytes_of_the_general_encoder() {
+        for value in [
+            JsonValue::Array(vec![JsonValue::Float(0.0); 8]),
+            JsonValue::Array(vec![JsonValue::Float(f64::INFINITY), JsonValue::Int(1)]),
+            JsonValue::Array(Vec::new()),
+            JsonValue::Object(BTreeMap::from([("k".to_string(), JsonValue::Int(1))])),
+            JsonValue::Int(7),
+        ] {
+            for rows in [1, 3, 1_000] {
+                let values = vec![&value; rows];
+                let repeated =
+                    encode_repeated_json_column(&values, CompressionProfile::Balanced, false);
+                let general =
+                    encode_json_column_with_profile(&values, CompressionProfile::Balanced, false);
+                assert_eq!(repeated, general, "{rows} rows of {value:?}");
+            }
+        }
+    }
+
+    /// A bulk load does not evaluate `MATERIALIZED` and `ALIAS` columns: it stores `NULL` there,
+    /// not the type's default value.
+    #[test]
+    fn omitted_materialized_and_alias_columns_stay_null_in_bulk_loads() {
+        let col = || CustomColDef::new("c", CustomColType::Int64);
+        assert_eq!(col().omitted_insert_value(), JsonValue::Int(0));
+        for generated in [col().with_materialized_expr("id + 1"), col().with_alias_expr("id + 1")] {
+            assert_eq!(generated.omitted_insert_value(), JsonValue::Null);
+        }
     }
 
     #[test]
@@ -143245,6 +145585,143 @@ mod tests {
     }
 
     #[test]
+    fn uint64_col_cmp_outcome_is_numeric_in_every_stored_form() {
+        let ten_pow_19 = 10_000_000_000_000_000_000u64;
+        let two_pow_63 = 9_223_372_036_854_775_808u64;
+        let ten_text = ten_pow_19.to_string();
+        let two_text = two_pow_63.to_string();
+        let greater = ColCmpOutcome::Ordered(Ordering::Greater);
+        let less = ColCmpOutcome::Ordered(Ordering::Less);
+        let equal = ColCmpOutcome::Ordered(Ordering::Equal);
+
+        // Memtable cells: a number or decimal text on either side.
+        let tens = [JsonValue::UInt(ten_pow_19), JsonValue::String(ten_text.clone())];
+        let twos = [JsonValue::UInt(two_pow_63), JsonValue::String(two_text.clone())];
+        for a in &tens {
+            for b in &twos {
+                assert_eq!(compare_uint64_col_cmp_outcome(a, b, false), greater, "{a:?} {b:?}");
+                assert_eq!(compare_uint64_col_cmp_outcome(b, a, false), less, "{b:?} {a:?}");
+            }
+            let same = compare_uint64_col_cmp_outcome(a, &tens[0], false);
+            assert_eq!(same, equal, "{a:?}");
+            for (b, want) in [
+                (JsonValue::Int(2), greater),
+                (JsonValue::Int(-1), greater),
+                (JsonValue::Float(2.5), greater),
+                (JsonValue::Float(1e19), equal),
+                (JsonValue::Float(f64::INFINITY), less),
+                (JsonValue::Float(f64::NAN), ColCmpOutcome::Unordered),
+                (JsonValue::Null, ColCmpOutcome::Null),
+            ] {
+                assert_eq!(compare_uint64_col_cmp_outcome(a, &b, false), want, "{a:?} {b:?}");
+            }
+        }
+
+        // Segment scalars: a value above `i64::MAX` is text there.
+        let ten = RawScalarRef::Str(&ten_text);
+        let two = RawScalarRef::Str(&two_text);
+        for (a, b, want) in [
+            (ten, two, greater),
+            (two, ten, less),
+            (ten, ten, equal),
+            (ten, RawScalarRef::Int(2), greater),
+            (RawScalarRef::Int(2), ten, less),
+            (ten, RawScalarRef::Float(2.5), greater),
+            (RawScalarRef::Float(2.5), ten, less),
+            (two, RawScalarRef::Float(9_223_372_036_854_775_808.0), equal),
+            (ten, RawScalarRef::Float(f64::NAN), ColCmpOutcome::Unordered),
+        ] {
+            let got = compare_raw_uint64_col_cmp_outcome(a, b, false);
+            assert_eq!(got, want, "{:?} {:?}", a.to_json(), b.to_json());
+        }
+
+        // Text that is not an integer keeps the general rule, the same one for both stored forms.
+        let text = JsonValue::String("n/a".into());
+        assert_eq!(
+            compare_uint64_col_cmp_outcome(&text, &JsonValue::Int(1), false),
+            compare_json_col_cmp_outcome(&text, &JsonValue::Int(1), false)
+        );
+        assert_eq!(
+            compare_raw_uint64_col_cmp_outcome(
+                RawScalarRef::Str("n/a"),
+                RawScalarRef::Int(1),
+                false
+            ),
+            compare_json_col_cmp_outcome(&text, &JsonValue::Int(1), false)
+        );
+    }
+
+    #[test]
+    fn replicated_select_keeps_the_old_uint64_comparison() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use crate::{DbConfig, TrajectDb};
+
+        let dir = wave_b1_temp_dir("uint64_col_cmp_apply");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        for ddl in [
+            "CREATE TABLE t (id Int64, a UInt64, b UInt64) ENGINE = MergeTree ORDER BY id",
+            "CREATE TABLE j (id Int64, a UInt64, b UInt64) ENGINE = MergeTree ORDER BY id",
+            "CREATE TABLE out (id Int64) ENGINE = MergeTree ORDER BY id",
+        ] {
+            db.query(ddl).unwrap();
+        }
+        db.query(
+            "INSERT INTO t VALUES (1, 10000000000000000000, 9223372036854775808), \
+             (2, 18446744073709551615, 2)",
+        )
+        .unwrap();
+        db.query("INSERT INTO out VALUES (1), (2)").unwrap();
+        // The first row again, stored as text in both columns and flushed.
+        let mut row = CustomRow::new();
+        row.insert("id".into(), JsonValue::Int(1));
+        row.insert("a".into(), JsonValue::String("10000000000000000000".into()));
+        row.insert("b".into(), JsonValue::String("9223372036854775808".into()));
+        db.custom_tables().insert_rows("j", vec![row]).unwrap();
+        db.custom_tables().flush_table("j").unwrap();
+
+        let schema = db.custom_tables().describe_table("t").unwrap();
+        let preds = [CtColPred::ColCmp {
+            left_col: "a".into(),
+            op: CtColCmpOp::Gt,
+            right_col: "b".into(),
+        }];
+        let plan_is_numeric =
+            || compile_ct_pred_plan(&schema, &preds).unwrap().col_cmps[0].wide_uint;
+        let matched = |table: &str| {
+            db.custom_tables().read_rows_filtered(table, &preds, None, None).unwrap().len()
+        };
+        // The SELECT that a replicated statement runs decides which rows it deletes.
+        let delete_selected = "DELETE FROM out WHERE id IN (SELECT id FROM t WHERE a > b)";
+        let out_rows = || db.query("SELECT count() FROM out").unwrap().rows;
+
+        for level in 1..=3 {
+            let _level = ApplyLevelScope::enter(level);
+            assert!(!plan_is_numeric(), "level {level}");
+            let on_workers = crate::query::morsel::run_scoped_map(4, 16, |_| plan_is_numeric());
+            assert_eq!(on_workers, vec![false; 16], "level {level}: pool workers");
+            assert_eq!(matched("t"), 0, "level {level}: rows in the memtable");
+            assert_eq!(matched("j"), 0, "level {level}: text cells in a segment");
+        }
+        {
+            let _level = ApplyLevelScope::enter(3);
+            db.query(delete_selected).unwrap();
+        }
+        assert_eq!(out_rows(), vec![vec![JsonValue::Int(2)]]);
+
+        // The same statement run directly compares the numbers.
+        assert!(plan_is_numeric());
+        assert_eq!(matched("t"), 2);
+        assert_eq!(matched("j"), 1);
+        db.query(delete_selected).unwrap();
+        assert_eq!(out_rows(), vec![vec![JsonValue::Int(0)]]);
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_lightyear_l1_alp_int_filter_and_fused_q01_q06_exactness() {
         // Part 1: Direct `AlpF64View` block inspection & IEEE-754 boundary verification
         // (including an ALP exception in block 2 so exception-free vs exception blocks both run!).
@@ -143680,6 +146157,96 @@ mod tests {
         assert!((full_sum - seg_sum).abs() < 1e-9);
         assert!((full_sum - (50.0 + 120.0 + 150.0 + 250.0) * 1.5).abs() < 1e-9);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Store with a table `t` whose manifest cannot be written, because a directory that is not
+    /// empty has its name, and that flushes after every row.
+    fn store_with_unwritable_manifest(dir: &Path) -> CustomTableStore {
+        let store = CustomTableStore::open(dir).unwrap();
+        store
+            .create_table(
+                CustomTableSchema::new(
+                    "t",
+                    vec![CustomColDef::new("id", CustomColType::Int64)],
+                    CustomTableEngine::MergeTree,
+                    vec!["id".into()],
+                ),
+                false,
+            )
+            .unwrap();
+        store.set_memtable_max_rows(1);
+        let manifest = manifest_path_in(&store.table_dir("t"));
+        remove_file_if_exists(&manifest).unwrap();
+        fs::create_dir_all(manifest.join("in_the_way")).unwrap();
+        store
+    }
+
+    /// A replicated INSERT whose optional flush meets a local I/O error is applied: its rows are
+    /// in the table WAL and visible. Applying the same entry again skips the stored step and
+    /// returns the same coerced row and sequence range for the views of the table.
+    #[test]
+    fn replicated_insert_hides_node_local_flush_error_and_a_second_pass_skips_the_step() {
+        let dir = temp_test_dir("replicated_flush_error");
+        let store = store_with_unwritable_manifest(&dir);
+        let row = CustomRow::from([("id".into(), JsonValue::Int(7))]);
+        let apply = || {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 11, || {
+                store.insert_rows_idempotent_returning_coerced_with_seq_in(
+                    "t",
+                    None,
+                    vec![row.clone()],
+                    None,
+                    true,
+                )
+            })
+        };
+        let first = apply().unwrap();
+        assert_eq!((first.inserted, first.replayed), (1, false));
+        assert_eq!(first.coerced, vec![row.clone()]);
+        assert!(first.seq_range.is_some());
+        assert_eq!(
+            store.auto_flush_failures.load(AtomicOrdering::Relaxed),
+            1,
+            "the flush must have been tried"
+        );
+
+        let second = apply().unwrap();
+        assert_eq!((second.inserted, second.replayed), (0, false));
+        assert_eq!(second.coerced, vec![row.clone()]);
+        assert_eq!(second.seq_range, first.seq_range);
+        assert_eq!(store.scan_rows("t", false).unwrap(), vec![row]);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A flush error that is neither an I/O nor a storage error is returned by a replicated
+    /// INSERT and only logged by a direct one. The rows of both are stored.
+    #[test]
+    fn insert_returns_other_flush_errors_only_during_replicated_apply() {
+        let dir = temp_test_dir("other_flush_error");
+        let store = store_with_unwritable_manifest(&dir);
+        // A flush refuses a memtable with purged column data. No column of `t` has this id, so
+        // that the rows can still be read.
+        store
+            .tables
+            .lease("t", false)
+            .unwrap()
+            .edit("t")
+            .unwrap()
+            .shredded_memtable_col_ids
+            .insert(1_000);
+        let row = |id: i64| CustomRow::from([("id".into(), JsonValue::Int(id))]);
+        let replicated = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 11, || {
+            store.insert_rows("t", vec![row(1)])
+        });
+        assert!(matches!(replicated, Err(DbError::Corruption(_))), "{replicated:?}");
+        assert_eq!(store.auto_flush_failures.load(AtomicOrdering::Relaxed), 0);
+
+        assert_eq!(store.insert_rows("t", vec![row(2)]).unwrap(), 1);
+        assert_eq!(store.auto_flush_failures.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(store.scan_rows("t", false).unwrap(), vec![row(1), row(2)]);
+        drop(store);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -147408,7 +149975,8 @@ fn tra283_table_view(store: &CustomTableStore) -> Vec<(String, String, u64)> {
 fn tra283_catalog_view(data_dir: &Path, kr: Option<&KeyRing>) -> (Vec<(String, u64)>, Vec<String>) {
     let root = data_dir.join("custom_tables");
     let log = super::catalog_log::CatalogLog::new(&root, "tables");
-    let (list, unavailable) = load_catalog_entries(&root.join("catalog.json"), kr, &log).unwrap();
+    let (list, unavailable, _) =
+        load_catalog_entries(&root.join("catalog.json"), kr, &log).unwrap();
     let mut tables: Vec<(String, u64)> = list
         .into_iter()
         .map(|(schema, seq)| (schema.to_json().to_canonical_string(), seq))
@@ -148586,6 +151154,173 @@ mod compaction_rules_tests {
         });
         assert_eq!(replay.ttl_expired, 0, "a replayed entry must not compact again");
         assert_eq!(ids(store.scan_rows("ev", false).unwrap()), vec![1, 3]);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn monthly_schema(name: &str) -> CustomTableSchema {
+        let mut schema = CustomTableSchema::new(
+            name,
+            vec![
+                CustomColDef::new("ts", CustomColType::DateTime(None)),
+                CustomColDef::new("id", CustomColType::Int64),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        schema.partition_by = Some("toYYYYMM(ts)".into());
+        schema
+    }
+
+    fn monthly_row(id: i64, day: &str) -> CustomRow {
+        CustomRow::from([
+            ("ts".into(), JsonValue::String(format!("{day} 00:00:00"))),
+            ("id".into(), JsonValue::Int(id)),
+        ])
+    }
+
+    /// Id 1 is flushed into segment 1. Ids 2 and 3 are in the memtable when `end_build` ends an
+    /// OPTIMIZE that has already flushed them into segment 2 and saved the manifest.
+    fn seed_interrupted_optimize(
+        store: &CustomTableStore,
+        end_build: impl Fn() -> Result<()>,
+    ) -> std::thread::Result<Result<()>> {
+        store.create_table(monthly_schema("t"), false).unwrap();
+        store.insert_rows("t", vec![monthly_row(1, "2026-11-10")]).unwrap();
+        store.flush_table("t").unwrap();
+        store
+            .insert_rows("t", vec![monthly_row(2, "2026-11-11"), monthly_row(3, "2026-11-11")])
+            .unwrap();
+        let ended = interrupt_optimize(store, end_build);
+        assert_eq!(saved_segment_ids(store), vec![1, 2]);
+        let st = store.tables.get("t").unwrap();
+        assert_eq!(st.segments.iter().map(|s| s.seg_id).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(st.memtable.len(), 2);
+        ended
+    }
+
+    /// Flush the memtable and save the manifest, as an OPTIMIZE does first, and then let
+    /// `end_build` end it.
+    fn interrupt_optimize(
+        store: &CustomTableStore,
+        end_build: impl Fn() -> Result<()>,
+    ) -> std::thread::Result<Result<()>> {
+        let lease = store.tables.lease("t", false).unwrap();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            lease.rewrite(
+                "t",
+                |st| {
+                    store.flush_state_locked("t", st, false)?;
+                    end_build()
+                },
+                || panic!("the WAL must stay as it is when the build fails"),
+            )
+        }))
+    }
+
+    fn saved_segment_ids(store: &CustomTableStore) -> Vec<u64> {
+        let manifest_path = manifest_path_in(&store.table_dir("t"));
+        read_table_manifest(&manifest_path, "t", None).unwrap().active_seg_ids
+    }
+
+    /// Ids of the segment files in the directory of `t`.
+    fn segment_files(store: &CustomTableStore) -> Vec<u64> {
+        let mut found: Vec<u64> = fs::read_dir(store.table_dir("t"))
+            .unwrap()
+            .filter_map(|entry| parse_seg_id_from_filename(entry.unwrap().file_name().to_str()?))
+            .collect();
+        found.sort_unstable();
+        found
+    }
+
+    /// An OPTIMIZE saves a manifest that lists segment 2 and then fails. The next flush stops
+    /// between its first segment file and its manifest, as when the process ends there. The
+    /// segment file listed by the saved manifest is unchanged, so every row is there after open.
+    #[test]
+    fn crash_in_flush_after_failed_optimize_keeps_all_rows() {
+        let dir = temp_dir("failed_optimize_then_crash");
+        let (next_seg_id, wrote_segment_3);
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            let ended =
+                seed_interrupted_optimize(&store, || Err(DbError::Storage("injected".into())));
+            assert!(matches!(ended, Ok(Err(DbError::Storage(m))) if m == "injected"));
+            next_seg_id = store.tables.get("t").unwrap().next_seg_id;
+
+            // The first segment file of the next flush holds id 4, the last one id 5.
+            store.insert_rows("t", vec![monthly_row(4, "2026-10-05")]).unwrap();
+            store.insert_rows("t", vec![monthly_row(5, "2026-12-05")]).unwrap();
+            FLUSH_STOP_AFTER_FIRST_SEGMENT.with(|hook| hook.set(true));
+            let stopped = store.flush_table("t").unwrap_err();
+            assert!(!FLUSH_STOP_AFTER_FIRST_SEGMENT.with(std::cell::Cell::get));
+            assert!(stopped.to_string().contains("flush stopped after its first segment file"));
+            wrote_segment_3 = ctseg_path_in(&store.table_dir("t"), 3).is_file();
+            assert_eq!(saved_segment_ids(&store), vec![1, 2]);
+        }
+        let store = CustomTableStore::open(&dir).unwrap();
+        assert_eq!(ids(store.scan_rows("t", false).unwrap()), vec![1, 2, 3, 4, 5]);
+        assert_eq!((next_seg_id, wrote_segment_3), (3, true));
+        store.flush_table("t").unwrap();
+        assert_eq!(ids(store.scan_rows("t", false).unwrap()), vec![1, 2, 3, 4, 5]);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Each OPTIMIZE that fails after its flush writes the rows of the memtable to one more
+    /// segment. Of these files only the one that the saved manifest lists stays on disk. A
+    /// replaced one is removed when the last reader that may have read the earlier manifest is
+    /// done, and a flush that succeeds removes the last one.
+    #[test]
+    fn repeated_failed_optimize_keeps_only_the_listed_segment_file() {
+        let dir = temp_dir("failed_optimize_repeated");
+        let fail = || Err(DbError::Storage("injected".into()));
+        let store = CustomTableStore::open(&dir).unwrap();
+        seed_interrupted_optimize(&store, fail).unwrap().unwrap_err();
+        assert_eq!(segment_files(&store), vec![1, 2]);
+
+        interrupt_optimize(&store, fail).unwrap().unwrap_err();
+        assert_eq!(saved_segment_ids(&store), vec![1, 3]);
+        assert_eq!(segment_files(&store), vec![1, 3]);
+
+        let reader = store.tables.get("t").unwrap();
+        interrupt_optimize(&store, fail).unwrap().unwrap_err();
+        assert_eq!(saved_segment_ids(&store), vec![1, 4]);
+        assert_eq!(segment_files(&store), vec![1, 3, 4]);
+        drop(reader);
+        assert_eq!(segment_files(&store), vec![1, 4]);
+
+        store.flush_table("t").unwrap();
+        assert_eq!(saved_segment_ids(&store), vec![1, 5]);
+        assert_eq!(segment_files(&store), vec![1, 5]);
+        assert_eq!(ids(store.scan_rows("t", false).unwrap()), vec![1, 2, 3]);
+        drop(store);
+        let store = CustomTableStore::open(&dir).unwrap();
+        assert_eq!(ids(store.scan_rows("t", false).unwrap()), vec![1, 2, 3]);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// When a rewrite ends by a panic, the published state does not learn which segment ids it
+    /// used. The next flush leaves the segment file it finds unchanged and takes free ids.
+    #[test]
+    fn flush_does_not_replace_the_segment_file_of_a_rewrite_that_panicked() {
+        let dir = temp_dir("panicked_optimize");
+        let store = CustomTableStore::open(&dir).unwrap();
+        let ended = seed_interrupted_optimize(&store, || panic!("injected"));
+        assert!(ended.is_err());
+        assert_eq!(store.tables.get("t").unwrap().next_seg_id, 2);
+        let listed = ctseg_path_in(&store.table_dir("t"), 2);
+        let before = fs::read(&listed).unwrap();
+
+        // The third row in the memtable makes the INSERT flush: id 4 first, then ids 2 and 3.
+        store.set_memtable_max_rows(3);
+        store.insert_rows("t", vec![monthly_row(4, "2026-10-05")]).unwrap();
+        assert_eq!(saved_segment_ids(&store), vec![1, 3, 4]);
+        assert_eq!(fs::read(&listed).unwrap(), before);
+        assert_eq!(ids(store.scan_rows("t", false).unwrap()), vec![1, 2, 3, 4]);
+        drop(store);
+        let store = CustomTableStore::open(&dir).unwrap();
+        assert_eq!(ids(store.scan_rows("t", false).unwrap()), vec![1, 2, 3, 4]);
         drop(store);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -151152,6 +153887,7 @@ mod scan_perf_tests {
         let mut mval = json::parse(&fs::read_to_string(&mpath).unwrap()).unwrap();
         if let JsonValue::Object(ref mut obj) = mval {
             obj.remove("temporal_zm_modes");
+            obj.remove(MANIFEST_CRC32C_FIELD);
         }
         fs::write(&mpath, mval.to_canonical_string()).unwrap();
         {
@@ -152398,6 +155134,480 @@ mod maintenance_io_concurrency_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn json_schema(name: &str, engine: CustomTableEngine) -> CustomTableSchema {
+        CustomTableSchema::new(
+            name,
+            vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new("j", CustomColType::Json),
+            ],
+            engine,
+            vec!["id".into()],
+        )
+    }
+
+    /// Row whose `j` is the text of an array of `objects` objects `{"a":1}`.
+    fn json_row(id: i64, objects: usize) -> CustomRow {
+        let text = format!("[{}]", vec![r#"{"a":1}"#; objects].join(","));
+        CustomRow::from([
+            ("id".into(), JsonValue::Int(id)),
+            ("j".into(), JsonValue::String(text)),
+        ])
+    }
+
+    /// Memtable estimate of a [`json_row`]: the map node of the row, its keys `id` and `j`, and
+    /// for each object an array element, a map node and the key `a`.
+    fn json_row_bytes(objects: u64) -> u64 {
+        632 + 3 + objects * (32 + 632 + 1)
+    }
+
+    /// Rows in the memtable of `table`, their estimated bytes, and the number of segments.
+    fn memtable_of(store: &CustomTableStore, table: &str) -> (usize, u64, usize) {
+        let st = store.tables.get(table).unwrap();
+        (st.memtable.len(), st.memtable_heap_bytes, st.segments.len())
+    }
+
+    /// The id and the number of objects `{"a":1}` of every row of `table`.
+    fn json_rows_of(store: &CustomTableStore, table: &str) -> Vec<(i64, usize)> {
+        let object = JsonValue::Object(BTreeMap::from([("a".into(), JsonValue::Int(1))]));
+        let mut rows: Vec<(i64, usize)> = store
+            .scan_rows(table, false)
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let JsonValue::Array(items) = &row["j"] else {
+                    panic!("`j` must be an array, not {:?}", row["j"]);
+                };
+                assert!(items.iter().all(|item| *item == object));
+                (row["id"].as_i64().unwrap(), items.len())
+            })
+            .collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    /// 100,000 small objects are 800 KB of text and about 66 MB of parsed values. The memtable is
+    /// flushed for that memory long before its row and WAL limits.
+    #[test]
+    fn memtable_flushes_on_estimated_heap_bytes_for_json_rows() {
+        let dir = scratch_dir("memtable_heap_limit");
+        let store = CustomTableStore::open(&dir).unwrap();
+        store.set_memtable_max_heap_bytes(8 * 1024 * 1024);
+        for table in ["t", "bulk"] {
+            store
+                .create_table(json_schema(table, CustomTableEngine::MergeTree), false)
+                .unwrap();
+        }
+        store.insert_rows("t", vec![json_row(1, 10)]).unwrap();
+        assert_eq!(memtable_of(&store, "t"), (1, json_row_bytes(10), 0));
+        store.insert_rows("t", vec![json_row(2, 100_000)]).unwrap();
+        assert_eq!(memtable_of(&store, "t"), (0, 0, 1));
+        assert_eq!(json_rows_of(&store, "t"), vec![(1, 10), (2, 100_000)]);
+
+        store.insert_rows_bulk_no_wal("bulk", vec![json_row(1, 10)]).unwrap();
+        assert_eq!(memtable_of(&store, "bulk"), (1, json_row_bytes(10), 0));
+        store.insert_rows_bulk_no_wal("bulk", vec![json_row(2, 100_000)]).unwrap();
+        assert_eq!(memtable_of(&store, "bulk"), (0, 0, 1));
+        assert_eq!(json_rows_of(&store, "bulk"), vec![(1, 10), (2, 100_000)]);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// No table reaches its own limit, but all memtables together stay below the store limit:
+    /// the INSERT that goes over it flushes the largest one, and that is enough here.
+    #[test]
+    fn store_wide_memtable_limit_flushes_largest_table_first() {
+        const LIMIT: u64 = 12 * 1024 * 1024;
+        let dir = scratch_dir("store_memtable_limit");
+        let store = CustomTableStore::open(&dir).unwrap();
+        store.set_memtable_max_heap_bytes(64 * 1024 * 1024);
+        store.set_store_memtable_limit(LIMIT, 0);
+        let (large, small) = (json_row_bytes(12_600), json_row_bytes(4_700));
+        assert_eq!((large, small), (8_379_635, 3_126_135));
+        let inserts = [("a", 12_600), ("b", 4_700), ("c", 4_700), ("d", 4_700)];
+        for (table, _) in inserts {
+            store
+                .create_table(json_schema(table, CustomTableEngine::MergeTree), false)
+                .unwrap();
+        }
+        // Rows, bytes and segments of `a` after each of the four INSERTs.
+        let a_after = [(1, large, 0), (1, large, 0), (0, 0, 1), (0, 0, 1)];
+        let sum_after = [large, large + small, 2 * small, 3 * small];
+        for (i, (table, objects)) in inserts.into_iter().enumerate() {
+            store.insert_rows(table, vec![json_row(1, objects)]).unwrap();
+            assert_eq!(memtable_of(&store, "a"), a_after[i], "after the INSERT into {table}");
+            let sums = store.tables.try_memtable_heap_bytes().unwrap();
+            let sum: u64 = sums.iter().map(|(_, bytes)| bytes).sum();
+            assert_eq!(sum, sum_after[i], "after the INSERT into {table}");
+            assert!(sum <= LIMIT);
+        }
+        for (table, objects) in inserts {
+            assert_eq!(json_rows_of(&store, table), vec![(1, objects)]);
+        }
+        for table in ["b", "c", "d"] {
+            assert_eq!(memtable_of(&store, table), (1, small, 0));
+        }
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Rows replayed from the WAL at open count like rows just inserted.
+    #[test]
+    fn memtable_heap_bytes_restored_after_wal_replay() {
+        let dir = scratch_dir("memtable_heap_replay");
+        let row_bytes = json_row_bytes(1_000);
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            store
+                .create_table(json_schema("t", CustomTableEngine::MergeTree), false)
+                .unwrap();
+            store.insert_rows("t", vec![json_row(1, 1_000)]).unwrap();
+            assert_eq!(memtable_of(&store, "t"), (1, row_bytes, 0));
+        }
+        let store = CustomTableStore::open(&dir).unwrap();
+        assert_eq!(memtable_of(&store, "t"), (1, row_bytes, 0));
+        // One row is below the limit, two are above it.
+        store.set_memtable_max_heap_bytes(row_bytes + 1_000);
+        store.insert_rows("t", vec![json_row(2, 1_000)]).unwrap();
+        assert_eq!(memtable_of(&store, "t"), (0, 0, 1));
+        assert_eq!(json_rows_of(&store, "t"), vec![(1, 1_000), (2, 1_000)]);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memtable_heap_bytes_is_zero_after_optimize_and_truncate() {
+        let dir = scratch_dir("memtable_heap_reset");
+        let store = CustomTableStore::open(&dir).unwrap();
+        let engine = CustomTableEngine::ReplacingMergeTree {
+            version_col: None,
+            is_deleted_col: None,
+        };
+        store.create_table(json_schema("t", engine), false).unwrap();
+        store.insert_rows("t", vec![json_row(1, 10)]).unwrap();
+        assert_eq!(memtable_of(&store, "t"), (1, json_row_bytes(10), 0));
+        store.compact_table("t").unwrap();
+        assert_eq!(memtable_of(&store, "t"), (0, 0, 1));
+        store.insert_rows("t", vec![json_row(2, 10)]).unwrap();
+        assert_eq!(memtable_of(&store, "t"), (1, json_row_bytes(10), 1));
+        store.truncate_table("t", false, None, true, None).unwrap();
+        assert_eq!(memtable_of(&store, "t"), (0, 0, 0));
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An entry of shard 1 (apply level 3) starts the pass that flushes a table of shard 2
+    /// (apply level 1). The segment is the one that a flush of that table outside any entry
+    /// writes: at level 1, `UInt64` values above the signed range sort as text.
+    #[test]
+    fn store_wide_flush_uses_the_level_of_the_flushed_table() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_WIDE_INT_TOPK};
+        use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
+
+        const TWO_POW_63: &str = "9223372036854775808";
+        const TEN_POW_19: &str = "10000000000000000000";
+        let dir = scratch_dir("store_pass_level");
+        let open = |name: &str| {
+            let store = CustomTableStore::open(dir.join(name)).unwrap();
+            store.set_shard_apply_level(1, LEVEL_WIDE_INT_TOPK);
+            store.set_shard_apply_level(2, 1);
+            let mut schema = CustomTableSchema::new(
+                "a",
+                vec![
+                    CustomColDef::new("ts", CustomColType::DateTime(None)),
+                    CustomColDef::new("k", CustomColType::UInt64),
+                ],
+                CustomTableEngine::MergeTree,
+                vec!["k".into()],
+            );
+            // A flush sorts the rows of each time partition by `ORDER BY`.
+            schema.partition_by = Some("toYYYYMM(ts)".into());
+            store.create_table(schema, false).unwrap();
+            let row = |k: JsonValue| {
+                CustomRow::from([
+                    ("ts".into(), JsonValue::String("2026-11-10 00:00:00".into())),
+                    ("k".into(), k),
+                ])
+            };
+            with_raft_apply_entry_for_test(2, 7, || {
+                let _level = ApplyLevelScope::enter(1);
+                store
+                    .insert_rows(
+                        "a",
+                        vec![
+                            row(JsonValue::String(TWO_POW_63.into())),
+                            row(JsonValue::Int(10)),
+                            row(JsonValue::String(TEN_POW_19.into())),
+                            row(JsonValue::Int(9)),
+                        ],
+                    )
+                    .unwrap();
+            });
+            assert_eq!(memtable_of(&store, "a").0, 4);
+            store
+        };
+        // The keys of `a` in stored order, and the encoded block of each of its columns.
+        let stored = |store: &CustomTableStore| {
+            let (rows, _, segments) = memtable_of(store, "a");
+            assert_eq!((rows, segments), (0, 1));
+            let keys: Vec<String> = store
+                .read_rows_filtered("a", &[], None, None)
+                .unwrap()
+                .iter()
+                .map(|row| match &row["k"] {
+                    JsonValue::String(text) => text.clone(),
+                    k => k.as_u64().unwrap().to_string(),
+                })
+                .collect();
+            let st = store.tables.get("a").unwrap();
+            let mut blocks: Vec<_> = st.segments[0]
+                .cols_by_id
+                .values()
+                .map(|c| {
+                    (c.col_id, c.offset, c.compressed_len, c.uncompressed_len, c.block_crc32c)
+                })
+                .collect();
+            blocks.sort_unstable();
+            (keys, blocks)
+        };
+
+        let direct = open("direct");
+        direct.flush_table("a").unwrap();
+
+        let store = open("store_pass");
+        store
+            .create_table(json_schema("b", CustomTableEngine::MergeTree), false)
+            .unwrap();
+        // Low enough that `a` must be flushed as well as the larger `b`.
+        store.set_store_memtable_limit(1_024, 0);
+        with_raft_apply_entry_for_test(1, 8, || {
+            let _level = ApplyLevelScope::enter(LEVEL_WIDE_INT_TOPK);
+            store.insert_rows("b", vec![json_row(1, 100)]).unwrap();
+        });
+
+        let (keys, blocks) = stored(&store);
+        assert_eq!(keys, vec!["9", "10", TEN_POW_19, TWO_POW_63]);
+        assert_eq!((keys, blocks), stored(&direct));
+        assert_eq!(json_rows_of(&store, "b"), vec![(1, 100)]);
+        drop(store);
+        drop(direct);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// With the memory spread over many small tables, one INSERT flushes only a limited number of
+    /// them. The next INSERT goes on, although it adds less than the check step; after a pass that
+    /// reached its target, the check step counts again.
+    #[test]
+    fn store_wide_pass_over_many_small_tables_is_split_between_inserts() {
+        const ROW: u64 = 632 + 2;
+        let dir = scratch_dir("store_pass_split");
+        let store = CustomTableStore::open(&dir).unwrap();
+        let tables: Vec<String> = (0..STORE_MEMTABLE_PASS_MAX_FLUSHES + 3)
+            .map(|i| format!("t{i:03}"))
+            .collect();
+        for table in &tables {
+            store.create_table(id_schema(table), false).unwrap();
+            store.insert_rows(table, vec![id_row(1)]).unwrap();
+            assert_eq!(memtable_of(&store, table), (1, ROW, 0));
+        }
+        let unflushed = || -> Vec<&String> {
+            tables.iter().filter(|table| memtable_of(&store, table).0 > 0).collect()
+        };
+        // A pass that is not stopped goes on until one row is left in all memtables.
+        store.set_store_memtable_limit(1_024, 3 * ROW);
+
+        // The first table is the largest one now; tables of equal size are taken by name.
+        store.insert_rows(&tables[0], vec![id_row(2)]).unwrap();
+        let left: Vec<&String> = tables[STORE_MEMTABLE_PASS_MAX_FLUSHES..].iter().collect();
+        assert_eq!(unflushed(), left);
+
+        store.insert_rows(&tables[0], vec![id_row(3)]).unwrap();
+        assert_eq!(unflushed(), vec![tables.last().unwrap()]);
+
+        store.insert_rows(&tables[0], vec![id_row(4)]).unwrap();
+        assert_eq!(unflushed(), vec![&tables[0], tables.last().unwrap()]);
+        assert_eq!(memtable_of(&store, &tables[0]), (1, ROW, 2));
+
+        assert_eq!(store.scan_rows(&tables[0], false).unwrap().len(), 4);
+        for table in &tables[1..] {
+            assert_eq!(store.scan_rows(table, false).unwrap(), vec![id_row(1)]);
+        }
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The pass that an INSERT starts leaves a table alone while a backup runs or holds the
+    /// publish gate, and while a rewrite of the table or an INSERT into it runs, and flushes it
+    /// after that.
+    #[test]
+    fn store_wide_pass_never_waits_for_a_backup_or_a_rewrite() {
+        let dir = scratch_dir("store_pass_no_wait");
+        let store = Arc::new(CustomTableStore::open(&dir).unwrap());
+        for table in ["a", "b"] {
+            store
+                .create_table(json_schema(table, CustomTableEngine::MergeTree), false)
+                .unwrap();
+        }
+        store.insert_rows("a", vec![json_row(1, 4_700)]).unwrap();
+        store.set_store_memtable_limit(1024 * 1024, 0);
+        let unflushed = (1, json_row_bytes(4_700), 0);
+        let insert_into_b = |id: i64| {
+            let s = Arc::clone(&store);
+            let (done, finished) = mpsc::channel();
+            let inserter = thread::spawn(move || {
+                let inserted = s.insert_rows("b", vec![json_row(id, 100)]).unwrap();
+                let _ = done.send(inserted);
+            });
+            (inserter, finished)
+        };
+
+        // A backup has pinned the store: no pass runs, although nothing is locked.
+        store.backup_pin_count.fetch_add(1, AtomicOrdering::AcqRel);
+        store.insert_rows("b", vec![json_row(0, 100)]).unwrap();
+        store.backup_pin_count.fetch_sub(1, AtomicOrdering::AcqRel);
+        assert_eq!(memtable_of(&store, "a"), unflushed);
+        assert_eq!(memtable_of(&store, "b").2, 0);
+
+        // 1. A backup holds the publish gate.
+        let gate = store.publish_gate.write().unwrap();
+        let (inserter, finished) = insert_into_b(1);
+        let result = finished.recv_timeout(HANG);
+        drop(gate);
+        inserter.join().unwrap();
+        assert_eq!(result, Ok(1), "the INSERT must not wait for the publish gate");
+        assert_eq!(memtable_of(&store, "a"), unflushed);
+        assert_eq!(memtable_of(&store, "b").2, 0);
+
+        // 2. A rewrite of `a` runs. The pass goes on to `b`.
+        let (entered, building) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let s = Arc::clone(&store);
+        let rewriter = thread::spawn(move || {
+            let lease = s.tables.lease("a", false).unwrap();
+            lease
+                .rewrite(
+                    "a",
+                    |_| {
+                        entered.send(()).unwrap();
+                        resume.recv_timeout(HANG + HANG).unwrap();
+                        Ok(())
+                    },
+                    || Ok(()),
+                )
+                .unwrap();
+        });
+        building.recv_timeout(HANG).unwrap();
+        let (inserter, finished) = insert_into_b(2);
+        let result = finished.recv_timeout(HANG);
+        release.send(()).unwrap();
+        rewriter.join().unwrap();
+        inserter.join().unwrap();
+        assert_eq!(result, Ok(1), "the INSERT must not wait for a rewrite of another table");
+        assert_eq!(memtable_of(&store, "a"), unflushed);
+        assert_eq!(memtable_of(&store, "b"), (0, 0, 1));
+
+        // 3. An INSERT into `a` holds the writer lock of `a`, as it does until its WAL write and
+        // its automatic flush are done. The pass goes on to `b`.
+        let lease = store.tables.lease("a", false).unwrap();
+        let writer = lease.lock_append("a").unwrap();
+        let (inserter, finished) = insert_into_b(3);
+        let result = finished.recv_timeout(HANG);
+        drop(writer);
+        drop(lease);
+        inserter.join().unwrap();
+        assert_eq!(result, Ok(1), "the INSERT must not wait for an INSERT into another table");
+        assert_eq!(memtable_of(&store, "a"), unflushed);
+        assert_eq!(memtable_of(&store, "b"), (0, 0, 2));
+
+        // 4. Nothing is in the way any more.
+        store.insert_rows("b", vec![json_row(4, 100)]).unwrap();
+        assert_eq!(memtable_of(&store, "a"), (0, 0, 1));
+        assert_eq!(json_rows_of(&store, "a"), vec![(1, 4_700)]);
+        assert_eq!(json_rows_of(&store, "b"), (0..5).map(|id| (id, 100)).collect::<Vec<_>>());
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// While a table that holds most of the memory cannot be flushed, the pass does not flush the
+    /// other tables for every few rows: it waits until they hold 1/16 of the limit together.
+    #[test]
+    fn store_wide_pass_leaves_small_memtables_while_a_large_table_is_busy() {
+        let dir = scratch_dir("store_pass_small_rest");
+        let store = CustomTableStore::open(&dir).unwrap();
+        for table in ["a", "b"] {
+            store
+                .create_table(json_schema(table, CustomTableEngine::MergeTree), false)
+                .unwrap();
+        }
+        store.insert_rows("a", vec![json_row(1, 4_700)]).unwrap();
+        store.set_store_memtable_limit(1024 * 1024, 0);
+        // One row of `b` is below 1/16 of the limit (65,536 bytes), two are above it.
+        let row_bytes = json_row_bytes(50);
+        assert_eq!(row_bytes, 33_885);
+
+        let lease = store.tables.lease("a", false).unwrap();
+        let writer = lease.lock_append("a").unwrap();
+        store.insert_rows("b", vec![json_row(1, 50)]).unwrap();
+        assert_eq!(memtable_of(&store, "b"), (1, row_bytes, 0));
+        store.insert_rows("b", vec![json_row(2, 50)]).unwrap();
+        assert_eq!(memtable_of(&store, "b"), (0, 0, 1));
+        assert_eq!(memtable_of(&store, "a"), (1, json_row_bytes(4_700), 0));
+        drop(writer);
+        drop(lease);
+
+        store.insert_rows("b", vec![json_row(3, 50)]).unwrap();
+        assert_eq!(memtable_of(&store, "a"), (0, 0, 1));
+        assert_eq!(memtable_of(&store, "b"), (1, row_bytes, 1));
+        assert_eq!(json_rows_of(&store, "a"), vec![(1, 4_700)]);
+        assert_eq!(json_rows_of(&store, "b"), vec![(1, 50), (2, 50), (3, 50)]);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A flush of the pass that fails does not fail the INSERT, and the next passes do not try
+    /// the same table again until the retry pause is over.
+    #[test]
+    fn store_wide_pass_passes_over_a_table_whose_flush_just_failed() {
+        let dir = scratch_dir("store_pass_failed_flush");
+        let store = CustomTableStore::open(&dir).unwrap();
+        for table in ["a", "b"] {
+            store
+                .create_table(json_schema(table, CustomTableEngine::MergeTree), false)
+                .unwrap();
+        }
+        store.insert_rows("a", vec![json_row(1, 4_700)]).unwrap();
+        store.set_store_memtable_limit(1024 * 1024, 0);
+        let manifest = manifest_path_in(&store.table_dir("a"));
+        remove_file_if_exists(&manifest).unwrap();
+        fs::create_dir_all(manifest.join("in_the_way")).unwrap();
+        let unflushed = (1, json_row_bytes(4_700), 0);
+        let last_failure = || *store.tables.get("a").unwrap().last_flush_failure.lock().unwrap();
+
+        store.insert_rows("b", vec![json_row(1, 100)]).unwrap();
+        let failed_at = last_failure();
+        assert!(failed_at.is_some(), "the pass must try the largest table");
+        assert_eq!(memtable_of(&store, "a"), unflushed);
+        assert_eq!(memtable_of(&store, "b"), (0, 0, 1), "the pass must go on to the next table");
+
+        store.insert_rows("b", vec![json_row(2, 100)]).unwrap();
+        assert_eq!(last_failure(), failed_at, "the pass must not try `a` again yet");
+        assert_eq!(memtable_of(&store, "b"), (0, 0, 2));
+
+        fs::remove_dir_all(&manifest).unwrap();
+        store
+            .tables
+            .get("a")
+            .unwrap()
+            .set_last_flush_failure(std::time::Instant::now().checked_sub(AUTO_FLUSH_RETRY_PAUSE));
+        store.insert_rows("b", vec![json_row(3, 100)]).unwrap();
+        assert_eq!(memtable_of(&store, "a"), (0, 0, 1));
+        assert_eq!(last_failure(), None);
+        assert_eq!(json_rows_of(&store, "a"), vec![(1, 4_700)]);
+        assert_eq!(store.scan_rows("b", false).unwrap().len(), 3);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn with_consistent_snapshot_lock_preflush_io_does_not_block_unrelated_table_rw() {
         let dir = scratch_dir("snapshot_lock");
@@ -152529,6 +155739,154 @@ mod maintenance_io_concurrency_tests {
         let reopened = CustomTableStore::open(&dir).unwrap();
         assert_eq!(reopened.scan_rows("a", false).unwrap().len(), 3);
         assert_eq!(reopened.scan_rows("b", false).unwrap().len(), 5);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Run `change` on its own thread while a backup is paused between pinning every table and
+    /// writing the catalog, then let the backup go on. Returns once both succeeded, with whether
+    /// `change` finished while the backup was still paused.
+    fn finishes_while_backup_is_paused(
+        store: &Arc<CustomTableStore>,
+        change: impl FnOnce(&CustomTableStore) -> Result<()> + Send + 'static,
+    ) -> bool {
+        let (entered, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let s = Arc::clone(store);
+        let backup = thread::spawn(move || {
+            SNAPSHOT_LOCK_PHASE2_CATALOG_IO.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(HANG + HANG).unwrap();
+                })));
+            });
+            s.with_consistent_snapshot_lock(|| Ok(())).unwrap();
+        });
+        wait.recv_timeout(HANG).unwrap();
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let s = Arc::clone(store);
+        let changer = thread::spawn(move || {
+            change(&s).unwrap();
+            done_tx.send(()).unwrap();
+        });
+        let early = done_rx.recv_timeout(Duration::from_millis(100)).is_ok();
+        release.send(()).unwrap();
+        if !early {
+            done_rx
+                .recv_timeout(HANG)
+                .expect("the change must finish once the backup ended");
+        }
+        changer.join().unwrap();
+        backup.join().unwrap();
+        early
+    }
+
+    #[test]
+    fn alter_during_backup_catalog_step_survives_reopen() {
+        const TTL: &str = "ts + INTERVAL 1 DAY DELETE";
+        type Change = fn(&CustomTableStore) -> Result<()>;
+        type Changed = fn(&CustomTableSchema) -> bool;
+        fn index() -> CustomIndexDef {
+            CustomIndexDef::new("idx", "id", "minmax", 1)
+        }
+        fn projection() -> CustomProjectionDef {
+            CustomProjectionDef::new("prj", "SELECT id ORDER BY id")
+        }
+        // Name, preparation, the ALTER, and whether its change shows in the schema.
+        let cases: [(&str, Change, Change, Changed); 8] = [
+            (
+                "remove_ttl",
+                |s| s.modify_ttl("t", TTL, None, true, None),
+                |s| s.remove_ttl("t", None, true, None),
+                |t| t.ttl.is_none(),
+            ),
+            (
+                "modify_ttl",
+                |_| Ok(()),
+                |s| s.modify_ttl("t", TTL, None, true, None),
+                |t| t.ttl.as_deref() == Some(TTL),
+            ),
+            (
+                "modify_setting",
+                |s| s.modify_setting("t", "allow_extra_columns", "0", None, true, None),
+                |s| s.modify_setting("t", "allow_extra_columns", "1", None, true, None),
+                |t| t.allow_extra_columns,
+            ),
+            (
+                "modify_comment",
+                |_| Ok(()),
+                |s| s.modify_comment("t", "kept", None, true, None),
+                |t| t.comment.as_deref() == Some("kept"),
+            ),
+            (
+                "add_index",
+                |_| Ok(()),
+                |s| s.add_index("t", index(), false, None, true, None),
+                |t| t.indexes == [index()],
+            ),
+            (
+                "drop_index",
+                |s| s.add_index("t", index(), false, None, true, None),
+                |s| s.drop_index("t", "idx", false, None, true, None),
+                |t| t.indexes.is_empty(),
+            ),
+            (
+                "add_projection",
+                |_| Ok(()),
+                |s| s.add_projection("t", projection(), false, None, true, None),
+                |t| t.projections == [projection()],
+            ),
+            (
+                "drop_projection",
+                |s| s.add_projection("t", projection(), false, None, true, None),
+                |s| s.drop_projection("t", "prj", false, None, true, None),
+                |t| t.projections.is_empty(),
+            ),
+        ];
+        for (name, prepare, change, changed) in cases {
+            let dir = scratch_dir(&format!("alter_backup_{name}"));
+            let store = Arc::new(CustomTableStore::open(&dir).unwrap());
+            let mut schema = id_schema("t");
+            schema.columns.push(CustomColDef::new("ts", CustomColType::Int64));
+            store.create_table(schema, false).unwrap();
+            prepare(&store).unwrap();
+            let before = store.describe_table("t").unwrap();
+            assert!(!changed(&before), "{name}: fixture");
+
+            let early = finishes_while_backup_is_paused(&store, change);
+
+            assert!(changed(&store.describe_table("t").unwrap()), "{name}");
+            drop(store);
+            let reopened = CustomTableStore::open(&dir).unwrap();
+            assert!(
+                changed(&reopened.describe_table("t").unwrap()),
+                "{name}: the change must still be there after a restart"
+            );
+            assert!(!early, "{name}: must wait until the backup ends");
+            drop(reopened);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn truncate_waits_for_backup_and_stays_truncated() {
+        let dir = scratch_dir("truncate_backup");
+        let store = Arc::new(CustomTableStore::open(&dir).unwrap());
+        store.create_table(id_schema("t"), false).unwrap();
+        store.insert_rows("t", vec![id_row(1), id_row(2)]).unwrap();
+        store.flush_table("t").unwrap();
+        assert_eq!(store.scan_rows("t", false).unwrap().len(), 2);
+
+        let early = finishes_while_backup_is_paused(&store, |s| {
+            s.truncate_table("t", false, None, true, None)
+        });
+
+        assert!(!early, "TRUNCATE must wait until the backup ends");
+        assert_eq!(store.scan_rows("t", false).unwrap().len(), 0);
+        drop(store);
+        let reopened = CustomTableStore::open(&dir).unwrap();
+        assert_eq!(reopened.scan_rows("t", false).unwrap().len(), 0);
         drop(reopened);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -152803,6 +156161,69 @@ mod maintenance_io_concurrency_tests {
             TopKKey::Int(-6).cmp(&TopKKey::Num(-5.5)),
             Ordering::Less
         );
+    }
+
+    #[test]
+    fn topk_float_read_key_joins_signed_zeros_and_layout_key_does_not() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+
+        fn read_keys(neg: f64, pos: f64) -> Vec<Ordering> {
+            let json = |f: f64| {
+                let v = JsonValue::Float(f);
+                TopKKey::from_json(&v, CtTemporalKind::None, CtWideIntKind::None)
+            };
+            let raw = |f: f64| {
+                let v = Some(RawScalarRef::Float(f));
+                TopKKey::from_raw_opt(v, CtTemporalKind::None, CtWideIntKind::None)
+            };
+            let bound = |f: f64, desc: bool| {
+                TopKKey::from_zone_map_bound(
+                    &ZoneMapRange::Float { min: f, max: f },
+                    desc,
+                    CtTemporalKind::None,
+                    TemporalZmMode::Legacy,
+                    CtWideIntKind::None,
+                )
+                .unwrap()
+            };
+            vec![
+                json(neg).cmp(&json(pos)),
+                raw(neg).cmp(&raw(pos)),
+                bound(neg, true).cmp(&json(pos)),
+                bound(neg, false).cmp(&raw(pos)),
+            ]
+        }
+        let on_workers = || crate::query::morsel::run_scoped_map(4, 16, |_| read_keys(-0.0, 0.0));
+
+        assert_eq!(read_keys(-0.0, 0.0), vec![Ordering::Equal; 4]);
+        assert_eq!(on_workers(), vec![vec![Ordering::Equal; 4]; 16]);
+        // Every other value keeps its order.
+        for (lo, hi) in [
+            (-1.0, -0.0),
+            (0.0, f64::MIN_POSITIVE),
+            (f64::NEG_INFINITY, -1.0),
+            (1.0, f64::INFINITY),
+            (f64::INFINITY, f64::NAN),
+        ] {
+            assert_eq!(read_keys(lo, hi), vec![Ordering::Less; 4], "{lo} {hi}");
+        }
+
+        // A replicated statement keeps the raw key, on this thread and on pool workers.
+        with_ct_int_expr_legacy_for_test(true, || {
+            assert_eq!(read_keys(-0.0, 0.0), vec![Ordering::Less; 4]);
+            assert_eq!(on_workers(), vec![vec![Ordering::Less; 4]; 16]);
+        });
+        for level in 1..=3 {
+            let _level = ApplyLevelScope::enter(level);
+            assert_eq!(read_keys(-0.0, 0.0), vec![Ordering::Less; 4], "level {level}");
+            assert_eq!(on_workers(), vec![vec![Ordering::Less; 4]; 16], "level {level}");
+        }
+
+        // Rows inside a segment stay sorted by the raw key.
+        let layout = |f: f64| {
+            TopKKey::from_json_layout(&JsonValue::Float(f), false, CtWideIntKind::None)
+        };
+        assert_eq!(layout(-0.0).cmp(&layout(0.0)), Ordering::Less);
     }
 
     #[test]
@@ -153180,6 +156601,104 @@ mod maintenance_io_concurrency_tests {
             drop(store);
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    /// Repeated join keys of a segment take room only until they are told apart.
+    #[test]
+    fn self_join_keys_are_charged_without_their_duplicates() {
+        let dir = std::env::temp_dir()
+            .join(format!("trajectdb_self_join_charge_{}", generate_table_uuid()));
+        let store = CustomTableStore::open(&dir).unwrap();
+        let columns = vec![CustomColDef::new("k", CustomColType::String)];
+        let engine = CustomTableEngine::MergeTree;
+        let schema = CustomTableSchema::new("sj_charge", columns, engine, vec!["k".into()]);
+        store.create_table(schema, false).unwrap();
+        // 60,000 trace IDs, of which 40,000 appear twice. More repetition would give the segment
+        // a dictionary, which lists each key once.
+        let rows = (0..100_000u128).map(|i| {
+            let id = (i % 60_000 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835);
+            CustomRow::from([("k".to_string(), JsonValue::String(format!("{id:032x}")))])
+        });
+        store.insert_rows("sj_charge", rows.collect()).unwrap();
+        store.flush_table("sj_charge").unwrap();
+        let fits = |limit: usize| {
+            let qc = crate::query::executor::QueryExecutionContext::new(None, limit, None);
+            let _budget = enter_ct_query_budget(Some(qc.to_ct_query_budget()));
+            let joined = with_ct_worker_cap_for_test(1, || {
+                store.execute_self_join_distinct_str_keys("sj_charge", false, &[], &[], "k", true)
+            });
+            joined.is_ok_and(|n| n == Some(60_000))
+        };
+        let (mut low, mut high) = (0usize, 32 << 20);
+        assert!(fits(high));
+        while high - low > 50_000 {
+            let mid = (low + high) / 2;
+            if fits(mid) { high = mid } else { low = mid }
+        }
+        // Both sides keep 16 bytes for each of the 60,000 keys: 1.9 MB, and matching them takes
+        // more. The buffers that the 100,000 rows filled before are 2.3 MB larger.
+        assert!(high < 4_000_000, "{high} bytes");
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Side B of a self join on a remote segment filters on a thread of its own. A pattern there
+    /// has to stop with the query, which it can only see through the hook of the caller.
+    #[test]
+    fn remote_self_join_side_b_stops_with_the_pattern_hook() {
+        use crate::storage::object_store::InMemoryObjectStore;
+        let dir = std::env::temp_dir()
+            .join(format!("trajectdb_remote_self_join_abort_{}", generate_table_uuid()));
+        let store = CustomTableStore::open(&dir).unwrap();
+        let columns = ["k", "svc_a", "svc_b"].map(|c| CustomColDef::new(c, CustomColType::String));
+        let engine = CustomTableEngine::MergeTree;
+        let schema = CustomTableSchema::new("sj_abort", columns.to_vec(), engine, vec!["k".into()]);
+        store.create_table(schema, false).unwrap();
+        let rows = (0..64).map(|i| {
+            CustomRow::from([
+                ("k".to_string(), JsonValue::String(format!("k{i}"))),
+                ("svc_a".to_string(), JsonValue::String("alpha".into())),
+                ("svc_b".to_string(), JsonValue::String(format!("{}{i}by", "a".repeat(4096)))),
+            ])
+        });
+        store.insert_rows("sj_abort", rows.collect()).unwrap();
+        store.flush_table("sj_abort").unwrap();
+        let remote: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        {
+            let lease = store.tables.lease("sj_abort", false).unwrap();
+            let mut state = lease.edit("sj_abort").unwrap();
+            let CtsegSource::Local(path) = state.segments[0].source.clone() else {
+                panic!("expected a local segment");
+            };
+            let object_key = "ct/sj_abort/seg_1.ctseg".to_string();
+            remote.put(&object_key, &fs::read(path).unwrap()).unwrap();
+            state.segments[0].source = CtsegSource::Remote { store: remote, object_key };
+        }
+        // Side A has no pattern, so only the worker can notice the cancelled query.
+        let a_preds = [CtColPred::EqStr("svc_a".into(), "alpha".into())];
+        let b_preds = [CtColPred::Like {
+            col: "svc_b".into(),
+            pattern: "%a_b%y".into(),
+            case_insensitive: false,
+            negated: false,
+        }];
+        let join = || {
+            store.execute_self_join_distinct_str_keys("sj_abort", false, &a_preds, &b_preds, "k", true)
+        };
+        assert_eq!(join().unwrap(), Some(10), "one digit between the letters");
+        for cancelled in [false, true] {
+            let tripped = Arc::new(AtomicBool::new(false));
+            let hook = crate::query::regex::install_abort_shared(
+                None,
+                Arc::new(AtomicBool::new(cancelled)),
+                Arc::clone(&tripped),
+            );
+            let _ = join();
+            drop(hook);
+            assert_eq!(tripped.load(AtomicOrdering::Relaxed), cancelled);
+        }
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -153651,6 +157170,262 @@ mod maintenance_io_concurrency_tests {
 
         drop(store);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn variant_test_store(tag: &str) -> (PathBuf, CustomTableStore) {
+        let dir = std::env::temp_dir()
+            .join(format!("trajectdb_variant_{tag}_{}", generate_table_uuid()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = CustomTableStore::open(&dir).unwrap();
+        (dir, store)
+    }
+
+    fn create_variant_test_table(store: &CustomTableStore, table: &str, col_type: &str) {
+        let schema = CustomTableSchema::new(
+            table,
+            vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new("v", CustomColType::parse_ch_type(col_type).unwrap()),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        store.create_table(schema, false).unwrap();
+    }
+
+    fn insert_variant_test_value(store: &CustomTableStore, table: &str, id: i64, v: JsonValue) {
+        let row = CustomRow::from([("id".into(), JsonValue::Int(id)), ("v".into(), v)]);
+        store.insert_rows(table, vec![row]).unwrap();
+    }
+
+    fn read_variant_test_value(store: &CustomTableStore, table: &str, id: i64) -> JsonValue {
+        store
+            .read_rows_filtered(table, &[], None, None)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.get("id") == Some(&JsonValue::Int(id)))
+            .and_then(|row| row.get("v").cloned())
+            .unwrap_or_else(|| panic!("no row {id} in {table}"))
+    }
+
+    fn change_variant_test_type(
+        store: &CustomTableStore,
+        table: &str,
+        new_type: &str,
+        new_default: Option<JsonValue>,
+    ) -> Result<()> {
+        let ty = CustomColType::parse_ch_type(new_type).unwrap();
+        store.modify_column(table, "v", ty, new_default, None, false, None, true, None)
+    }
+
+    /// `MODIFY COLUMN` to a `Variant` whose first fitting member is too narrow for the stored
+    /// values is refused for a direct statement and changes nothing. A committed entry still
+    /// applies it at every level.
+    #[test]
+    fn variant_type_change_that_could_cut_values_is_refused() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+
+        let (dir, store) = variant_test_store("type_change");
+        create_variant_test_table(&store, "wide_first", "Variant(Int64, UInt8)");
+        insert_variant_test_value(&store, "wide_first", 1, JsonValue::Int(300));
+
+        let err = change_variant_test_type(
+            &store,
+            "wide_first",
+            "Variant(UInt8, Int64, String)",
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, DbError::InvalidArgument(m) if m.contains("put the widest member first")),
+            "{err:?}"
+        );
+        assert_eq!(
+            store.describe_table("wide_first").unwrap().columns[1].col_type,
+            CustomColType::Variant(vec![CustomColType::Int64, CustomColType::UInt8])
+        );
+        assert_eq!(read_variant_test_value(&store, "wide_first", 1), JsonValue::Int(300));
+
+        change_variant_test_type(&store, "wide_first", "Variant(Int64, UInt8, String)", None)
+            .unwrap();
+        assert_eq!(read_variant_test_value(&store, "wide_first", 1), JsonValue::Int(300));
+        insert_variant_test_value(&store, "wide_first", 2, JsonValue::String("text".into()));
+        store.flush_table("wide_first").unwrap();
+        store.compact_table("wide_first").unwrap();
+        assert_eq!(read_variant_test_value(&store, "wide_first", 1), JsonValue::Int(300));
+        assert_eq!(
+            read_variant_test_value(&store, "wide_first", 2),
+            JsonValue::String("text".into())
+        );
+
+        for (n, (old, new)) in [
+            ("Int64", "Variant(UInt8, Int64)"),
+            ("Float64", "Variant(Float32, Float64)"),
+            ("String", "Variant(FixedString(4), String)"),
+            ("Array(Int64)", "Variant(Array(UInt8), Array(Int64))"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let table = format!("refused_{n}");
+            create_variant_test_table(&store, &table, old);
+            change_variant_test_type(&store, &table, new, None).unwrap_err();
+            for level in [1, 2, 3] {
+                let table = format!("entry_{n}_{level}");
+                create_variant_test_table(&store, &table, old);
+                let _level = ApplyLevelScope::enter(level);
+                change_variant_test_type(&store, &table, new, None)
+                    .unwrap_or_else(|e| panic!("level {level}: {old} to {new}: {e}"));
+            }
+        }
+
+        // A type change in two steps: the rows are still stored as whole numbers after the first
+        // one, until the table is rewritten.
+        create_variant_test_table(&store, "two_steps", "Int64");
+        insert_variant_test_value(&store, "two_steps", 1, JsonValue::Int(300));
+        change_variant_test_type(&store, "two_steps", "String", None).unwrap();
+        let text = JsonValue::String("300".into());
+        assert_eq!(read_variant_test_value(&store, "two_steps", 1), text);
+        let err = change_variant_test_type(&store, "two_steps", "Variant(UInt8, String)", None)
+            .unwrap_err();
+        assert!(err.to_string().contains("OPTIMIZE TABLE two_steps FINAL"), "{err}");
+        assert_eq!(read_variant_test_value(&store, "two_steps", 1), text);
+        store.compact_table("two_steps").unwrap();
+        change_variant_test_type(&store, "two_steps", "Variant(UInt8, String)", None).unwrap();
+        assert_eq!(read_variant_test_value(&store, "two_steps", 1), text);
+
+        // A Variant keeps a value that no member takes, and a new member must not cut it.
+        for (n, (old, value, new)) in [
+            ("Variant(Int64, String)", "[300]", "Variant(Int64, String, Array(UInt8))"),
+            ("Variant(UInt128, String)", "-5", "Variant(UInt128, UInt64, String)"),
+            ("Variant(Int64, String)", "1.1", "Variant(Int64, String, Float32)"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let table = format!("no_member_{n}");
+            let value = crate::codec::json::parse(value).unwrap();
+            create_variant_test_table(&store, &table, old);
+            insert_variant_test_value(&store, &table, 1, value.clone());
+            change_variant_test_type(&store, &table, new, None).unwrap_err();
+            assert_eq!(read_variant_test_value(&store, &table, 1), value, "{old}");
+        }
+
+        // The same type with a new DEFAULT is no type change.
+        create_variant_test_table(&store, "same_type", "Variant(UInt8, Int64)");
+        change_variant_test_type(
+            &store,
+            "same_type",
+            "Variant(UInt8, Int64)",
+            Some(JsonValue::Int(7)),
+        )
+        .unwrap();
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn declared_variant_rule_can_cut_compares_only_the_types() {
+        let can_cut = |old: &str, new: &str| {
+            declared_variant_rule_can_cut(
+                &CustomColType::parse_ch_type(old).unwrap(),
+                &CustomColType::parse_ch_type(new).unwrap(),
+            )
+        };
+        for (old, new) in [
+            // Whole numbers: the first whole-number member, skipping 128-bit ones.
+            ("Int64", "Variant(UInt64, Int64)"),
+            ("Int32", "Variant(String, UInt32, Int64)"),
+            ("Int128", "Variant(Int32, Int128)"),
+            ("Int64", "Variant(Int128, UInt8)"),
+            ("DateTime", "Variant(Int32, Int64)"),
+            ("Date", "Variant(FixedString(4), String)"),
+            ("Decimal(10, 2)", "Variant(UInt8, Decimal(10, 2))"),
+            // Fractional numbers and text.
+            ("Decimal(18, 4)", "Variant(Decimal(18, 2), Float64)"),
+            ("Float64", "Variant(Decimal(38, 10), Float64)"),
+            ("Float64", "Variant(Float32)"),
+            ("FixedString(8)", "Variant(FixedString(4), String)"),
+            ("UInt64", "Variant(UInt64, FixedString(8))"),
+            // Wrappers, and values that an old Variant, Dynamic or JSON column holds.
+            ("Nullable(Int64)", "LowCardinality(Nullable(Variant(Int8, Int64)))"),
+            ("Variant(UInt8, Int64)", "Variant(UInt8, Int64, String)"),
+            ("Variant(UInt8, Int64)", "Nullable(Variant(UInt8, Int64))"),
+            ("Dynamic", "Variant(Int32, String)"),
+            ("JSON", "Variant(Map(String, Int64), String)"),
+            // Lists, tuples and maps.
+            ("Array(Int64)", "Array(Variant(UInt8, Int64))"),
+            ("String", "Array(Variant(UInt8, Int64))"),
+            ("Array(Float64)", "Variant(Array(Int64), Array(Float64))"),
+            ("Array(Int64)", "Variant(Array(Float64), Array(Int64))"),
+            ("Array(UInt64)", "Variant(Array(Int64), Array(UInt64))"),
+            ("Tuple(UInt8, Int64)", "Variant(Tuple(UInt8, UInt8), Tuple(UInt8, Int64))"),
+            ("Tuple(UInt8, Int64)", "Tuple(UInt8, Variant(Int8, Int64))"),
+            ("Map(String, Int64)", "Map(String, Variant(Int32, Int64))"),
+            ("Map(String, Int64)", "Variant(Map(String, UInt8), Map(String, Int64))"),
+            // A Decimal value can be a text with more digits than a number holds.
+            ("Array(Decimal(38, 20))", "Variant(Array(Decimal(38, 20)))"),
+            ("Array(Decimal(38, 30))", "Variant(Array(Decimal(38, 30)), String)"),
+            ("Array(Decimal(20, 18))", "Variant(Array(Float64))"),
+            ("Decimal(10, 2)", "Variant(FixedString(8), Decimal(10, 2))"),
+            ("Decimal(10, 2)", "Variant(Int32, Decimal(10, 2))"),
+            // Whole numbers that the scale rounds.
+            ("Array(Int64)", "Variant(Array(Decimal(38, 12)))"),
+            // Kinds that an old Variant has no member for.
+            ("Variant(Int64, String)", "Variant(Int64, String, Array(Int64))"),
+            ("Variant(Int64, String)", "Variant(Int64, String, Map(String, Int64))"),
+            ("Variant(String, Float64)", "Variant(String, Float64, Int32)"),
+            ("Variant(UInt128, String)", "Variant(UInt128, UInt64, String)"),
+            ("Variant(Int64)", "Variant(Int64, FixedString(4))"),
+            // As text, a list loses NaN.
+            ("Map(String, Array(Float64))", "Variant(Map(String, String), JSON)"),
+            ("Array(Enum8('a' = 1, 'b' = 2))", "Variant(Array(Enum8('a' = 1)), String)"),
+        ] {
+            assert!(can_cut(old, new), "{old} to {new} can cut");
+        }
+        for (old, new) in [
+            ("Int64", "Variant(Int64, UInt8, String)"),
+            ("UInt8", "Variant(Int32, Int64)"),
+            // A number above the Int64 range is kept as it is, whatever the members are.
+            ("UInt64", "Variant(Int64, UInt64)"),
+            // No member of the kind keeps the value too.
+            ("Int64", "Variant(String, Float64)"),
+            ("Int64", "Variant(Int128, String)"),
+            ("Bool", "Variant(UInt8, Bool)"),
+            ("Float32", "Variant(Float32, Float64)"),
+            ("Decimal(10, 2)", "Variant(Decimal(12, 2), Int64)"),
+            ("Decimal(10, 2)", "Variant(Float64, Int64)"),
+            ("String", "Variant(String, FixedString(4))"),
+            // Text stays text in a Variant.
+            ("String", "Variant(Array(UInt8), String)"),
+            ("FixedString(4)", "Variant(FixedString(8), String)"),
+            ("Enum8('ok' = 1, 'err' = 2)", "Variant(FixedString(3), String)"),
+            ("Variant(UInt8, Int64)", "Variant(Int64, UInt8, String)"),
+            ("Dynamic", "Variant(Int64, Float64, String)"),
+            ("JSON", "Variant(JSON, String)"),
+            ("Array(Int32)", "Variant(Array(Float64), Array(Int64))"),
+            ("Array(Date)", "Variant(Array(Int64), String)"),
+            ("Tuple(UInt8, Int64)", "Variant(Tuple(UInt8, Int64), Array(UInt8))"),
+            ("Map(String, UInt8)", "Variant(Map(String, Int64), String)"),
+            ("Array(Enum8('a' = 1))", "Variant(Array(Enum16('a' = 1, 'b' = 2)), String)"),
+            ("Array(Int32)", "Variant(Array(Decimal(18, 2)), String)"),
+            ("Variant(Int64, String)", "Variant(Int64, String, Float64)"),
+            ("Variant(Int64, String)", "Variant(Int64, String, Bool)"),
+            ("Variant(Int64, String)", "Variant(Int64, String, Array(Dynamic))"),
+            ("Variant(Int64, String)", "Variant(Int64, String, Array(String))"),
+            ("Variant(Int64, String)", "Variant(Int64, String, JSON)"),
+            // A number in a list becomes text without losing a digit.
+            ("Map(String, Int64)", "Variant(Map(String, String), Map(String, Int64))"),
+            // A narrower type outside a Variant is what the statement asks for.
+            ("Int64", "UInt8"),
+            ("Array(Int64)", "Array(UInt8)"),
+            ("Variant(Int64, String)", "UInt8"),
+            ("Tuple(Int64, Int64)", "Tuple(UInt8, Variant(Int64, UInt8))"),
+        ] {
+            assert!(!can_cut(old, new), "{old} to {new} cannot cut");
+        }
     }
 
     #[test]
@@ -155150,6 +158925,70 @@ mod maintenance_io_concurrency_tests {
             &[("nan", "nan_v2"), ("-inf", "neg_inf_v1")],
             "after DELETE +Inf",
         );
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `SELECT ... FINAL` under a row policy sums only the rows the policy shows. A replicated
+    /// entry merges first and applies the policy to the merged row, at every apply level so far.
+    #[test]
+    fn replicated_apply_keeps_final_merge_before_policy() {
+        let dir = scratch_dir("final_policy_order");
+        let store = CustomTableStore::open(&dir).unwrap();
+        let schema = CustomTableSchema::new(
+            "usage",
+            vec![
+                CustomColDef::new("day", CustomColType::String),
+                CustomColDef::new("tenant_id", CustomColType::String),
+                CustomColDef::new("tokens", CustomColType::UInt64),
+            ],
+            CustomTableEngine::SummingMergeTree {
+                cols: vec!["tokens".into()],
+            },
+            vec!["day".into()],
+        );
+        store.create_table(schema, false).unwrap();
+        for (tenant, tokens) in [("acme", 10), ("globex", 1000)] {
+            let row = CustomRow::from([
+                ("day".into(), JsonValue::String("2026-12-01".into())),
+                ("tenant_id".into(), JsonValue::String(tenant.into())),
+                ("tokens".into(), JsonValue::Int(tokens)),
+            ]);
+            store.insert_rows("usage", vec![row]).unwrap();
+        }
+
+        let is_acme = |row: &CustomRow| -> bool {
+            row.get("tenant_id").and_then(JsonValue::as_str) == Some("acme")
+        };
+        let scope = CtRlsScope {
+            row_filter: Some(&is_acme),
+        };
+        let read_tokens = || -> Vec<Option<i64>> {
+            let (rows, _) = store
+                .read_rows_filtered_with_final_rls_ctx(
+                    "usage",
+                    true,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    Some(&scope),
+                )
+                .unwrap();
+            rows.iter()
+                .map(|r| r.get("tokens").and_then(JsonValue::as_i64))
+                .collect()
+        };
+        for phase in ["memtable", "segment"] {
+            if phase == "segment" {
+                store.flush_table("usage").unwrap();
+            }
+            let in_entry =
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 99, read_tokens);
+            assert_eq!(in_entry, [Some(1010)], "{phase}: inside a replicated entry");
+            assert_eq!(read_tokens(), [Some(10)], "{phase}: outside a replicated entry");
+        }
 
         drop(store);
         let _ = fs::remove_dir_all(&dir);
@@ -160520,6 +164359,500 @@ mod fdbp_storage_compact_tests {
             );
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn column_names(db: &crate::TrajectDb, table: &str) -> Vec<String> {
+        let schema = db.custom_tables().describe_table(table).unwrap();
+        schema.columns.into_iter().map(|c| c.name).collect()
+    }
+
+    /// Keeps the catalog records of `t` from being written while it lives: a directory takes the
+    /// place of each file name the next records would get.
+    struct BlockedCatalogRecords(Vec<PathBuf>);
+
+    impl BlockedCatalogRecords {
+        fn of_t(data_dir: &Path) -> Self {
+            let digest = crate::Hash256(crate::crypto::blake3::hash(b"t")).to_hex();
+            let blockers = (1..=64u64)
+                .map(|seq| {
+                    data_dir
+                        .join("custom_tables")
+                        .join(format!("tables-{seq:020}-{digest}.ddl"))
+                })
+                .filter(|path| !path.exists())
+                .collect::<Vec<_>>();
+            for path in &blockers {
+                fs::create_dir(path).unwrap();
+            }
+            Self(blockers)
+        }
+    }
+
+    impl Drop for BlockedCatalogRecords {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                let _ = fs::remove_dir(path);
+            }
+        }
+    }
+
+    /// An `ALTER TABLE` with several actions is one log entry. When the replica stops behind the
+    /// schema action, the entry runs again after the restart and continues with the UPDATE.
+    #[test]
+    fn alter_add_column_then_update_resumes_after_crash() {
+        use crate::cluster::apply_level::{APPLY_LEVEL_MAX, ApplyLevelScope};
+        use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
+        use crate::{DbConfig, TrajectDb};
+
+        type FirstAction = fn(&CustomTableStore) -> Result<()>;
+        let cases: [(&str, FirstAction, &str, &[&str]); 2] = [
+            (
+                "id Int64, v String",
+                |store| {
+                    let col = CustomColDef::new("c", CustomColType::Int64);
+                    store.add_column("t", col, AddColumnPosition::Last, false, None, true, None)
+                },
+                "ADD COLUMN c Int64",
+                &["id", "v", "c"],
+            ),
+            (
+                "id Int64, v String, old String",
+                |store| store.drop_column("t", "old", false, None, true, None),
+                "DROP COLUMN old",
+                &["id", "v"],
+            ),
+        ];
+        for level in 1..=APPLY_LEVEL_MAX {
+            for (columns, first_action, action, columns_after) in cases {
+                let dir = fdbp_tmp_dir("alter_resumes");
+                {
+                    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+                    db.query(&format!(
+                        "CREATE TABLE t ({columns}) ENGINE = MergeTree ORDER BY id"
+                    ))
+                    .unwrap();
+                    db.query("INSERT INTO t (id, v) VALUES (1, 'a'), (2, 'a'), (3, 'a')")
+                        .unwrap();
+                    with_raft_apply_entry_for_test(0, 100, || {
+                        let _level = ApplyLevelScope::enter(level);
+                        first_action(db.custom_tables()).unwrap();
+                    });
+                }
+
+                let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+                let sql = format!("ALTER TABLE t {action}, UPDATE v = 'x' WHERE id > 0");
+                with_raft_apply_entry_for_test(0, 100, || {
+                    let _level = ApplyLevelScope::enter(level);
+                    db.query(&sql).unwrap_or_else(|e| panic!("level {level}, {sql}: {e}"));
+                });
+                let rows = db.query("SELECT id, v FROM t ORDER BY id").unwrap().rows;
+                let expected: Vec<Vec<JsonValue>> = (1..=3)
+                    .map(|id| vec![JsonValue::Int(id), JsonValue::String("x".into())])
+                    .collect();
+                assert_eq!(rows, expected, "level {level}, {sql}");
+                assert_eq!(column_names(&db, "t"), columns_after, "level {level}, {sql}");
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// Running a finished entry again changes nothing: a DELETE that matched no row does not
+    /// run against the renamed column, and a renamed column is not added a second time.
+    #[test]
+    fn replayed_delete_and_rename_keeps_rows_and_columns() {
+        use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
+        use crate::{DbConfig, TrajectDb};
+
+        let dir = fdbp_tmp_dir("alter_replayed_rename");
+        let run_entries = |db: &TrajectDb| {
+            with_raft_apply_entry_for_test(0, 200, || {
+                db.query("ALTER TABLE t DELETE WHERE team IS NULL, RENAME COLUMN team TO squad")
+                    .unwrap();
+            });
+            with_raft_apply_entry_for_test(0, 210, || {
+                db.query("ALTER TABLE t2 ADD COLUMN a Int64, RENAME COLUMN a TO b").unwrap();
+            });
+        };
+        let check = |db: &TrajectDb, when: &str| {
+            let rows = db.query("SELECT id, squad FROM t ORDER BY id").unwrap().rows;
+            let expected: Vec<Vec<JsonValue>> = (1..=3)
+                .map(|id| vec![JsonValue::Int(id), JsonValue::String("x".into())])
+                .collect();
+            assert_eq!(rows, expected, "{when}");
+            assert_eq!(column_names(db, "t"), ["id", "squad"], "{when}");
+            assert_eq!(column_names(db, "t2"), ["id", "b"], "{when}");
+        };
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.query("CREATE TABLE t (id Int64, team String) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query("INSERT INTO t VALUES (1, 'x'), (2, 'x'), (3, 'x')").unwrap();
+            db.query("CREATE TABLE t2 (id Int64) ENGINE = MergeTree ORDER BY id").unwrap();
+            run_entries(&db);
+            check(&db, "first run");
+        }
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        run_entries(&db);
+        check(&db, "second run");
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An entry with several statements can run again from the first one. A DELETE that matched no
+    /// row is not run behind the RENAME of a later statement, where its condition would match every
+    /// row.
+    #[test]
+    fn replayed_delete_before_a_rename_statement_keeps_rows() {
+        use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
+        use crate::{DbConfig, TrajectDb};
+
+        let dir = fdbp_tmp_dir("alter_replayed_statements");
+        let run_entry = |db: &TrajectDb| {
+            with_raft_apply_entry_for_test(0, 220, || {
+                db.query("ALTER TABLE t DELETE WHERE team IS NULL").unwrap();
+                db.query("ALTER TABLE t RENAME COLUMN team TO squad").unwrap();
+            });
+        };
+        let check = |db: &TrajectDb, when: &str| {
+            let rows = db.query("SELECT id, squad FROM t ORDER BY id").unwrap().rows;
+            let expected: Vec<Vec<JsonValue>> = (1..=3)
+                .map(|id| vec![JsonValue::Int(id), JsonValue::String("x".into())])
+                .collect();
+            assert_eq!(rows, expected, "{when}");
+            assert_eq!(column_names(db, "t"), ["id", "squad"], "{when}");
+        };
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.query("CREATE TABLE t (id Int64, team String) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query("INSERT INTO t VALUES (1, 'x'), (2, 'x'), (3, 'x')").unwrap();
+            run_entry(&db);
+            check(&db, "first run");
+            assert!(
+                db.custom_tables().applied_raft_steps("t").is_empty(),
+                "a DELETE that matches no row saves no step of its own"
+            );
+            run_entry(&db);
+            check(&db, "second run in the same process");
+        }
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        run_entry(&db);
+        check(&db, "run after a restart");
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The saved steps only cover a second run of the same entry: a first run returns the same
+    /// result and errors with or without them.
+    #[test]
+    fn first_apply_of_alter_is_unchanged_by_saved_steps() {
+        use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
+        use crate::{DbConfig, TrajectDb};
+
+        let dir = fdbp_tmp_dir("alter_first_apply");
+        let add_existing = |db: &TrajectDb| {
+            let err = with_raft_apply_entry_for_test(0, 300, || {
+                db.query("ALTER TABLE t ADD COLUMN id Int64, UPDATE v = 'y' WHERE id > 0")
+                    .unwrap_err()
+            });
+            assert!(
+                matches!(&err, DbError::InvalidArgument(m) if m.contains("already exists")),
+                "{err}"
+            );
+            let rows = db.query("SELECT count() FROM t WHERE v = 'y'").unwrap().rows;
+            assert_eq!(rows, [[JsonValue::Int(0)]], "the UPDATE behind the error must not run");
+        };
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.query("CREATE TABLE t (id Int64, v String, b Int64) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query("INSERT INTO t VALUES (1, 'a', 1), (2, 'a', 2), (3, 'a', 3)").unwrap();
+            add_existing(&db);
+            with_raft_apply_entry_for_test(0, 301, || {
+                db.query("ALTER TABLE t DROP COLUMN b").unwrap();
+            });
+            assert_eq!(column_names(&db, "t"), ["id", "v"]);
+        }
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            add_existing(&db);
+            // One action saves both settings under one step.
+            with_raft_apply_entry_for_test(0, 302, || {
+                db.query(
+                    "ALTER TABLE t MODIFY SETTING index_granularity = 4096, merge_with_ttl_timeout = 60",
+                )
+                .unwrap();
+            });
+            let settings = db.custom_tables().describe_table("t").unwrap().settings;
+            assert_eq!(settings.get("index_granularity").map(String::as_str), Some("4096"));
+            assert_eq!(settings.get("merge_with_ttl_timeout").map(String::as_str), Some("60"));
+            with_raft_apply_entry_for_test(0, 400, || {
+                db.query("INSERT INTO t (id, v) VALUES (4, 'a')").unwrap();
+            });
+        }
+        // The table holds index 400 of shard 0. A lower index belongs to another log.
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        with_raft_apply_entry_for_test(0, 5, || {
+            db.query("ALTER TABLE t ADD COLUMN z Int64").unwrap();
+        });
+        assert_eq!(column_names(&db, "t"), ["id", "v", "z"]);
+        let rows = db.query("SELECT count() FROM t").unwrap().rows;
+        assert_eq!(rows, [[JsonValue::Int(4)]]);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A migration entry can undo a statement with a later one and then run again from its first
+    /// statement: the undone ADD COLUMN must add the column again, and the INSERT behind it, which
+    /// failed on the first run, must insert its row.
+    #[test]
+    fn alter_undone_by_a_later_statement_of_the_entry_runs_again() {
+        use crate::cluster::multi_raft::{ScopedRaftApplyStatement, with_raft_apply_entry_for_test};
+        use crate::{DbConfig, TrajectDb};
+
+        let dir = fdbp_tmp_dir("alter_undone_in_entry");
+        let saved_step = |db: &TrajectDb| {
+            let steps = &db.custom_tables().tables.get("t").unwrap().schema_raft_steps;
+            steps.get(&0).copied()
+        };
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.query("CREATE TABLE t (id Int64) ENGINE = MergeTree ORDER BY id").unwrap();
+            with_raft_apply_entry_for_test(0, 100, || {
+                db.query("ALTER TABLE t ADD COLUMN c Int64").unwrap();
+                assert_eq!(saved_step(&db), Some((100, RAFT_STEPS_PER_STATEMENT + 1)));
+                // Statement 2 fails before it changes the table; statement 3 undoes the ALTER.
+                drop(ScopedRaftApplyStatement::enter());
+                db.query("ALTER TABLE t DROP COLUMN c").unwrap();
+                assert_eq!(saved_step(&db), Some((100, 3 * RAFT_STEPS_PER_STATEMENT + 1)));
+            });
+            assert_eq!(column_names(&db, "t"), ["id"]);
+        }
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        with_raft_apply_entry_for_test(0, 100, || {
+            db.query("ALTER TABLE t ADD COLUMN c Int64").unwrap();
+            assert_eq!(saved_step(&db), Some((100, RAFT_STEPS_PER_STATEMENT + 1)));
+            db.query("INSERT INTO t (id, c) VALUES (1, 5)").unwrap();
+        });
+        assert_eq!(column_names(&db, "t"), ["id", "c"]);
+        let rows = db.query("SELECT id, c FROM t").unwrap().rows;
+        assert_eq!(rows, [[JsonValue::Int(1), JsonValue::Int(5)]]);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Every schema action saves its step together with the schema: when the record cannot be
+    /// written, both stay as they were and the action can run again; once it is written, a second
+    /// run of the entry changes nothing, also after a restart.
+    #[test]
+    fn each_alter_action_saves_its_step_with_the_schema() {
+        use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
+
+        type Action = fn(&CustomTableStore) -> Result<()>;
+        // Name, whether the action writes a catalog record, and the action.
+        let actions: [(&str, bool, Action); 14] = [
+            ("add column", true, |s| {
+                let col = CustomColDef::new("c", CustomColType::Int64);
+                s.add_column("t", col, AddColumnPosition::Last, false, None, true, None)
+            }),
+            ("modify column", true, |s| {
+                let ty = CustomColType::Int32;
+                s.modify_column("t", "c", ty, None, None, false, None, true, None)
+            }),
+            ("rename column", true, |s| {
+                s.rename_column("t", "c", "d", false, None, true, None)
+            }),
+            ("drop column", true, |s| s.drop_column("t", "d", false, None, true, None)),
+            ("add index", true, |s| {
+                let index = CustomIndexDef::new("idx", "v", "text", 1);
+                s.add_index("t", index, false, None, true, None)
+            }),
+            ("materialize index", true, |s| {
+                s.materialize_index("t", "idx", false, None, true, None)
+            }),
+            ("clear index", false, |s| s.clear_index("t", "idx", false, None, true, None)),
+            ("drop index", true, |s| s.drop_index("t", "idx", false, None, true, None)),
+            ("add projection", true, |s| {
+                let projection = CustomProjectionDef::new("prj", "SELECT id ORDER BY id");
+                s.add_projection("t", projection, false, None, true, None)
+            }),
+            ("materialize projection", true, |s| {
+                s.materialize_projection("t", "prj", false, None, true, None)
+            }),
+            ("clear projection", false, |s| {
+                s.clear_projection("t", "prj", false, None, true, None)
+            }),
+            ("drop projection", true, |s| {
+                s.drop_projection("t", "prj", false, None, true, None)
+            }),
+            ("modify ttl", true, |s| {
+                s.modify_ttl("t", "ts + INTERVAL 1 DAY DELETE", None, true, None)
+            }),
+            ("remove ttl", true, |s| s.remove_ttl("t", None, true, None)),
+        ];
+
+        let dir = fdbp_tmp_dir("alter_saved_steps");
+        let mut store = CustomTableStore::open(&dir).unwrap();
+        let schema = CustomTableSchema::new(
+            "t",
+            vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new("v", CustomColType::String),
+                CustomColDef::new("ts", CustomColType::Int64),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        store.create_table(schema, false).unwrap();
+        let row = CustomRow::from([
+            ("id".into(), JsonValue::Int(1)),
+            ("v".into(), JsonValue::String("alpha beta".into())),
+            ("ts".into(), JsonValue::Int(1)),
+        ]);
+        store.insert_rows("t", vec![row]).unwrap();
+        store.flush_table("t").unwrap();
+        let saved = |store: &CustomTableStore| {
+            let state = store.tables.get("t").unwrap();
+            (state.schema.clone(), state.schema_raft_steps.clone())
+        };
+        let indexed = |store: &CustomTableStore| store.table_text_indexed_segments("t").unwrap();
+
+        for (raft_index, (name, writes, action)) in (500u64..).zip(actions) {
+            let run = |store: &CustomTableStore| {
+                with_raft_apply_entry_for_test(0, raft_index, || action(store))
+            };
+            let before = saved(&store);
+            let indexed_before = indexed(&store);
+            if writes {
+                let blocked = BlockedCatalogRecords::of_t(&dir);
+                let res = run(&store);
+                drop(blocked);
+                assert!(matches!(res, Err(DbError::Io(_))), "{name}: {res:?}");
+                assert!(saved(&store) == before, "{name}: a failed save must change nothing");
+                assert!(indexed(&store) >= indexed_before, "{name}: text indexes must stay");
+            }
+
+            run(&store).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let after = saved(&store);
+            if writes {
+                let step = RAFT_STEPS_PER_STATEMENT + 1;
+                assert_eq!(after.1, BTreeMap::from([(0, (raft_index, step))]), "{name}");
+            } else {
+                assert!(after == before, "{name}: writes nothing");
+            }
+            let indexed_after = usize::from(matches!(name, "materialize index" | "clear index"));
+            assert_eq!(indexed(&store), indexed_after, "{name}");
+
+            drop(store);
+            store = CustomTableStore::open(&dir).unwrap();
+            assert!(saved(&store) == after, "{name}: the restart must load schema and step");
+            run(&store).unwrap_or_else(|e| panic!("{name}, second run: {e}"));
+            assert!(saved(&store) == after, "{name}: the second run must change nothing");
+            assert_eq!(indexed(&store), indexed_after, "{name}, second run");
+        }
+        assert_eq!(store.scan_rows("t", false).unwrap().len(), 1);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The saved step stays with the table when it is renamed (moved in place, or re-encoded under
+    /// a master key) and when a backup writes the whole catalog again.
+    #[test]
+    fn saved_alter_step_survives_rename_and_full_catalog_write() {
+        use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
+
+        for kr in [None, Some(KeyRing::new(1, [43; 32]))] {
+            let tde = kr.is_some();
+            let dir = fdbp_tmp_dir("alter_step_rename");
+            let steps = |store: &CustomTableStore, table: &str| {
+                store.tables.get(table).unwrap().schema_raft_steps.clone()
+            };
+            let expected = BTreeMap::from([(3, (70, RAFT_STEPS_PER_STATEMENT + 1))]);
+
+            let store = CustomTableStore::open_with_keyring(&dir, kr.clone()).unwrap();
+            let schema = CustomTableSchema::new(
+                "t",
+                vec![CustomColDef::new("id", CustomColType::Int64)],
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            store.create_table(schema, false).unwrap();
+            let row = CustomRow::from([("id".into(), JsonValue::Int(1))]);
+            store.insert_rows("t", vec![row]).unwrap();
+            with_raft_apply_entry_for_test(3, 70, || {
+                let col = CustomColDef::new("c", CustomColType::Int64);
+                store.add_column("t", col, AddColumnPosition::Last, false, None, true, None)
+            })
+            .unwrap();
+            assert_eq!(steps(&store, "t"), expected, "tde={tde}");
+
+            store.rename_table("t", "u", None, true, None).unwrap();
+            assert_eq!(steps(&store, "u"), expected, "tde={tde}: renamed");
+            drop(store);
+            let store = CustomTableStore::open_with_keyring(&dir, kr.clone()).unwrap();
+            assert_eq!(steps(&store, "u"), expected, "tde={tde}: renamed and reopened");
+
+            store.with_consistent_snapshot_lock(|| Ok(())).unwrap();
+            drop(store);
+            let store = CustomTableStore::open_with_keyring(&dir, kr).unwrap();
+            assert_eq!(steps(&store, "u"), expected, "tde={tde}: after the full write");
+            assert_eq!(store.scan_rows("u", false).unwrap().len(), 1);
+            drop(store);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A MODIFY COLUMN whose catalog record cannot be written leaves the type of the stored
+    /// column as it was, also where a segment holds only the hash of a long type name.
+    #[test]
+    fn failed_modify_column_keeps_the_stored_long_type() {
+        let dir = fdbp_tmp_dir("modify_long_type_fails");
+        let long_enum =
+            CustomColType::Enum16((0..5_000i16).map(|i| (format!("lbl_{i:010}"), i)).collect());
+        assert!(long_enum.to_ch_type_str().len() > usize::from(u16::MAX));
+        let store = CustomTableStore::open(&dir).unwrap();
+        let schema = CustomTableSchema::new(
+            "t",
+            vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new("e", long_enum.clone()),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        store.create_table(schema, false).unwrap();
+        let row = CustomRow::from([
+            ("id".into(), JsonValue::Int(1)),
+            ("e".into(), JsonValue::String("lbl_0000000100".into())),
+        ]);
+        store.insert_rows("t", vec![row.clone()]).unwrap();
+        store.flush_table("t").unwrap();
+        // The type of column `e` in the schema, in the lookup by name and in the stored segment.
+        let types = |store: &CustomTableStore| {
+            let state = store.tables.get("t").unwrap();
+            let col = &state.schema.columns[1];
+            let entry = &state.segments[0].cols_by_id[&col.col_id];
+            assert!(entry.long_type_hash.is_some());
+            [col.col_type.clone(), state.col_types["e"].clone(), entry.col_type.clone()]
+        };
+        let modify = |store: &CustomTableStore| {
+            let ty = CustomColType::String;
+            store.modify_column("t", "e", ty, None, None, false, None, true, None)
+        };
+
+        let blocked = BlockedCatalogRecords::of_t(&dir);
+        let res = modify(&store);
+        drop(blocked);
+        assert!(matches!(res, Err(DbError::Io(_))), "{res:?}");
+        assert!(types(&store) == [long_enum.clone(), long_enum.clone(), long_enum]);
+        assert_eq!(store.scan_rows("t", false).unwrap(), [row]);
+
+        modify(&store).unwrap();
+        let changed = [CustomColType::String, CustomColType::String, CustomColType::Dynamic];
+        assert!(types(&store) == changed);
+        drop(store);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -73,6 +73,41 @@ thread_local! {
     /// executes a task on behalf of a replicated-apply caller below
     /// [`crate::cluster::apply_level::LEVEL_BACKTICK_QUOTED_IDENT`].
     static BACKTICK_QUOTED_IDENT_LEGACY_WORKER: Cell<bool> = const { Cell::new(false) };
+    /// Set by [`LogEntryReading`]; `None` follows the entry applied on this thread, if any.
+    static LOG_ENTRY_READING: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// `true` when SQL text is read as a replicated log entry reads it: `E'...'` decodes only `\n`,
+/// `\t` and `\r`, and any `ENGINE` name is accepted. That is the case while this thread, or a
+/// pool worker running for it, applies a Multi-Raft entry of any apply level, so a committed
+/// entry means the same on every version. Direct statements and the migrations of a single server
+/// use the current rules.
+pub(crate) fn log_entry_reading() -> bool {
+    LOG_ENTRY_READING
+        .get()
+        .unwrap_or_else(|| crate::cluster::apply_level::forwarded_apply_level().is_some())
+}
+
+/// Scope guard that fixes the answer of [`log_entry_reading`] on this thread. The Multi-Raft
+/// leader reads a statement both ways with it and refuses one that would differ at apply.
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
+pub(crate) struct LogEntryReading {
+    prev: Option<bool>,
+}
+
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
+impl LogEntryReading {
+    pub(crate) fn enter(as_log_entry: bool) -> Self {
+        Self {
+            prev: LOG_ENTRY_READING.replace(Some(as_log_entry)),
+        }
+    }
+}
+
+impl Drop for LogEntryReading {
+    fn drop(&mut self) {
+        LOG_ENTRY_READING.set(self.prev);
+    }
 }
 
 /// Scope guard: while it lives, this thread lexes ClickHouse string literals with the escape
@@ -187,6 +222,120 @@ pub(crate) fn tokenize_query_with_dialect_with_double_quotes(
     // Earlier ClickHouse escape rules while a replicated entry is applied.
     let legacy_ch = dialect == SqlDialect::ClickHouse && legacy_clickhouse_escapes();
     tokenize_query_with_dialect_inner(input, dialect, legacy_ch)
+}
+
+/// Decode the PostgreSQL escape string whose first byte after `E'` is at `start`, and return its
+/// text with the offset after the closing quote. The rules are those of PostgreSQL's scanner:
+/// `\b`, `\f`, `\n`, `\r`, `\t` and `\v`, one to three octal digits, `\x` with one or two hex
+/// digits, `\uXXXX` and `\UXXXXXXXX` (with UTF-16 pairs joined), and any other character standing
+/// for itself. Octal and hex escapes give bytes, and the bytes together must be valid UTF-8
+/// without a zero byte.
+fn decode_escape_string(input: &str, start: usize) -> Result<(String, usize)> {
+    let bytes = input.as_bytes();
+    let parse_err = |m: &str| DbError::QueryParse(format!("{m} in an escape string literal"));
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = start;
+    // First half of a UTF-16 pair whose second half must follow at once.
+    let mut high: Option<u32> = None;
+    loop {
+        let (Some(&b), next) = (bytes.get(i), bytes.get(i + 1).copied()) else {
+            return Err(DbError::QueryParse(
+                "unterminated escape string literal".into(),
+            ));
+        };
+        if high.is_some() && !(b == b'\\' && matches!(next, Some(b'u' | b'U'))) {
+            return Err(parse_err("invalid Unicode surrogate pair"));
+        }
+        if b == b'\'' {
+            if next == Some(b'\'') {
+                out.push(b'\'');
+                i += 2;
+                continue;
+            }
+            let text = String::from_utf8(out)
+                .map_err(|_| parse_err("invalid UTF-8 byte sequence"))?;
+            return Ok((text, i + 1));
+        }
+        if b != b'\\' {
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        let Some(esc) = next else {
+            return Err(DbError::QueryParse(
+                "unterminated escape string literal".into(),
+            ));
+        };
+        i += 2;
+        let digits = |from: usize, radix: u32, max: usize| -> (u32, usize) {
+            let mut value = 0u32;
+            let mut n = 0usize;
+            while n < max
+                && let Some(d) = bytes.get(from + n).and_then(|&c| (c as char).to_digit(radix))
+            {
+                value = value.wrapping_mul(radix).wrapping_add(d);
+                n += 1;
+            }
+            (value, n)
+        };
+        let byte = match esc {
+            b'b' => 0x08,
+            b'f' => 0x0c,
+            b'n' => b'\n',
+            b'r' => b'\r',
+            b't' => b'\t',
+            b'v' => 0x0b,
+            b'0'..=b'7' => {
+                let (value, n) = digits(i - 1, 8, 3);
+                i += n - 1;
+                if value & 0xff == 0 {
+                    return Err(parse_err("invalid zero byte"));
+                }
+                (value & 0xff) as u8
+            }
+            b'x' => {
+                let (value, n) = digits(i, 16, 2);
+                i += n;
+                if n == 0 {
+                    b'x'
+                } else if value == 0 {
+                    return Err(parse_err("invalid zero byte"));
+                } else {
+                    value as u8
+                }
+            }
+            b'u' | b'U' => {
+                let want = if esc == b'u' { 4 } else { 8 };
+                let (value, n) = digits(i, 16, want);
+                if n < want {
+                    return Err(parse_err(
+                        "invalid Unicode escape (\\uXXXX or \\UXXXXXXXX expected)",
+                    ));
+                }
+                i += n;
+                let code = match (high.take(), value) {
+                    (None, 0xD800..=0xDBFF) => {
+                        high = Some(value);
+                        continue;
+                    }
+                    (Some(first), 0xDC00..=0xDFFF) => {
+                        0x10000 + ((first - 0xD800) << 10) + (value - 0xDC00)
+                    }
+                    (Some(_), _) | (None, 0xDC00..=0xDFFF) => {
+                        return Err(parse_err("invalid Unicode surrogate pair"));
+                    }
+                    (None, _) => value,
+                };
+                let ch = char::from_u32(code)
+                    .filter(|c| *c != '\0')
+                    .ok_or_else(|| parse_err("invalid Unicode escape value"))?;
+                out.extend_from_slice(ch.encode_utf8(&mut [0u8; 4]).as_bytes());
+                continue;
+            }
+            other => other,
+        };
+        out.push(byte);
+    }
 }
 
 fn tokenize_query_with_dialect_inner(
@@ -410,6 +559,12 @@ fn tokenize_query_with_dialect_inner(
             // PostgreSQL E'...' / e'...' escape string literals (only these interpret backslash escapes!)
             b'E' | b'e' if i + 1 < len && bytes[i + 1] == b'\'' => {
                 i += 2;
+                if !log_entry_reading() {
+                    let (text, end) = decode_escape_string(input, i)?;
+                    tokens.push(Token::StringLit(text));
+                    i = end;
+                    continue;
+                }
                 let mut s = String::new();
                 let mut closed = false;
                 while i < len {

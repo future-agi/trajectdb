@@ -64,14 +64,14 @@ fn refused_records_change_neither_wal_nor_snapshot() {
     let raw = u32::from_le_bytes(snap[6..10].try_into().unwrap());
     assert!(initial >= raw as u64);
     db.set_max_store_bytes(initial as usize).unwrap();
-    let wal = db.export_wal_bytes();
+    let wal = db.export_wal_bytes().unwrap();
     let source = TrajectEdgeDb::from_bytes(&snap).unwrap();
     let delta = source.build_sync_delta(&Default::default(), 0);
     macro_rules! refused {
         ($op:expr) => {{
             let err = $op.unwrap_err();
             assert!(err.to_string().contains("store full"), "{err}");
-            assert_eq!(db.export_wal_bytes(), wal);
+            assert_eq!(db.export_wal_bytes().unwrap(), wal);
             assert_eq!(db.to_bytes().unwrap(), snap);
         }};
     }

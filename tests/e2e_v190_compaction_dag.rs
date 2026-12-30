@@ -1457,3 +1457,2051 @@ fn test_e2e_9_concurrent_thread_safe_rehydration() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+// ================================================================================================
+// Newest conversation, spellings of a trace ID, and compactions that were never stored in full
+// ================================================================================================
+
+/// A database with one trace whose prompts and compactions are written by hand.
+struct Conversation {
+    dir: PathBuf,
+    db: trajectdb::TrajectDb,
+    trace: trajectdb::TraceId,
+    /// Computes node hashes without storing the messages in `db`.
+    hashes: MerkleDagStore,
+    next_ns: u64,
+}
+
+fn turn(role: &str, text: &str) -> ChatMessage {
+    ChatMessage::new(role, text)
+}
+
+impl Conversation {
+    fn new(name: &str) -> Self {
+        let dir = temp_dir(name);
+        Self {
+            db: trajectdb::TrajectDb::open_path(dir.join("db")).unwrap(),
+            hashes: MerkleDagStore::open(dir.join("hashes")).unwrap(),
+            trace: trajectdb::TraceId::new_random(),
+            next_ns: 1_000,
+            dir,
+        }
+    }
+
+    fn id(&self) -> String {
+        self.trace.to_hex()
+    }
+
+    fn dashed_id(&self) -> String {
+        let hex = self.id();
+        format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
+    }
+
+    /// Node hash of every message of `messages`, as the store computes them.
+    fn nodes(&mut self, messages: &[&ChatMessage]) -> Vec<[u8; 32]> {
+        let owned: Vec<ChatMessage> = messages.iter().map(|m| (*m).clone()).collect();
+        let head = self.hashes.intern_messages(&owned).unwrap().0.unwrap();
+        self.hashes
+            .node_chain(head)
+            .unwrap()
+            .iter()
+            .map(|n| n.node_hash.0)
+            .collect()
+    }
+
+    fn head(&mut self, messages: &[&ChatMessage]) -> [u8; 32] {
+        *self.nodes(messages).last().unwrap()
+    }
+
+    fn span(&mut self, trace: trajectdb::TraceId, messages: &[&ChatMessage]) -> trajectdb::Span {
+        self.next_ns += 1_000;
+        trajectdb::Span {
+            trace_id: trace,
+            span_id: SpanId::new_random(),
+            kind: trajectdb::SpanKind::Llm,
+            start_ns: self.next_ns,
+            end_ns: self.next_ns + 500,
+            step_index: (self.next_ns / 1_000) as u32,
+            input_messages: messages.iter().map(|m| (*m).clone()).collect(),
+            ..trajectdb::Span::default()
+        }
+    }
+
+    fn prompt(&mut self, messages: &[&ChatMessage]) {
+        let span = self.span(self.trace, messages);
+        self.db.ingest_span(span).unwrap();
+    }
+
+    fn prompt_on_branch(&mut self, branch: &str, messages: &[&ChatMessage]) {
+        let span = self.span(self.trace, messages);
+        self.db.write_spans_to_branch(branch, "default", vec![span]).unwrap();
+    }
+
+    /// Store messages without a prompt in this trace.
+    fn store(&mut self, messages: &[&ChatMessage]) {
+        let span = self.span(trajectdb::TraceId::new_random(), messages);
+        self.db.ingest_span(span).unwrap();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compact_as(
+        &mut self,
+        trace_id: &str,
+        seq: u32,
+        pre_head: [u8; 32],
+        turns: Vec<[u8; 32]>,
+        summary: [u8; 32],
+        first_later: Option<[u8; 32]>,
+    ) {
+        let edge = CompactionEdge::new(
+            trace_id,
+            "default",
+            seq,
+            pre_head,
+            turns,
+            summary,
+            first_later,
+            100,
+            20,
+            self.next_ns as i64 + 10,
+            "summary",
+            BTreeMap::new(),
+        );
+        self.db.record_compaction_edge(edge).unwrap();
+    }
+
+    fn compact(
+        &mut self,
+        seq: u32,
+        pre_head: [u8; 32],
+        turns: Vec<[u8; 32]>,
+        summary: [u8; 32],
+        first_later: Option<[u8; 32]>,
+    ) {
+        let id = self.id();
+        self.compact_as(&id, seq, pre_head, turns, summary, first_later);
+    }
+
+    fn record_head(&self, head: [u8; 32]) {
+        self.db
+            .record_compaction_trace_head(&self.id(), "default", head)
+            .unwrap();
+    }
+
+    fn read(&self, mode: RehydrateMode) -> Vec<String> {
+        texts(self.db.rehydrate_trajectory(&self.id(), "default", mode))
+    }
+
+    fn read_on_branch(&self, branch: &str, mode: RehydrateMode) -> Vec<String> {
+        texts(
+            self.db
+                .rehydrate_trajectory_on_branch(&self.id(), branch, "default", mode),
+        )
+    }
+
+    fn close(self) {
+        let dir = self.dir.clone();
+        drop(self);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+fn texts(
+    read: trajectdb::Result<trajectdb::query::compaction::RehydratedTrajectory>,
+) -> Vec<String> {
+    read.unwrap().turns.into_iter().map(|t| t.content).collect()
+}
+
+const EXACT: RehydrateMode = RehydrateMode::ExactLlmView;
+const FULL: RehydrateMode = RehydrateMode::FullLossless;
+
+#[test]
+fn entries_keep_old_analyze_and_rehydrate_answers() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+
+    let (m0, u1, a1, u2, title) = (
+        turn("system", "Main agent."),
+        turn("user", "First question."),
+        turn("assistant", "First answer."),
+        turn("user", "Second question."),
+        turn("user", "Give this chat a title."),
+    );
+    let mut c = Conversation::new("entries_keep_old_answers");
+    c.prompt(&[&m0, &u1, &a1]);
+    c.prompt(&[&m0, &u2]);
+    // The helper call is the newest prompt, which is what an old leader shows.
+    c.prompt(&[&title]);
+    c.db.create_branch("side", Some("main"), "default", "entry answers").unwrap();
+    let chain = c.nodes(&[&m0, &u1, &a1]);
+    let never_stored = c.head(&[&turn("system", "Summary that was never stored.")]);
+    let dashed = c.dashed_id();
+    c.compact_as(&dashed, 1, chain[2], vec![chain[1], chain[2]], never_stored, None);
+
+    let unknown = "ffffffffffffffffffffffffffffffff";
+    for level in [1, 2, 3] {
+        let _entry = ApplyLevelScope::enter(level);
+        let missing = c.db.analyze_compaction(unknown, "default").unwrap();
+        assert_eq!(missing.compaction_count, 0, "level {level}");
+        let rows = c.db.query(&format!("ANALYZE COMPACTION '{unknown}'")).unwrap();
+        assert_eq!(rows.rows.len(), 1, "level {level}: an unknown trace gives one row");
+
+        // The record under the dashed ID names a summary that is not stored. The leader did not
+        // see it under the plain ID, so the entry must not fail on it either.
+        let plain = c
+            .db
+            .analyze_compaction(&c.id(), "default")
+            .unwrap_or_else(|e| panic!("level {level}: entry must keep its answer: {e}"));
+        assert_eq!(plain.compaction_count, 0, "level {level}");
+        assert!(matches!(
+            c.db.analyze_compaction(&dashed, "default"),
+            Err(DbError::NotFound(_))
+        ));
+
+        assert_eq!(c.read(EXACT), ["Give this chat a title."], "level {level}");
+        assert_eq!(c.read(FULL), ["Give this chat a title."], "level {level}");
+        for mode in [EXACT, FULL] {
+            assert_eq!(
+                c.read_on_branch("side", mode),
+                c.read(mode),
+                "level {level}: a branch keeps the old answer too"
+            );
+        }
+        assert!(matches!(
+            c.db.rehydrate_trajectory(unknown, "default", EXACT),
+            Err(DbError::NotFound(_))
+        ));
+    }
+
+    // Outside an entry the record is found and the main conversation is shown.
+    assert!(c.db.analyze_compaction(&c.id(), "default").is_err());
+    assert_eq!(c.read(EXACT), ["Main agent.", "Second question."]);
+    assert_eq!(
+        c.read(FULL),
+        ["Main agent.", "First question.", "First answer.", "Second question."]
+    );
+    c.close();
+}
+
+#[test]
+fn record_resend_with_dashed_id_stays_ok() {
+    use std::collections::HashMap;
+    use trajectdb::codec::base64::hex_encode;
+    use trajectdb::server::http::HttpRequest;
+    use trajectdb::server::routes::handle_request;
+
+    let (u1, a1, s1) =
+        (turn("user", "Question."), turn("assistant", "Answer."), turn("system", "Summary."));
+    let mut c = Conversation::new("record_resend_dashed");
+    c.prompt(&[&u1, &a1]);
+    c.store(&[&s1]);
+    let chain = c.nodes(&[&u1, &a1]);
+    let summary = c.head(&[&s1]);
+    let body = format!(
+        r#"{{"trace_id":"{}","compaction_seq":1,"pre_compaction_head":"{}","compacted_turn_hashes":["{}","{}"],"summary_node_hash":"{}","strategy":"summary","pre_tokens":100,"summary_tokens":20,"timestamp_ns":5000}}"#,
+        c.dashed_id(),
+        hex_encode(&chain[1]),
+        hex_encode(&chain[0]),
+        hex_encode(&chain[1]),
+        hex_encode(&summary),
+    );
+    for attempt in 1..=2 {
+        let resp = handle_request(
+            &c.db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/compaction/record".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: body.clone().into_bytes(),
+            },
+        );
+        assert_eq!(
+            resp.status,
+            201,
+            "attempt {attempt}: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+    }
+    for id in [c.id(), c.dashed_id(), c.id().to_uppercase(), c.dashed_id().to_uppercase()] {
+        let report = c.db.analyze_compaction(&id, "default").unwrap();
+        assert_eq!(report.compaction_count, 1, "{id}");
+    }
+    c.close();
+}
+
+#[test]
+fn foreign_record_under_dashed_id_does_not_block_the_owner() {
+    let (u1, a1, s1, u2) = (
+        turn("user", "Question of the owner."),
+        turn("assistant", "Answer to the owner."),
+        turn("system", "Summary for the owner."),
+        turn("user", "Next question."),
+    );
+    let mut c = Conversation::new("foreign_dashed_record");
+    // Another tenant records a compaction under the dashed ID before the owner writes anything.
+    let foreign = CompactionEdge::new(
+        c.dashed_id(),
+        "other",
+        1,
+        [7; 32],
+        vec![[7; 32]],
+        [8; 32],
+        None,
+        10,
+        2,
+        500,
+        "summary",
+        BTreeMap::new(),
+    );
+    c.db.record_compaction_edge(foreign).unwrap();
+
+    c.prompt(&[&u1, &a1]);
+    let chain = c.nodes(&[&u1, &a1]);
+    let summary = c.head(&[&s1]);
+    c.prompt(&[&s1, &u2]);
+    assert_eq!(c.read(EXACT), ["Summary for the owner.", "Next question."]);
+    assert_eq!(c.db.analyze_compaction(&c.id(), "default").unwrap().compaction_count, 0);
+
+    c.compact(1, chain[1], chain.clone(), summary, None);
+    assert_eq!(
+        c.read(FULL),
+        ["Question of the owner.", "Answer to the owner.", "Next question."]
+    );
+    assert_eq!(c.db.analyze_compaction(&c.id(), "default").unwrap().compaction_count, 1);
+
+    // The spelling that is asked for still belongs to the other tenant.
+    let refused = c.db.rehydrate_trajectory(&c.dashed_id(), "default", EXACT);
+    assert!(matches!(refused, Err(DbError::PermissionDenied(_))), "{refused:?}");
+    let refused = c.db.analyze_compaction(&c.dashed_id(), "default");
+    assert!(matches!(refused, Err(DbError::PermissionDenied(_))), "{refused:?}");
+    c.close();
+}
+
+#[test]
+fn foreign_span_in_the_trace_does_not_block_a_recorded_conversation() {
+    let (u1, a1, x1) = (
+        turn("user", "Question of the owner."),
+        turn("assistant", "Answer to the owner."),
+        turn("user", "Prompt of another tenant."),
+    );
+    let mut c = Conversation::new("foreign_span_in_trace");
+    c.prompt(&[&u1, &a1]);
+    let head = c.head(&[&u1, &a1]);
+    c.record_head(head);
+    let mut foreign = c.span(c.trace, &[&x1]);
+    foreign
+        .attributes
+        .insert("tenant_id".into(), trajectdb::codec::json::JsonValue::String("other".into()));
+    c.db.ingest_span(foreign).unwrap();
+
+    assert_eq!(c.read(EXACT), ["Question of the owner.", "Answer to the owner."]);
+    assert_eq!(c.read(FULL), ["Question of the owner.", "Answer to the owner."]);
+    // Nothing is recorded for the other tenant, so the shared trace stays closed to it.
+    let refused = c.db.rehydrate_trajectory(&c.id(), "other", EXACT);
+    assert!(matches!(refused, Err(DbError::PermissionDenied(_))), "{refused:?}");
+    c.close();
+}
+
+#[test]
+fn test_rehydrate_edit_before_compaction_shows_only_the_new_branch() {
+    let (m0, u1, a1, s1, u3) = (
+        turn("system", "m0"),
+        turn("user", "u1"),
+        turn("assistant", "a1"),
+        turn("system", "S1"),
+        turn("user", "u3"),
+    );
+    let edited = turn("user", "u2 edited");
+    for recorded in [false, true] {
+        let mut c = Conversation::new("edit_before_compaction");
+        c.prompt(&[&m0, &u1, &a1]);
+        let chain = c.nodes(&[&m0, &u1, &a1]);
+        let summary = c.head(&[&m0, &s1]);
+        c.prompt(&[&m0, &s1, &u3]);
+        let later = c.head(&[&m0, &s1, &u3]);
+        c.compact(1, chain[2], vec![chain[1], chain[2]], summary, Some(later));
+        if recorded {
+            c.record_head(later);
+        }
+        assert_eq!(c.read(EXACT), ["m0", "S1", "u3"]);
+        assert_eq!(c.read(FULL), ["m0", "u1", "a1", "u3"]);
+
+        c.prompt(&[&m0, &u1, &a1, &edited]);
+        for mode in [EXACT, FULL, RehydrateMode::AtTurn(3)] {
+            assert_eq!(
+                c.read(mode),
+                ["m0", "u1", "a1", "u2 edited"],
+                "recorded={recorded} {mode:?}: the abandoned conversation stays away"
+            );
+        }
+        c.close();
+    }
+}
+
+#[test]
+fn test_rehydrate_edit_inside_a_nested_compaction_shows_each_turn_once() {
+    let m0 = turn("system", "m0");
+    let (u1, a1, u2, a2) =
+        (turn("user", "u1"), turn("assistant", "a1"), turn("user", "u2"), turn("assistant", "a2"));
+    let (s1, s2, u3) = (turn("system", "S1"), turn("system", "S2"), turn("user", "u3"));
+    let edited = turn("user", "u2 edited");
+    for recorded in [false, true] {
+        let mut c = Conversation::new("edit_inside_nested");
+        let first = c.nodes(&[&m0, &u1, &a1]);
+        c.prompt(&[&m0, &u1, &a1]);
+        let second = c.nodes(&[&m0, &s1, &u2, &a2]);
+        c.prompt(&[&m0, &s1, &u2, &a2]);
+        c.prompt(&[&m0, &s2, &u3]);
+        let third = c.nodes(&[&m0, &s2, &u3]);
+        c.compact(1, first[2], vec![first[1], first[2]], second[1], None);
+        c.compact(2, second[3], second[1..].to_vec(), third[1], None);
+        if recorded {
+            c.record_head(third[2]);
+        }
+        assert_eq!(c.read(FULL), ["m0", "u1", "a1", "u2", "a2", "u3"]);
+        // The edit goes back to a turn that only the inner summary replaced.
+        c.prompt(&[&m0, &u1, &a1, &edited]);
+        for mode in [EXACT, FULL] {
+            assert_eq!(c.read(mode), ["m0", "u1", "a1", "u2 edited"], "recorded={recorded}");
+        }
+        c.close();
+    }
+}
+
+#[test]
+fn test_rehydrate_changed_system_prompt_keeps_later_turns() {
+    let (sys_a, sys_b) = (turn("system", "sysA"), turn("system", "sysB"));
+    let (u1, a1, s1) = (turn("user", "u1"), turn("assistant", "a1"), turn("system", "S1"));
+    let (u2, a2, u3) = (turn("user", "u2"), turn("assistant", "a2"), turn("user", "u3"));
+    for recorded in [false, true] {
+        let mut c = Conversation::new("changed_system_prompt");
+        c.prompt(&[&sys_a, &u1, &a1]);
+        let chain = c.nodes(&[&sys_a, &u1, &a1]);
+        c.prompt(&[&sys_a, &s1, &u2]);
+        let later = c.nodes(&[&sys_a, &s1, &u2]);
+        c.compact(1, chain[2], vec![chain[1], chain[2]], later[1], Some(later[2]));
+        if recorded {
+            c.record_head(later[2]);
+        }
+        c.prompt(&[&sys_b, &s1, &u2, &a2, &u3]);
+        assert_eq!(c.read(EXACT), ["sysB", "S1", "u2", "a2", "u3"], "recorded={recorded}");
+        assert_eq!(c.read(FULL), ["sysB", "u1", "a1", "u2", "a2", "u3"], "recorded={recorded}");
+        c.close();
+    }
+}
+
+#[test]
+fn test_rehydrate_summary_sent_alone_does_not_end_the_conversation() {
+    let (m0, u1, a1) = (turn("system", "m0"), turn("user", "u1"), turn("assistant", "a1"));
+    let (s1, u3) = (turn("system", "S1"), turn("user", "u3"));
+    for recorded in [false, true] {
+        let mut c = Conversation::new("summary_sent_alone");
+        c.prompt(&[&m0, &u1, &a1]);
+        let chain = c.nodes(&[&m0, &u1, &a1]);
+        c.prompt(&[&s1]);
+        let summary = c.head(&[&s1]);
+        c.compact(1, chain[2], vec![chain[1], chain[2]], summary, None);
+        if recorded {
+            c.record_head(summary);
+        }
+        c.prompt(&[&m0, &s1, &u3]);
+        assert_eq!(c.read(EXACT), ["m0", "S1", "u3"], "recorded={recorded}");
+        assert_eq!(c.read(FULL), ["m0", "u1", "a1", "u3"], "recorded={recorded}");
+        c.close();
+    }
+}
+
+#[test]
+fn test_rehydrate_branch_prompts_win_over_head_recorded_on_main() {
+    let (m0, u1, a1, s1) = (
+        turn("system", "m0"),
+        turn("user", "u1"),
+        turn("assistant", "a1"),
+        turn("system", "S1"),
+    );
+    let (u3, u3b, a3b) = (turn("user", "u3"), turn("user", "u3b"), turn("assistant", "a3b"));
+    for recorded in [false, true] {
+        let mut c = Conversation::new("branch_prompts_win");
+        c.prompt(&[&m0, &u1, &a1]);
+        let chain = c.nodes(&[&m0, &u1, &a1]);
+        c.prompt(&[&m0, &s1]);
+        let summary = c.head(&[&m0, &s1]);
+        c.compact(1, chain[2], vec![chain[1], chain[2]], summary, None);
+        c.db.create_branch("alt", Some("main"), "default", "other answer").unwrap();
+        c.prompt_on_branch("alt", &[&m0, &s1, &u3b, &a3b]);
+        // `main` goes on later than the branch.
+        c.prompt(&[&m0, &s1, &u3]);
+        if recorded {
+            let head = c.head(&[&m0, &s1, &u3]);
+            c.record_head(head);
+        }
+        assert_eq!(c.read(EXACT), ["m0", "S1", "u3"], "recorded={recorded}");
+        assert_eq!(c.read_on_branch("alt", EXACT), ["m0", "S1", "u3b", "a3b"], "recorded={recorded}");
+        assert_eq!(
+            c.read_on_branch("alt", FULL),
+            ["m0", "u1", "a1", "u3b", "a3b"],
+            "recorded={recorded}"
+        );
+        c.close();
+    }
+}
+
+#[test]
+fn test_rehydrate_second_compaction_without_new_head() {
+    let (m0, m1, m2, m3) =
+        (turn("system", "m0"), turn("user", "m1"), turn("assistant", "m2"), turn("user", "m3"));
+    let (k, s1, s2) = (turn("assistant", "k"), turn("system", "S1"), turn("system", "S2"));
+    for (recorded, later_prompt) in [(true, false), (true, true), (false, true)] {
+        let mut c = Conversation::new("second_compaction_old_head");
+        let first = c.nodes(&[&m0, &m1, &m2, &k]);
+        c.prompt(&[&m0, &m1, &m2, &k]);
+        let second = c.nodes(&[&m0, &s1, &m3]);
+        c.prompt(&[&m0, &s1, &m3]);
+        let after = c.nodes(&[&m0, &s2]);
+        c.compact(1, first[3], first[1..].to_vec(), second[1], Some(second[2]));
+        if recorded {
+            c.record_head(second[2]);
+        }
+        if later_prompt {
+            c.prompt(&[&m0, &s2]);
+        } else {
+            c.store(&[&m0, &s2]);
+        }
+        c.compact(2, second[2], second[1..].to_vec(), after[1], None);
+        let case = format!("recorded={recorded} later_prompt={later_prompt}");
+        assert_eq!(c.read(EXACT), ["m0", "S2"], "{case}");
+        assert_eq!(c.read(FULL), ["m0", "m1", "m2", "k", "m3"], "{case}");
+        c.close();
+    }
+}
+
+#[test]
+fn test_rehydrate_two_missing_compactions_are_added_in_order() {
+    let m0 = turn("system", "m0");
+    let (u1, a1, u2, a2) =
+        (turn("user", "u1"), turn("assistant", "a1"), turn("user", "u2"), turn("assistant", "a2"));
+    let (s1, s2, u5) = (turn("system", "S1"), turn("system", "S2"), turn("user", "u5"));
+    for recorded in [false, true] {
+        for first_is_sent in [false, true] {
+            let mut c = Conversation::new("two_missing_compactions");
+            let chain = c.nodes(&[&m0, &u1, &a1]);
+            c.prompt(&[&m0, &u1, &a1]);
+            let second = c.nodes(&[&m0, &s1, &u2, &a2]);
+            c.prompt(&[&m0, &s1, &u2, &a2]);
+            // The second summary is stored only by another trace.
+            c.store(&[&m0, &s1, &s2]);
+            let both = c.nodes(&[&m0, &s1, &s2]);
+            c.compact(1, chain[2], vec![chain[1], chain[2]], second[1], None);
+            c.compact(2, second[3], vec![second[2], second[3]], both[2], None);
+            let newest: Vec<&ChatMessage> =
+                if first_is_sent { vec![&m0, &s1, &u5] } else { vec![&m0, &u5] };
+            c.prompt(&newest);
+            if recorded {
+                let head = c.head(&newest);
+                c.record_head(head);
+            }
+            let case = format!("recorded={recorded} first_is_sent={first_is_sent}");
+            assert_eq!(c.read(EXACT), ["m0", "S1", "S2", "u5"], "{case}");
+            assert_eq!(c.read(FULL), ["m0", "u1", "a1", "u2", "a2", "u5"], "{case}");
+            c.close();
+        }
+    }
+}
+
+#[test]
+fn test_rehydrate_missing_unstored_summary_is_expanded_behind_the_shared_beginning() {
+    let m0 = turn("system", "m0");
+    let (u1, a1, u2, u3) =
+        (turn("user", "u1"), turn("assistant", "a1"), turn("user", "u2"), turn("user", "u3"));
+    let mut c = Conversation::new("unstored_summary_place");
+    let chain = c.nodes(&[&m0, &u1, &a1, &u2]);
+    c.prompt(&[&m0, &u1, &a1, &u2]);
+    let never_stored = c.head(&[&turn("system", "never stored")]);
+    c.compact(1, chain[3], chain[1..].to_vec(), never_stored, None);
+    c.prompt(&[&m0, &u3]);
+    assert_eq!(c.read(FULL), ["m0", "u1", "a1", "u2", "u3"]);
+
+    let exact = c.db.rehydrate_trajectory(&c.id(), "default", EXACT).unwrap();
+    let shown: Vec<(&str, Option<usize>)> =
+        exact.turns.iter().map(|t| (t.content.as_str(), t.original_turn_index)).collect();
+    // The counter moves on over the turns that the missing summary stands for.
+    assert_eq!(shown, [("m0", Some(0)), ("u3", Some(4))]);
+    // Later turns stay readable by number although the summary before them is not stored.
+    assert_eq!(c.read(RehydrateMode::AtTurn(2)), ["m0", "u1", "a1"]);
+    assert_eq!(c.read(RehydrateMode::AtTurn(4)), ["m0", "u3"]);
+    c.close();
+}
+
+#[test]
+fn test_rehydrate_helper_call_without_any_record_does_not_take_over() {
+    let (m0, u1, a1, title) = (
+        turn("system", "m0"),
+        turn("user", "u1"),
+        turn("assistant", "a1"),
+        turn("user", "Give this chat a title."),
+    );
+    for recorded in [false, true] {
+        let mut c = Conversation::new("helper_without_record");
+        // The helper call comes first once and last once.
+        c.prompt(&[&title]);
+        c.prompt(&[&m0, &u1]);
+        c.prompt(&[&m0, &u1, &a1]);
+        if recorded {
+            let head = c.head(&[&m0, &u1]);
+            c.record_head(head);
+        }
+        c.prompt(&[&title]);
+        for mode in [EXACT, FULL] {
+            assert_eq!(c.read(mode), ["m0", "u1", "a1"], "recorded={recorded}");
+        }
+        c.close();
+    }
+}
+
+#[test]
+fn test_rehydrate_newest_record_wins_across_spellings() {
+    let (u1, u2, u3) = (turn("user", "u1"), turn("user", "u2"), turn("user", "u3"));
+    let (s1, s2, s3) = (turn("system", "S1"), turn("system", "S2"), turn("system", "S3"));
+    let after = turn("user", "after the newest");
+    let mut c = Conversation::new("newest_record_across_spellings");
+    c.store(&[&s3, &after]);
+    let dashed = c.dashed_id();
+    for summary in [&s1, &s2, &s3] {
+        c.store(&[summary]);
+    }
+    let summaries: Vec<[u8; 32]> = [&s1, &s2, &s3].iter().map(|s| c.head(&[s])).collect();
+    // Two records under the dashed ID, then a newer one that counts from 1 under the plain ID.
+    let plain = c.id();
+    for (id, seq, message, summary) in
+        [(&dashed, 1, &u1, 0), (&dashed, 2, &u2, 1), (&plain, 1, &u3, 2)]
+    {
+        c.store(&[message]);
+        let node = c.head(&[message]);
+        let first_later = (summary == 2).then(|| c.head(&[&s3, &after]));
+        c.compact_as(id, seq, node, vec![node], summaries[summary], first_later);
+    }
+    for id in [&plain, &dashed] {
+        let got = texts(c.db.rehydrate_trajectory(id, "default", FULL));
+        assert_eq!(got.len(), 4, "{id}: {got:?}");
+        assert_eq!(got[3], "after the newest", "{id}: {got:?}");
+        let boundary = c.db.rehydrate_trajectory(id, "default", FULL).unwrap().boundaries;
+        assert_eq!(boundary.len(), 3, "{id}");
+    }
+    c.close();
+}
+
+#[test]
+fn test_rehydrate_newest_head_wins_across_spellings() {
+    let (m0, u1, a1) = (turn("system", "m0"), turn("user", "u1"), turn("assistant", "a1"));
+    for newest_is_dashed in [true, false] {
+        let mut c = Conversation::new("newest_head_across_spellings");
+        c.prompt(&[&m0, &u1]);
+        c.store(&[&m0, &u1, &a1]);
+        let chain = c.nodes(&[&m0, &u1, &a1]);
+        let (plain, dashed) = if newest_is_dashed { (1, 2) } else { (2, 1) };
+        c.record_head(chain[plain]);
+        c.db.record_compaction_trace_head(&c.dashed_id(), "default", chain[dashed]).unwrap();
+        for id in [c.id(), c.dashed_id()] {
+            let got = texts(c.db.rehydrate_trajectory(&id, "default", EXACT));
+            assert_eq!(got, ["m0", "u1", "a1"], "newest_is_dashed={newest_is_dashed} {id}");
+        }
+        c.close();
+    }
+}
+
+#[test]
+fn test_rehydrate_uses_the_first_later_turn_or_summary_that_is_stored() {
+    let (u1, a1, s1) = (turn("user", "u1"), turn("assistant", "a1"), turn("system", "S1"));
+    let never = turn("user", "never stored");
+    let mut c = Conversation::new("first_stored_start");
+    c.store(&[&u1, &a1]);
+    c.store(&[&s1]);
+    let chain = c.nodes(&[&u1, &a1]);
+    let summary = c.head(&[&s1]);
+    let missing = c.head(&[&never]);
+    c.compact(1, chain[1], chain.clone(), summary, Some(missing));
+    c.record_head(missing);
+    assert_eq!(c.read(EXACT), ["S1"]);
+    assert_eq!(c.read(FULL), ["u1", "a1"]);
+    c.close();
+}
+
+#[test]
+fn test_exact_llm_without_prompt_and_stored_summary_is_not_found() {
+    let (u1, a1) = (turn("user", "u1"), turn("assistant", "a1"));
+    let mut c = Conversation::new("exact_nothing_stored");
+    c.store(&[&u1, &a1]);
+    let chain = c.nodes(&[&u1, &a1]);
+    c.compact(1, chain[1], chain.clone(), [9; 32], None);
+    let exact = c.db.rehydrate_trajectory(&c.id(), "default", EXACT);
+    assert!(matches!(exact, Err(DbError::NotFound(_))), "{exact:?}");
+    // The compacted turns themselves are stored.
+    assert_eq!(c.read(FULL), ["u1", "a1"]);
+    c.close();
+}
+
+#[test]
+fn test_exact_llm_works_when_only_a_compacted_turn_was_never_stored() {
+    let (u1, s1, u2) = (turn("user", "u1"), turn("system", "S1"), turn("user", "u2"));
+    for recorded in [false, true] {
+        let mut c = Conversation::new("exact_unstored_turn");
+        c.prompt(&[&u1]);
+        c.prompt(&[&s1, &u2]);
+        let later = c.nodes(&[&s1, &u2]);
+        let missing: [u8; 32] = Hash256::of(b"a turn that was never stored").0;
+        c.compact(1, missing, vec![missing], later[0], None);
+        if recorded {
+            c.record_head(later[1]);
+        }
+        let exact = c.db.rehydrate_trajectory(&c.id(), "default", EXACT).unwrap();
+        let shown: Vec<&str> = exact.turns.iter().map(|t| t.content.as_str()).collect();
+        assert_eq!(shown, ["S1", "u2"], "recorded={recorded}");
+        assert!(exact.turns.iter().all(|t| t.original_turn_index.is_none()));
+        assert!(!exact.original_tokens_known);
+        let json = exact.to_json();
+        assert_eq!(
+            json.get("original_uncompacted_tokens"),
+            Some(&trajectdb::codec::json::JsonValue::Null)
+        );
+        let full = c.db.rehydrate_trajectory(&c.id(), "default", FULL);
+        assert!(
+            matches!(&full, Err(DbError::NotFound(m)) if m.contains(&Hash256(missing).to_hex())),
+            "FULL_LOSSLESS names the missing turn: {full:?}"
+        );
+        let at = c.db.rehydrate_trajectory(&c.id(), "default", RehydrateMode::AtTurn(0));
+        assert!(matches!(at, Err(DbError::NotFound(_))), "{at:?}");
+        c.close();
+    }
+}
+
+#[test]
+fn test_rehydrate_reads_each_chain_once() {
+    use std::collections::HashSet;
+    use trajectdb::query::compaction::dag_node_reads_on_this_thread;
+
+    for recorded in [false, true] {
+        let mut c = Conversation::new("reads_each_chain_once");
+        let m0 = turn("system", "m0");
+        let mut distinct: HashSet<[u8; 32]> = HashSet::new();
+        let mut before: Vec<ChatMessage> = vec![m0.clone()];
+        for round in 1..=4u32 {
+            let mut chain = Vec::new();
+            for step in 0..12 {
+                before.push(turn("user", &format!("round {round} step {step}")));
+                let prompt: Vec<&ChatMessage> = before.iter().collect();
+                c.prompt(&prompt);
+                chain = c.nodes(&prompt);
+                distinct.extend(chain.iter().copied());
+            }
+            let summary = turn("system", &format!("S{round}"));
+            let after = c.nodes(&[&m0, &summary]);
+            c.compact(round, *chain.last().unwrap(), chain[1..].to_vec(), after[1], None);
+            before = vec![m0.clone(), summary];
+        }
+        before.push(turn("user", "last"));
+        let prompt: Vec<&ChatMessage> = before.iter().collect();
+        c.prompt(&prompt);
+        let chain = c.nodes(&prompt);
+        distinct.extend(chain.iter().copied());
+        if recorded {
+            c.record_head(chain[2]);
+        }
+        for mode in [EXACT, FULL] {
+            let start = dag_node_reads_on_this_thread();
+            let turns = c.read(mode).len();
+            let reads = dag_node_reads_on_this_thread() - start;
+            assert_eq!(turns, if mode == FULL { 1 + 4 * 12 + 1 } else { 3 });
+            assert!(
+                reads <= distinct.len() as u64,
+                "recorded={recorded} {mode:?}: {reads} reads for {} stored nodes",
+                distinct.len()
+            );
+        }
+        c.close();
+    }
+}
+
+#[test]
+fn test_rehydrate_sees_turns_ingested_after_recorded_trace_head() {
+    use trajectdb::{Span, SpanKind, TraceId, TrajectDb};
+
+    let dir = temp_dir("rehydrate_after_recorded_head");
+    let db = TrajectDb::open_path(&dir).unwrap();
+
+    let tid_with_head = TraceId::new_random();
+    let tid_without_head = TraceId::new_random();
+    let tid_with_hex = tid_with_head.to_hex();
+    let tid_without_hex = tid_without_head.to_hex();
+
+    let m0 = ChatMessage::new("system", "You are a systems assistant.");
+    let m1 = ChatMessage::new("user", "Inspect module alpha.");
+    let m2 = ChatMessage::new("assistant", "Module alpha checked.");
+    let summary = ChatMessage::new("system", "[Summary] Inspected module alpha.");
+    let post_p = ChatMessage::new("user", "Proceed to phase two.");
+    let user2 = ChatMessage::new("user", "Now check module beta.");
+    let assistant2 = ChatMessage::new("assistant", "Module beta checked.");
+
+    for (tid, tid_hex, record_head) in [
+        (tid_with_head, &tid_with_hex, true),
+        (tid_without_head, &tid_without_hex, false),
+    ] {
+        db.ingest_span(Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Llm,
+            model: "test-model".into(),
+            start_ns: 1_000,
+            end_ns: 2_000,
+            step_index: 1,
+            input_messages: vec![m0.clone(), m1.clone(), m2.clone()],
+            ..Span::default()
+        })
+        .unwrap();
+        let pre_spans = db.get_trace_spans(&tid).unwrap();
+        let pre_head = pre_spans[0].context_dag_head.expect("pre_head");
+
+        db.ingest_span(Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Llm,
+            model: "test-model".into(),
+            start_ns: 3_000,
+            end_ns: 4_000,
+            step_index: 2,
+            input_messages: vec![summary.clone(), post_p.clone()],
+            ..Span::default()
+        })
+        .unwrap();
+        let spans_after_p = db.get_trace_spans(&tid).unwrap();
+        let p_head = spans_after_p
+            .iter()
+            .find(|s| s.step_index == 2)
+            .unwrap()
+            .context_dag_head
+            .expect("p_head");
+
+        db.ingest_span(Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Llm,
+            model: "test-model".into(),
+            start_ns: 2_500,
+            end_ns: 2_600,
+            step_index: 2,
+            input_messages: vec![summary.clone()],
+            ..Span::default()
+        })
+        .unwrap();
+        let spans_all = db.get_trace_spans(&tid).unwrap();
+        let sum_head = spans_all
+            .iter()
+            .find(|s| s.start_ns == 2_500)
+            .unwrap()
+            .context_dag_head
+            .expect("sum_head");
+
+        let edge = CompactionEdge::new(
+            tid_hex.clone(),
+            "default",
+            1,
+            pre_head.0,
+            vec![pre_head.0],
+            sum_head.0,
+            Some(p_head.0),
+            100,
+            20,
+            2_900,
+            "summary_v1",
+            BTreeMap::new(),
+        );
+        db.record_compaction_edge(edge).unwrap();
+        if record_head {
+            db.record_compaction_trace_head(tid_hex, "default", p_head.0)
+                .unwrap();
+        }
+
+        db.ingest_span(Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Llm,
+            model: "test-model".into(),
+            start_ns: 5_000,
+            end_ns: 6_000,
+            step_index: 3,
+            input_messages: vec![
+                summary.clone(),
+                post_p.clone(),
+                user2.clone(),
+                assistant2.clone(),
+            ],
+            ..Span::default()
+        })
+        .unwrap();
+    }
+
+    let ctrl_exact = db
+        .rehydrate_trajectory(&tid_without_hex, "default", RehydrateMode::ExactLlmView)
+        .unwrap();
+    assert_eq!(ctrl_exact.turns.len(), 4);
+    let ctrl_full = db
+        .rehydrate_trajectory(&tid_without_hex, "default", RehydrateMode::FullLossless)
+        .unwrap();
+
+    let got_exact = db
+        .rehydrate_trajectory(&tid_with_hex, "default", RehydrateMode::ExactLlmView)
+        .unwrap();
+    assert_eq!(
+        got_exact.turns.len(),
+        ctrl_exact.turns.len(),
+        "EXACT_LLM with recorded trace_head must see turns ingested after compaction"
+    );
+    let got_full = db
+        .rehydrate_trajectory(&tid_with_hex, "default", RehydrateMode::FullLossless)
+        .unwrap();
+    assert_eq!(
+        got_full.turns.len(),
+        ctrl_full.turns.len(),
+        "FULL_LOSSLESS with recorded trace_head must see turns ingested after compaction"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_analyze_compaction_missing_trace_and_uuid_spelling_parity() {
+    use trajectdb::{Span, SpanKind, TraceId, TrajectDb};
+
+    let dir = temp_dir("analyze_compaction_spelling");
+    let db = TrajectDb::open_path(&dir).unwrap();
+
+    let missing = db.analyze_compaction("ffffffffffffffffffffffffffffffff", "default");
+    assert!(
+        matches!(missing, Err(DbError::NotFound(_))),
+        "analyze_compaction on unknown trace must return NotFound, got: {missing:?}"
+    );
+    let missing_sql = db.query("ANALYZE COMPACTION 'ffffffffffffffffffffffffffffffff'");
+    assert!(
+        missing_sql.is_err(),
+        "SQL ANALYZE COMPACTION on unknown trace must return an error, got: {missing_sql:?}"
+    );
+
+    let hex_tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let dashed_tid = "4bf92f35-77b3-4da6-a3ce-929d0e0e4736";
+    let tid = TraceId::from_hex(hex_tid).unwrap();
+
+    let m0 = ChatMessage::new("user", "Initial question about src/engine.rs.");
+    let m1 = ChatMessage::new("assistant", "Detailed inspection of src/engine.rs.");
+    let summary = ChatMessage::new("system", "[Summary] Inspected src/engine.rs.");
+    let next_u = ChatMessage::new("user", "Follow-up question.");
+
+    db.ingest_span(Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        model: "test-model".into(),
+        start_ns: 1_000,
+        end_ns: 2_000,
+        step_index: 1,
+        input_messages: vec![m0.clone(), m1.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    db.ingest_span(Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        model: "test-model".into(),
+        start_ns: 2_500,
+        end_ns: 2_600,
+        step_index: 2,
+        input_messages: vec![summary.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    db.ingest_span(Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        model: "test-model".into(),
+        start_ns: 3_000,
+        end_ns: 4_000,
+        step_index: 3,
+        input_messages: vec![summary.clone(), next_u.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+
+    let spans = db.get_trace_spans(&tid).unwrap();
+    let pre_head = spans.iter().find(|s| s.step_index == 1).unwrap().context_dag_head.unwrap();
+    let sum_head = spans.iter().find(|s| s.step_index == 2).unwrap().context_dag_head.unwrap();
+    let post_head = spans.iter().find(|s| s.step_index == 3).unwrap().context_dag_head.unwrap();
+
+    let edge = CompactionEdge::new(
+        dashed_tid,
+        "default",
+        1,
+        pre_head.0,
+        vec![pre_head.0],
+        sum_head.0,
+        Some(post_head.0),
+        200,
+        40,
+        2_800,
+        "summary_v1",
+        BTreeMap::new(),
+    );
+    db.record_compaction_edge(edge).unwrap();
+
+    let dashed_report = db.analyze_compaction(dashed_tid, "default").unwrap();
+    assert_eq!(dashed_report.compaction_count, 1);
+
+    let hex_report = db.analyze_compaction(hex_tid, "default").unwrap();
+    assert_eq!(
+        hex_report.compaction_count, 1,
+        "ANALYZE COMPACTION with plain hex spelling must match dashed UUID compaction record"
+    );
+    let dashed_full = db
+        .rehydrate_trajectory(dashed_tid, "default", RehydrateMode::FullLossless)
+        .unwrap();
+    let hex_full = db
+        .rehydrate_trajectory(hex_tid, "default", RehydrateMode::FullLossless)
+        .unwrap();
+    assert_eq!(
+        hex_full.turns.len(),
+        dashed_full.turns.len(),
+        "REHYDRATE FULL_LOSSLESS must return identical turns for hex vs dashed trace_id"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_branch_rehydrate_preserves_newer_compaction_head_over_stale_span() {
+    use trajectdb::{DbConfig, Span, SpanKind, TraceId, TrajectDb};
+    let dir = temp_dir("branch_rehydrate_newer_head");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let tid = TraceId::from_hex("7bf92f3577b34da6a3ce929d0e0e4739").unwrap();
+    let tid_hex = tid.to_hex();
+
+    let m0 = ChatMessage::new("user", "Initial pre-compaction user turn.");
+    let m1 = ChatMessage::new("assistant", "Initial pre-compaction assistant turn.");
+    let summary = ChatMessage::new("system", "[Summary] Compacted conversation.");
+    let post_u = ChatMessage::new("user", "Post-compaction follow-up turn.");
+
+    db.ingest_span(Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        model: "test-model".into(),
+        start_ns: 1_000,
+        end_ns: 2_000,
+        step_index: 1,
+        input_messages: vec![m0.clone(), m1.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    let spans = db.get_trace_spans(&tid).unwrap();
+    let pre_head = spans[0].context_dag_head.unwrap();
+
+    let tid_helper = TraceId::from_hex("8bf92f3577b34da6a3ce929d0e0e4740").unwrap();
+    db.ingest_span(Span {
+        trace_id: tid_helper,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        model: "test-model".into(),
+        start_ns: 2_000,
+        end_ns: 2_500,
+        step_index: 1,
+        input_messages: vec![summary.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    db.ingest_span(Span {
+        trace_id: tid_helper,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        model: "test-model".into(),
+        start_ns: 3_000,
+        end_ns: 3_500,
+        step_index: 2,
+        input_messages: vec![summary.clone(), post_u.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    let helper_spans = db.get_trace_spans(&tid_helper).unwrap();
+    let sum_head = helper_spans
+        .iter()
+        .find(|s| s.step_index == 1)
+        .unwrap()
+        .context_dag_head
+        .unwrap();
+    let post_head = helper_spans
+        .iter()
+        .find(|s| s.step_index == 2)
+        .unwrap()
+        .context_dag_head
+        .unwrap();
+    let edge = CompactionEdge::new(
+        &tid_hex,
+        "default",
+        1,
+        pre_head.0,
+        vec![pre_head.0],
+        sum_head.0,
+        Some(post_head.0),
+        200,
+        50,
+        3_000,
+        "summary_v1",
+        BTreeMap::new(),
+    );
+    db.record_compaction_edge(edge).unwrap();
+    db.record_compaction_trace_head(&tid_hex, "default", post_head.0)
+        .unwrap();
+
+    db.create_branch("rehydrate_br", Some("main"), "default", "branch compaction head test")
+        .unwrap();
+
+    let exact = db
+        .rehydrate_trajectory_on_branch(&tid_hex, "rehydrate_br", "default", RehydrateMode::ExactLlmView)
+        .unwrap();
+    let exact_contents: Vec<&str> = exact.turns.iter().map(|t| t.content.as_str()).collect();
+    assert!(
+        exact_contents.iter().any(|c| c.contains("Post-compaction follow-up turn.")),
+        "branch ExactLlmView must include post-compaction head turns, got: {exact_contents:?}"
+    );
+    assert!(
+        exact_contents.iter().any(|c| c.contains("[Summary] Compacted conversation.")),
+        "branch ExactLlmView must include compaction summary, got: {exact_contents:?}"
+    );
+
+    let full = db
+        .rehydrate_trajectory_on_branch(&tid_hex, "rehydrate_br", "default", RehydrateMode::FullLossless)
+        .unwrap();
+    let full_contents: Vec<&str> = full.turns.iter().map(|t| t.content.as_str()).collect();
+    assert!(
+        full_contents.iter().any(|c| c.contains("Initial pre-compaction assistant turn.")),
+        "branch FullLossless must preserve compacted pre-compaction turns, got: {full_contents:?}"
+    );
+    assert!(
+        full_contents.iter().any(|c| c.contains("Post-compaction follow-up turn.")),
+        "branch FullLossless must preserve post-compaction head turns, got: {full_contents:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_full_lossless_main_and_branch_when_summary_sent_outside_input_messages() {
+    use trajectdb::{DbConfig, Span, SpanKind, TraceId, TrajectDb};
+
+    let dir = temp_dir("detached_summary_outside_input_messages");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let tid = TraceId::new_random();
+    let tid_hex = tid.to_hex();
+
+    let pre_u = ChatMessage::new("user", "Initial user question before compaction.");
+    let pre_a = ChatMessage::new("assistant", "Initial assistant answer before compaction.");
+    let summary = ChatMessage::new("system", "[Summary] Condensed initial exchange.");
+    let post_u = ChatMessage::new("user", "Post-compaction prompt sent without summary.");
+    let post_a = ChatMessage::new("assistant", "Second post-compaction follow-up turn.");
+
+    db.ingest_span(Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "pre_turns".into(),
+        start_ns: 1_000,
+        end_ns: 2_000,
+        step_index: 1,
+        input_messages: vec![pre_u.clone(), pre_a.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    let pre_head = db.get_trace_spans(&tid).unwrap()[0]
+        .context_dag_head
+        .expect("pre head");
+
+    let helper_tid = TraceId::new_random();
+    db.ingest_span(Span {
+        trace_id: helper_tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "helper_pre0".into(),
+        start_ns: 1_100,
+        end_ns: 1_200,
+        step_index: 1,
+        input_messages: vec![pre_u.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    db.ingest_span(Span {
+        trace_id: helper_tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "helper_summary".into(),
+        start_ns: 2_100,
+        end_ns: 2_200,
+        step_index: 2,
+        input_messages: vec![summary.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    let helper_spans = db.get_trace_spans(&helper_tid).unwrap();
+    let pre_turn0_hash = helper_spans
+        .iter()
+        .find(|s| s.step_index == 1)
+        .unwrap()
+        .context_dag_head
+        .unwrap();
+    let summary_hash = helper_spans
+        .iter()
+        .find(|s| s.step_index == 2)
+        .unwrap()
+        .context_dag_head
+        .unwrap();
+
+    let edge = CompactionEdge::new(
+        &tid_hex,
+        "default",
+        1,
+        pre_head.0,
+        vec![pre_turn0_hash.0, pre_head.0],
+        summary_hash.0,
+        None,
+        64,
+        16,
+        3_000,
+        "summary",
+        BTreeMap::new(),
+    );
+    db.record_compaction_edge(edge).unwrap();
+    db.record_compaction_trace_head(&tid_hex, "default", summary_hash.0)
+        .unwrap();
+
+    db.ingest_span(Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "post_turn_1".into(),
+        start_ns: 4_000,
+        end_ns: 5_000,
+        step_index: 2,
+        input_messages: vec![post_u.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    db.ingest_span(Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "post_turn_2".into(),
+        start_ns: 6_000,
+        end_ns: 7_000,
+        step_index: 3,
+        input_messages: vec![post_u.clone(), post_a.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+
+    let main_full = db
+        .rehydrate_trajectory(&tid_hex, "default", RehydrateMode::FullLossless)
+        .unwrap();
+    let main_contents: Vec<&str> = main_full.turns.iter().map(|t| t.content.as_str()).collect();
+    assert_eq!(
+        main_contents,
+        vec![
+            "Initial user question before compaction.",
+            "Initial assistant answer before compaction.",
+            "Post-compaction prompt sent without summary.",
+            "Second post-compaction follow-up turn.",
+        ],
+        "FULL_LOSSLESS on main must preserve compacted turns and later detached turns"
+    );
+
+    db.create_branch("detached_br", Some("main"), "default", "detached test")
+        .unwrap();
+    let branch_full = db
+        .rehydrate_trajectory_on_branch(&tid_hex, "detached_br", "default", RehydrateMode::FullLossless)
+        .unwrap();
+    let branch_contents: Vec<&str> = branch_full
+        .turns
+        .iter()
+        .map(|t| t.content.as_str())
+        .collect();
+    assert_eq!(
+        branch_contents, main_contents,
+        "FULL_LOSSLESS on branch must match main for detached post-compaction turns"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_full_lossless_detached_post_compaction_sharing_system_prompt_prefix() {
+    use trajectdb::{DbConfig, Span, SpanKind, TraceId, TrajectDb};
+
+    let dir = temp_dir("detached_shared_system_prompt");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let tid = TraceId::new_random();
+    let tid_hex = tid.to_hex();
+
+    let sys = ChatMessage::new("system", "You are a helpful SRE agent.");
+    let pre_u = ChatMessage::new("user", "Inspect shard 0 lag.");
+    let pre_a = ChatMessage::new("assistant", "Shard 0 lag is 2ms.");
+    let summary = ChatMessage::new("system", "[Summary] Checked shard 0 lag (2ms).");
+    let post_u = ChatMessage::new("user", "Now check shard 1.");
+    let post_a = ChatMessage::new("assistant", "Shard 1 is healthy.");
+
+    db.ingest_span(Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "pre_turns".into(),
+        start_ns: 1_000,
+        end_ns: 2_000,
+        step_index: 1,
+        input_messages: vec![sys.clone(), pre_u.clone(), pre_a.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    let pre_head = db.get_trace_spans(&tid).unwrap()[0]
+        .context_dag_head
+        .expect("pre head");
+
+    let helper = TraceId::new_random();
+    db.ingest_span(Span {
+        trace_id: helper,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        start_ns: 1_100,
+        end_ns: 1_200,
+        step_index: 1,
+        input_messages: vec![sys.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    db.ingest_span(Span {
+        trace_id: helper,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        start_ns: 1_300,
+        end_ns: 1_400,
+        step_index: 2,
+        input_messages: vec![sys.clone(), pre_u.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    db.ingest_span(Span {
+        trace_id: helper,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        start_ns: 2_100,
+        end_ns: 2_200,
+        step_index: 3,
+        input_messages: vec![summary.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    let hspans = db.get_trace_spans(&helper).unwrap();
+    let sys_hash = hspans.iter().find(|s| s.step_index == 1).unwrap().context_dag_head.unwrap();
+    let pre_u_hash = hspans.iter().find(|s| s.step_index == 2).unwrap().context_dag_head.unwrap();
+    let summary_hash = hspans.iter().find(|s| s.step_index == 3).unwrap().context_dag_head.unwrap();
+
+    let edge = CompactionEdge::new(
+        &tid_hex,
+        "default",
+        1,
+        pre_head.0,
+        vec![sys_hash.0, pre_u_hash.0, pre_head.0],
+        summary_hash.0,
+        None,
+        96,
+        24,
+        3_000,
+        "summary",
+        BTreeMap::new(),
+    );
+    db.record_compaction_edge(edge).unwrap();
+    db.record_compaction_trace_head(&tid_hex, "default", summary_hash.0)
+        .unwrap();
+
+    db.ingest_span(Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "post_turns".into(),
+        start_ns: 4_000,
+        end_ns: 5_000,
+        step_index: 2,
+        input_messages: vec![sys.clone(), post_u.clone(), post_a.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+
+    let main_full = db
+        .rehydrate_trajectory(&tid_hex, "default", RehydrateMode::FullLossless)
+        .unwrap();
+    let main_contents: Vec<&str> = main_full.turns.iter().map(|t| t.content.as_str()).collect();
+    assert_eq!(
+        main_contents,
+        vec![
+            "You are a helpful SRE agent.",
+            "Inspect shard 0 lag.",
+            "Shard 0 lag is 2ms.",
+            "Now check shard 1.",
+            "Shard 1 is healthy.",
+        ],
+        "FULL_LOSSLESS must show the compacted turns behind the shared system prompt, and that prompt once"
+    );
+
+    db.create_branch("shared_sys_br", Some("main"), "default", "shared sys test")
+        .unwrap();
+    let br_full = db
+        .rehydrate_trajectory_on_branch(
+            &tid_hex,
+            "shared_sys_br",
+            "default",
+            RehydrateMode::FullLossless,
+        )
+        .unwrap();
+    let br_contents: Vec<&str> = br_full.turns.iter().map(|t| t.content.as_str()).collect();
+    assert_eq!(br_contents, main_contents);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_rehydrate_partial_compaction_preserves_kept_turns_and_handles_unstored_summary() {
+    use trajectdb::{DbConfig, Span, SpanKind, TraceId, TrajectDb};
+
+    let dir = temp_dir("rehydrate_partial_compaction_kept_turns");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+    let m_a = ChatMessage::new("user", "Turn A");
+    let m_b = ChatMessage::new("assistant", "Turn B");
+    let m_c = ChatMessage::new("user", "Turn C (kept)");
+    let m_d = ChatMessage::new("assistant", "Turn D (kept)");
+    let m_e = ChatMessage::new("user", "Turn E (post-compaction)");
+    let m_sum = ChatMessage::new("system", "[Summary] Condensed A and B.");
+
+    // Intern prefix nodes via a helper trace so we have exact node hashes for A, B, and S.
+    let helper = TraceId::new_random();
+    for (step, msgs) in [
+        (1, vec![m_a.clone()]),
+        (2, vec![m_a.clone(), m_b.clone()]),
+        (3, vec![m_sum.clone()]),
+    ] {
+        db.ingest_span(Span {
+            trace_id: helper,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Llm,
+            start_ns: 100 * step as u64,
+            end_ns: 100 * step as u64 + 50,
+            step_index: step,
+            input_messages: msgs,
+            ..Span::default()
+        })
+        .unwrap();
+    }
+    let hspans = db.get_trace_spans(&helper).unwrap();
+    let hash_a = hspans.iter().find(|s| s.step_index == 1).unwrap().context_dag_head.unwrap();
+    let hash_b = hspans.iter().find(|s| s.step_index == 2).unwrap().context_dag_head.unwrap();
+    let stored_sum = hspans.iter().find(|s| s.step_index == 3).unwrap().context_dag_head.unwrap();
+    let unstored_sum = Hash256::of(b"summary_not_yet_stored_in_dag");
+
+    // (a) Summary IS stored, prompt is [A, B, C, D], only [A, B] compacted, no later prompt yet:
+    //     FULL_LOSSLESS, EXACT_LLM, and AT_TURN(3) must ALL return [A, B, C, D] (never dropping C, D!).
+    let tid_stored = TraceId::new_random();
+    let tid_stored_hex = tid_stored.to_hex();
+    db.ingest_span(Span {
+        trace_id: tid_stored,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        start_ns: 1_000,
+        end_ns: 2_000,
+        step_index: 1,
+        input_messages: vec![m_a.clone(), m_b.clone(), m_c.clone(), m_d.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    let pre_head_stored = db.get_trace_spans(&tid_stored).unwrap()[0]
+        .context_dag_head
+        .unwrap();
+    db.record_compaction_edge(CompactionEdge::new(
+        &tid_stored_hex,
+        "default",
+        1,
+        pre_head_stored.0,
+        vec![hash_a.0, hash_b.0],
+        stored_sum.0,
+        None,
+        120,
+        30,
+        2_500,
+        "sliding_window",
+        BTreeMap::new(),
+    ))
+    .unwrap();
+
+    for mode in [
+        RehydrateMode::FullLossless,
+        RehydrateMode::ExactLlmView,
+        RehydrateMode::AtTurn(3),
+    ] {
+        let res = db
+            .rehydrate_trajectory(&tid_stored_hex, "default", mode)
+            .unwrap();
+        let contents: Vec<&str> = res.turns.iter().map(|t| t.content.as_str()).collect();
+        assert_eq!(
+            contents,
+            vec!["Turn A", "Turn B", "Turn C (kept)", "Turn D (kept)"],
+            "partial compaction with no later prompt yet must preserve C and D in {mode:?}"
+        );
+    }
+
+    // Once a later prompt [S, C, D, E] arrives, FULL_LOSSLESS returns [A, B, C, D, E] and
+    // EXACT_LLM returns [S, C, D, E].
+    db.ingest_span(Span {
+        trace_id: tid_stored,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        start_ns: 3_000,
+        end_ns: 4_000,
+        step_index: 2,
+        input_messages: vec![m_sum.clone(), m_c.clone(), m_d.clone(), m_e.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    let after_full: Vec<String> = db
+        .rehydrate_trajectory(&tid_stored_hex, "default", RehydrateMode::FullLossless)
+        .unwrap()
+        .turns
+        .into_iter()
+        .map(|t| t.content)
+        .collect();
+    assert_eq!(
+        after_full,
+        vec![
+            "Turn A",
+            "Turn B",
+            "Turn C (kept)",
+            "Turn D (kept)",
+            "Turn E (post-compaction)",
+        ]
+    );
+    let after_exact: Vec<String> = db
+        .rehydrate_trajectory(&tid_stored_hex, "default", RehydrateMode::ExactLlmView)
+        .unwrap()
+        .turns
+        .into_iter()
+        .map(|t| t.content)
+        .collect();
+    assert_eq!(
+        after_exact,
+        vec![
+            "[Summary] Condensed A and B.",
+            "Turn C (kept)",
+            "Turn D (kept)",
+            "Turn E (post-compaction)",
+        ]
+    );
+
+    // (b) Summary is NOT stored in DAG yet, prompt is [A, B, C, D], only [A, B] compacted,
+    //     no later prompt yet: every mode returns [A, B, C, D].
+    let tid_unstored = TraceId::new_random();
+    let tid_unstored_hex = tid_unstored.to_hex();
+    db.ingest_span(Span {
+        trace_id: tid_unstored,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        start_ns: 1_000,
+        end_ns: 2_000,
+        step_index: 1,
+        input_messages: vec![m_a.clone(), m_b.clone(), m_c.clone(), m_d.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    let pre_head_unstored = db.get_trace_spans(&tid_unstored).unwrap()[0]
+        .context_dag_head
+        .unwrap();
+    db.record_compaction_edge(CompactionEdge::new(
+        &tid_unstored_hex,
+        "default",
+        1,
+        pre_head_unstored.0,
+        vec![hash_a.0, hash_b.0],
+        unstored_sum.0,
+        None,
+        120,
+        30,
+        2_500,
+        "sliding_window",
+        BTreeMap::new(),
+    ))
+    .unwrap();
+
+    for mode in [
+        RehydrateMode::FullLossless,
+        RehydrateMode::ExactLlmView,
+        RehydrateMode::AtTurn(3),
+    ] {
+        let res = db
+            .rehydrate_trajectory(&tid_unstored_hex, "default", mode)
+            .unwrap();
+        let contents: Vec<&str> = res.turns.iter().map(|t| t.content.as_str()).collect();
+        assert_eq!(
+            contents,
+            vec!["Turn A", "Turn B", "Turn C (kept)", "Turn D (kept)"],
+            "partial compaction with unstored summary and no later prompt yet must return all four turns in {mode:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_rehydrate_helper_call_in_same_trace_does_not_displace_main_conversation() {
+    use trajectdb::{DbConfig, Span, SpanKind, TraceId, TrajectDb};
+
+    let dir = temp_dir("rehydrate_helper_call_no_displace");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+    let sys = ChatMessage::new("system", "You are a main coding assistant.");
+    let u1 = ChatMessage::new("user", "Inspect storage layer.");
+    let a1 = ChatMessage::new("assistant", "Storage layer inspected.");
+    let summary = ChatMessage::new("system", "[Summary] Inspected storage layer.");
+    let u2 = ChatMessage::new("user", "Now inspect query planner.");
+    let a2 = ChatMessage::new("assistant", "Query planner inspected.");
+    let u3 = ChatMessage::new("user", "Summarize findings.");
+    let title_sys = ChatMessage::new("system", "Generate a concise 3-word conversation title.");
+    let title_u = ChatMessage::new("user", "Conversation topic: storage and query planner.");
+
+    // Helper trace to intern individual node hashes cleanly.
+    let intern = TraceId::new_random();
+    for (step, msgs) in [
+        (1, vec![sys.clone()]),
+        (2, vec![sys.clone(), u1.clone()]),
+        (3, vec![summary.clone()]),
+    ] {
+        db.ingest_span(Span {
+            trace_id: intern,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Llm,
+            start_ns: 100 * step as u64,
+            end_ns: 100 * step as u64 + 50,
+            step_index: step,
+            input_messages: msgs,
+            ..Span::default()
+        })
+        .unwrap();
+    }
+    let ispans = db.get_trace_spans(&intern).unwrap();
+    let h_sys = ispans.iter().find(|s| s.step_index == 1).unwrap().context_dag_head.unwrap();
+    let h_u1 = ispans.iter().find(|s| s.step_index == 2).unwrap().context_dag_head.unwrap();
+    let h_sum = ispans.iter().find(|s| s.step_index == 3).unwrap().context_dag_head.unwrap();
+
+    // Case (a): Main conversation continues after compaction (`[summary, u2, a2, u3]`), followed
+    // by a side helper LLM call (title generator) in the EXACT SAME trace.
+    let tid_a = TraceId::new_random();
+    let tid_a_hex = tid_a.to_hex();
+    db.ingest_span(Span {
+        trace_id: tid_a,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "main_pre".into(),
+        start_ns: 1_000,
+        end_ns: 1_500,
+        step_index: 1,
+        input_messages: vec![sys.clone(), u1.clone(), a1.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    let pre_head_a = db.get_trace_spans(&tid_a).unwrap()[0].context_dag_head.unwrap();
+
+    db.ingest_span(Span {
+        trace_id: tid_a,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "main_post_1".into(),
+        start_ns: 2_000,
+        end_ns: 2_500,
+        step_index: 2,
+        input_messages: vec![summary.clone(), u2.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    let post1_head_a = db
+        .get_trace_spans(&tid_a)
+        .unwrap()
+        .iter()
+        .find(|s| s.step_index == 2)
+        .unwrap()
+        .context_dag_head
+        .unwrap();
+
+    db.record_compaction_edge(CompactionEdge::new(
+        &tid_a_hex,
+        "default",
+        1,
+        pre_head_a.0,
+        vec![h_sys.0, h_u1.0, pre_head_a.0],
+        h_sum.0,
+        Some(post1_head_a.0),
+        120,
+        30,
+        1_800,
+        "summary",
+        BTreeMap::new(),
+    ))
+    .unwrap();
+    db.record_compaction_trace_head(&tid_a_hex, "default", post1_head_a.0)
+        .unwrap();
+
+    db.ingest_span(Span {
+        trace_id: tid_a,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "main_post_2".into(),
+        start_ns: 3_000,
+        end_ns: 3_500,
+        step_index: 3,
+        input_messages: vec![summary.clone(), u2.clone(), a2.clone(), u3.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+
+    // Side helper call (title generator) arrives LAST in the same trace!
+    db.ingest_span(Span {
+        trace_id: tid_a,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "helper_generate_title".into(),
+        start_ns: 4_000,
+        end_ns: 4_500,
+        step_index: 4,
+        input_messages: vec![title_sys.clone(), title_u.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+
+    let full_a: Vec<String> = db
+        .rehydrate_trajectory(&tid_a_hex, "default", RehydrateMode::FullLossless)
+        .unwrap()
+        .turns
+        .into_iter()
+        .map(|t| t.content)
+        .collect();
+    assert_eq!(
+        full_a,
+        vec![
+            "You are a main coding assistant.",
+            "Inspect storage layer.",
+            "Storage layer inspected.",
+            "Now inspect query planner.",
+            "Query planner inspected.",
+            "Summarize findings.",
+        ],
+        "helper title call in same trace must NOT displace main conversation in FULL_LOSSLESS"
+    );
+    let exact_a: Vec<String> = db
+        .rehydrate_trajectory(&tid_a_hex, "default", RehydrateMode::ExactLlmView)
+        .unwrap()
+        .turns
+        .into_iter()
+        .map(|t| t.content)
+        .collect();
+    assert_eq!(
+        exact_a,
+        vec![
+            "[Summary] Inspected storage layer.",
+            "Now inspect query planner.",
+            "Query planner inspected.",
+            "Summarize findings.",
+        ],
+        "helper title call in same trace must NOT displace main conversation in EXACT_LLM"
+    );
+
+    // Case (b): Only `post1_head` recorded (no further main turns yet), then helper title call
+    // arrives in the same trace: must keep `[summary, u2]`, never switch to the title call!
+    let tid_b = TraceId::new_random();
+    let tid_b_hex = tid_b.to_hex();
+    db.ingest_span(Span {
+        trace_id: tid_b,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "main_pre".into(),
+        start_ns: 1_000,
+        end_ns: 1_500,
+        step_index: 1,
+        input_messages: vec![sys.clone(), u1.clone(), a1.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    db.ingest_span(Span {
+        trace_id: tid_b,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "main_post_1".into(),
+        start_ns: 2_000,
+        end_ns: 2_500,
+        step_index: 2,
+        input_messages: vec![summary.clone(), u2.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    let spans_b = db.get_trace_spans(&tid_b).unwrap();
+    let pre_b = spans_b.iter().find(|s| s.step_index == 1).unwrap().context_dag_head.unwrap();
+    let post1_b = spans_b.iter().find(|s| s.step_index == 2).unwrap().context_dag_head.unwrap();
+    db.record_compaction_edge(CompactionEdge::new(
+        &tid_b_hex,
+        "default",
+        1,
+        pre_b.0,
+        vec![h_sys.0, h_u1.0, pre_b.0],
+        h_sum.0,
+        Some(post1_b.0),
+        120,
+        30,
+        1_800,
+        "summary",
+        BTreeMap::new(),
+    ))
+    .unwrap();
+    db.record_compaction_trace_head(&tid_b_hex, "default", post1_b.0)
+        .unwrap();
+    db.ingest_span(Span {
+        trace_id: tid_b,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "helper_generate_title".into(),
+        start_ns: 3_000,
+        end_ns: 3_500,
+        step_index: 3,
+        input_messages: vec![title_sys.clone(), title_u.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    let exact_b: Vec<String> = db
+        .rehydrate_trajectory(&tid_b_hex, "default", RehydrateMode::ExactLlmView)
+        .unwrap()
+        .turns
+        .into_iter()
+        .map(|t| t.content)
+        .collect();
+    assert_eq!(
+        exact_b,
+        vec![
+            "[Summary] Inspected storage layer.",
+            "Now inspect query planner.",
+        ],
+        "helper call must not override recorded post-compaction head"
+    );
+
+    // Case (c): Detached post-compaction sharing system prompt `[sys, u2, a2]`, followed by a
+    // helper title call with a different system prompt `[title_sys, title_u]`: main conversation
+    // sharing the `sys` root must win over the unrelated helper call!
+    let tid_c = TraceId::new_random();
+    let tid_c_hex = tid_c.to_hex();
+    db.ingest_span(Span {
+        trace_id: tid_c,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "main_pre".into(),
+        start_ns: 1_000,
+        end_ns: 1_500,
+        step_index: 1,
+        input_messages: vec![sys.clone(), u1.clone(), a1.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    let pre_c = db.get_trace_spans(&tid_c).unwrap()[0].context_dag_head.unwrap();
+    db.record_compaction_edge(CompactionEdge::new(
+        &tid_c_hex,
+        "default",
+        1,
+        pre_c.0,
+        vec![h_sys.0, h_u1.0, pre_c.0],
+        h_sum.0,
+        None,
+        120,
+        30,
+        1_800,
+        "summary",
+        BTreeMap::new(),
+    ))
+    .unwrap();
+    db.record_compaction_trace_head(&tid_c_hex, "default", h_sum.0)
+        .unwrap();
+    db.ingest_span(Span {
+        trace_id: tid_c,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "main_detached_post".into(),
+        start_ns: 2_000,
+        end_ns: 2_500,
+        step_index: 2,
+        input_messages: vec![sys.clone(), u2.clone(), a2.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    db.ingest_span(Span {
+        trace_id: tid_c,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "helper_generate_title".into(),
+        start_ns: 3_000,
+        end_ns: 3_500,
+        step_index: 3,
+        input_messages: vec![title_sys, title_u],
+        ..Span::default()
+    })
+    .unwrap();
+    let full_c: Vec<String> = db
+        .rehydrate_trajectory(&tid_c_hex, "default", RehydrateMode::FullLossless)
+        .unwrap()
+        .turns
+        .into_iter()
+        .map(|t| t.content)
+        .collect();
+    assert_eq!(
+        full_c,
+        vec![
+            "You are a main coding assistant.",
+            "Inspect storage layer.",
+            "Storage layer inspected.",
+            "Now inspect query planner.",
+            "Query planner inspected.",
+        ],
+        "detached post-compaction main conversation sharing system prompt must win over helper call"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_rehydrate_summary_never_stored_as_message_returns_compacted_turns_or_errors() {
+    use trajectdb::{DbConfig, Span, SpanKind, TraceId, TrajectDb};
+
+    let dir = temp_dir("rehydrate_unstored_summary_message");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let tid = TraceId::new_random();
+    let tid_hex = tid.to_hex();
+
+    let pre_u = ChatMessage::new("user", "Pre-compaction user turn.");
+    let pre_a = ChatMessage::new("assistant", "Pre-compaction assistant turn.");
+    let post_u = ChatMessage::new("user", "Post-compaction user turn.");
+    let post_a = ChatMessage::new("assistant", "Post-compaction assistant turn.");
+
+    db.ingest_span(Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "pre_turns".into(),
+        start_ns: 1_000,
+        end_ns: 2_000,
+        step_index: 1,
+        input_messages: vec![pre_u.clone(), pre_a.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    let pre_head = db.get_trace_spans(&tid).unwrap()[0].context_dag_head.unwrap();
+
+    let helper = TraceId::new_random();
+    db.ingest_span(Span {
+        trace_id: helper,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        start_ns: 1_100,
+        end_ns: 1_200,
+        step_index: 1,
+        input_messages: vec![pre_u.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    let pre_u_hash = db.get_trace_spans(&helper).unwrap()[0]
+        .context_dag_head
+        .unwrap();
+
+    // Summary hash is NEVER interned as a DAG message node!
+    let unstored_summary_hash = Hash256::of(b"external_summary_never_stored_as_dag_message");
+    db.record_compaction_edge(CompactionEdge::new(
+        &tid_hex,
+        "default",
+        1,
+        pre_head.0,
+        vec![pre_u_hash.0, pre_head.0],
+        unstored_summary_hash.0,
+        None,
+        80,
+        20,
+        2_500,
+        "external_summary",
+        BTreeMap::new(),
+    ))
+    .unwrap();
+
+    // Post-compaction prompts arrive detached (since the summary was never stored in messages).
+    db.ingest_span(Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "post_turns".into(),
+        start_ns: 3_000,
+        end_ns: 4_000,
+        step_index: 2,
+        input_messages: vec![post_u, post_a],
+        ..Span::default()
+    })
+    .unwrap();
+
+    // FULL_LOSSLESS must return ALL 4 turns (both compacted turns + both post-compaction turns),
+    // never silently dropping the compacted turns!
+    let full = db
+        .rehydrate_trajectory(&tid_hex, "default", RehydrateMode::FullLossless)
+        .unwrap();
+    let full_contents: Vec<&str> = full.turns.iter().map(|t| t.content.as_str()).collect();
+    assert_eq!(
+        full_contents,
+        vec![
+            "Pre-compaction user turn.",
+            "Pre-compaction assistant turn.",
+            "Post-compaction user turn.",
+            "Post-compaction assistant turn.",
+        ],
+        "FULL_LOSSLESS must return compacted turns even when summary was never stored as a DAG message"
+    );
+    assert_eq!(full.compactions_traversed, 1);
+    assert_eq!(full.boundaries.len(), 1);
+
+    // AT_TURN for pre-compaction turns must return the compacted pre-compaction turns cleanly.
+    let at_1 = db
+        .rehydrate_trajectory(&tid_hex, "default", RehydrateMode::AtTurn(1))
+        .unwrap();
+    let at_1_contents: Vec<&str> = at_1.turns.iter().map(|t| t.content.as_str()).collect();
+    assert_eq!(
+        at_1_contents,
+        vec!["Pre-compaction user turn.", "Pre-compaction assistant turn."]
+    );
+
+    // EXACT_LLM shows the prompt without the summary, and never a stand-in for it.
+    let exact = db
+        .rehydrate_trajectory(&tid_hex, "default", RehydrateMode::ExactLlmView)
+        .unwrap();
+    let exact_contents: Vec<&str> = exact.turns.iter().map(|t| t.content.as_str()).collect();
+    assert_eq!(
+        exact_contents,
+        vec!["Post-compaction user turn.", "Post-compaction assistant turn."]
+    );
+    assert_eq!(exact.original_uncompacted_tokens, full.original_uncompacted_tokens);
+
+    // Later turns stay readable by number.
+    let at_2 = db
+        .rehydrate_trajectory(&tid_hex, "default", RehydrateMode::AtTurn(2))
+        .unwrap();
+    let at_2_contents: Vec<&str> = at_2.turns.iter().map(|t| t.content.as_str()).collect();
+    assert_eq!(at_2_contents, vec!["Post-compaction user turn."]);
+    assert_eq!(at_2.turns[0].original_turn_index, Some(2));
+
+    let _ = fs::remove_dir_all(&dir);
+}

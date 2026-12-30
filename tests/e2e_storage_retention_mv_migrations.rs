@@ -1971,6 +1971,7 @@ fn custom_table_mv_rollback_update_reupgrade_no_inflation() {
     if let JsonValue::Object(ref mut obj) = mparsed {
         obj.remove("update_seq_tracking");
         obj.remove("update_seq_ranges");
+        obj.remove("payload_crc32c");
     }
     fs::write(&manifest_path, mparsed.to_canonical_string()).unwrap();
 

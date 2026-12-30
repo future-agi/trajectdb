@@ -349,6 +349,14 @@ fn mark_span(roots: &mut MerkleRoots, span: &Span) -> Result<()> {
     Ok(())
 }
 
+/// `true` when VACUUM can never free payloads of this store, so queueing them is useless. The
+/// other reasons to defer a VACUUM end by themselves and must not keep payloads out of the queue.
+pub(super) fn packs_are_never_reclaimed(db: &DbInner) -> bool {
+    // These immutable packs are shared across writers, outside the
+    // segment manifest CAS. Local roots cannot authorize their deletion.
+    db.merkle.read_handle().has_remote_store()
+}
+
 fn mark_track(roots: &mut MerkleRoots, track: &MediaTrack) {
     roots.chunks.extend(track.last_keyframe_hash);
     for chunk in &track.chunks {
@@ -675,6 +683,31 @@ pub(super) struct WalPurges {
     traces: HashMap<TraceId, u64>,
 }
 
+/// Keep only the address of each value whose list of parts is damaged. The parts are not known
+/// then, and the pack that holds the list cannot be swept. A purge that a snapshot install needs,
+/// or its WAL replay, must not stop there, because the install is what repairs the replica.
+///
+/// An I/O error counts as damage when a second read fails too, as in the comparison of an install.
+fn drop_unreadable_manifests(merkle: &MerkleDagStore, roots: &mut MerkleRoots) {
+    let MerkleRoots { manifests, chunks, .. } = roots;
+    manifests.retain(|&hash| {
+        let read = match merkle.read_blob(hash) {
+            Err(DbError::Io(_)) => merkle.read_blob(hash),
+            read => read,
+        };
+        match read {
+            Err(err @ (DbError::Corruption(_) | DbError::Codec(_) | DbError::Io(_))) => {
+                eprintln!(
+                    "[trajectdb] snapshot install purges a trace with an unreadable long attribute value ({err}); its parts stay in the pack files"
+                );
+                chunks.insert(hash);
+                false
+            }
+            _ => true,
+        }
+    });
+}
+
 #[derive(Default)]
 struct PayloadPurge {
     roots: MerkleRoots,
@@ -892,7 +925,22 @@ impl MerklePurgeTarget<'_> {
             extra_links.and_then(|e| e.exclusive_traces),
         );
         let assets = lsm.media_assets_for_purge()?;
-        let all_tracks = lsm.all_media_tracks()?;
+        // An erasure of one trace needs the tracks and frames of that trace, and the tracks that
+        // its log record names. The stored version of each is what the filters below look at.
+        let one_trace = match self {
+            Self::Trace(tid) => Some(HashSet::from([tid])),
+            Self::User(_) => None,
+        };
+        let candidate_tracks = match &one_trace {
+            Some(trace) => lsm.trace_linked_tracks(
+                trace,
+                planned_media_keys
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|key| key.strip_prefix("20:")),
+            )?,
+            None => lsm.all_media_tracks()?,
+        };
         let mut removed = Vec::new();
         let mut kept = HashSet::new();
         for (asset_ck, a, version) in &assets {
@@ -923,7 +971,7 @@ impl MerklePurgeTarget<'_> {
             }
         }
         let mut tracks = Vec::new();
-        for t in &all_tracks {
+        for t in &candidate_tracks {
             let track_ck = format!("20:{}", t.lsm_key());
             let kept_by_filter = key_filter.is_overlay_protected(lsm, &track_ck);
             let written_after = recovery.is_some_and(|r| {
@@ -944,8 +992,11 @@ impl MerklePurgeTarget<'_> {
             mark_track(&mut purge.roots, track);
         }
         if include_trace_linked {
-            let frames: Vec<_> = lsm
-                .all_sensor_frames()?
+            let candidate_frames = match &one_trace {
+                Some(trace) => lsm.trace_linked_frames(trace)?,
+                None => lsm.all_sensor_frames()?,
+            };
+            let frames: Vec<_> = candidate_frames
                 .into_iter()
                 .filter(|f| !f.modal_blob_refs.is_empty())
                 .collect();
@@ -1053,6 +1104,9 @@ impl MerklePurgeTarget<'_> {
         let edge_before = recovery.map(|r| r.cursor);
         if let Some(owner) = &edge_owner {
             purge.roots.chunks.extend(merkle.edge_owner_hashes(owner, edge_before));
+        }
+        if !matches!(key_filter, PurgeKeyFilter::All) {
+            drop_unreadable_manifests(merkle, &mut purge.roots);
         }
         merkle.queue_purge(
             purge.roots,
@@ -1339,9 +1393,7 @@ impl TrajectDb {
             Some("deferred_detached")
         } else if self.branches.branch_count() != 0 {
             Some("deferred_branch")
-        } else if db.merkle.read_handle().has_remote_store() {
-            // These immutable packs are shared across writers, outside the
-            // segment manifest CAS. Local roots cannot authorize their deletion.
+        } else if packs_are_never_reclaimed(db) {
             Some("deferred_remote")
         } else {
             None
@@ -1942,6 +1994,27 @@ impl TrajectDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A list of parts that cannot be read twice, as on a bad disk sector, must not stop the purge
+    /// of an install. One failed read can have a passing cause, so the parts are then still purged.
+    #[test]
+    fn a_value_list_is_given_up_after_a_second_failed_read() {
+        let dir = std::env::temp_dir().join(format!("purge_manifest_{}", SpanId::new_random()));
+        let mut store = MerkleDagStore::open(dir.join("chunks")).unwrap();
+        let hash = store.put_blob_fastcdc_large(&[b'v'; 4096]).unwrap().blob_hash;
+        for (failing_reads, readable) in [(0, true), (1, true), (2, false)] {
+            let mut roots = MerkleRoots::default();
+            roots.manifests.insert(hash);
+            crate::storage::merkle_dag::test_fail_chunk_reads(failing_reads);
+            drop_unreadable_manifests(&store, &mut roots);
+            let left = crate::storage::merkle_dag::test_fail_chunk_reads(0);
+            assert_eq!(left, 0, "{failing_reads} failing reads");
+            let kept = (roots.manifests.contains(&hash), roots.chunks.contains(&hash));
+            assert_eq!(kept, (readable, !readable), "{failing_reads} failing reads");
+        }
+        drop(store);
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn unrelated_wal_pages_and_validated_compactions_do_not_rescan() {
@@ -2829,6 +2902,109 @@ mod tests {
         );
         assert!(db.media_acl.has_entry(&shared_asset.blob_hash.to_hex()));
         assert!(db.media_acl.has_entry(&bob_asset.blob_hash.to_hex()));
+
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn trace_replay_reads_only_tracks_and_frames_of_the_trace() {
+        const OTHERS: usize = 2_000;
+        let dir = std::env::temp_dir().join(format!("payload_trace_replay_{}", SpanId::new_random()));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let json = |text: String| crate::codec::json::parse(&text).unwrap();
+        let track = |id: &str, tid: TraceId, start_ns: u64| {
+            let hex = tid.to_hex();
+            let mut track = MediaTrack::from_json(&json(format!(
+                r#"{{"track_id":"{id}","user_id":"u","trace_id":"{hex}","start_ns":{start_ns}}}"#
+            )))
+            .unwrap();
+            track.last_keyframe_hash = Some(Hash256::of(id.as_bytes()));
+            track
+        };
+        let frame = |id: &str, tid: TraceId| {
+            let hex = tid.to_hex();
+            let mut frame = SensorFrame::from_json(&json(format!(
+                r#"{{"frame_id":"{id}","embodiment_id":"arm","episode_id":"ep","trace_id":"{hex}","step_index":0,"timestamp_ns":1}}"#
+            )))
+            .unwrap();
+            frame.modal_blob_refs = [("rgb".into(), Hash256::of(id.as_bytes()))].into();
+            frame
+        };
+        let (target, other) = (TraceId::new_random(), TraceId::new_random());
+        {
+            let mut inner = db.inner.write().unwrap();
+            let lsm = &mut inner.eval_lsm;
+            for n in 0..OTHERS {
+                let tid = TraceId::new_random();
+                lsm.put_media_track(&track(&format!("other-track-{n}"), tid, 1)).unwrap();
+                lsm.put_sensor_frame(&frame(&format!("other-frame-{n}"), tid)).unwrap();
+            }
+            let mut wanted = track("track", target, 1);
+            wanted.chunks = vec![
+                crate::multimodal::MediaChunkRef::from_json(&json(format!(
+                    r#"{{"chunk_index":0,"start_ms":0,"end_ms":20,"encoding":"RAW","blob_hash":"{}"}}"#,
+                    Hash256::of(b"chunk").to_hex()
+                )))
+                .unwrap(),
+            ];
+            lsm.put_media_track(&wanted).unwrap();
+            lsm.put_sensor_frame(&frame("frame", target)).unwrap();
+            // The stored version of this track belongs to the other trace. A late older version
+            // that names the target does not change that.
+            let later = now_unix_nanos() + 3_600_000_000_000;
+            lsm.put_media_track(&track("moved", other, later)).unwrap();
+            lsm.flush().unwrap();
+        }
+        // The first erasure reads every record and remembers which trace each one names.
+        let decodes = crate::storage::eval_lsm::linked_record_decodes;
+        let start = decodes();
+        db.purge_trace(&TraceId::new_random()).unwrap();
+        let first = decodes() - start;
+        assert!(first >= 2 * OTHERS, "{first}");
+        db.inner.write().unwrap().eval_lsm.put_media_track(&track("moved", target, 1)).unwrap();
+
+        let start = decodes();
+        db.purge_trace(&target).unwrap();
+        let read = decodes() - start;
+        assert!(read < 20, "{read} records read, but the trace has one track and one frame");
+        let erased = |name: &str| {
+            let hash = Hash256::of(name.as_bytes());
+            db.inner.read().unwrap().merkle.payload_erased(&hash)
+        };
+        for name in ["track", "chunk", "frame"] {
+            assert!(erased(name), "{name}");
+        }
+        for name in ["moved", "other-track-0", "other-frame-0"] {
+            assert!(!erased(name), "{name}");
+        }
+
+        // A log record can name a track whose stored version has another trace. It is erased, too.
+        let planned = HashSet::from(["20:other-track-7".to_string(), "20:absent".to_string()]);
+        let no_spans = HashSet::new();
+        {
+            let mut inner = db.inner.write().unwrap();
+            let DbInner { eval_lsm, merkle, .. } = &mut *inner;
+            MerklePurgeTarget::Trace(TraceId::new_random())
+                .replay(
+                    None,
+                    eval_lsm,
+                    merkle,
+                    &db.media_acl,
+                    now_unix_nanos(),
+                    None,
+                    PurgeKeyFilter::All,
+                    true,
+                    Some(MerkleExtraLinks {
+                        exclusive_traces: None,
+                        erased_spans: &no_spans,
+                        planned_media_keys: Some(&planned),
+                    }),
+                )
+                .unwrap();
+        }
+        assert!(erased("other-track-7"));
+        assert!(!erased("other-track-8"));
 
         drop(db);
         fs::remove_dir_all(dir).unwrap();

@@ -31,6 +31,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -40,6 +41,7 @@ use crate::codec::varint;
 use crate::crypto::aead::KeyRing;
 use crate::crypto::crc32c::{crc32c, crc32c_append};
 use crate::error::{DbError, Result};
+use crate::storage::custom_tables::{CtMemGuard, ct_query_check};
 use crate::storage::object_store::{ByteRange, ObjectStore, plan_coalesced_ranges};
 
 // ── Wire Format Constants & Safety Caps ──────────────────────────────────────────────────────────
@@ -154,6 +156,12 @@ const MAX_DOC_BITSET_CHUNKS: usize = 1_000_000;
 pub const TIER0_MIN_DF: u32 = 16;
 /// Number of sorted cold terms per Tier-1 front-coded dictionary block.
 pub const TIER1_BLOCK_TERMS: usize = 256;
+/// Number of Tier-1 dictionary blocks a term expansion reads and holds at a time (65,536 terms).
+const EXPAND_GROUP_BLOCKS: usize = 256;
+/// Number of expanded terms a wildcard union, bitmap expression, or lazy cursor merge holds at a time.
+const EXPAND_BATCH_TERMS: usize = 65_536;
+/// Number of Section 4 posting bytes a wildcard union or bitmap expression holds at a time.
+const EXPAND_BATCH_POSTING_BYTES: u64 = 8 * 1024 * 1024;
 /// Number of sorted documents per Section 4/5 BP128 posting/position block.
 pub const POSTING_BLOCK_SIZE: usize = 128;
 /// Number of 128-doc blocks grouped into a Section 4/5 Zstd superblock (`2,048` docs/frame).
@@ -6903,6 +6911,33 @@ fn normalize_row_ranges(ranges: &[(u32, u32)], row_count: u32) -> Vec<(u32, u32)
     out
 }
 
+/// Most separate evaluations one multi-range count of a compound query may run.
+const MAX_COUNT_WINDOWS: usize = 8;
+
+/// Whether `row` lies in one of the sorted, disjoint, half-open `norm` ranges.
+fn row_in_ranges(norm: &[(u32, u32)], row: u32) -> bool {
+    let next = norm.partition_point(|&(lo, _)| lo <= row);
+    next > 0 && row < norm[next - 1].1
+}
+
+/// Split sorted, disjoint ranges into at most `max_windows` runs of neighbors, cutting at the
+/// widest gaps so that the spans of the runs cover as few unrequested rows as possible.
+fn split_at_widest_gaps(norm: &[(u32, u32)], max_windows: usize) -> Vec<&[(u32, u32)]> {
+    let mut cuts: Vec<usize> = (1..norm.len()).collect();
+    cuts.sort_by_key(|&i| std::cmp::Reverse(norm[i].0 - norm[i - 1].1));
+    cuts.truncate(max_windows.saturating_sub(1));
+    cuts.sort_unstable();
+    let mut windows = Vec::with_capacity(cuts.len() + 1);
+    let mut start = 0usize;
+    for cut in cuts.into_iter().chain([norm.len()]) {
+        if cut > start {
+            windows.push(&norm[start..cut]);
+            start = cut;
+        }
+    }
+    windows
+}
+
 /// Fill `out_words[..n_words]` with the exact bitmask of `norm_ranges ∩ [chunk_start, chunk_start + chunk_docs)`.
 fn fill_chunk_range_mask(
     norm_ranges: &[(u32, u32)],
@@ -8371,6 +8406,16 @@ pub fn write_ctidx_file<S: AsRef<str>>(
 }
 
 fn save_atomic_bytes(path: &Path, data: &[u8]) -> Result<()> {
+    save_atomic_bytes_with(path, data, |dir| crate::storage::kernel_io::sync_dir(dir))
+}
+
+/// [`save_atomic_bytes`] with the directory flush passed in. A failed flush is returned: the new
+/// file is in place but may not survive a power loss, so the write must not count as durable.
+fn save_atomic_bytes_with(
+    path: &Path,
+    data: &[u8],
+    sync_dir: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -8394,7 +8439,7 @@ fn save_atomic_bytes(path: &Path, data: &[u8]) -> Result<()> {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    let _ = crate::storage::kernel_io::sync_dir(dir_path);
+    sync_dir(dir_path)?;
     Ok(())
 }
 
@@ -8802,6 +8847,23 @@ type FacetSketchPlan<'a> = (
     Vec<ByteRange>,
 );
 type WeightedTermEntry = (DictTermEntry, f64, Option<u32>);
+
+/// Receives the dictionary terms of a wildcard expansion one by one; `Break` ends the walk.
+type TermSink<'a> = dyn FnMut(&DictTermEntry) -> Result<ControlFlow<()>> + 'a;
+
+/// Every dictionary term of a wildcard expansion, with its reservation on the query memory budget.
+/// `mem` must live as long as the entries are in use.
+struct ExpandedTerms {
+    entries: Vec<DictTermEntry>,
+    mem: CtMemGuard,
+}
+
+/// Rows of a wildcard union: the terms themselves while they fit in one batch, otherwise the bitmap
+/// of all matching rows relative to the start of the row range.
+enum ExpandedRows {
+    Entries(Vec<DictTermEntry>),
+    Bitmap(Vec<u64>),
+}
 
 impl CtTextIndexReader {
     /// Update the local file path metadata after an O(1) parent table directory rename
@@ -9626,21 +9688,12 @@ impl CtTextIndexReader {
                 verify_stream_file_crc(&mut f, len)
             }
             CtIndexSource::ObjectStore { key, store, .. } => {
-                let buf = store.get(key)?;
-                if buf.len() as u64 != self.header.file_len {
-                    return Err(DbError::Corruption(
-                        "CTIX1 remote object length mismatch".into(),
-                    ));
-                }
-                let stored =
-                    u32::from_le_bytes(buf[buf.len() - 8..buf.len() - 4].try_into().unwrap());
-                let computed = crc32c(&buf[..buf.len() - 8]);
-                if stored != computed {
-                    return Err(DbError::Corruption(format!(
-                        "CTIX1 remote CRC32C mismatch (stored={stored:#010x}, computed={computed:#010x})"
-                    )));
-                }
-                Ok(())
+                verify_remote_object_crc(
+                    store.as_ref(),
+                    key,
+                    self.header.file_len,
+                    REMOTE_CRC_CHUNK_BYTES,
+                )
             }
         }
     }
@@ -9928,24 +9981,15 @@ impl CtTextIndexReader {
                 }
                 Ok(None)
             }
-            CtTextQuery::Prefix(p) => {
-                let expanded = self.expand_prefix_terms(p)?;
-                self.facet_counts_for_expanded(col, &expanded)
-            }
-            CtTextQuery::Suffix(s) => {
-                let expanded = self.expand_suffix_or_infix_terms(s, true)?;
-                self.facet_counts_for_expanded(col, &expanded)
-            }
-            CtTextQuery::Infix(s) => {
-                let expanded = self.expand_suffix_or_infix_terms(s, false)?;
-                self.facet_counts_for_expanded(col, &expanded)
-            }
-            CtTextQuery::TokenRegex(pat) => {
-                let expanded = self.expand_regex_terms(pat)?;
-                self.facet_counts_for_expanded(col, &expanded)
-            }
-            CtTextQuery::Fuzzy { term, max_edits } => {
-                let expanded = self.expand_fuzzy_terms(term, *max_edits)?;
+            CtTextQuery::Prefix(_)
+            | CtTextQuery::Suffix(_)
+            | CtTextQuery::Infix(_)
+            | CtTextQuery::TokenRegex(_)
+            | CtTextQuery::Fuzzy { .. } => {
+                // Only an expansion to at most one term can be answered from its histogram.
+                let Some(expanded) = self.collect_expanded_up_to(q, 1)? else {
+                    return Ok(None);
+                };
                 self.facet_counts_for_expanded(col, &expanded)
             }
             _ => Ok(None),
@@ -10557,26 +10601,89 @@ impl CtTextIndexReader {
     }
 
     // ── Term Expansion (Prefix / Suffix / Infix / TokenRegex / Fuzzy) ──
+    //
+    // The `expand_*` functions walk the dictionary (Tier-0 first, then Tier-1 in key order) and pass
+    // each matching term to a sink, so a caller holds only the terms it keeps.
 
-    fn expand_prefix_terms(&self, prefix_raw: &str) -> Result<Vec<DictTermEntry>> {
-        let prefix = normalize_query_lower(prefix_raw);
-        if prefix.is_empty() {
-            return self.expand_all_terms();
-        }
-        let pb = prefix.as_bytes();
-        let mut out = Vec::new();
-        // Tier-0: binary search + contiguous prefix scan (0 GETs!).
-        let start0 = self.tier0.partition_point(|e| e.term.as_bytes() < pb);
-        for e in &self.tier0[start0..] {
-            if e.term.as_bytes().starts_with(pb) {
-                if !is_bigram_key(&e.term) {
-                    out.push(e.clone());
-                }
-            } else {
-                break;
+    /// Pass the `entries` that `accept` takes to `sink` until the sink ends the walk.
+    fn visit_accepted_terms<'e>(
+        entries: impl IntoIterator<Item = &'e DictTermEntry>,
+        accept: impl Fn(&DictTermEntry) -> bool,
+        sink: &mut TermSink<'_>,
+    ) -> Result<ControlFlow<()>> {
+        for e in entries {
+            if accept(e) && sink(e)?.is_break() {
+                return Ok(ControlFlow::Break(()));
             }
         }
-        // Tier-1: binary search Sparse Anchors + char_mask/len prune -> 1 coalesced GET!
+        Ok(ControlFlow::Continue(()))
+    }
+
+    /// Walk Tier-0 `entries` in RAM (0 GETs!), leaving out synthetic hot-bigram keys.
+    fn visit_tier0_terms(
+        entries: &[DictTermEntry],
+        accept: impl Fn(&DictTermEntry) -> bool,
+        sink: &mut TermSink<'_>,
+    ) -> Result<ControlFlow<()>> {
+        for group in entries.chunks(EXPAND_GROUP_BLOCKS * TIER1_BLOCK_TERMS) {
+            ct_query_check()?;
+            let walk =
+                Self::visit_accepted_terms(group, |e| !is_bigram_key(&e.term) && accept(e), sink)?;
+            if walk.is_break() {
+                return Ok(walk);
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    /// Read the Tier-1 `block_indices` in groups of [`EXPAND_GROUP_BLOCKS`] (1 coalesced GET each)
+    /// and pass each block to `visit` in order. A group is dropped before the next one is read.
+    fn visit_tier1_blocks(
+        &self,
+        block_indices: &[u32],
+        mut visit: impl FnMut(u32, &[DictTermEntry]) -> Result<ControlFlow<()>>,
+    ) -> Result<ControlFlow<()>> {
+        for group in block_indices.chunks(EXPAND_GROUP_BLOCKS) {
+            ct_query_check()?;
+            let blocks = self.fetch_tier1_blocks(group)?;
+            for (&bidx, blk) in group.iter().zip(&blocks) {
+                if visit(bidx, blk)?.is_break() {
+                    return Ok(ControlFlow::Break(()));
+                }
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    fn visit_tier1_terms(
+        &self,
+        block_indices: &[u32],
+        accept: impl Fn(&DictTermEntry) -> bool,
+        sink: &mut TermSink<'_>,
+    ) -> Result<ControlFlow<()>> {
+        self.visit_tier1_blocks(block_indices, |_, blk| {
+            Self::visit_accepted_terms(blk, &accept, sink)
+        })
+    }
+
+    fn expand_prefix_terms(
+        &self,
+        prefix_raw: &str,
+        sink: &mut TermSink<'_>,
+    ) -> Result<ControlFlow<()>> {
+        let prefix = normalize_query_lower(prefix_raw);
+        if prefix.is_empty() {
+            return self.expand_all_terms(sink);
+        }
+        let pb = prefix.as_bytes();
+        let has_prefix = |e: &DictTermEntry| e.term.as_bytes().starts_with(pb);
+        // Tier-0: binary search for the contiguous prefix range (0 GETs!).
+        let start0 = self.tier0.partition_point(|e| e.term.as_bytes() < pb);
+        let end0 = start0 + self.tier0[start0..].partition_point(has_prefix);
+        if Self::visit_tier0_terms(&self.tier0[start0..end0], |_| true, sink)?.is_break() {
+            return Ok(ControlFlow::Break(()));
+        }
+        // Tier-1: binary search Sparse Anchors + char_mask/len prune -> 1 coalesced GET per group!
         if !self.anchors.is_empty() {
             let p_mask = char_mask_64(&prefix);
             let p_len = pb.len();
@@ -10593,52 +10700,39 @@ impl CtTextIndexReader {
                     cand_blocks.push(bidx as u32);
                 }
             }
-            if !cand_blocks.is_empty() {
-                let blocks = self.fetch_tier1_blocks(&cand_blocks)?;
-                for blk in blocks {
-                    for e in blk.iter() {
-                        if e.term.as_bytes().starts_with(pb) {
-                            out.push(e.clone());
-                        }
-                    }
-                }
-            }
+            return self.visit_tier1_terms(&cand_blocks, has_prefix, sink);
         }
-        Ok(out)
+        Ok(ControlFlow::Continue(()))
     }
 
     fn expand_suffix_or_infix_terms(
         &self,
         needle_raw: &str,
         is_suffix: bool,
-    ) -> Result<Vec<DictTermEntry>> {
+        sink: &mut TermSink<'_>,
+    ) -> Result<ControlFlow<()>> {
         let needle = normalize_query_lower(needle_raw);
         if needle.is_empty() {
-            return self.expand_all_terms();
+            return self.expand_all_terms(sink);
         }
         let nb = needle.as_bytes();
         let n_len = nb.len();
         let n_mask = char_mask_64(&needle);
-
-        let mut out = Vec::new();
-        // Tier-0 in RAM (0 GETs!).
-        for e in &self.tier0 {
-            if is_bigram_key(&e.term) {
-                continue;
-            }
-            if e.term.len() >= n_len {
-                let matched = if is_suffix {
+        let has_needle = |e: &DictTermEntry| {
+            e.term.len() >= n_len
+                && if is_suffix {
                     e.term.ends_with(needle.as_ref())
                 } else {
                     e.term.contains(needle.as_ref())
-                };
-                if matched {
-                    out.push(e.clone());
                 }
-            }
+        };
+
+        // Tier-0 in RAM (0 GETs!).
+        if Self::visit_tier0_terms(&self.tier0, has_needle, sink)?.is_break() {
+            return Ok(ControlFlow::Break(()));
         }
         if self.anchors.is_empty() {
-            return Ok(out);
+            return Ok(ControlFlow::Continue(()));
         }
         // Sound 0-GET early exit: if NO Tier-1 block contains all characters of `needle` (or a
         // term at least `n_len` bytes long), skip Section 3 trigram lookup completely!
@@ -10647,7 +10741,7 @@ impl CtTextIndexReader {
             .iter()
             .any(|a| (n_mask & !a.block_char_mask) == 0 && a.max_len_bound() >= n_len)
         {
-            return Ok(out);
+            return Ok(ControlFlow::Continue(()));
         }
 
         // Tier-1: Trigram-over-Term-Dictionary (Section 3) when len >= 3, else block_char_mask scan!
@@ -10687,37 +10781,16 @@ impl CtTextIndexReader {
             all_blocks.dedup();
 
             let full_scan_set: FxHashSet<u32> = full_scan_blocks.into_iter().collect();
-            if !all_blocks.is_empty() {
-                let blocks = self.fetch_tier1_blocks(&all_blocks)?;
-                for (bidx, blk) in all_blocks.into_iter().zip(blocks) {
-                    if full_scan_set.contains(&bidx) {
-                        for e in blk.iter() {
-                            if e.term.len() >= n_len
-                                && if is_suffix {
-                                    e.term.ends_with(needle.as_ref())
-                                } else {
-                                    e.term.contains(needle.as_ref())
-                                }
-                            {
-                                out.push(e.clone());
-                            }
-                        }
-                    } else if let Some(slots) = block_to_slots.get(&bidx) {
-                        for &slot in slots {
-                            if let Some(e) = blk.get(slot)
-                                && e.term.len() >= n_len
-                                && if is_suffix {
-                                    e.term.ends_with(needle.as_ref())
-                                } else {
-                                    e.term.contains(needle.as_ref())
-                                }
-                            {
-                                out.push(e.clone());
-                            }
-                        }
-                    }
+            self.visit_tier1_blocks(&all_blocks, |bidx, blk| {
+                if full_scan_set.contains(&bidx) {
+                    Self::visit_accepted_terms(blk, has_needle, sink)
+                } else if let Some(slots) = block_to_slots.get(&bidx) {
+                    let cands = slots.iter().filter_map(|&slot| blk.get(slot));
+                    Self::visit_accepted_terms(cands, has_needle, sink)
+                } else {
+                    Ok(ControlFlow::Continue(()))
                 }
-            }
+            })
         } else {
             let mut cand_blocks = Vec::new();
             for (bidx, a) in self.anchors.iter().enumerate() {
@@ -10725,33 +10798,26 @@ impl CtTextIndexReader {
                     cand_blocks.push(bidx as u32);
                 }
             }
-            if !cand_blocks.is_empty() {
-                let blocks = self.fetch_tier1_blocks(&cand_blocks)?;
-                for blk in blocks {
-                    for e in blk.iter() {
-                        if e.term.len() >= n_len
-                            && if is_suffix {
-                                e.term.ends_with(needle.as_ref())
-                            } else {
-                                e.term.contains(needle.as_ref())
-                            }
-                        {
-                            out.push(e.clone());
-                        }
-                    }
-                }
-            }
+            self.visit_tier1_terms(&cand_blocks, has_needle, sink)
         }
-        Ok(out)
     }
 
-    fn expand_regex_terms(&self, pattern: &str) -> Result<Vec<DictTermEntry>> {
+    fn expand_regex_terms(
+        &self,
+        pattern: &str,
+        sink: &mut TermSink<'_>,
+    ) -> Result<ControlFlow<()>> {
         let Ok(re) = CompiledTokenRegex::compile(pattern) else {
             // Fall back cleanly when `LinearRegex` rejects the pattern, matching
             // `CompiledTextPred::TokenRegex` (`AlwaysFalse`) 100%.
-            return Ok(Vec::new());
+            return Ok(ControlFlow::Continue(()));
         };
-        let mut out = Vec::new();
+        let accepts = |e: &DictTermEntry| {
+            e.term.len() >= re.min_len
+                && re.max_len.is_none_or(|ml| e.term.len() <= ml)
+                && (re.required_char_mask & !char_mask_64(&e.term)) == 0
+                && re.is_match(&e.term)
+        };
 
         // Tier-0 scan (narrowed by prefix if available).
         let tier0_slice = if !re.required_prefix.is_empty() {
@@ -10766,21 +10832,12 @@ impl CtTextIndexReader {
             &self.tier0[..]
         };
 
-        for e in tier0_slice {
-            if is_bigram_key(&e.term) {
-                continue;
-            }
-            if e.term.len() >= re.min_len
-                && re.max_len.is_none_or(|ml| e.term.len() <= ml)
-                && (re.required_char_mask & !char_mask_64(&e.term)) == 0
-                && re.is_match(&e.term)
-            {
-                out.push(e.clone());
-            }
+        if Self::visit_tier0_terms(tier0_slice, accepts, sink)?.is_break() {
+            return Ok(ControlFlow::Break(()));
         }
 
         if self.anchors.is_empty() {
-            return Ok(out);
+            return Ok(ControlFlow::Continue(()));
         }
 
         // Determine candidate Tier-1 blocks via prefix range + Section 3 trigrams + char_mask/len.
@@ -10811,7 +10868,7 @@ impl CtTextIndexReader {
         };
 
         if !(lo_blk..hi_blk).any(|bidx| anchor_passes(&self.anchors[bidx])) {
-            return Ok(out);
+            return Ok(ControlFlow::Continue(()));
         }
 
         let cand_blocks: Vec<u32> = if !re.required_trigrams.is_empty() && re.required_prefix.is_empty() {
@@ -10846,31 +10903,19 @@ impl CtTextIndexReader {
                 .collect()
         };
 
-        if !cand_blocks.is_empty() {
-            let blocks = self.fetch_tier1_blocks(&cand_blocks)?;
-            for blk in blocks {
-                for e in blk.iter() {
-                    if e.term.len() >= re.min_len
-                        && re.max_len.is_none_or(|ml| e.term.len() <= ml)
-                        && (re.required_char_mask & !char_mask_64(&e.term)) == 0
-                        && re.is_match(&e.term)
-                    {
-                        out.push(e.clone());
-                    }
-                }
-            }
-        }
-        Ok(out)
+        self.visit_tier1_terms(&cand_blocks, accepts, sink)
     }
 
-    fn expand_fuzzy_terms(&self, term_raw: &str, max_edits: u8) -> Result<Vec<DictTermEntry>> {
+    fn expand_fuzzy_terms(
+        &self,
+        term_raw: &str,
+        max_edits: u8,
+        sink: &mut TermSink<'_>,
+    ) -> Result<ControlFlow<()>> {
         let term = normalize_query_lower(term_raw);
         if max_edits == 0 {
-            return Ok(self
-                .resolve_exact_terms(&[term.into_owned()])?
-                .into_iter()
-                .flatten()
-                .collect());
+            let resolved = self.resolve_exact_terms(&[term.into_owned()])?;
+            return Self::visit_accepted_terms(resolved.iter().flatten(), |_| true, sink);
         }
         let d = max_edits as usize;
         // P0-5: Use Unicode scalar char count (NOT UTF-8 byte length!) for exact length bounds!
@@ -10878,21 +10923,17 @@ impl CtTextIndexReader {
         let q_mask = char_mask_64(term.as_ref());
         let min_possible = q_len.saturating_sub(d);
         let max_possible = q_len.saturating_add(d);
-
-        let mut out = Vec::new();
-        // Tier-0 in RAM (0 GETs!).
-        for e in &self.tier0 {
-            if is_bigram_key(&e.term) {
-                continue;
-            }
+        let accepts = |e: &DictTermEntry| {
             let tlen = char_len(&e.term);
-            if tlen >= min_possible
+            tlen >= min_possible
                 && tlen <= max_possible
                 && ((q_mask & !char_mask_64(&e.term)).count_ones() as usize) <= d
                 && damerau_levenshtein_within(&e.term, term.as_ref(), d)
-            {
-                out.push(e.clone());
-            }
+        };
+
+        // Tier-0 in RAM (0 GETs!).
+        if Self::visit_tier0_terms(&self.tier0, accepts, sink)?.is_break() {
+            return Ok(ControlFlow::Break(()));
         }
 
         // Tier-1: Zero-False-Negative `block_char_mask` + char-length interval pruning in RAM!
@@ -10908,40 +10949,90 @@ impl CtTextIndexReader {
                     cand_blocks.push(bidx as u32);
                 }
             }
-            if !cand_blocks.is_empty() {
-                let blocks = self.fetch_tier1_blocks(&cand_blocks)?;
-                for blk in blocks {
-                    for e in blk.iter() {
-                        let tlen = char_len(&e.term);
-                        if tlen >= min_possible
-                            && tlen <= max_possible
-                            && ((q_mask & !char_mask_64(&e.term)).count_ones() as usize) <= d
-                            && damerau_levenshtein_within(&e.term, term.as_ref(), d)
-                        {
-                            out.push(e.clone());
-                        }
-                    }
-                }
-            }
+            return self.visit_tier1_terms(&cand_blocks, accepts, sink);
         }
-        Ok(out)
+        Ok(ControlFlow::Continue(()))
     }
 
-    fn expand_all_terms(&self) -> Result<Vec<DictTermEntry>> {
-        let mut out: Vec<DictTermEntry> = self
-            .tier0
-            .iter()
-            .filter(|e| !is_bigram_key(&e.term))
-            .cloned()
-            .collect();
-        if !self.anchors.is_empty() {
-            let all_blks: Vec<u32> = (0..self.anchors.len() as u32).collect();
-            let blocks = self.fetch_tier1_blocks(&all_blks)?;
-            for blk in blocks {
-                out.extend(blk.iter().cloned());
-            }
+    fn expand_all_terms(&self, sink: &mut TermSink<'_>) -> Result<ControlFlow<()>> {
+        if Self::visit_tier0_terms(&self.tier0, |_| true, sink)?.is_break() {
+            return Ok(ControlFlow::Break(()));
         }
-        Ok(out)
+        let all_blks: Vec<u32> = (0..self.anchors.len() as u32).collect();
+        self.visit_tier1_terms(&all_blks, |_| true, sink)
+    }
+
+    /// Walk the terms that the wildcard query `q` matches, until `sink` ends the walk.
+    fn visit_expanded_terms(
+        &self,
+        q: &CtTextQuery,
+        sink: &mut TermSink<'_>,
+    ) -> Result<ControlFlow<()>> {
+        match q {
+            CtTextQuery::Prefix(p) => self.expand_prefix_terms(p, sink),
+            CtTextQuery::Suffix(s) => self.expand_suffix_or_infix_terms(s, true, sink),
+            CtTextQuery::Infix(s) => self.expand_suffix_or_infix_terms(s, false, sink),
+            CtTextQuery::TokenRegex(pat) => self.expand_regex_terms(pat, sink),
+            CtTextQuery::Fuzzy { term, max_edits } => {
+                self.expand_fuzzy_terms(term, *max_edits, sink)
+            }
+            _ => Err(DbError::InvalidArgument(
+                "CTIX1 term expansion needs a prefix, suffix, infix, regex, or fuzzy query".into(),
+            )),
+        }
+    }
+
+    /// Terms of the wildcard query `q`, or `None` when it expands to more than `max_terms` terms.
+    /// The walk ends at the first term above the limit.
+    fn collect_expanded_up_to(
+        &self,
+        q: &CtTextQuery,
+        max_terms: usize,
+    ) -> Result<Option<Vec<DictTermEntry>>> {
+        let mut entries = Vec::new();
+        let walk = self.visit_expanded_terms(q, &mut |e| {
+            if entries.len() >= max_terms {
+                return Ok(ControlFlow::Break(()));
+            }
+            entries.push(e.clone());
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(walk.is_continue().then_some(entries))
+    }
+
+    /// Every term of the wildcard query `q`, charged to the query memory budget.
+    fn collect_expanded_terms(&self, q: &CtTextQuery) -> Result<ExpandedTerms> {
+        let mut entries: Vec<DictTermEntry> = Vec::new();
+        let mut mem = CtMemGuard::current();
+        let mut mem_batch = 0usize;
+        let _ = self.visit_expanded_terms(q, &mut |e| {
+            let e = e.clone();
+            mem_batch += std::mem::size_of::<DictTermEntry>() + e.term.capacity();
+            entries.push(e);
+            if (entries.len() & 255) == 0 {
+                mem.reserve(std::mem::take(&mut mem_batch))?;
+            }
+            Ok(ControlFlow::Continue(()))
+        })?;
+        mem.reserve(mem_batch)?;
+        Ok(ExpandedTerms { entries, mem })
+    }
+
+    /// Returns `true` iff `matches` accepts every dictionary term that the wildcard query `q` expands
+    /// to (and when it expands to none). The walk ends at the first term that `matches` rejects.
+    pub fn all_expanded_terms_match(
+        &self,
+        q: &CtTextQuery,
+        matches: &dyn Fn(&str) -> bool,
+    ) -> Result<bool> {
+        let walk = self.visit_expanded_terms(q, &mut |e| {
+            Ok(if matches(&e.term) {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            })
+        })?;
+        Ok(walk.is_continue())
     }
 
     // ── Section 4 Posting Fetch & Decode Helpers ──
@@ -11145,77 +11236,165 @@ impl CtTextIndexReader {
             docs.dedup();
             Ok(docs)
         } else {
-            let words = span.div_ceil(64);
-            let mut bits = vec![0u64; words];
-            let mut blk_docs = Vec::with_capacity(POSTING_BLOCK_SIZE);
-            for (e, raw) in entries.iter().zip(raw_postings.iter()) {
-                match e.loc {
-                    TermPostingLoc::Inline { doc_id, .. } => {
-                        if doc_id >= lo && doc_id < hi {
-                            let rel = (doc_id - lo) as usize;
-                            bits[rel >> 6] |= 1u64 << (rel & 63);
-                        }
-                    }
-                    TermPostingLoc::External {
-                        doc_len,
-                        single_block,
-                        ..
-                    } => {
-                        let r = raw.as_deref().unwrap();
-                        if single_block {
-                            decode_single_block_sec4_docs(r, e, self.header.row_count, &mut blk_docs)?;
-                            for &d in &blk_docs {
-                                if d >= lo && d < hi {
-                                    let rel = (d - lo) as usize;
-                                    bits[rel >> 6] |= 1u64 << (rel & 63);
-                                }
-                            }
-                            continue;
-                        }
-                        let table = parse_section4_skip_table(r, e.df, doc_len, self.header.row_count)?;
-                        let mut sb_cache = Sec4SuperblockCache::new();
-                        let start_b = table.skips.partition_point(|s| s.max_doc_id < lo);
-                        for b_idx in start_b..table.skips.len() {
-                            if let Some(first_doc) =
-                                sb_cache.peek_first_doc_zero_io(b_idx, &table, Some(r))
-                                && first_doc >= hi
-                            {
-                                break;
-                            }
-                            let sk = &table.skips[b_idx];
-                            let blk_bytes = sb_cache.get_block_from_full(b_idx, &table, r)?;
-                            let first_doc = u32::from_le_bytes(blk_bytes[0..4].try_into().unwrap());
-                            if first_doc >= hi {
-                                break;
-                            }
-                            decode_section4_block_docs(
-                                blk_bytes,
-                                sk,
-                                self.header.row_count,
-                                &mut blk_docs,
-                            )?;
-                            for &d in &blk_docs {
-                                if d >= lo && d < hi {
-                                    let rel = (d - lo) as usize;
-                                    bits[rel >> 6] |= 1u64 << (rel & 63);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let mut out = Vec::new();
-            for (wi, &w) in bits.iter().enumerate() {
-                let mut v = w;
-                let base = lo + (wi as u32) * 64;
-                while v != 0 {
-                    let tz = v.trailing_zeros();
-                    out.push(base + tz);
-                    v &= v - 1;
-                }
-            }
-            Ok(out)
+            let mut bits = vec![0u64; span.div_ceil(64)];
+            self.or_postings_into_row_bits(entries, &raw_postings, lo, hi, &mut bits)?;
+            Ok(row_bits_to_ids(&bits, lo))
         }
+    }
+
+    /// Set the bit of every row in `[lo, hi)` that one of the fetched posting lists holds.
+    fn or_postings_into_row_bits(
+        &self,
+        entries: &[DictTermEntry],
+        raw_postings: &[Option<Vec<u8>>],
+        lo: u32,
+        hi: u32,
+        bits: &mut [u64],
+    ) -> Result<()> {
+        let mut blk_docs = Vec::with_capacity(POSTING_BLOCK_SIZE);
+        for (e, raw) in entries.iter().zip(raw_postings.iter()) {
+            match e.loc {
+                TermPostingLoc::Inline { doc_id, .. } => {
+                    if doc_id >= lo && doc_id < hi {
+                        let rel = (doc_id - lo) as usize;
+                        bits[rel >> 6] |= 1u64 << (rel & 63);
+                    }
+                }
+                TermPostingLoc::External {
+                    doc_len,
+                    single_block,
+                    ..
+                } => {
+                    let r = raw.as_deref().unwrap();
+                    if single_block {
+                        decode_single_block_sec4_docs(r, e, self.header.row_count, &mut blk_docs)?;
+                        for &d in &blk_docs {
+                            if d >= lo && d < hi {
+                                let rel = (d - lo) as usize;
+                                bits[rel >> 6] |= 1u64 << (rel & 63);
+                            }
+                        }
+                        continue;
+                    }
+                    let table = parse_section4_skip_table(r, e.df, doc_len, self.header.row_count)?;
+                    let mut sb_cache = Sec4SuperblockCache::new();
+                    let start_b = table.skips.partition_point(|s| s.max_doc_id < lo);
+                    for b_idx in start_b..table.skips.len() {
+                        if let Some(first_doc) =
+                            sb_cache.peek_first_doc_zero_io(b_idx, &table, Some(r))
+                            && first_doc >= hi
+                        {
+                            break;
+                        }
+                        let sk = &table.skips[b_idx];
+                        let blk_bytes = sb_cache.get_block_from_full(b_idx, &table, r)?;
+                        let first_doc = u32::from_le_bytes(blk_bytes[0..4].try_into().unwrap());
+                        if first_doc >= hi {
+                            break;
+                        }
+                        decode_section4_block_docs(
+                            blk_bytes,
+                            sk,
+                            self.header.row_count,
+                            &mut blk_docs,
+                        )?;
+                        for &d in &blk_docs {
+                            if d >= lo && d < hi {
+                                let rel = (d - lo) as usize;
+                                bits[rel >> 6] |= 1u64 << (rel & 63);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Union the postings of the wildcard query `q` in `[lo, hi)` (`lo < hi`) while holding at most
+    /// one batch of `max_terms` terms and `max_posting_bytes` of posting bytes (or one larger list).
+    fn expanded_rows_in_range(
+        &self,
+        q: &CtTextQuery,
+        lo: u32,
+        hi: u32,
+        max_terms: usize,
+        max_posting_bytes: u64,
+    ) -> Result<ExpandedRows> {
+        let mut batch: Vec<DictTermEntry> = Vec::new();
+        let mut batch_bytes = 0u64;
+        let mut row_bits: Option<Vec<u64>> = None;
+        let _ = self.visit_expanded_terms(q, &mut |e| {
+            let posting_bytes = match e.loc {
+                TermPostingLoc::Inline { .. } => 0,
+                TermPostingLoc::External { doc_len, .. } => doc_len as u64,
+            };
+            if !batch.is_empty()
+                && (batch.len() >= max_terms || batch_bytes + posting_bytes > max_posting_bytes)
+            {
+                let bits =
+                    row_bits.get_or_insert_with(|| vec![0u64; ((hi - lo) as usize).div_ceil(64)]);
+                self.fold_expanded_batch(&batch, lo, hi, bits)?;
+                batch.clear();
+                batch_bytes = 0;
+            }
+            batch.push(e.clone());
+            batch_bytes += posting_bytes;
+            Ok(ControlFlow::Continue(()))
+        })?;
+        let Some(mut bits) = row_bits else {
+            return Ok(ExpandedRows::Entries(batch));
+        };
+        self.fold_expanded_batch(&batch, lo, hi, &mut bits)?;
+        Ok(ExpandedRows::Bitmap(bits))
+    }
+
+    fn fold_expanded_batch(
+        &self,
+        batch: &[DictTermEntry],
+        lo: u32,
+        hi: u32,
+        bits: &mut [u64],
+    ) -> Result<()> {
+        ct_query_check()?;
+        let refs: Vec<&DictTermEntry> = batch.iter().collect();
+        let raw_postings = self.fetch_full_postings_batch(&refs)?;
+        self.or_postings_into_row_bits(batch, &raw_postings, lo, hi, bits)
+    }
+
+    /// Rows in `[lo, hi)` (`lo < hi`) that match the wildcard query `q`, in ascending order.
+    fn union_expanded_in_range(&self, q: &CtTextQuery, lo: u32, hi: u32) -> Result<Vec<u32>> {
+        let rows = self.expanded_rows_in_range(
+            q,
+            lo,
+            hi,
+            EXPAND_BATCH_TERMS,
+            EXPAND_BATCH_POSTING_BYTES,
+        )?;
+        match rows {
+            ExpandedRows::Entries(entries) => self.union_entries_in_range(&entries, lo, hi),
+            ExpandedRows::Bitmap(bits) => Ok(row_bits_to_ids(&bits, lo)),
+        }
+    }
+
+    /// The first `limit` rows of [`Self::union_expanded_in_range`]: lazy posting cursors for up to
+    /// [`EXPAND_BATCH_TERMS`] terms, the row bitmap above that.
+    fn union_expanded_in_range_limited(
+        &self,
+        q: &CtTextQuery,
+        lo: u32,
+        hi: u32,
+        limit: Option<usize>,
+    ) -> Result<Vec<u32>> {
+        let Some(lim) = limit else {
+            return self.union_expanded_in_range(q, lo, hi);
+        };
+        if let Some(entries) = self.collect_expanded_up_to(q, EXPAND_BATCH_TERMS)? {
+            return self.union_entries_in_range_limited(&entries, lo, hi, limit);
+        }
+        let mut docs = self.union_expanded_in_range(q, lo, hi)?;
+        docs.truncate(lim);
+        Ok(docs)
     }
 
     /// Open a batch of `LazyPostingCursor`s in ONE coalesced Wave-1 Range-GET (fetching ONLY skip
@@ -11637,13 +11816,14 @@ impl CtTextIndexReader {
 
     /// Zero-allocation document count for `Phrase` (`slop == 0`) or `Proximity` (`slop > 0`)
     /// over half-open `[lo, hi)`: avoids allocating `Vec<(u32, u32)>` / `Vec<u32>` on high-hit
-    /// sloppy proximity queries (50M+ hits!).
+    /// sloppy proximity queries (50M+ hits!). Counts only the rows `row_filter` accepts.
     fn eval_phrase_or_proximity_count(
         &self,
         terms_raw: &[String],
         slop: u32,
         lo: u32,
         hi: u32,
+        row_filter: Option<&dyn Fn(u32) -> bool>,
     ) -> Result<u64> {
         if terms_raw.is_empty() || lo >= hi {
             return Ok(0);
@@ -11653,6 +11833,11 @@ impl CtTextIndexReader {
             .map(|s| normalize_query_lower(s).into_owned())
             .collect();
         if terms.len() == 1 {
+            if row_filter.is_some() {
+                let hits = self
+                    .eval_phrase_or_proximity(&terms, slop, lo, hi, row_filter, None, None, None)?;
+                return Ok(hits.len() as u64);
+            }
             return self.count_matches(&CtTextQuery::Term(terms[0].clone()), Some((lo, hi)));
         }
         if !self.pos_enabled() {
@@ -11665,11 +11850,11 @@ impl CtTextIndexReader {
         // Preserve 0-Sec-5-GET template / hot-bigram fast paths for exact phrases (`slop == 0`).
         if slop == 0 {
             if let Some(tpl) = self.resolve_exact_phrase_template(&terms) {
-                if lo == 0 && hi >= self.header.row_count {
+                if row_filter.is_none() && lo == 0 && hi >= self.header.row_count {
                     return Ok(tpl.df as u64);
                 }
                 return Ok(self
-                    .eval_bigram_2term(tpl, lo, hi, None, None, None, None)?
+                    .eval_bigram_2term(tpl, lo, hi, row_filter, None, None, None)?
                     .len() as u64);
             }
             if terms.len() >= 3 && self.has_hot_bigrams() {
@@ -11690,7 +11875,7 @@ impl CtTextIndexReader {
                             &bg_entries,
                             lo,
                             hi,
-                            None,
+                            row_filter,
                             None,
                             None,
                             None,
@@ -11701,7 +11886,7 @@ impl CtTextIndexReader {
                             &bg_entries,
                             lo,
                             hi,
-                            None,
+                            row_filter,
                             None,
                             None,
                             None,
@@ -11718,7 +11903,7 @@ impl CtTextIndexReader {
             slop,
             lo,
             hi,
-            None,
+            row_filter,
             None,
             None,
             None,
@@ -14200,10 +14385,7 @@ impl CtTextIndexReader {
             }
             (c, 0usize)
         } else {
-            let mut c = state.decode_all_docs_in_range_u(rarest, lo, hi)?;
-            if let Some(f) = row_filter {
-                c.retain(|&d| f(d));
-            }
+            let mut c = state.decode_all_docs_in_range_u(rarest, lo, hi, row_filter)?;
             if let Some(allow) = allow_slice {
                 c = intersect_sorted_u32(&c, allow);
             }
@@ -14275,55 +14457,28 @@ impl CtTextIndexReader {
                 CtTextQuery::Proximity { terms, .. } if terms.len() == 1 => {
                     return self.count_matches(&CtTextQuery::Term(terms[0].clone()), None);
                 }
-                CtTextQuery::Prefix(p) => {
-                    let expanded = self.expand_prefix_terms(p)?;
-                    if expanded.is_empty() {
-                        return Ok(0);
-                    }
-                    if expanded.len() == 1 {
-                        return Ok(expanded[0].df as u64);
-                    }
-                    return Ok(self.union_entries_in_range(&expanded, 0, self.header.row_count)?.len() as u64);
-                }
-                CtTextQuery::Suffix(s) => {
-                    let expanded = self.expand_suffix_or_infix_terms(s, true)?;
-                    if expanded.is_empty() {
-                        return Ok(0);
-                    }
-                    if expanded.len() == 1 {
-                        return Ok(expanded[0].df as u64);
-                    }
-                    return Ok(self.union_entries_in_range(&expanded, 0, self.header.row_count)?.len() as u64);
-                }
-                CtTextQuery::Infix(s) => {
-                    let expanded = self.expand_suffix_or_infix_terms(s, false)?;
-                    if expanded.is_empty() {
-                        return Ok(0);
-                    }
-                    if expanded.len() == 1 {
-                        return Ok(expanded[0].df as u64);
-                    }
-                    return Ok(self.union_entries_in_range(&expanded, 0, self.header.row_count)?.len() as u64);
-                }
-                CtTextQuery::TokenRegex(pat) => {
-                    let expanded = self.expand_regex_terms(pat)?;
-                    if expanded.is_empty() {
-                        return Ok(0);
-                    }
-                    if expanded.len() == 1 {
-                        return Ok(expanded[0].df as u64);
-                    }
-                    return Ok(self.union_entries_in_range(&expanded, 0, self.header.row_count)?.len() as u64);
-                }
-                CtTextQuery::Fuzzy { term, max_edits } => {
-                    let expanded = self.expand_fuzzy_terms(term, *max_edits)?;
-                    if expanded.is_empty() {
-                        return Ok(0);
-                    }
-                    if expanded.len() == 1 {
-                        return Ok(expanded[0].df as u64);
-                    }
-                    return Ok(self.union_entries_in_range(&expanded, 0, self.header.row_count)?.len() as u64);
+                CtTextQuery::Prefix(_)
+                | CtTextQuery::Suffix(_)
+                | CtTextQuery::Infix(_)
+                | CtTextQuery::TokenRegex(_)
+                | CtTextQuery::Fuzzy { .. } => {
+                    let hi = self.header.row_count;
+                    let rows = self.expanded_rows_in_range(
+                        q,
+                        0,
+                        hi,
+                        EXPAND_BATCH_TERMS,
+                        EXPAND_BATCH_POSTING_BYTES,
+                    )?;
+                    return Ok(match rows {
+                        ExpandedRows::Entries(entries) => match entries.as_slice() {
+                            [only] => only.df as u64,
+                            _ => self.union_entries_in_range(&entries, 0, hi)?.len() as u64,
+                        },
+                        ExpandedRows::Bitmap(bits) => {
+                            bits.iter().map(|w| w.count_ones() as u64).sum()
+                        }
+                    });
                 }
                 _ => {}
             }
@@ -14342,10 +14497,10 @@ impl CtTextIndexReader {
         }
         match q {
             CtTextQuery::Proximity { terms, slop } if terms.len() >= 2 => {
-                return self.eval_phrase_or_proximity_count(terms, *slop, lo, hi);
+                return self.eval_phrase_or_proximity_count(terms, *slop, lo, hi, None);
             }
             CtTextQuery::Phrase(ts) if ts.len() >= 2 => {
-                return self.eval_phrase_or_proximity_count(ts, 0, lo, hi);
+                return self.eval_phrase_or_proximity_count(ts, 0, lo, hi, None);
             }
             _ => {}
         }
@@ -14380,7 +14535,29 @@ impl CtTextIndexReader {
         if norm.len() == 1 {
             return self.count_matches(q, Some(norm[0]));
         }
-        Ok(self.match_doc_ids_in_ranges(q, &norm)?.len() as u64)
+        // Only queries that need positions reach this point. Setting one up resolves terms and
+        // fetches postings, so the number of setups must not grow with the number of ranges. A
+        // phrase or proximity query takes one pass and skips rows between the ranges.
+        let (lo, hi) = (norm[0].0, norm[norm.len() - 1].1);
+        let in_ranges = |d: u32| row_in_ranges(&norm, d);
+        match q {
+            CtTextQuery::Proximity { terms, slop } if terms.len() >= 2 => {
+                return self.eval_phrase_or_proximity_count(terms, *slop, lo, hi, Some(&in_ranges));
+            }
+            CtTextQuery::Phrase(ts) if ts.len() >= 2 => {
+                return self.eval_phrase_or_proximity_count(ts, 0, lo, hi, Some(&in_ranges));
+            }
+            _ => {}
+        }
+        // A compound query takes a few passes, one per window, stepping over the widest gaps. It
+        // holds the hits of one window at a time, including those between that window's ranges.
+        let mut total = 0u64;
+        for window in split_at_widest_gaps(&norm, MAX_COUNT_WINDOWS) {
+            let span = (window[0].0, window[window.len() - 1].1);
+            let hits = self.match_doc_ids(q, Some(span))?;
+            total += hits.into_iter().filter(|&d| row_in_ranges(window, d)).count() as u64;
+        }
+        Ok(total)
     }
 
     /// Return strictly ascending, unique physical `row_idx: u32` IDs matching
@@ -14409,7 +14586,11 @@ impl CtTextIndexReader {
         let last_hi = norm[norm.len() - 1].1;
         let span = (last_hi - first_lo) as u64;
         let covered: u64 = norm.iter().map(|&(l, h)| (h - l) as u64).sum();
-        if norm.len() <= 8 && covered.saturating_mul(4) < span {
+        // Each evaluation of a wildcard walks the dictionary and reads all its posting lists, so
+        // one pass over the span is cheaper than one per range. Queries that read positions stay
+        // limited to the ranges.
+        let one_pass = has_wildcard_clause(q) && !self.query_needs_positions_for_reader(q);
+        if !one_pass && norm.len() <= 8 && covered.saturating_mul(4) < span {
             let mut out = Vec::new();
             for &(l, h) in &norm {
                 out.extend(self.match_doc_ids(q, Some((l, h)))?);
@@ -14522,7 +14703,8 @@ impl CtTextIndexReader {
                 }
             })?;
         } else {
-            // Non-template Phrase / Proximity path: evaluate docs, fetch ONLY touched superblocks.
+            // Non-template Phrase / Proximity or a large wildcard: evaluate docs, fetch ONLY
+            // touched superblocks.
             let docs = self.match_doc_ids_in_ranges(q, &norm)?;
             if docs.is_empty() {
                 return Ok(Some(Vec::new()));
@@ -15016,25 +15198,12 @@ impl CtTextIndexReader {
                 }
                 Ok(None)
             }
-            CtTextQuery::Prefix(p) => {
-                let expanded = self.expand_prefix_terms(p)?;
-                Ok(Some(self.compile_expanded_or(expanded)))
-            }
-            CtTextQuery::Suffix(s) => {
-                let expanded = self.expand_suffix_or_infix_terms(s, true)?;
-                Ok(Some(self.compile_expanded_or(expanded)))
-            }
-            CtTextQuery::Infix(s) => {
-                let expanded = self.expand_suffix_or_infix_terms(s, false)?;
-                Ok(Some(self.compile_expanded_or(expanded)))
-            }
-            CtTextQuery::TokenRegex(pat) => {
-                let expanded = self.expand_regex_terms(pat)?;
-                Ok(Some(self.compile_expanded_or(expanded)))
-            }
-            CtTextQuery::Fuzzy { term, max_edits } => {
-                let expanded = self.expand_fuzzy_terms(term, *max_edits)?;
-                Ok(Some(self.compile_expanded_or(expanded)))
+            CtTextQuery::Prefix(_)
+            | CtTextQuery::Suffix(_)
+            | CtTextQuery::Infix(_)
+            | CtTextQuery::TokenRegex(_)
+            | CtTextQuery::Fuzzy { .. } => {
+                self.compile_expanded_or(q, EXPAND_BATCH_TERMS, EXPAND_BATCH_POSTING_BYTES)
             }
             CtTextQuery::And(sub) => {
                 if sub.is_empty() {
@@ -15107,19 +15276,38 @@ impl CtTextIndexReader {
         }
     }
 
-    fn compile_expanded_or(&self, expanded: Vec<DictTermEntry>) -> (ChunkBoolExpr, bool) {
-        let mut children = Vec::with_capacity(expanded.len());
+    /// One leaf per term of the wildcard query `q`. Returns `None` above `max_terms` terms, or when
+    /// the posting lists (stored bytes plus decoded row ids) take more than `max_posting_bytes`;
+    /// the caller's doc-id path folds them batch by batch. A term with a doc bitset needs no list.
+    fn compile_expanded_or(
+        &self,
+        q: &CtTextQuery,
+        max_terms: usize,
+        max_posting_bytes: u64,
+    ) -> Result<Option<(ChunkBoolExpr, bool)>> {
+        let mut children = Vec::new();
         let mut any_bs = false;
-        for e in expanded {
-            let (leaf, is_bs) = self.chunk_leaf_for_entry(e);
+        let mut posting_bytes = 0u64;
+        let walk = self.visit_expanded_terms(q, &mut |e| {
+            let (leaf, is_bs) = self.chunk_leaf_for_entry(e.clone());
+            if !is_bs && let TermPostingLoc::External { doc_len, .. } = e.loc {
+                posting_bytes += doc_len as u64 + e.df as u64 * std::mem::size_of::<u32>() as u64;
+            }
+            if children.len() >= max_terms || posting_bytes > max_posting_bytes {
+                return Ok(ControlFlow::Break(()));
+            }
             any_bs |= is_bs;
             children.push(ChunkBoolExpr::Leaf(leaf));
+            Ok(ControlFlow::Continue(()))
+        })?;
+        if walk.is_break() {
+            return Ok(None);
         }
-        match children.len() {
+        Ok(Some(match children.len() {
             0 => (ChunkBoolExpr::Empty, false),
             1 => (children.pop().unwrap(), any_bs),
             _ => (ChunkBoolExpr::Or(children), any_bs),
-        }
+        }))
     }
 
     fn fetch_chunk_bool_inputs(
@@ -15389,6 +15577,7 @@ impl CtTextIndexReader {
             vec![(None, [0u64; DOC_BITSET_CHUNK_WORDS]); plan.bs_indices.len()];
 
         for &c in &plan.active_chunks {
+            ct_query_check()?;
             let chunk_start = (c * DOC_BITSET_CHUNK_DOCS) as u32;
             let chunk_docs = (self.header.row_count as usize)
                 .saturating_sub(chunk_start as usize)
@@ -15979,26 +16168,11 @@ impl CtTextIndexReader {
                     self.eval_phrase_or_proximity(terms, *slop, lo, hi, None, None, None, limit)?;
                 Ok(hits.into_iter().map(|(d, _)| d).collect())
             }
-            CtTextQuery::Prefix(p) => {
-                let expanded = self.expand_prefix_terms(p)?;
-                self.union_entries_in_range_limited(&expanded, lo, hi, limit)
-            }
-            CtTextQuery::Suffix(s) => {
-                let expanded = self.expand_suffix_or_infix_terms(s, true)?;
-                self.union_entries_in_range_limited(&expanded, lo, hi, limit)
-            }
-            CtTextQuery::Infix(s) => {
-                let expanded = self.expand_suffix_or_infix_terms(s, false)?;
-                self.union_entries_in_range_limited(&expanded, lo, hi, limit)
-            }
-            CtTextQuery::TokenRegex(pat) => {
-                let expanded = self.expand_regex_terms(pat)?;
-                self.union_entries_in_range_limited(&expanded, lo, hi, limit)
-            }
-            CtTextQuery::Fuzzy { term, max_edits } => {
-                let expanded = self.expand_fuzzy_terms(term, *max_edits)?;
-                self.union_entries_in_range_limited(&expanded, lo, hi, limit)
-            }
+            CtTextQuery::Prefix(_)
+            | CtTextQuery::Suffix(_)
+            | CtTextQuery::Infix(_)
+            | CtTextQuery::TokenRegex(_)
+            | CtTextQuery::Fuzzy { .. } => self.union_expanded_in_range_limited(q, lo, hi, limit),
             CtTextQuery::And(sub) => {
                 if sub.is_empty() {
                     let take_n = limit.unwrap_or((hi - lo) as usize).min((hi - lo) as usize);
@@ -16692,7 +16866,9 @@ impl CtTextIndexReader {
     /// multi-segment BM25 can compute exact global `df_global(t)` across all segments in Wave 0.
     pub fn collect_query_terms(&self, q: &CtTextQuery) -> Result<Vec<(String, u64)>> {
         let mut map: FxHashMap<String, u64> = FxHashMap::default();
-        self.collect_query_terms_rec(q, &mut map)?;
+        // The expanded terms move into `map`, so their reservations stay until it is drained.
+        let mut held: Vec<CtMemGuard> = Vec::new();
+        self.collect_query_terms_rec(q, &mut map, &mut held)?;
         let mut out: Vec<(String, u64)> = map.into_iter().collect();
         out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
@@ -16702,6 +16878,7 @@ impl CtTextIndexReader {
         &self,
         q: &CtTextQuery,
         acc: &mut FxHashMap<String, u64>,
+        held: &mut Vec<CtMemGuard>,
     ) -> Result<()> {
         let mut record = |entries: Vec<DictTermEntry>| {
             for e in entries {
@@ -16728,20 +16905,22 @@ impl CtTextIndexReader {
                 let resolved = self.resolve_exact_terms(&uniq)?;
                 record(resolved.into_iter().flatten().collect());
             }
-            CtTextQuery::Prefix(p) => record(self.expand_prefix_terms(p)?),
-            CtTextQuery::Suffix(s) => record(self.expand_suffix_or_infix_terms(s, true)?),
-            CtTextQuery::Infix(s) => record(self.expand_suffix_or_infix_terms(s, false)?),
-            CtTextQuery::TokenRegex(pat) => record(self.expand_regex_terms(pat)?),
-            CtTextQuery::Fuzzy { term, max_edits } => {
-                record(self.expand_fuzzy_terms(term, *max_edits)?);
+            CtTextQuery::Prefix(_)
+            | CtTextQuery::Suffix(_)
+            | CtTextQuery::Infix(_)
+            | CtTextQuery::TokenRegex(_)
+            | CtTextQuery::Fuzzy { .. } => {
+                let expanded = self.collect_expanded_terms(q)?;
+                record(expanded.entries);
+                held.push(expanded.mem);
             }
             CtTextQuery::And(sub) | CtTextQuery::Or(sub) => {
                 for sq in sub {
-                    self.collect_query_terms_rec(sq, acc)?;
+                    self.collect_query_terms_rec(sq, acc, held)?;
                 }
             }
             CtTextQuery::AndNot(pos, _neg) => {
-                self.collect_query_terms_rec(pos, acc)?;
+                self.collect_query_terms_rec(pos, acc, held)?;
             }
         }
         Ok(())
@@ -16878,62 +17057,14 @@ impl CtTextIndexReader {
                     row_filter,
                 )
             }
-            CtTextQuery::Prefix(p) => {
-                let entries = self.expand_prefix_terms(p)?;
+            CtTextQuery::Prefix(_)
+            | CtTextQuery::Suffix(_)
+            | CtTextQuery::Infix(_)
+            | CtTextQuery::TokenRegex(_)
+            | CtTextQuery::Fuzzy { .. } => {
+                let expanded = self.collect_expanded_terms(q)?;
                 self.bmw_terms_query(
-                    &entries,
-                    BmwMode::Disjunctive,
-                    k,
-                    corpus_n,
-                    avgdl,
-                    global_dfs,
-                    shared_threshold_bits,
-                    row_filter,
-                )
-            }
-            CtTextQuery::Suffix(s) => {
-                let entries = self.expand_suffix_or_infix_terms(s, true)?;
-                self.bmw_terms_query(
-                    &entries,
-                    BmwMode::Disjunctive,
-                    k,
-                    corpus_n,
-                    avgdl,
-                    global_dfs,
-                    shared_threshold_bits,
-                    row_filter,
-                )
-            }
-            CtTextQuery::Infix(s) => {
-                let entries = self.expand_suffix_or_infix_terms(s, false)?;
-                self.bmw_terms_query(
-                    &entries,
-                    BmwMode::Disjunctive,
-                    k,
-                    corpus_n,
-                    avgdl,
-                    global_dfs,
-                    shared_threshold_bits,
-                    row_filter,
-                )
-            }
-            CtTextQuery::TokenRegex(pat) => {
-                let entries = self.expand_regex_terms(pat)?;
-                self.bmw_terms_query(
-                    &entries,
-                    BmwMode::Disjunctive,
-                    k,
-                    corpus_n,
-                    avgdl,
-                    global_dfs,
-                    shared_threshold_bits,
-                    row_filter,
-                )
-            }
-            CtTextQuery::Fuzzy { term, max_edits } => {
-                let entries = self.expand_fuzzy_terms(term, *max_edits)?;
-                self.bmw_terms_query(
-                    &entries,
+                    &expanded.entries,
                     BmwMode::Disjunctive,
                     k,
                     corpus_n,
@@ -17014,7 +17145,10 @@ impl CtTextIndexReader {
                             row_filter,
                         );
                     }
-                    if let Some((pos_entries, mode)) = self.try_resolve_bmw_pos_query(cur_pos)? {
+                    let mut held: Vec<CtMemGuard> = Vec::new();
+                    if let Some((pos_entries, mode)) =
+                        self.try_resolve_bmw_pos_query(cur_pos, &mut held)?
+                    {
                         return self.bmw_terms_query_with_neg(
                             &pos_entries,
                             mode,
@@ -17074,10 +17208,12 @@ impl CtTextIndexReader {
                 // Fast Path 1: All clauses are disjunctive term/wildcard queries OR V3
                 // mined template phrases with pairwise-distinct dictionary keys -> single unified
                 // Disjunctive BMW with Fast-Lane `θ_seed` and **0 Section-5 GETs**!
+                let mut held: Vec<CtMemGuard> = Vec::new();
                 if let Some(weighted) = self.try_flatten_or_weighted_entries(
                     sub,
                     corpus_n,
                     global_dfs,
+                    &mut held,
                 )? {
                     return self.bmw_weighted_entries_query_with_neg(
                         &weighted,
@@ -17089,6 +17225,7 @@ impl CtTextIndexReader {
                         None,
                     );
                 }
+                drop(held);
                 // Fast Path 2 ( `Or([Phrase, Term])`): pick highest-DF `Term` clause for BMW
                 // block-max pruning + lazy doc_len prefetch, combined with exact scores from the
                 // remaining clause(s) (e.g., streaming `Phrase`), avoiding full term materialization!
@@ -17203,11 +17340,13 @@ impl CtTextIndexReader {
     /// Flatten a disjunctive `Or(sub)` into pairwise-distinct weighted entries
     /// `(entry, weight_idf, tier0_idx)` supporting Term, AnyTerms, Wildcards/Regex/Fuzzy, AND
     /// V3 mined template `Phrase`s (unified Disjunctive BMW with 0 Section-5 GETs!).
+    /// `held` receives the reservations of expanded terms; keep it as long as the entries.
     fn try_flatten_or_weighted_entries(
         &self,
         sub: &[CtTextQuery],
         corpus_n: u64,
         global_dfs: &HashMap<String, u64>,
+        held: &mut Vec<CtMemGuard>,
     ) -> Result<Option<Vec<WeightedTermEntry>>> {
         let mut out: Vec<(DictTermEntry, f64, Option<u32>)> = Vec::new();
         let mut seen: FxHashSet<String> = FxHashSet::default();
@@ -17298,52 +17437,14 @@ impl CtTextIndexReader {
                         out.push((e, idf, ti));
                     }
                 }
-                CtTextQuery::Prefix(p) => {
-                    for e in self.expand_prefix_terms(p)? {
-                        if !seen.insert(e.term.clone()) {
-                            return Ok(None);
-                        }
-                        let df = global_dfs.get(&e.term).copied().unwrap_or(e.df as u64);
-                        let idf = bm25_idf(df, corpus_n);
-                        let ti = self.lookup_tier0_idx(&e.term).map(|i| i as u32);
-                        out.push((e, idf, ti));
-                    }
-                }
-                CtTextQuery::Suffix(s) => {
-                    for e in self.expand_suffix_or_infix_terms(s, true)? {
-                        if !seen.insert(e.term.clone()) {
-                            return Ok(None);
-                        }
-                        let df = global_dfs.get(&e.term).copied().unwrap_or(e.df as u64);
-                        let idf = bm25_idf(df, corpus_n);
-                        let ti = self.lookup_tier0_idx(&e.term).map(|i| i as u32);
-                        out.push((e, idf, ti));
-                    }
-                }
-                CtTextQuery::Infix(s) => {
-                    for e in self.expand_suffix_or_infix_terms(s, false)? {
-                        if !seen.insert(e.term.clone()) {
-                            return Ok(None);
-                        }
-                        let df = global_dfs.get(&e.term).copied().unwrap_or(e.df as u64);
-                        let idf = bm25_idf(df, corpus_n);
-                        let ti = self.lookup_tier0_idx(&e.term).map(|i| i as u32);
-                        out.push((e, idf, ti));
-                    }
-                }
-                CtTextQuery::TokenRegex(pat) => {
-                    for e in self.expand_regex_terms(pat)? {
-                        if !seen.insert(e.term.clone()) {
-                            return Ok(None);
-                        }
-                        let df = global_dfs.get(&e.term).copied().unwrap_or(e.df as u64);
-                        let idf = bm25_idf(df, corpus_n);
-                        let ti = self.lookup_tier0_idx(&e.term).map(|i| i as u32);
-                        out.push((e, idf, ti));
-                    }
-                }
-                CtTextQuery::Fuzzy { term, max_edits } => {
-                    for e in self.expand_fuzzy_terms(term, *max_edits)? {
+                CtTextQuery::Prefix(_)
+                | CtTextQuery::Suffix(_)
+                | CtTextQuery::Infix(_)
+                | CtTextQuery::TokenRegex(_)
+                | CtTextQuery::Fuzzy { .. } => {
+                    let expanded = self.collect_expanded_terms(sq)?;
+                    held.push(expanded.mem);
+                    for e in expanded.entries {
                         if !seen.insert(e.term.clone()) {
                             return Ok(None);
                         }
@@ -18115,7 +18216,12 @@ impl CtTextIndexReader {
         }
     }
 
-    fn try_flatten_distinct_or_terms(&self, sub: &[CtTextQuery]) -> Result<Option<Vec<DictTermEntry>>> {
+    /// `held` receives the reservations of expanded terms; keep it as long as the entries.
+    fn try_flatten_distinct_or_terms(
+        &self,
+        sub: &[CtTextQuery],
+        held: &mut Vec<CtMemGuard>,
+    ) -> Result<Option<Vec<DictTermEntry>>> {
         let mut all_entries: Vec<DictTermEntry> = Vec::new();
         let mut seen: FxHashSet<String> = FxHashSet::default();
         for sq in sub {
@@ -18137,12 +18243,14 @@ impl CtTextIndexReader {
                         .flatten()
                         .collect()
                 }
-                CtTextQuery::Prefix(p) => self.expand_prefix_terms(p)?,
-                CtTextQuery::Suffix(s) => self.expand_suffix_or_infix_terms(s, true)?,
-                CtTextQuery::Infix(s) => self.expand_suffix_or_infix_terms(s, false)?,
-                CtTextQuery::TokenRegex(pat) => self.expand_regex_terms(pat)?,
-                CtTextQuery::Fuzzy { term, max_edits } => {
-                    self.expand_fuzzy_terms(term, *max_edits)?
+                CtTextQuery::Prefix(_)
+                | CtTextQuery::Suffix(_)
+                | CtTextQuery::Infix(_)
+                | CtTextQuery::TokenRegex(_)
+                | CtTextQuery::Fuzzy { .. } => {
+                    let expanded = self.collect_expanded_terms(sq)?;
+                    held.push(expanded.mem);
+                    expanded.entries
                 }
                 _ => return Ok(None),
             };
@@ -18931,33 +19039,20 @@ impl CtTextIndexReader {
                 }
                 Ok(Some(entries))
             }
-            CtTextQuery::Prefix(p) => {
-                let expanded = self.expand_prefix_terms(p)?;
-                Ok((expanded.len() <= MAX_LAZY_NEG_TERMS).then_some(expanded))
-            }
-            CtTextQuery::Suffix(s) => {
-                let expanded = self.expand_suffix_or_infix_terms(s, true)?;
-                Ok((expanded.len() <= MAX_LAZY_NEG_TERMS).then_some(expanded))
-            }
-            CtTextQuery::Infix(s) => {
-                let expanded = self.expand_suffix_or_infix_terms(s, false)?;
-                Ok((expanded.len() <= MAX_LAZY_NEG_TERMS).then_some(expanded))
-            }
-            CtTextQuery::TokenRegex(pat) => {
-                let expanded = self.expand_regex_terms(pat)?;
-                Ok((expanded.len() <= MAX_LAZY_NEG_TERMS).then_some(expanded))
-            }
-            CtTextQuery::Fuzzy { term, max_edits } => {
-                let expanded = self.expand_fuzzy_terms(term, *max_edits)?;
-                Ok((expanded.len() <= MAX_LAZY_NEG_TERMS).then_some(expanded))
-            }
+            CtTextQuery::Prefix(_)
+            | CtTextQuery::Suffix(_)
+            | CtTextQuery::Infix(_)
+            | CtTextQuery::TokenRegex(_)
+            | CtTextQuery::Fuzzy { .. } => self.collect_expanded_up_to(neg, MAX_LAZY_NEG_TERMS),
             _ => Ok(None),
         }
     }
 
+    /// `held` receives the reservations of expanded terms; keep it as long as the entries.
     fn try_resolve_bmw_pos_query(
         &self,
         pos: &CtTextQuery,
+        held: &mut Vec<CtMemGuard>,
     ) -> Result<Option<(Vec<DictTermEntry>, BmwMode)>> {
         match pos {
             CtTextQuery::Term(t) => {
@@ -19032,36 +19127,31 @@ impl CtTextIndexReader {
                 };
                 Ok(Some((entries, mode)))
             }
-            CtTextQuery::Prefix(p) => Ok(Some((self.expand_prefix_terms(p)?, BmwMode::Disjunctive))),
-            CtTextQuery::Suffix(s) => Ok(Some((
-                self.expand_suffix_or_infix_terms(s, true)?,
-                BmwMode::Disjunctive,
-            ))),
-            CtTextQuery::Infix(s) => Ok(Some((
-                self.expand_suffix_or_infix_terms(s, false)?,
-                BmwMode::Disjunctive,
-            ))),
-            CtTextQuery::TokenRegex(pat) => {
-                Ok(Some((self.expand_regex_terms(pat)?, BmwMode::Disjunctive)))
+            CtTextQuery::Prefix(_)
+            | CtTextQuery::Suffix(_)
+            | CtTextQuery::Infix(_)
+            | CtTextQuery::TokenRegex(_)
+            | CtTextQuery::Fuzzy { .. } => {
+                let expanded = self.collect_expanded_terms(pos)?;
+                held.push(expanded.mem);
+                Ok(Some((expanded.entries, BmwMode::Disjunctive)))
             }
-            CtTextQuery::Fuzzy { term, max_edits } => Ok(Some((
-                self.expand_fuzzy_terms(term, *max_edits)?,
-                BmwMode::Disjunctive,
-            ))),
             CtTextQuery::Or(sub) => {
                 if sub.is_empty() {
                     return Ok(Some((Vec::new(), BmwMode::Disjunctive)));
                 }
                 if sub.len() == 1 {
-                    return self.try_resolve_bmw_pos_query(&sub[0]);
+                    return self.try_resolve_bmw_pos_query(&sub[0], held);
                 }
-                if let Some(flat) = self.try_flatten_distinct_or_terms(sub)? {
+                if let Some(flat) = self.try_flatten_distinct_or_terms(sub, held)? {
                     Ok(Some((flat, BmwMode::Disjunctive)))
                 } else {
                     Ok(None)
                 }
             }
-            CtTextQuery::And(sub) if sub.len() == 1 => self.try_resolve_bmw_pos_query(&sub[0]),
+            CtTextQuery::And(sub) if sub.len() == 1 => {
+                self.try_resolve_bmw_pos_query(&sub[0], held)
+            }
             _ => Ok(None),
         }
     }
@@ -19107,8 +19197,14 @@ impl CtTextIndexReader {
         if k == 0 || entries.is_empty() {
             return Ok(Vec::new());
         }
-        let mut weighted: Vec<(DictTermEntry, f64, Option<u32>)> =
-            Vec::with_capacity(entries.len());
+        let mut copy_mem = CtMemGuard::current();
+        if entries.len() > BMW_UNCHARGED_TERMS {
+            let term_bytes: usize = entries.iter().map(|e| e.term.len()).sum();
+            copy_mem.reserve(
+                entries.len() * std::mem::size_of::<WeightedTermEntry>() + term_bytes,
+            )?;
+        }
+        let mut weighted: Vec<WeightedTermEntry> = Vec::with_capacity(entries.len());
         for e in entries {
             let df = global_dfs.get(&e.term).copied().unwrap_or(e.df as u64);
             let idf = bm25_idf(df, corpus_n);
@@ -19372,6 +19468,14 @@ impl CtTextIndexReader {
             }
         }
 
+        let mut cursor_mem = CtMemGuard::current();
+        if weighted.len() > BMW_UNCHARGED_TERMS {
+            let read_bytes: u64 = wave1_reqs.iter().map(|&(_, _, _, r)| r.len).sum();
+            cursor_mem.reserve(
+                (weighted.len() * std::mem::size_of::<BmwCursor>())
+                    .saturating_add(usize::try_from(read_bytes).unwrap_or(usize::MAX)),
+            )?;
+        }
         let mut cursors: Vec<BmwCursor> = Vec::with_capacity(weighted.len());
         let mut fetched_pos: Vec<Option<(bool, Vec<u8>)>> = vec![None; weighted.len()];
         let mut fetched_neg: Vec<Option<(bool, Vec<u8>)>> = vec![None; neg_slice.len()];
@@ -19770,10 +19874,17 @@ impl CtTextIndexReader {
         };
 
         let mut active: Vec<usize> = (0..cursors.len()).collect();
+        let mut visits = 0usize;
         loop {
             active.retain(|&i| !cursors[i].exhausted);
             if active.len() < min_req {
                 break;
+            }
+            // Check for cancellation at least every 256 rounds, and more often with many cursors.
+            visits += active.len().max(BMW_CHECK_VISITS / 256);
+            if visits >= BMW_CHECK_VISITS {
+                visits = 0;
+                ct_query_check()?;
             }
             // Sort active cursors by `cur_doc ASC`, loaded before unloaded, then canonical
             // lexicographic term order so aligned BM25 score summation is bit-exact!
@@ -20521,13 +20632,22 @@ struct PhrasePosState<'a> {
 }
 
 impl<'a> PhrasePosState<'a> {
-    fn decode_all_docs_in_range_u(&mut self, u_idx: usize, lo: u32, hi: u32) -> Result<Vec<u32>> {
+    /// Documents of term `u_idx` in `[lo, hi)` that `row_filter` accepts. Rejected documents are
+    /// dropped block by block, so they are never all held at once.
+    fn decode_all_docs_in_range_u(
+        &mut self,
+        u_idx: usize,
+        lo: u32,
+        hi: u32,
+        row_filter: Option<&dyn Fn(u32) -> bool>,
+    ) -> Result<Vec<u32>> {
+        let keep = |d: u32| d >= lo && d < hi && row_filter.is_none_or(|f| f(d));
         if lo >= hi {
             return Ok(Vec::new());
         }
         match self.entries[u_idx].loc {
             TermPostingLoc::Inline { doc_id, .. } => {
-                if doc_id >= lo && doc_id < hi {
+                if keep(doc_id) {
                     Ok(vec![doc_id])
                 } else {
                     Ok(Vec::new())
@@ -20547,7 +20667,7 @@ impl<'a> PhrasePosState<'a> {
                         if d >= hi {
                             break;
                         }
-                        if d >= lo {
+                        if keep(d) {
                             out.push(d);
                         }
                     }
@@ -20559,8 +20679,11 @@ impl<'a> PhrasePosState<'a> {
                 let full_ref = self.sec4_full_bufs[u_idx].as_deref();
                 let sb_cache = &mut self.sec4_sb_caches[u_idx];
                 let start_b = table.skips.partition_point(|s| s.max_doc_id < lo);
-                let mut out =
-                    Vec::with_capacity(self.entries[u_idx].df.min(hi.saturating_sub(lo)) as usize);
+                let mut out = if row_filter.is_some() {
+                    Vec::new()
+                } else {
+                    Vec::with_capacity(self.entries[u_idx].df.min(hi.saturating_sub(lo)) as usize)
+                };
                 let mut blk_docs = Vec::with_capacity(POSTING_BLOCK_SIZE);
                 for b_idx in start_b..table.skips.len() {
                     if let Some(first_doc) =
@@ -20582,11 +20705,7 @@ impl<'a> PhrasePosState<'a> {
                         break;
                     }
                     decode_section4_block_docs(&blk_bytes, sk, self.row_count, &mut blk_docs)?;
-                    for &d in &blk_docs {
-                        if d >= lo && d < hi {
-                            out.push(d);
-                        }
-                    }
+                    out.extend(blk_docs.iter().copied().filter(|&d| keep(d)));
                 }
                 Ok(out)
             }
@@ -21475,9 +21594,45 @@ impl BmwCursor {
     }
 }
 
+/// Whether `q` holds a clause that is answered by walking the term dictionary.
+fn has_wildcard_clause(q: &CtTextQuery) -> bool {
+    match q {
+        CtTextQuery::Prefix(_)
+        | CtTextQuery::Suffix(_)
+        | CtTextQuery::Infix(_)
+        | CtTextQuery::TokenRegex(_)
+        | CtTextQuery::Fuzzy { .. } => true,
+        CtTextQuery::And(sub) | CtTextQuery::Or(sub) => sub.iter().any(has_wildcard_clause),
+        CtTextQuery::AndNot(pos, neg) => has_wildcard_clause(pos) || has_wildcard_clause(neg),
+        _ => false,
+    }
+}
+
+/// Ascending row ids of the set bits, where bit 0 stands for row `lo`.
+fn row_bits_to_ids(bits: &[u64], lo: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    for (wi, &w) in bits.iter().enumerate() {
+        let mut v = w;
+        let base = lo + (wi as u32) * 64;
+        while v != 0 {
+            let tz = v.trailing_zeros();
+            out.push(base + tz);
+            v &= v - 1;
+        }
+    }
+    out
+}
+
 /// Maximum number of negative terms handled directly by lazy block-skipping `BmwNegFilter`
 /// inside `bmw_terms_query_with_neg` (zero upfront full posting download, zero `FxHashSet`).
 const MAX_LAZY_NEG_TERMS: usize = 16;
+
+/// Number of positive terms up to which the BMW engine's own term copies, cursors, and first posting
+/// read are not charged to the query memory budget.
+const BMW_UNCHARGED_TERMS: usize = 1_024;
+
+/// Number of cursor visits in the disjunctive BMW loop between two checks for cancellation.
+const BMW_CHECK_VISITS: usize = 65_536;
 
 /// Coalesce any missing remote Section 4 superblocks across `cursors[ci]` (for `ci` in `indices`)
 /// needed to load `target_doc` in ONE `read_ranges_coalesced` call!
@@ -22255,6 +22410,63 @@ fn verify_stream_file_crc(f: &mut File, file_len: u64) -> Result<()> {
     Ok(())
 }
 
+/// Bytes fetched per request while checking a remote object's CRC32C. Holds memory to one chunk
+/// and keeps the largest index file to a few hundred requests.
+const REMOTE_CRC_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Check a remote object's length and trailing CRC32C, reading at most `chunk_bytes` at a time.
+fn verify_remote_object_crc(
+    store: &dyn ObjectStore,
+    key: &str,
+    file_len: u64,
+    chunk_bytes: u64,
+) -> Result<()> {
+    let length_mismatch = || DbError::Corruption("CTIX1 remote object length mismatch".into());
+    let payload_len = file_len.checked_sub(8).ok_or_else(length_mismatch)?;
+    let check = |computed: u32, tail: &[u8]| -> Result<()> {
+        if &tail[4..8] != CTIX_MAGIC {
+            return Err(DbError::Corruption("CTIX1 invalid trailing magic".into()));
+        }
+        let stored = u32::from_le_bytes(tail[0..4].try_into().unwrap());
+        if stored != computed {
+            return Err(DbError::Corruption(format!(
+                "CTIX1 remote CRC32C mismatch (stored={stored:#010x}, computed={computed:#010x})"
+            )));
+        }
+        Ok(())
+    };
+
+    let Some(object_len) = store.head_size(key)? else {
+        // The store cannot report a size, and ranges alone cannot show trailing bytes.
+        let buf = store.get(key)?;
+        if buf.len() as u64 != file_len {
+            return Err(length_mismatch());
+        }
+        let (payload, tail) = buf.split_at(buf.len() - 8);
+        return check(crc32c(payload), tail);
+    };
+    if object_len != file_len {
+        return Err(length_mismatch());
+    }
+
+    let mut crc = 0u32;
+    let mut tail: Vec<u8> = Vec::with_capacity(8);
+    let mut off = 0u64;
+    while off < file_len {
+        let take = chunk_bytes.max(1).min(file_len - off);
+        let chunk = store.get_range(key, off, off + take - 1)?;
+        if chunk.len() as u64 != take {
+            return Err(length_mismatch());
+        }
+        // The last 8 bytes, which may straddle two chunks, are the trailer.
+        let in_payload = payload_len.saturating_sub(off).min(take) as usize;
+        crc = crc32c_append(crc, &chunk[..in_payload]);
+        tail.extend_from_slice(&chunk[in_payload..]);
+        off += take;
+    }
+    check(crc, &tail)
+}
+
 // ── Sorted u32 Set Operations ────────────────────────────────────────────────────────────────────
 
 fn intersect_sorted_u32(a: &[u32], b: &[u32]) -> Vec<u32> {
@@ -22353,7 +22565,11 @@ fn difference_sorted_u32(a: &[u32], b: &[u32]) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::custom_tables::{
+        CtQueryBudget, enter_ct_query_budget, with_ct_int_expr_legacy,
+    };
     use crate::storage::object_store::LocalFsObjectStore;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn make_temp_dir(tag: &str) -> PathBuf {
@@ -23373,6 +23589,403 @@ mod tests {
         assert_eq!(reader.tier1_block_cache.read().unwrap().len(), 0);
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    const WIDE_DICT_ROWS: usize = 70_000;
+
+    /// `common id000000`, `common id000001`, ...: one term in every row and one term per row.
+    fn wide_dict_docs() -> Vec<String> {
+        (0..WIDE_DICT_ROWS).map(|i| format!("common id{i:06}")).collect()
+    }
+
+    fn wide_dict_reader() -> CtTextIndexReader {
+        let opts = CtIndexBuildOptions {
+            seg_id: 77,
+            col_id: 0,
+            pos_enabled: true,
+        };
+        let bytes = build_ctidx_bytes(&wide_dict_docs(), None, opts).unwrap();
+        let reader = CtTextIndexReader::from_bytes(bytes).unwrap();
+        assert!(
+            reader.anchors.len() > EXPAND_GROUP_BLOCKS,
+            "the dictionary must need more than one group of blocks"
+        );
+        reader
+    }
+
+    /// `w0 u0`, `w1 u1`, ...: 40 terms `w..` and 7 terms `u..`, each in many of the rows.
+    fn narrow_dict_docs(rows: usize) -> Vec<String> {
+        (0..rows).map(|i| format!("w{} u{}", i % 40, i % 7)).collect()
+    }
+
+    fn narrow_dict_reader(docs: &[String]) -> CtTextIndexReader {
+        let opts = CtIndexBuildOptions {
+            seg_id: 78,
+            col_id: 0,
+            pos_enabled: true,
+        };
+        CtTextIndexReader::from_bytes(build_ctidx_bytes(docs, None, opts).unwrap()).unwrap()
+    }
+
+    fn query_budget(max_memory_bytes: usize, used: &Arc<AtomicUsize>) -> CtQueryBudget {
+        CtQueryBudget::new(
+            None,
+            Arc::new(AtomicBool::new(false)),
+            max_memory_bytes,
+            Arc::clone(used),
+        )
+    }
+
+    type TokenTest = fn(&str) -> bool;
+
+    /// Rows with at least one token that `accepts` takes, by a plain scan of `docs`.
+    fn rows_with_token(docs: &[String], accepts: TokenTest) -> Vec<u32> {
+        docs.iter()
+            .enumerate()
+            .filter(|(_, doc)| doc.split(' ').any(accepts))
+            .map(|(row, _)| row as u32)
+            .collect()
+    }
+
+    #[test]
+    fn wildcard_expansion_is_charged_and_cancellable() {
+        let reader = wide_dict_reader();
+        let all = CtTextQuery::TokenRegex(".*".into());
+        let prefix_i = CtTextQuery::Prefix("i".into());
+        let used = Arc::new(AtomicUsize::new(0));
+
+        // The full list needs 70,001 * (64 + term length) bytes, about 5 MB.
+        {
+            let _scope = enter_ct_query_budget(Some(query_budget(2 << 20, &used)));
+            let err = reader
+                .collect_query_terms(&all)
+                .expect_err("the term list must not fit in 2 MiB");
+            assert!(matches!(err, DbError::ResourceExhausted(_)), "got {err:?}");
+            assert_eq!(used.load(AtomicOrdering::Relaxed), 0);
+
+            // Replicated apply has no query limits.
+            let terms = with_ct_int_expr_legacy(true, || reader.collect_query_terms(&all)).unwrap();
+            assert_eq!(terms.len(), WIDE_DICT_ROWS + 1);
+            assert_eq!(used.load(AtomicOrdering::Relaxed), 0);
+        }
+
+        // A cancelled query stops in the dictionary walk.
+        {
+            let cancelled =
+                CtQueryBudget::new(None, Arc::new(AtomicBool::new(true)), 0, Arc::clone(&used));
+            let _scope = enter_ct_query_budget(Some(cancelled));
+            let err = reader
+                .count_matches(&all, None)
+                .expect_err("a cancelled query must not count");
+            assert!(matches!(err, DbError::QueryCancelled(_)), "got {err:?}");
+        }
+
+        // The BM25 engine charges its own copies as well: 8 MiB hold the list (5.0 MB) but not the
+        // weighted copy (6.2 MB), 16 MiB hold both but not the cursors (at least 12 MB).
+        for mib in [8usize, 16] {
+            let _scope = enter_ct_query_budget(Some(query_budget(mib << 20, &used)));
+            let expanded = reader.collect_expanded_terms(&prefix_i).unwrap();
+            assert_eq!(expanded.entries.len(), WIDE_DICT_ROWS);
+            assert!(used.load(AtomicOrdering::Relaxed) >= WIDE_DICT_ROWS * 64);
+            drop(expanded);
+            assert_eq!(used.load(AtomicOrdering::Relaxed), 0);
+
+            let err = reader
+                .bm25_top_k(&prefix_i, 1, 70_000, 2.0, &HashMap::new(), None, None)
+                .expect_err("the BM25 term copies must not fit");
+            assert!(matches!(err, DbError::ResourceExhausted(_)), "{mib} MiB: got {err:?}");
+            assert_eq!(used.load(AtomicOrdering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn wildcard_union_matches_without_loading_dictionary() {
+        let docs = wide_dict_docs();
+        let reader = wide_dict_reader();
+        let rows = WIDE_DICT_ROWS as u32;
+        let prefix_i = CtTextQuery::Prefix("i".into());
+        let suffix_7 = CtTextQuery::Suffix("7".into());
+        let cases: [(CtTextQuery, TokenTest, u64); 5] = [
+            (CtTextQuery::TokenRegex(".*".into()), |_| true, 70_000),
+            (prefix_i.clone(), |t| t.starts_with('i'), 70_000),
+            (CtTextQuery::Infix("d0".into()), |t| t.contains("d0"), 70_000),
+            (suffix_7.clone(), |t| t.ends_with('7'), 7_000),
+            (CtTextQuery::Infix("123".into()), |t| t.contains("123"), 240),
+        ];
+        let check = |label: &str| {
+            for (q, accepts, count) in &cases {
+                let want = rows_with_token(&docs, *accepts);
+                assert_eq!(want.len() as u64, *count, "{q:?}");
+                assert_eq!(reader.count_matches(q, None).unwrap(), *count, "{label}: {q:?}");
+                let got = reader.match_doc_ids(q, None).unwrap();
+                assert!(got == want, "{label}: wrong rows for {q:?}");
+                let got = reader.match_doc_ids(q, Some((130, 66_001))).unwrap();
+                let want: Vec<u32> =
+                    want.into_iter().filter(|r| (130..66_001).contains(r)).collect();
+                assert!(got == want, "{label}: wrong rows in the range for {q:?}");
+            }
+            // `id` plus six digits below 070000 with at most one edit from id000010: itself, 6 + 9 * 4
+            // changed digits, and 2 swapped neighbours.
+            let fuzzy = CtTextQuery::Fuzzy {
+                term: "id000010".into(),
+                max_edits: 1,
+            };
+            assert_eq!(reader.count_matches(&fuzzy, None).unwrap(), 45, "{label}");
+            let ranges = [(0, 10), (69_990, 70_000)];
+            assert_eq!(reader.count_matches_in_ranges(&prefix_i, &ranges).unwrap(), 20, "{label}");
+
+            // Row bitmap above the batch size, lazy cursors below it.
+            let first = |q, range, limit| {
+                reader.match_doc_ids_limited(q, range, Some(limit)).unwrap()
+            };
+            assert_eq!(first(&prefix_i, None, 1), [0], "{label}");
+            assert_eq!(first(&prefix_i, Some((500, rows)), 3), [500, 501, 502], "{label}");
+            assert_eq!(first(&suffix_7, None, 2), [7, 17], "{label}");
+        };
+        check("without a limit");
+        let used = Arc::new(AtomicUsize::new(0));
+        {
+            let _scope = enter_ct_query_budget(Some(query_budget(2 << 20, &used)));
+            check("2 MiB");
+        }
+        assert_eq!(used.load(AtomicOrdering::Relaxed), 0);
+
+        // 70,000 terms are more than one batch: no bitmap expression with one leaf per term, and a
+        // union that folds batch after batch into row bits.
+        assert!(reader.compile_chunk_bool_expr(&prefix_i).unwrap().is_none());
+        assert!(reader.compile_chunk_bool_expr(&suffix_7).unwrap().is_some());
+        let union = reader
+            .expanded_rows_in_range(
+                &prefix_i,
+                0,
+                rows,
+                EXPAND_BATCH_TERMS,
+                EXPAND_BATCH_POSTING_BYTES,
+            )
+            .unwrap();
+        assert!(matches!(union, ExpandedRows::Bitmap(_)));
+
+        // Every batch size gives the same rows, also for posting lists of one and of many blocks.
+        let docs = narrow_dict_docs(3_000);
+        let reader = narrow_dict_reader(&docs);
+        let cases: [(CtTextQuery, TokenTest); 4] = [
+            (CtTextQuery::TokenRegex(".*".into()), |_| true),
+            (CtTextQuery::Prefix("u".into()), |t| t.starts_with('u')),
+            (CtTextQuery::Suffix("3".into()), |t| t.ends_with('3')),
+            (CtTextQuery::Infix("w1".into()), |t| t.contains("w1")),
+        ];
+        for (q, accepts) in &cases {
+            let all_rows = rows_with_token(&docs, *accepts);
+            for (lo, hi) in [(0u32, 3_000u32), (130, 2_049)] {
+                let want: Vec<u32> =
+                    all_rows.iter().copied().filter(|r| (lo..hi).contains(r)).collect();
+                for (max_terms, max_bytes) in
+                    [(usize::MAX, u64::MAX), (1, u64::MAX), (3, u64::MAX), (usize::MAX, 1)]
+                {
+                    let union =
+                        reader.expanded_rows_in_range(q, lo, hi, max_terms, max_bytes).unwrap();
+                    let one_batch = max_terms == usize::MAX && max_bytes == u64::MAX;
+                    let got = match union {
+                        ExpandedRows::Entries(entries) => {
+                            assert!(one_batch, "{q:?} must need several batches");
+                            reader.union_entries_in_range(&entries, lo, hi).unwrap()
+                        }
+                        ExpandedRows::Bitmap(bits) => {
+                            assert!(!one_batch, "{q:?} must fit in one batch");
+                            row_bits_to_ids(&bits, lo)
+                        }
+                    };
+                    assert_eq!(got, want, "{q:?} [{lo}, {hi}) {max_terms} terms {max_bytes} bytes");
+                }
+            }
+        }
+    }
+
+    /// A bitmap expression keeps every posting list of a wildcard in memory, so it is only used for
+    /// few terms with short lists.
+    #[test]
+    fn wildcard_bitmap_expression_is_limited_by_posting_bytes() {
+        // 3,000 rows: each of the 7 `u` terms is in 428 or 429 rows and has a doc bitset (from 120
+        // rows on), each of the 40 `w` terms is in 75 rows and has a posting list only.
+        let docs = narrow_dict_docs(3_000);
+        let reader = narrow_dict_reader(&docs);
+        let compile = |q: &CtTextQuery, max_terms, max_bytes| {
+            reader.compile_expanded_or(q, max_terms, max_bytes).unwrap()
+        };
+        let any = CtTextQuery::TokenRegex(".*".into());
+        let prefix_w = CtTextQuery::Prefix("w".into());
+        let prefix_u = CtTextQuery::Prefix("u".into());
+        assert!(matches!(compile(&any, 47, u64::MAX), Some((_, true))));
+        assert!(matches!(compile(&prefix_w, 40, u64::MAX), Some((_, false))));
+        assert!(compile(&prefix_w, 39, u64::MAX).is_none());
+
+        // The lists of the `w` terms take 40 * 75 * 4 = 12,000 decoded bytes plus the stored bytes.
+        let mut stored_bytes = 0u64;
+        let _ = reader
+            .visit_expanded_terms(&prefix_w, &mut |e| {
+                match e.loc {
+                    TermPostingLoc::External { doc_len, .. } => stored_bytes += doc_len as u64,
+                    TermPostingLoc::Inline { .. } => panic!("{} must have a posting list", e.term),
+                }
+                Ok(ControlFlow::Continue(()))
+            })
+            .unwrap();
+        assert!(stored_bytes > 0);
+        let needed = 12_000 + stored_bytes;
+        for q in [&any, &prefix_w] {
+            assert!(compile(q, usize::MAX, needed).is_some(), "{q:?}");
+            assert!(compile(q, usize::MAX, needed - 1).is_none(), "{q:?}");
+        }
+        // Doc bitsets are read chunk by chunk and need no posting list.
+        assert!(matches!(compile(&prefix_u, usize::MAX, 0), Some((_, true))));
+
+        // The evaluation of the expression can be cancelled as well.
+        let (expr, _) = compile(&any, usize::MAX, u64::MAX).unwrap();
+        let count = || reader.count_matches_via_chunk_expr(&expr, &[(0, 3_000)]);
+        assert_eq!(count().unwrap(), 3_000);
+        let cancelled = CtQueryBudget::new(
+            None,
+            Arc::new(AtomicBool::new(true)),
+            0,
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let _scope = enter_ct_query_budget(Some(cancelled));
+        let err = count().expect_err("a cancelled query must not count");
+        assert!(matches!(err, DbError::QueryCancelled(_)), "got {err:?}");
+    }
+
+    /// A wildcard over a few short row ranges is evaluated once, not once per range.
+    #[test]
+    fn wildcard_over_row_ranges_reads_each_posting_list_once() {
+        let docs = narrow_dict_docs(900);
+        let reader = narrow_dict_reader(&docs);
+        assert!(reader.doc_bitsets.is_empty(), "the rows must come from the posting lists");
+        let ranges = [(0u32, 10u32), (400, 410), (890, 900)];
+        let rows_in_ranges = |accepts: &dyn Fn(usize) -> bool| -> Vec<u32> {
+            ranges
+                .iter()
+                .flat_map(|&(lo, hi)| lo..hi)
+                .filter(|&row| accepts(row as usize))
+                .collect()
+        };
+
+        let prefix_w = CtTextQuery::Prefix("w".into());
+        reader.reset_io_stats();
+        assert_eq!(
+            reader.match_doc_ids_in_ranges(&prefix_w, &ranges).unwrap(),
+            rows_in_ranges(&|_| true)
+        );
+        assert_eq!(reader.io_stats().logical_ranges, 40, "one read for each of the 40 terms");
+
+        // `w1`, `w10`, ..., `w19`.
+        let prefix_w1 = CtTextQuery::Prefix("w1".into());
+        let is_w1 = |row: usize| row % 40 == 1 || (10..20).contains(&(row % 40));
+        let u3 = CtTextQuery::Term("u3".into());
+        let cases: [(CtTextQuery, &dyn Fn(usize) -> bool); 4] = [
+            (prefix_w1.clone(), &is_w1),
+            (
+                CtTextQuery::And(vec![u3.clone(), prefix_w1.clone()]),
+                &|row| row % 7 == 3 && is_w1(row),
+            ),
+            (
+                CtTextQuery::AndNot(Box::new(prefix_w1.clone()), Box::new(u3)),
+                &|row| is_w1(row) && row % 7 != 3,
+            ),
+            (
+                CtTextQuery::Or(vec![
+                    CtTextQuery::Phrase(vec!["w2".into(), "u2".into()]),
+                    prefix_w1,
+                ]),
+                &|row| (row % 40 == 2 && row % 7 == 2) || is_w1(row),
+            ),
+        ];
+        for (q, accepts) in cases {
+            let want = rows_in_ranges(accepts);
+            assert!(!want.is_empty(), "{q:?}");
+            assert_eq!(reader.match_doc_ids_in_ranges(&q, &ranges).unwrap(), want, "{q:?}");
+            let count = reader.count_matches_in_ranges(&q, &ranges).unwrap();
+            assert_eq!(count, want.len() as u64, "{q:?}");
+        }
+    }
+
+    /// The ranking loop visits all cursors of a wildcard for each candidate row and stops soon
+    /// after the query is cancelled.
+    #[test]
+    fn bm25_wildcard_ranking_stops_when_the_query_is_cancelled() {
+        const ROWS: usize = 3_000;
+        let docs = &wide_dict_docs()[..ROWS];
+        let bytes = build_ctidx_bytes(docs, None, CtIndexBuildOptions::default()).unwrap();
+        let reader = CtTextIndexReader::from_bytes(bytes).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let budget =
+            CtQueryBudget::new(None, Arc::clone(&cancel), 0, Arc::new(AtomicUsize::new(0)));
+        let _scope = enter_ct_query_budget(Some(budget));
+
+        let ranked_rows = AtomicUsize::new(0);
+        let rank = |cancel_at: usize| {
+            ranked_rows.store(0, AtomicOrdering::Relaxed);
+            let filter = |_row: u32| {
+                if ranked_rows.fetch_add(1, AtomicOrdering::Relaxed) + 1 == cancel_at {
+                    cancel.store(true, AtomicOrdering::Relaxed);
+                }
+                true
+            };
+            let ids = CtTextQuery::Prefix("i".into());
+            reader.bm25_top_k(&ids, ROWS, 3_000, 2.0, &HashMap::new(), None, Some(&filter))
+        };
+        assert_eq!(rank(usize::MAX).unwrap().len(), ROWS);
+        assert_eq!(ranked_rows.load(AtomicOrdering::Relaxed), ROWS);
+
+        let err = rank(1).expect_err("a cancelled query must not return a ranking");
+        assert!(matches!(err, DbError::QueryCancelled(_)), "got {err:?}");
+        // 3,000 cursors in the first round and one less after each ranked row: 65,536 visits are
+        // reached in round 22 at the latest, before that round ranks a row.
+        assert!((1..=21).contains(&ranked_rows.load(AtomicOrdering::Relaxed)));
+    }
+
+    #[test]
+    fn wildcard_fallbacks_do_not_fail_on_a_small_budget() {
+        let docs: Vec<Option<String>> = wide_dict_docs().into_iter().map(Some).collect();
+        let codes: Vec<u16> = (0..WIDE_DICT_ROWS).map(|i| (i % 2) as u16).collect();
+        let facets = [CtFacetColumnInput {
+            col_id: 1,
+            dict: vec!["a".into(), "b".into()],
+            codes: &codes,
+        }];
+        let opts = CtIndexBuildOptions {
+            seg_id: 79,
+            col_id: 0,
+            pos_enabled: true,
+        };
+        let bytes = build_ctidx_bytes_with_facets(&docs, None, None, &facets, opts).unwrap();
+        let reader = CtTextIndexReader::from_bytes(bytes).unwrap();
+        assert!(reader.anchors.len() > EXPAND_GROUP_BLOCKS);
+        let used = Arc::new(AtomicUsize::new(0));
+        let _scope = enter_ct_query_budget(Some(query_budget(2 << 20, &used)));
+
+        // One matching term is answered from its histogram; more than one takes the caller's
+        // fallback, and the walk ends in the first group of dictionary blocks.
+        let one_term = reader
+            .facet_counts_for_query(1, &CtTextQuery::Prefix("comm".into()))
+            .unwrap();
+        assert_eq!(
+            one_term,
+            Some(vec![(Some("a".into()), 35_000), (Some("b".into()), 35_000)])
+        );
+        let prefix_i = CtTextQuery::Prefix("i".into());
+        assert_eq!(reader.facet_counts_for_query(1, &prefix_i).unwrap(), None);
+        assert_eq!(reader.tier1_block_cache.read().unwrap().len(), EXPAND_GROUP_BLOCKS);
+
+        // Every row has a term that starts with `i`, so the negated wildcard leaves no row.
+        let common_without_ids = CtTextQuery::AndNot(
+            Box::new(CtTextQuery::Term("common".into())),
+            Box::new(prefix_i),
+        );
+        let hits = reader
+            .bm25_top_k(&common_without_ids, 10, 70_000, 2.0, &HashMap::new(), None, None)
+            .unwrap();
+        assert!(hits.is_empty(), "got {hits:?}");
+        assert_eq!(used.load(AtomicOrdering::Relaxed), 0);
     }
 
     #[test]
@@ -27179,35 +27792,230 @@ mod tests {
         // 3. Fail-closed corruption tests on Impact Fast-Lane & Facet Histograms sub-frames!
         let mut corrupt_fl = bytes_all3.clone();
         corrupt_fl[s1_off as usize + fl_off + 4 + fl_len / 2] ^= 0xFF;
-        assert!(
-            matches!(
-                CtTextIndexReader::from_bytes(corrupt_fl),
-                Err(DbError::Corruption(_))
-            ),
-            "corrupted Impact Fast-Lane sub-frame MUST fail closed with DbError::Corruption!"
-        );
+        reseal_file_crc(&mut corrupt_fl);
+        assert_corruption_names(corrupt_fl, "Impact Fast-Lane");
 
         let mut corrupt_fh = bytes_all3.clone();
         corrupt_fh[s1_off as usize + fh_off + 4 + fh_len / 2] ^= 0xFF;
-        assert!(
-            matches!(
-                CtTextIndexReader::from_bytes(corrupt_fh),
-                Err(DbError::Corruption(_))
-            ),
-            "corrupted Facet Histograms sub-frame MUST fail closed with DbError::Corruption!"
-        );
+        reseal_file_crc(&mut corrupt_fh);
+        assert_corruption_names(corrupt_fh, "Facet Histograms");
 
-        // Strip `CTIX_FLAG_HAS_HOT_BIGRAMS` bit in header (`flags` is at bytes `[8..12]`) ->
-        // `decode_dict_entries_ext` MUST reject NUL bigram keys fail-closed with `DbError::Corruption`!
-        let mut bad_flag = bytes_all3;
-        let orig_flags = u32::from_le_bytes(bad_flag[8..12].try_into().unwrap());
-        assert_ne!(orig_flags & CTIX_FLAG_HAS_HOT_BIGRAMS, 0);
-        let stripped = orig_flags & !CTIX_FLAG_HAS_HOT_BIGRAMS;
-        bad_flag[8..12].copy_from_slice(&stripped.to_le_bytes());
-        assert!(matches!(
-            CtTextIndexReader::from_bytes(bad_flag),
-            Err(DbError::Corruption(_))
-        ));
+        // Header `flags` are bytes `[8..12]`. Clearing only the hot-bigram bit breaks the rule that
+        // template phrases need it; clearing both leaves NUL-joined keys that no flag explains.
+        let orig_flags = u32::from_le_bytes(bytes_all3[8..12].try_into().unwrap());
+        for (cleared, part) in [
+            (CTIX_FLAG_HAS_HOT_BIGRAMS, "requires HAS_HOT_BIGRAMS"),
+            (
+                CTIX_FLAG_HAS_HOT_BIGRAMS | CTIX_FLAG_HAS_TEMPLATE_PHRASES,
+                "unexpected NUL hot-bigram key",
+            ),
+        ] {
+            assert_eq!(orig_flags & cleared, cleared);
+            let mut bad_flag = bytes_all3.clone();
+            bad_flag[8..12].copy_from_slice(&(orig_flags & !cleared).to_le_bytes());
+            reseal_file_crc(&mut bad_flag);
+            assert_corruption_names(bad_flag, part);
+        }
+    }
+
+    /// Recompute the trailing CRC32C after an edit, so a test reaches the check of the edited part
+    /// instead of stopping at the whole-file checksum.
+    fn reseal_file_crc(bytes: &mut [u8]) {
+        let crc_off = bytes.len() - 8;
+        let crc = crc32c(&bytes[..crc_off]);
+        bytes[crc_off..crc_off + 4].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    fn assert_corruption_names(bytes: Vec<u8>, part: &str) {
+        match CtTextIndexReader::from_bytes(bytes) {
+            Err(DbError::Corruption(msg)) => {
+                assert!(msg.contains(part), "expected an error naming {part:?}, got {msg:?}")
+            }
+            Err(other) => panic!("expected corruption naming {part:?}, got {other:?}"),
+            Ok(_) => panic!("damaged {part} was accepted"),
+        }
+    }
+
+    #[test]
+    fn test_save_atomic_bytes_returns_directory_sync_error() {
+        let tmp = make_temp_dir("dir_sync_error");
+        let path = tmp.join("seg.ctidx");
+        let mut synced = None;
+        let res = save_atomic_bytes_with(&path, b"payload", |dir| {
+            synced = Some((dir.to_path_buf(), path.is_file()));
+            Err(std::io::Error::other("directory flush failed"))
+        });
+        match res {
+            Err(DbError::Io(e)) => assert_eq!(e.to_string(), "directory flush failed"),
+            other => panic!("a failed directory flush must be returned, got {other:?}"),
+        }
+        assert_eq!(synced, Some((tmp.clone(), true)), "the flush must follow the rename");
+        save_atomic_bytes(&path, b"payload").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"payload");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// An object store whose size probe reports nothing, as the trait allows.
+    struct NoSizeStore(Arc<dyn ObjectStore>);
+
+    impl ObjectStore for NoSizeStore {
+        fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+            self.0.put(key, data)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+            self.0.put_if_none_match(key, data)
+        }
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            self.0.get(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+            self.0.get_range(key, start, end_inclusive)
+        }
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.0.exists(key)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            self.0.delete(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.0.list(prefix)
+        }
+    }
+
+    #[test]
+    fn test_remote_crc_check_is_chunked_and_checks_length() {
+        let docs: Vec<String> = (0..400).map(|i| format!("alpha beta row{i}")).collect();
+        let good = build_ctidx_bytes(&docs, None, CtIndexBuildOptions::default()).unwrap();
+        let len = good.len() as u64;
+        let tmp = make_temp_dir("remote_crc");
+        let fs_store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&tmp).unwrap());
+        let no_size = NoSizeStore(fs_store.clone());
+        let tracker = RangeTrackingObjectStore::new(fs_store.clone());
+
+        // Chunk sizes that split the 8-byte trailer, hit its start, and exceed the object.
+        fs_store.put("good", &good).unwrap();
+        for chunk in [7, 1_000, len - 8, len - 4, len, len + 1] {
+            tracker.reset_ranges();
+            verify_remote_object_crc(&tracker, "good", len, chunk).unwrap();
+            let ranges = tracker.ranges.lock().unwrap().clone();
+            assert_eq!(ranges.len() as u64, len.div_ceil(chunk), "chunk {chunk}");
+            assert!(ranges.iter().all(|&(s, e)| e - s < chunk), "chunk {chunk}");
+        }
+        // The production chunk keeps the largest permitted file to a few hundred requests.
+        const { assert!((2u64 << 30).div_ceil(REMOTE_CRC_CHUNK_BYTES) <= 256) };
+
+        let mut flipped = good.clone();
+        flipped[good.len() / 2] ^= 0x01;
+        let mut longer = good.clone();
+        longer.extend_from_slice(b"extra");
+        let mut bad_magic = good.clone();
+        *bad_magic.last_mut().unwrap() ^= 0xFF;
+        for (key, bytes, want) in [
+            ("flipped", flipped, "CRC32C mismatch"),
+            ("longer", longer, "length mismatch"),
+            ("shorter", good[..good.len() - 1].to_vec(), "length mismatch"),
+            ("magic", bad_magic, "trailing magic"),
+        ] {
+            fs_store.put(key, &bytes).unwrap();
+            for store in [&tracker as &dyn ObjectStore, &no_size] {
+                match verify_remote_object_crc(store, key, len, 1_000) {
+                    Err(DbError::Corruption(msg)) => assert!(msg.contains(want), "{key}: {msg}"),
+                    other => panic!("{key} must be reported as corruption, got {other:?}"),
+                }
+            }
+        }
+        verify_remote_object_crc(&no_size, "good", len, 1_000).unwrap();
+        assert!(verify_remote_object_crc(&tracker, "absent", len, 1_000).is_err());
+
+        // The reader's own entry point uses the same check.
+        let shared: Arc<dyn ObjectStore> = fs_store.clone();
+        let reader = CtTextIndexReader::open_remote("good".into(), shared).unwrap();
+        reader.verify_file_crc().unwrap();
+        fs_store.put("good", &[good.as_slice(), b"extra"].concat()).unwrap();
+        assert!(matches!(reader.verify_file_crc(), Err(DbError::Corruption(_))));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_split_at_widest_gaps_and_row_in_ranges() {
+        let norm = [(0, 2), (3, 5), (100, 110), (111, 120), (500, 501)];
+        assert_eq!(split_at_widest_gaps(&norm, 1), vec![&norm[..]]);
+        assert_eq!(split_at_widest_gaps(&norm, 3), vec![&norm[..2], &norm[2..4], &norm[4..]]);
+        assert_eq!(split_at_widest_gaps(&norm, 8).len(), 5);
+        for row in 0..600u32 {
+            let want = norm.iter().any(|&(lo, hi)| row >= lo && row < hi);
+            assert_eq!(row_in_ranges(&norm, row), want, "row {row}");
+        }
+        assert!(!row_in_ranges(&[], 0));
+    }
+
+    #[test]
+    fn test_multi_range_phrase_count_sets_up_once() {
+        // Every word pair here is too varied to be stored as a phrase template, so counting has to
+        // read positions.
+        let n_rows = 40_000usize;
+        let docs: Vec<String> = (0..n_rows)
+            .map(|i| match i % 5 {
+                0 => format!("omega u{i} delta common"),
+                1 => format!("delta u{i} omega common"),
+                2 => format!("omega delta u{i} common"),
+                3 => format!("u{i} omega filler{} words delta", i % 97),
+                _ => format!("common u{i} filler{}", i % 89),
+            })
+            .collect();
+        let ts: Vec<i64> = vec![0; n_rows];
+        let oracle = BruteForceOracle::new(&docs, &ts);
+        let bytes = build_ctidx_bytes(&docs, Some(&ts), CtIndexBuildOptions::default()).unwrap();
+        let tmp = make_temp_dir("range_count");
+        let fs_store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&tmp).unwrap());
+        fs_store.put("seg.ctidx", &bytes).unwrap();
+        let tracker = Arc::new(RangeTrackingObjectStore::new(fs_store));
+
+        let words = |ws: &[&str]| -> Vec<String> { ws.iter().map(|w| w.to_string()).collect() };
+        let phrase = CtTextQuery::Phrase(words(&["omega", "delta"]));
+        let near = CtTextQuery::Proximity { terms: words(&["omega", "delta"]), slop: 1 };
+        let near3 = CtTextQuery::Proximity { terms: words(&["omega", "delta", "common"]), slop: 2 };
+        let common = CtTextQuery::Term("common".into());
+        let direct = [phrase.clone(), near.clone(), near3];
+        let compound = [
+            CtTextQuery::And(vec![near.clone(), common.clone()]),
+            CtTextQuery::Or(vec![phrase, CtTextQuery::Term("filler7".into())]),
+            CtTextQuery::AndNot(Box::new(common), Box::new(near)),
+        ];
+
+        let step = |n: u32, width: u32| -> Vec<(u32, u32)> {
+            (0..n).map(|i| (i * (n_rows as u32 / n), i * (n_rows as u32 / n) + width)).collect()
+        };
+        let (two, many) = (vec![(0, 40), (39_900, 39_960)], step(400, 31));
+        let requests = |q: &CtTextQuery, ranges: &[(u32, u32)]| -> usize {
+            // A new reader each time, so nothing is served from its caches.
+            let store: Arc<dyn ObjectStore> = tracker.clone();
+            let reader = CtTextIndexReader::open_remote("seg.ctidx".into(), store).unwrap();
+            assert!(reader.compile_chunk_bool_expr(q).unwrap().is_none(), "{q:?} needs positions");
+            tracker.reset_ranges();
+            let got = reader.count_matches_in_ranges(q, ranges).unwrap();
+            let want = oracle
+                .match_doc_ids(q, None)
+                .into_iter()
+                .filter(|&d| ranges.iter().any(|&(lo, hi)| d >= lo && d < hi))
+                .count() as u64;
+            assert!(want > 0, "{q:?} must match inside the ranges");
+            assert_eq!(got, want, "{q:?} over {} ranges", ranges.len());
+            assert_eq!(got, reader.match_doc_ids_in_ranges(q, ranges).unwrap().len() as u64);
+            tracker.reset_ranges();
+            reader.count_matches_in_ranges(q, ranges).unwrap();
+            tracker.ranges.lock().unwrap().len()
+        };
+        for q in &direct {
+            let (few, lots) = (requests(q, &two), requests(q, &many));
+            assert!(lots <= few + 4, "{q:?}: {few} requests for 2 ranges, {lots} for 400");
+        }
+        for q in &compound {
+            let one = requests(q, &[(0, 20_000), (20_001, 40_000)]).max(1);
+            let lots = requests(q, &many);
+            assert!(lots <= one * MAX_COUNT_WINDOWS, "{q:?}: {one} then {lots} requests");
+        }
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     // ── V3 Index Engine Breakthroughs Unit Tests ──
@@ -27491,20 +28299,21 @@ mod tests {
         }
 
         // 7. Zero `'\0'` leakage across ALL non-phrase query expansions!
-        for t in reader.expand_prefix_terms("failed").unwrap() {
-            assert!(!is_bigram_key(&t.term), "prefix leaked template key {}", t.term);
-        }
-        for t in reader.expand_suffix_or_infix_terms("order", true).unwrap() {
-            assert!(!is_bigram_key(&t.term), "suffix leaked template key {}", t.term);
-        }
-        for t in reader.expand_suffix_or_infix_terms("place", false).unwrap() {
-            assert!(!is_bigram_key(&t.term), "infix leaked template key {}", t.term);
-        }
-        for t in reader.expand_regex_terms(".*place.*").unwrap() {
-            assert!(!is_bigram_key(&t.term), "regex leaked template key {}", t.term);
-        }
-        for t in reader.expand_fuzzy_terms("failed", 2).unwrap() {
-            assert!(!is_bigram_key(&t.term), "fuzzy leaked template key {}", t.term);
+        for q in [
+            CtTextQuery::Prefix("failed".into()),
+            CtTextQuery::Suffix("order".into()),
+            CtTextQuery::Infix("place".into()),
+            CtTextQuery::TokenRegex(".*place.*".into()),
+            CtTextQuery::Fuzzy {
+                term: "failed".into(),
+                max_edits: 2,
+            },
+        ] {
+            let expanded = reader.collect_expanded_terms(&q).unwrap();
+            assert!(!expanded.entries.is_empty(), "{q:?} must expand to a term");
+            for t in &expanded.entries {
+                assert!(!is_bigram_key(&t.term), "{q:?} returned template key {}", t.term);
+            }
         }
         assert!(
             reader

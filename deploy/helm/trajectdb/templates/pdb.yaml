@@ -49,6 +49,8 @@ spec:
   maxUnavailable: {{ .Values.pdb.coordinator.maxUnavailable }}
   {{- else if $hasCoordMin }}
   minAvailable: {{ .Values.pdb.coordinator.minAvailable }}
+  {{- else if eq (include "trajectdb.singleCoordinator" .) "true" }}
+  maxUnavailable: 1
   {{- else }}
   minAvailable: {{ .Values.coordinator.minAvailable }}
   {{- end }}

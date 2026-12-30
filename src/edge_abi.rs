@@ -26,8 +26,8 @@ use crate::edge::{
     j_str_arr, j_str_opt, j_str_req, j_strs, j_strict_opt_i64, j_strict_opt_usize, j_u64,
     lock_poisoned, parse_hash32, parse_messages_arr, parse_span_from_json,
     parse_span_meta_from_json, too_large, EdgeDedupStats, EdgeDistanceMetric, EdgeKvCacheStats,
-    EdgeSearchHit, EdgeStats, EdgeSyncDelta, EdgeSyncManifest, TrajectEdgeDb,
-    DEFAULT_WAL_CHECKPOINT_THRESHOLD_BYTES, MAX_EDGE_SNAPSHOT_BYTES,
+    EdgeSearchHit, EdgeSpan, EdgeStats, EdgeSyncDelta, EdgeSyncManifest, Hash32Set, TrajectEdgeDb,
+    DEFAULT_WAL_CHECKPOINT_THRESHOLD_BYTES, MAX_EDGE_SNAPSHOT_BYTES, MAX_PROLLY_REQUEST_HASHES,
 };
 use crate::edge_compaction::EDGE_MAX_LEDGER_BYTES;
 use crate::error::{DbError, Result};
@@ -108,7 +108,17 @@ fn string_to_c_ptr(s: String) -> *mut c_char {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    // Makes the next `alloc_raw` call on this thread report a failed allocation.
+    static FAIL_NEXT_ALLOC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn alloc_raw(len: usize) -> *mut u8 {
+    #[cfg(test)]
+    if FAIL_NEXT_ALLOC.replace(false) {
+        return ptr::null_mut();
+    }
     if len == 0 {
         return ptr::null_mut();
     }
@@ -783,9 +793,9 @@ pub unsafe extern "C" fn traject_edge_save_bytes(
         let len = bytes.len();
         let buf = alloc_raw(len);
         if len > 0 && buf.is_null() {
-            return Err(DbError::Io(std::io::Error::other(
-                "out of memory allocating snapshot buffer",
-            )));
+            return Err(DbError::ResourceExhausted(
+                "out of memory allocating snapshot buffer".into(),
+            ));
         }
         if len > 0 {
             // SAFETY: `buf` was just allocated with `len` bytes and does not overlap `bytes`.
@@ -940,6 +950,7 @@ pub unsafe extern "C" fn traject_edge_prolly_summary_json(
 
 /// Return bounded Prolly-Tree children (internal nodes) or leaf entries for the requested
 /// JSON array (or `{"hashes":[...]}` / `{"parent_hashes":[...]}`) of 64-char hex node hashes.
+/// More than 256 distinct hashes are an error. A hash missing from `nodes` is not in this store.
 /// Free returned string with `traject_edge_free_str`.
 ///
 /// # Safety
@@ -965,9 +976,11 @@ pub unsafe extern "C" fn traject_edge_prolly_children_json(
     }
 }
 
-/// Build an `EdgeSyncDelta` page for Prolly keys and their Merkle ancestors
+/// Build an `EdgeSyncDelta` page for the given Prolly keys
 /// (`chunk:<hex>`, `node:<hex>`, `span:<id>`, `mem:<id>`). Accepts either a JSON array of key
-/// strings or `{"keys":[...]}` / `{"needed_keys":[...]}`. Free with `traject_edge_free_str`.
+/// strings or `{"keys":[...]}` / `{"needed_keys":[...]}`. Merkle ancestors are sent only when the
+/// list names them; a partial list needs `"include_ancestors":true`. Free with
+/// `traject_edge_free_str`.
 ///
 /// # Safety
 /// `handle` must be a valid handle and `keys_json_ptr` readable for `keys_json_len` bytes.
@@ -1089,9 +1102,9 @@ unsafe fn write_out_json_buf(
     let len = bytes.len();
     let buf = alloc_raw(len);
     if len > 0 && buf.is_null() {
-        return Err(DbError::Io(std::io::Error::other(
-            "out of memory allocating JSON response buffer",
-        )));
+        return Err(DbError::ResourceExhausted(
+            "out of memory allocating JSON response buffer".into(),
+        ));
     }
     if len > 0 {
         // SAFETY: `buf` is freshly allocated for `len` bytes and does not overlap `bytes`.
@@ -1537,12 +1550,22 @@ fn prolly_children_json_from_val(db: &TrajectEdgeDb, val: &JsonValue) -> Result<
     if arr.len() > 4096 {
         return Err(too_large("prolly parent_hashes request exceeds safety limit"));
     }
-    let mut hashes = Vec::with_capacity(arr.len().min(256));
+    let mut seen = Hash32Set::new();
+    let mut hashes = Vec::new();
     for item in arr {
         let s = item
             .as_str()
             .ok_or_else(|| inv_arg("prolly hash entry must be a string"))?;
-        hashes.push(parse_hash32(s)?);
+        let hash = parse_hash32(s)?;
+        if seen.insert(hash) {
+            hashes.push(hash);
+        }
+    }
+    // The lookup stops at this number, and the reply could not show that hashes were skipped.
+    if hashes.len() > MAX_PROLLY_REQUEST_HASHES {
+        return Err(too_large(
+            "prolly request accepts at most 256 distinct node hashes; split the list",
+        ));
     }
     let details = db.prolly_children_for_hashes(&hashes);
     let mut m = BTreeMap::new();
@@ -1577,7 +1600,9 @@ fn build_delta_for_keys_json_from_val(db: &TrajectEdgeDb, val: &JsonValue) -> Re
         Some(obj) => opt_usize_checked(obj, "cursor", 0)?,
         None => 0,
     };
-    let page = db.build_sync_page_for_keys(&keys, cursor);
+    let include_ancestors =
+        val.get("include_ancestors").and_then(JsonValue::as_bool).unwrap_or(false);
+    let page = db.keyed_sync_page(&keys, cursor, include_ancestors);
     page.check_page()?;
     Ok(page.to_json())
 }
@@ -1621,14 +1646,19 @@ fn ok_json() -> JsonValue {
     JsonValue::Object(m)
 }
 
+/// Ingest a parsed span and build the `{"ok":true,"spans":N}` acknowledgement.
 #[inline(never)]
-fn ingest_span_val(db: &mut TrajectEdgeDb, val: &JsonValue) -> Result<JsonValue> {
-    let span = parse_span_from_json(val)?;
+fn ingest_span_ack(db: &mut TrajectEdgeDb, span: EdgeSpan) -> Result<JsonValue> {
     db.ingest_span(span)?;
     let mut m = BTreeMap::new();
     j_bool(&mut m, "ok", true);
-    j_int(&mut m, "spans", db.stats().spans as i64);
+    j_int(&mut m, "spans", db.span_count() as i64);
     Ok(JsonValue::Object(m))
+}
+
+#[inline(never)]
+fn ingest_span_val(db: &mut TrajectEdgeDb, val: &JsonValue) -> Result<JsonValue> {
+    ingest_span_ack(db, parse_span_from_json(val)?)
 }
 
 pub(crate) fn dispatch_json_op(db: &mut TrajectEdgeDb, req: &JsonValue) -> Result<JsonValue> {
@@ -1747,9 +1777,11 @@ pub(crate) fn dispatch_json_op(db: &mut TrajectEdgeDb, req: &JsonValue) -> Resul
             let vector = parse_f32_vec(obj.get("vector"), "vector")?;
             let namespace = j_str_opt(req, "namespace");
             let top_k = opt_usize_checked(obj, "top_k", 10)?;
-            let metric = j_str_opt(req, "metric")
-                .map(EdgeDistanceMetric::parse)
-                .unwrap_or_default();
+            let metric = match obj.get("metric") {
+                None | Some(JsonValue::Null) => EdgeDistanceMetric::default(),
+                // A value that is not a string fails like an unknown name.
+                Some(v) => EdgeDistanceMetric::parse(v.as_str().unwrap_or_default())?,
+            };
             let hits = if op == "search_vectors_rabitq4" {
                 db.search_vectors_rabitq4_with_metric(&vector, namespace, top_k, metric)
             } else {
@@ -1909,7 +1941,7 @@ pub(crate) fn dispatch_json_op(db: &mut TrajectEdgeDb, req: &JsonValue) -> Resul
             Ok(JsonValue::Object(m))
         }
         "match_trajectory" => {
-            let traces = db.match_trajectory(j_str_req(req, "pattern")?);
+            let traces = db.match_trajectory(j_str_req(req, "pattern")?)?;
             let mut m = BTreeMap::new();
             j_set(&mut m, "traces", j_str_arr(&traces));
             Ok(JsonValue::Object(m))
@@ -1994,7 +2026,7 @@ pub(crate) fn dispatch_json_op(db: &mut TrajectEdgeDb, req: &JsonValue) -> Resul
         }
         "wal_stats" => Ok(db.wal_stats().to_json()),
         "export_wal_bytes" => {
-            let wal = db.export_wal_bytes();
+            let wal = db.export_wal_bytes()?;
             let mut m = BTreeMap::new();
             j_int(&mut m, "bytes", wal.len() as i64);
             j_str(&mut m, "data_b64", &base64_encode(&wal));
@@ -3172,11 +3204,7 @@ pub mod jni {
             let val = json::parse(&raw)?;
             let span = parse_span_from_json(&val)?;
             let mut db = db_arc.lock().map_err(|_| lock_poisoned())?;
-            db.ingest_span(span)?;
-            let mut m = BTreeMap::new();
-            j_bool(&mut m, "ok", true);
-            j_int(&mut m, "spans", db.stats().spans as i64);
-            let out_str = JsonValue::Object(m).to_canonical_string();
+            let out_str = ingest_span_ack(&mut db, span)?.to_canonical_string();
             // SAFETY: Caller guarantees `env` is a valid live `JNIEnv*` for this JNI call (`new_jstring` checks null pointers).
             unsafe { new_jstring(env, &out_str) }
         })
@@ -3488,6 +3516,7 @@ pub use jni::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::edge::KV_CACHE_STATS_CALLS;
     use std::ffi::CStr;
 
     fn call_op(handle: *mut TrajectEdgeHandle, op_json: &str) -> JsonValue {
@@ -3510,6 +3539,210 @@ mod tests {
         // SAFETY: `ptr` was returned by `traject_edge_exec_json` and is freed once.
         unsafe { traject_edge_free_str(ptr) };
         json::parse(&out).unwrap()
+    }
+
+    fn call_op_err(handle: *mut TrajectEdgeHandle, op_json: &str) -> String {
+        // SAFETY: Test passes a live `handle` and valid UTF-8 `op_json` slice.
+        let ptr = unsafe {
+            traject_edge_exec_json(handle, op_json.as_ptr() as *const c_char, op_json.len())
+        };
+        assert!(ptr.is_null(), "op must fail: {op_json}");
+        last_error_text()
+    }
+
+    fn last_error_text() -> String {
+        let e = traject_edge_last_error();
+        assert!(!e.is_null(), "a failed call must set the last error");
+        // SAFETY: `e` is a non-null NUL-terminated thread-local C string.
+        unsafe { CStr::from_ptr(e) }.to_string_lossy().into_owned()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_persistent_with_one_message(label: &str) -> (std::path::PathBuf, *mut TrajectEdgeHandle) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir()
+            .join(format!("edge_abi_{label}_{}_{stamp}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = JsonValue::String(dir.join("db.tedge").to_str().unwrap().into());
+        let h = traject_edge_open();
+        call_op(
+            h,
+            &format!(r#"{{"op":"open_persistent","path":{}}}"#, path.to_canonical_string()),
+        );
+        call_op(
+            h,
+            r#"{"op":"ingest_messages","trace_id":"t","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        (dir, h)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_wal_bytes_reports_a_failed_read() {
+        let (dir, h) = open_persistent_with_one_message("wal_read_error");
+        let stats = call_op(h, r#"{"op":"wal_stats"}"#);
+        let logged = stats.get("bytes_since_checkpoint").and_then(JsonValue::as_i64).unwrap();
+        assert!(logged > 0);
+        std::fs::remove_file(dir.join("db.tedge.wal")).unwrap();
+        let err = call_op_err(h, r#"{"op":"export_wal_bytes"}"#);
+        assert!(err.starts_with("I/O error"), "{err}");
+        // SAFETY: `h` is live and closed once.
+        unsafe { traject_edge_close(h) };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn export_wal_bytes_after_checkpoint_is_ok_and_empty() {
+        let (dir, h) = open_persistent_with_one_message("wal_empty");
+        let first = call_op(h, r#"{"op":"export_wal_bytes"}"#);
+        let logged = first
+            .get("wal_stats")
+            .and_then(|s| s.get("bytes_since_checkpoint"))
+            .and_then(JsonValue::as_i64)
+            .unwrap();
+        assert!(logged > 0);
+        assert_eq!(first.get("bytes").and_then(JsonValue::as_i64), Some(logged));
+        call_op(h, r#"{"op":"checkpoint"}"#);
+        let second = call_op(h, r#"{"op":"export_wal_bytes"}"#);
+        assert_eq!(second.get("bytes").and_then(JsonValue::as_i64), Some(0));
+        // SAFETY: `h` is live and closed once.
+        unsafe { traject_edge_close(h) };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn span_ack_does_not_build_kv_cache_stats() {
+        let span = |n: u32| {
+            format!(
+                r#"{{"span_id":"s{n}","trace_id":"t","messages":[{{"role":"system","content":"first {n}"}},{{"role":"user","content":"go"}}]}}"#
+            )
+        };
+        let h = traject_edge_open();
+        for n in 1..=2 {
+            call_op(h, &format!(r#"{{"op":"ingest_span","span":{}}}"#, span(n)));
+        }
+        let calls = KV_CACHE_STATS_CALLS.get();
+        let third = span(3);
+        let (mut out, mut out_len) = (ptr::null_mut(), 0usize);
+        // SAFETY: `h` is live, `third` is readable for its length, and both out slots are writable.
+        let rc = unsafe {
+            traject_edge_ingest_span_json(
+                h,
+                third.as_ptr() as *const c_char,
+                third.len(),
+                &mut out,
+                &mut out_len,
+            )
+        };
+        assert_eq!(rc, 0);
+        // SAFETY: `out` holds `out_len` readable bytes from the call above.
+        let reply = unsafe { std::slice::from_raw_parts(out, out_len) }.to_vec();
+        // SAFETY: the buffer came from the call above and is freed once with its length.
+        unsafe { traject_edge_free_bytes(out, out_len) };
+        assert_eq!(reply, br#"{"ok":true,"spans":3}"#);
+        let reply = call_op(h, &format!(r#"{{"op":"ingest_span","span":{}}}"#, span(4)));
+        assert_eq!(reply.to_canonical_string(), r#"{"ok":true,"spans":4}"#);
+        assert_eq!(KV_CACHE_STATS_CALLS.get(), calls);
+        let kv = call_op(h, r#"{"op":"kv_cache_stats"}"#);
+        let cliffs = kv.get("cache_bust_cliffs").and_then(JsonValue::as_array).unwrap();
+        assert_eq!(cliffs.len(), 3);
+        // SAFETY: `h` is live and closed once.
+        unsafe { traject_edge_close(h) };
+    }
+
+    #[test]
+    fn failed_output_allocation_names_the_cause() {
+        let h = traject_edge_open();
+        call_op(
+            h,
+            r#"{"op":"ingest_messages","trace_id":"t","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let mut len = 7usize;
+        FAIL_NEXT_ALLOC.set(true);
+        // SAFETY: `h` is live and `len` is writable.
+        let buf = unsafe { traject_edge_save_bytes(h, &mut len) };
+        assert!(buf.is_null());
+        assert_eq!(len, 0);
+        assert_eq!(
+            last_error_text(),
+            "Resource exhausted: out of memory allocating snapshot buffer"
+        );
+
+        let turn = r#"{"trace_id":"t","role":"user","content":"hi"}"#;
+        let (mut out, mut out_len) = (ptr::null_mut(), 0usize);
+        FAIL_NEXT_ALLOC.set(true);
+        // SAFETY: `h` is live, `turn` is readable for its length, and both out slots are writable.
+        let rc = unsafe {
+            tdb_edge_compaction_record_json(
+                h,
+                turn.as_ptr() as *const c_char,
+                turn.len(),
+                &mut out,
+                &mut out_len,
+            )
+        };
+        assert_eq!(rc, -1);
+        assert!(out.is_null());
+        assert_eq!(
+            last_error_text(),
+            "Resource exhausted: out of memory allocating JSON response buffer"
+        );
+        // SAFETY: `h` is live and closed once.
+        unsafe { traject_edge_close(h) };
+    }
+
+    #[test]
+    fn prolly_children_refuses_more_than_256_distinct_hashes() {
+        let h = traject_edge_open();
+        call_op(
+            h,
+            r#"{"op":"ingest_messages","trace_id":"t","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let summary = call_op(h, r#"{"op":"prolly_sync_summary"}"#);
+        let root = summary.get("root_hash").and_then(JsonValue::as_str).unwrap().to_string();
+        let direct = |hashes: &str| -> Option<JsonValue> {
+            // SAFETY: `h` is live and `hashes` is readable for its length.
+            let ptr = unsafe {
+                traject_edge_prolly_children_json(h, hashes.as_ptr() as *const c_char, hashes.len())
+            };
+            if ptr.is_null() {
+                return None;
+            }
+            // SAFETY: `ptr` is a non-null NUL-terminated string from the call above.
+            let out = json::parse(unsafe { CStr::from_ptr(ptr) }.to_str().unwrap()).unwrap();
+            // SAFETY: `ptr` was returned by the call above and is freed once.
+            unsafe { traject_edge_free_str(ptr) };
+            Some(out)
+        };
+        let list = |hashes: &[String]| {
+            JsonValue::Array(hashes.iter().cloned().map(JsonValue::String).collect())
+                .to_canonical_string()
+        };
+        let mut hashes: Vec<String> = (0..256).map(|i| format!("{i:064x}")).collect();
+        let too_many = list(&[hashes.clone(), vec![root.clone()]].concat());
+        assert!(direct(&too_many).is_none());
+        assert!(last_error_text().contains("256"), "{}", last_error_text());
+        let err = call_op_err(
+            h,
+            &format!(r#"{{"op":"prolly_children_for_hashes","parent_hashes":{too_many}}}"#),
+        );
+        assert!(err.contains("256"), "{err}");
+
+        hashes[255] = root.clone();
+        let repeated = [hashes.clone(), hashes[212..].to_vec()].concat();
+        assert_eq!(repeated.len(), 300);
+        for accepted in [&hashes, &repeated] {
+            let reply = direct(&list(accepted)).expect("at most 256 distinct hashes");
+            let nodes = reply.get("nodes").and_then(JsonValue::as_array).unwrap();
+            assert_eq!(nodes.len(), 1);
+            assert_eq!(nodes[0].get("hash").and_then(JsonValue::as_str), Some(root.as_str()));
+        }
+        // SAFETY: `h` is live and closed once.
+        unsafe { traject_edge_close(h) };
     }
 
     #[test]

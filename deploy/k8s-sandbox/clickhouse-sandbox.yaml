@@ -146,7 +146,7 @@ spec:
         fsGroup: 101
       containers:
         - name: clickhouse
-          image: clickhouse/clickhouse-server:25.3-alpine
+          image: clickhouse/clickhouse-server:25.3-alpine@sha256:a4e8cf46e526a06f4f52d22f7fa8d07472b55d3c896d7ca3f159e249be38ae62
           imagePullPolicy: IfNotPresent
           env:
             - name: CLICKHOUSE_DB

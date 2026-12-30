@@ -211,7 +211,7 @@ Choose a separate checkpoint per slot. Checkpoint encryption is optional and per
 - **PostgreSQL TLS & Auth Caveats:** `require`, `verify-ca`, and `verify-full` (and `prefer` when it upgrades to TLS) all enforce strict WebPKI CA + hostname verification (`verify-full`) via `rustls`; pass `--pg-ca-cert` for AWS RDS, GCP Cloud SQL, or self-signed CAs. PostgreSQL client-cert mTLS is **not** supported.
 - **Reserved Table Names & Identifiers:** Built-in TrajectDB table names (`spans`, `traces`, `scores`, `annotations`, `users`, `conversations`, `experiments`, `attribute_catalog`, `observations`, `tracer_observation_span`, among others) require `--target-prefix` (e.g., `--target-prefix pg_`). Identifiers must match ASCII `[a-zA-Z_][a-zA-Z0-9_]{0,62}` (slot names `[a-z0-9_]{1,63}`).
 - **KMS Scope:** Static KMS keyrings (`--kms-key-file` / `--kms-key-env`) are optional and off by default; external Vault/AWS/GCP KMS providers are not yet wired into `pg-mirror`.
-- **Partitioned Tables:** Require a PostgreSQL 13+ publication created `WITH (publish_via_partition_root = true)`. Pre-create it, or pass `--publish-via-partition-root` with `--auto-create-publication`.
+- **Partitioned Tables:** Require a publication created `WITH (publish_via_partition_root = true)`. Pre-create it, or pass `--publish-via-partition-root` with `--auto-create-publication`.
 - **`--verify-parity` Scope:** Non-atomic, row-count-only point-in-time check; best run on quiesced or low-churn tables.
 
 ## Local and remote maintenance {#maintenance}
@@ -276,10 +276,13 @@ trajectdb restore --backup /backups/snap-2026-06-01 --data-dir /var/lib/trajectd
 
 Runs a comprehensive diagnostic health check against a live server (`GET /api/v1/admin/doctor`) or a local data directory (`--data-dir`), reporting binary version, storage stats, table & part counts, `CHECK TABLE` pass/fail across `spans` and every custom table, applied migration count, auth/KMS configuration status, and disk usage. Exits `1` if any integrity check fails.
 
+With `--downgrade-check` it also exits `1` while the node has a materialized view that must be rebuilt before a return to an earlier release, and prints the statement to run. Run it against every replica of every shard: it refuses the report of a coordinator, which covers one replica per shard. See [downgrade and rollback](../operations/upgrades.md#rollback).
+
 <!-- illustrative -->
 ```bash
 trajectdb doctor --url https://db.internal:4318 --api-key-file "$ADMIN_KEY_FILE"
 trajectdb doctor --data-dir /var/lib/trajectdb
+trajectdb doctor --url https://shard-0-replica-1.internal:4318 --api-key-file "$ADMIN_KEY_FILE" --downgrade-check
 ```
 
 ### `trajectdb compact`, `check-table`, `scrub`, `stats`, and `ingest`
@@ -332,7 +335,9 @@ Native persistent opens, including encrypted opens, reserve both the snapshot an
 until the handle closes. A competing persistent open from the CLI or an SDK fails
 immediately with `already open`. When a WAL exists, even `stats`, `query`,
 `sync-manifest` and `export-ndjson` open the database for recovery. Close the owner
-first. Flushing or checkpointing does not release ownership. A Rust clone is detached
+first. `ingest-ndjson --wal` stores each line as it arrives and owns the file until its
+input ends. Without `--wal` it reads the whole input first, up to 256 MiB, and stores it
+at once. Flushing or checkpointing does not release ownership. A Rust clone is detached
 from the file. After its original owner writes or checkpoints, the stale clone
 rejects writes and checkpoints.
 
@@ -350,7 +355,7 @@ Build the edge CLI and libraries for local storage, encrypted snapshots and peer
 
 An Edge file has a **256 MiB uncompressed snapshot limit** and **32 MiB WAL record limit** (up to 256 MiB plus 1 KiB WAL size). Telemetry writes check capacity before appending, so a write may return `edge store full` before the file reaches its nominal limit. Existing records stay in place. Export and rotate to a fresh path when the store fills. Checkpointing frees WAL space while retaining snapshot records.
 
-Applying a peer sync page writes one WAL record for each Merkle node it adds, including nodes whose spans arrive on a later page, so a later turn that extends a synced conversation still replays after a crash. Readers from before this record type refuse such a WAL instead of skipping it. Before downgrading, open the file with the current binary and run a checkpoint.
+Applying a peer sync page writes one WAL record for each Merkle node it adds, including nodes whose spans arrive on a later page, so a later turn that extends a synced conversation still replays after a crash. Readers from before this record type refuse such a WAL instead of skipping it. They also refuse a flight recorder record that refers to earlier upload acknowledgements instead of repeating them. Before downgrading, open the file with the current binary and run a checkpoint.
 
 The native C and C++ open calls use a 4 MiB initial checkpoint interval when the threshold argument is zero. With automatic checkpoints enabled, the interval grows to at least one quarter of the estimated snapshot size once the estimate reaches 4 MiB. A zero interval set later via `configure_wal` disables automatic checkpoints. Use `wal_sync` or flush the WAL to request disk sync. Acknowledgment with buffered writes alone does not guarantee power-loss durability.
 

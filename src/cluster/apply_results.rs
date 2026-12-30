@@ -263,6 +263,11 @@ impl ApplyResultsState {
         self.base_index + (self.cums.len() as u64).saturating_sub(1)
     }
 
+    /// Highest index that a pass of this or an earlier process may already have applied.
+    pub fn attempted_through(&self) -> u64 {
+        self.attempted_through
+    }
+
     /// Note the start of an apply pass that may apply entries up to `target`. Returns the
     /// highest index an earlier pass may already have applied; pass it to `record`.
     pub fn begin_pass(&mut self, target: u64) -> u64 {

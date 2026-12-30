@@ -41,7 +41,7 @@ use crate::storage::object_store::{
 };
 
 mod reclaim;
-pub(crate) use reclaim::{span_merkle_refs, MerkleRoots};
+pub(crate) use reclaim::{span_merkle_refs, MerkleRoots, MAX_EXPIRED_RECLAIM_QUEUE};
 
 #[inline]
 fn read_u32_le_opt(slice: &[u8]) -> Option<u32> {
@@ -3410,6 +3410,26 @@ pub struct MerkleDagSearchStats {
     pub duplicate_chunks_skipped: u64,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_FAILING_CHUNK_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static TEST_FAILING_BLOCK_WRITES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Let the next `count` reads of stored chunks on this thread fail before they reach the disk.
+/// Returns how many of the failures set before are still to come.
+#[cfg(test)]
+pub(crate) fn test_fail_chunk_reads(count: u32) -> u32 {
+    TEST_FAILING_CHUNK_READS.with(|left| left.replace(count))
+}
+
+/// Let the next `count` writes of solid blocks on this thread fail before they reach the disk.
+/// Returns how many of the failures set before are still to come.
+#[cfg(test)]
+pub(crate) fn test_fail_block_writes(count: u32) -> u32 {
+    TEST_FAILING_BLOCK_WRITES.with(|left| left.replace(count))
+}
+
 struct MerkleReadIndex {
     chunks: HashMap<Hash256, ChunkLocation>,
     nodes: HashMap<Hash256, DagNode>,
@@ -3447,6 +3467,15 @@ struct MerkleReadIndex {
 }
 
 impl MerkleReadIndex {
+    fn clear_staging(&mut self) {
+        self.staged_raw.clear();
+        self.staged_entries.clear();
+        self.staged_index.clear();
+        if self.staged_raw.capacity() > SOLID_BLOCK_TARGET_BYTES * 2 {
+            self.staged_raw.shrink_to(SOLID_BLOCK_TARGET_BYTES);
+        }
+    }
+
     fn cache_insert(&mut self, hash: Hash256, data: Vec<u8>) {
         let len = data.len();
         if len > 256 * 1024 || len > self.max_cache_bytes {
@@ -3809,6 +3838,15 @@ impl MerkleReadHandle {
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         guard.edges_for_trace(trace_id, tenant_id)
+    }
+
+    /// Tenant the compaction history of `trace_id` was recorded for, if it has any.
+    pub(crate) fn compaction_trace_owner(&self, trace_id: &str) -> Result<Option<String>> {
+        let guard = self
+            .compaction_edges
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(guard.trace_owner_tenant.get(trace_id).map(|t| t.to_string()))
     }
 
     /// Return all persisted compaction edges, optionally scoped to `tenant_filter`.
@@ -5380,6 +5418,14 @@ impl MerkleReadHandle {
 
         if let Some(loc) = local_loc {
             Self::check_blob_size(loc.raw_len as usize, max_bytes)?;
+            #[cfg(test)]
+            TEST_FAILING_CHUNK_READS.with(|left| match left.get().checked_sub(1) {
+                Some(rest) => {
+                    left.set(rest);
+                    Err(DbError::Io(std::io::Error::other("test read fault")))
+                }
+                None => Ok(()),
+            })?;
         }
         if let Some(loc) = local_loc
             && (loc.pack_id & SOLID_PACK_BIT) != 0
@@ -7153,6 +7199,10 @@ pub struct MerkleDagStore {
     compaction_log_dirty: bool,
     compaction_edges: Arc<RwLock<CompactionEdgeIndex>>,
     solid_batch_depth: usize,
+    /// Set inside [`Self::replacing_unreadable`].
+    replace_unreadable: bool,
+    /// Whether a stored value could not be read since this store was opened.
+    found_unreadable: bool,
     index: Arc<RwLock<MerkleReadIndex>>,
     corrupted_frames: Vec<CorruptedPackFrame>,
     chunk_disk_idx: Arc<DiskHashIndex<CHUNK_LOC_VSIZE>>,
@@ -7445,6 +7495,8 @@ impl MerkleDagStore {
             compaction_log_dirty: false,
             compaction_edges: Arc::new(RwLock::new(compaction_idx)),
             solid_batch_depth: 0,
+            replace_unreadable: false,
+            found_unreadable: false,
             index: Arc::new(RwLock::new(MerkleReadIndex {
                 chunks,
                 nodes,
@@ -7499,6 +7551,12 @@ impl MerkleDagStore {
     /// Corrupted pack or DAG frames detected and quarantined during open (never truncated).
     pub fn corrupted_frames(&self) -> &[CorruptedPackFrame] {
         &self.corrupted_frames
+    }
+
+    /// Whether the packs are known to hold a damaged record: one found at open, or a value that
+    /// could not be read since. A sweep reads every record and fails at a damaged one.
+    pub(crate) fn has_damaged_records(&self) -> bool {
+        self.found_unreadable || !self.corrupted_frames.is_empty()
     }
 
     /// Bytes of packfiles + `dag_nodes.log` replayed during `MerkleDagStore::open`
@@ -7663,10 +7721,40 @@ impl MerkleDagStore {
             }
             idx.staged_index.contains_key(hash) || idx.chunks.contains_key(hash)
         };
-        if in_ram {
-            return Ok(true);
+        let stored = in_ram || self.chunk_disk_idx.contains(&hash.0)?;
+        Ok(stored && (!self.replace_unreadable || self.read_blob(*hash).is_ok()))
+    }
+
+    /// Run `store` as one solid batch in which a value that is already stored is read before it
+    /// counts as a repeat. One that cannot be read is written again and the index names the new
+    /// record. Other readers see the old record or the new one, never a marker in between, so a
+    /// read that failed for another reason costs no more than a second copy.
+    ///
+    /// The batch is written before the replace mode ends, because a later write keeps the location
+    /// that a value already has. If that fails, its staged values are dropped: reads would find
+    /// them before the damaged record, and the next attempt would see nothing to repair.
+    pub(crate) fn replacing_unreadable<T>(
+        &mut self,
+        store: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        self.found_unreadable = true;
+        // Values staged earlier are not part of the batch and must not be dropped with it.
+        self.flush_solid_staging()?;
+        let depth = self.solid_batch_depth;
+        self.replace_unreadable = true;
+        self.begin_solid_batch();
+        let stored = store(self);
+        let flushed = self.flush_solid_staging();
+        self.solid_batch_depth = depth;
+        self.replace_unreadable = false;
+        if flushed.is_err()
+            && let Ok(mut idx) = self.index.write()
+        {
+            idx.clear_staging();
         }
-        self.chunk_disk_idx.contains(&hash.0)
+        let stored = stored?;
+        flushed?;
+        Ok(stored)
     }
 
     #[inline]
@@ -8640,7 +8728,8 @@ impl MerkleDagStore {
         let media_fmt = detect_media_format(data);
         // O(1) exact-duplicate fast-path: skip FastCDC chunking & per-chunk hashing completely
         // when the exact same multi-hundred-KiB prompt/attribute blob is already persisted!
-        if self.contains_chunk(&blob_hash)? {
+        // A readable manifest says nothing about its parts, so a replacing batch checks them all.
+        if !self.replace_unreadable && self.contains_chunk(&blob_hash)? {
             self.stats.total_logical_bytes += data.len() as u64;
             return Ok(StoredBlobInfo {
                 blob_hash,
@@ -8848,8 +8937,20 @@ impl MerkleDagStore {
         if messages.is_empty() {
             return Ok((None, 0));
         }
-        let was_unbatched = self.solid_batch_depth == 0;
-        self.solid_batch_depth = self.solid_batch_depth.saturating_add(1);
+        let depth = self.solid_batch_depth;
+        self.solid_batch_depth = depth.saturating_add(1);
+        let interned = self.intern_message_chain(messages);
+        // Restored after an error too, or no later batch would be written when it ends.
+        self.solid_batch_depth = depth;
+        let head = interned?;
+        // Flush all staged chunks + DAG node records in ONE batched syscall (zero per-message fsyncs!)
+        if depth == 0 {
+            self.flush_batch(false)?;
+        }
+        Ok((head, messages.len() as u32))
+    }
+
+    fn intern_message_chain(&mut self, messages: &[ChatMessage]) -> Result<Option<Hash256>> {
         let mut parent: Option<Hash256> = None;
         for (idx, msg) in messages.iter().enumerate() {
             let (node, bytes) = DagNode::for_message(msg, parent, (idx + 1) as u32);
@@ -8880,12 +8981,7 @@ impl MerkleDagStore {
             }
             parent = Some(node_hash);
         }
-        self.solid_batch_depth = self.solid_batch_depth.saturating_sub(1);
-        // Flush all staged chunks + DAG node records in ONE batched syscall (zero per-message fsyncs!)
-        if was_unbatched {
-            self.flush_batch(false)?;
-        }
-        Ok((parent, messages.len() as u32))
+        Ok(parent)
     }
 
     /// Intern a single `ChatMessage` node directly on top of an already-interned `parent` node
@@ -9639,7 +9735,9 @@ impl MerkleDagStore {
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             if idx.staged_index.contains_key(&hash)
-                || (idx.chunks.contains_key(&hash) && !idx.corrupted_chunks.contains_key(&hash))
+                || (idx.chunks.contains_key(&hash)
+                    && !idx.corrupted_chunks.contains_key(&hash)
+                    && !self.replace_unreadable)
             {
                 return Ok(0);
             }
@@ -9841,6 +9939,14 @@ impl MerkleDagStore {
     ) -> Result<u64> {
         let entry_len = pre.record_bytes.len() as u64;
         self.rotate_pack_if_needed(entry_len)?;
+        #[cfg(test)]
+        TEST_FAILING_BLOCK_WRITES.with(|left| match left.get().checked_sub(1) {
+            Some(rest) => {
+                left.set(rest);
+                Err(DbError::Io(std::io::Error::other("test write fault")))
+            }
+            None => Ok(()),
+        })?;
         let block_offset = self.active_pack_len;
         if let Err(e) = self.active_pack.write_all(&pre.record_bytes) {
             let _ = self.active_pack.set_len(block_offset);
@@ -9867,6 +9973,23 @@ impl MerkleDagStore {
         }
         let solid_pack_id = self.active_pack_id | SOLID_PACK_BIT;
         let real_pack_id = self.active_pack_id;
+        let location = |inner_off, raw_len| ChunkLocation {
+            pack_id: solid_pack_id,
+            offset: block_offset,
+            compressed_len: inner_off,
+            raw_len,
+        };
+        if self.replace_unreadable {
+            // Before the index in memory names the new record: if this fails, reads still find the
+            // damage, so the next attempt repairs it.
+            let replaced: Vec<(Hash256, ChunkLocation)> = pre
+                .toc_entries
+                .iter()
+                .map(|&(h, inner_off, raw_len)| (h, location(inner_off, raw_len)))
+                .collect();
+            self.replace_indexed_locations(&replaced)?;
+        }
+        let mut repaired: Vec<(Hash256, ChunkLocation)> = Vec::new();
 
         let (ram_chunks, ram_nodes) = {
             let mut idx_w = self
@@ -9875,14 +9998,12 @@ impl MerkleDagStore {
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             for &(h, inner_off, raw_len) in &pre.toc_entries {
                 let cleared = idx_w.corrupted_chunks.remove(&h).is_some();
-                let loc = ChunkLocation {
-                    pack_id: solid_pack_id,
-                    offset: block_offset,
-                    compressed_len: inner_off,
-                    raw_len,
-                };
-                if cleared {
+                let loc = location(inner_off, raw_len);
+                if self.replace_unreadable {
                     idx_w.chunks.insert(h, loc);
+                } else if cleared {
+                    idx_w.chunks.insert(h, loc);
+                    repaired.push((h, loc));
                 } else {
                     idx_w.chunks.entry(h).or_insert(loc);
                 }
@@ -9891,18 +10012,14 @@ impl MerkleDagStore {
                 idx_w.solid_cache_insert((real_pack_id, block_offset), arc_raw);
             }
             if clear_staging {
-                idx_w.staged_raw.clear();
-                idx_w.staged_entries.clear();
-                idx_w.staged_index.clear();
-                if idx_w.staged_raw.capacity() > SOLID_BLOCK_TARGET_BYTES * 2 {
-                    idx_w.staged_raw.shrink_to(SOLID_BLOCK_TARGET_BYTES);
-                }
+                idx_w.clear_staging();
             }
             (idx_w.chunks.len(), idx_w.nodes.len())
         };
         for &(h, _, _) in &pre.toc_entries {
             self.queue_erased_journal_unmark(&h);
         }
+        self.replace_indexed_locations(&repaired)?;
         self.stats.total_physical_bytes += entry_len;
         self.refresh_index_stats(ram_chunks, ram_nodes);
         self.spill_if_needed()?;
@@ -9949,29 +10066,52 @@ impl MerkleDagStore {
             self.buffer_pending_remote_chunk(self.active_pack_id, offset, hash, buf);
         }
 
-        let (ram_chunks, ram_nodes) = {
+        let loc = ChunkLocation {
+            pack_id: self.active_pack_id,
+            offset,
+            compressed_len: comp.len() as u32,
+            raw_len: raw.len() as u32,
+        };
+        if self.replace_unreadable {
+            // First on disk, for the reason given in `write_solid_block_record`.
+            self.replace_indexed_locations(&[(hash, loc)])?;
+        }
+        let (repaired, ram_chunks, ram_nodes) = {
             let mut idx_w = self
                 .index
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            idx_w.corrupted_chunks.remove(&hash);
-            idx_w.chunks.insert(
-                hash,
-                ChunkLocation {
-                    pack_id: self.active_pack_id,
-                    offset,
-                    compressed_len: comp.len() as u32,
-                    raw_len: raw.len() as u32,
-                },
-            );
+            let repaired =
+                idx_w.corrupted_chunks.remove(&hash).is_some() && !self.replace_unreadable;
+            idx_w.chunks.insert(hash, loc);
             idx_w.cache_insert(hash, raw.to_vec());
-            (idx_w.chunks.len(), idx_w.nodes.len())
+            (repaired, idx_w.chunks.len(), idx_w.nodes.len())
         };
         self.queue_erased_journal_unmark(&hash);
+        if repaired {
+            self.replace_indexed_locations(&[(hash, loc)])?;
+        }
         self.stats.total_physical_bytes += entry_len;
         self.refresh_index_stats(ram_chunks, ram_nodes);
         self.spill_if_needed()?;
         Ok(entry_len)
+    }
+
+    /// The disk index can still name the damaged record of a repaired chunk, and the next open
+    /// prefers that entry over a record found in the packs. Replace it once the new record is on
+    /// disk.
+    fn replace_indexed_locations(&mut self, repaired: &[(Hash256, ChunkLocation)]) -> Result<()> {
+        let batch: Vec<([u8; 32], [u8; CHUNK_LOC_VSIZE])> = repaired
+            .iter()
+            .filter(|(hash, _)| self.chunk_disk_idx.contains(&hash.0).unwrap_or(true))
+            .map(|(hash, loc)| (hash.0, loc.encode_fixed()))
+            .collect();
+        if batch.is_empty() {
+            return Ok(());
+        }
+        self.active_pack.sync_data()?;
+        self.pack_dirty = false;
+        self.chunk_disk_idx.insert_batch(&batch)
     }
 
     fn append_dag_node(&mut self, node: &DagNode) -> Result<()> {

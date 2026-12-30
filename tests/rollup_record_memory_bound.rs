@@ -21,6 +21,9 @@ use trajectdb::streaming::incremental_mv::{
     IncrementalRollupEngine, ROLLUP_RECORD_SPILL_THRESHOLD, RollupMetricSpec, RollupViewDef,
 };
 
+/// The counters are shared, so the tests of this file take turns.
+static MEASURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct Count;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
@@ -76,6 +79,7 @@ fn span(i: u64) -> Span {
 
 #[test]
 fn per_span_records_past_the_in_memory_threshold_add_only_bytes_per_span_to_the_heap() {
+    let _one = MEASURE.lock().unwrap_or_else(|e| e.into_inner());
     let stress = std::env::var_os("TRAJECTDB_ROLLUP_RECORD_STRESS").is_some();
     let n: u64 = if stress { 2_448 * BATCH } else { 512 * BATCH };
     let dir = TempDirGuard(std::env::temp_dir().join(format!(
@@ -141,4 +145,37 @@ fn per_span_records_past_the_in_memory_threshold_add_only_bytes_per_span_to_the_
         retained_growth <= retained_bound,
         "the heap kept {retained_growth} more bytes after the last save for {n} tracked spans; the bound is {retained_bound}"
     );
+}
+
+/// A `COUNT(DISTINCT)` over one group spills its set in runs of about the memory limit each. The
+/// merge of those runs must hold only a small part of every run at a time, both when one merge
+/// reads all of them and when they are first merged into fewer runs, and `peak_ram_bytes` must not
+/// claim much less than the heap really took.
+#[test]
+fn spilled_distinct_set_merges_within_the_memory_limit() {
+    use trajectdb::query::spill::{AggInput, ExternalSpillGroupBy};
+    const LIMIT: usize = 1024 * 1024;
+    let _one = MEASURE.lock().unwrap_or_else(|e| e.into_inner());
+    // A merge reads at most 42 runs at once under this limit.
+    for (values, runs) in [(1_000_000i64, 30..=42), (1_500_000, 50..=70)] {
+        let dir = TempDirGuard(std::env::temp_dir().join(format!(
+            "trajectdb_distinct_merge_{}_{values}",
+            std::process::id()
+        )));
+        let mut gb = ExternalSpillGroupBy::new(&dir.0, LIMIT);
+        for i in 0..values {
+            gb.push(vec![JsonValue::Int(1)], vec![AggInput::CountDistinct(JsonValue::Int(i))])
+                .unwrap();
+        }
+        let spilled = gb.stats().spilled_runs;
+        assert!(runs.contains(&spilled), "{spilled} runs of {values} values");
+        let before = LIVE.load(Ordering::Relaxed);
+        PEAK.store(before, Ordering::Relaxed);
+        let (groups, stats) = gb.finish().unwrap();
+        let heap = PEAK.load(Ordering::Relaxed) - before;
+        println!("{values} values, {spilled} runs: heap {heap}, reported {}", stats.peak_ram_bytes);
+        assert_eq!(groups[0].1, [JsonValue::Int(values)]);
+        assert!(heap <= 6 * LIMIT, "{values} values took {heap} bytes");
+        assert!(heap <= 3 * stats.peak_ram_bytes, "{heap} bytes, reported {}", stats.peak_ram_bytes);
+    }
 }

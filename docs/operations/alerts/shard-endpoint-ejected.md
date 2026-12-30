@@ -2,6 +2,8 @@
 
 The [chart rule](https://github.com/future-agi/trajectdb/blob/main/deploy/helm/trajectdb/templates/prometheusrule.yaml) uses `trajectdb_coordinator_ejected_endpoints`. Check that the target is still being scraped before interpreting a missing series.
 
+Each coordinator counts its own ejected endpoints, and the alert shows the highest count that one coordinator reports.
+
 ## Diagnose
 
 Identify the failing shard and compare its readiness with coordinator-side connection failures. Check DNS, certificate names, endpoint changes and saturation.

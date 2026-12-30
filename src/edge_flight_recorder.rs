@@ -1665,6 +1665,13 @@ pub struct UploadQueueStats {
     pub dropped_too_large: u64,
 }
 
+/// Ids of acknowledged clips, oldest first in `order`.
+#[derive(Debug, Clone, Default)]
+struct AckedClips {
+    ids: Hash32Set,
+    order: VecDeque<[u8; 32]>,
+}
+
 /// Bandwidth-aware priority queue holding sealed [`FrozenClip`]s awaiting cellular/Wi-Fi upload.
 ///
 /// Ordering:
@@ -1683,8 +1690,13 @@ pub struct UploadQueue {
     in_flight_ids: Hash32Set,
     in_flight_clips: Vec<Arc<FrozenClip>>,
     in_flight_clip_bytes: usize,
-    acked_ids: Hash32Set,
-    acked_order: VecDeque<[u8; 32]>,
+    /// Shared between recorder copies until one of them records another ACK. A WAL record can
+    /// then refer to the list of the recorder before it instead of repeating up to 2 MiB.
+    #[cfg(not(target_arch = "wasm32"))]
+    acked: Arc<AckedClips>,
+    // The browser build never writes such records. Copy-on-write would only make it larger.
+    #[cfg(target_arch = "wasm32")]
+    acked: AckedClips,
     acked_total: u64,
     evicted_low_priority: u64,
     dropped_low_priority: u64,
@@ -1710,8 +1722,7 @@ impl UploadQueue {
             in_flight_ids: Hash32Set::new(),
             in_flight_clips: Vec::new(),
             in_flight_clip_bytes: 0,
-            acked_ids: Hash32Set::new(),
-            acked_order: VecDeque::new(),
+            acked: Default::default(),
             acked_total: 0,
             evicted_low_priority: 0,
             dropped_low_priority: 0,
@@ -1750,7 +1761,7 @@ impl UploadQueue {
     fn enqueue_shared(&mut self, clip: Arc<FrozenClip>) -> EnqueueStatus {
         if self.pending_ids.contains(&clip.clip_id)
             || self.in_flight_ids.contains(&clip.clip_id)
-            || self.acked_ids.contains(&clip.clip_id)
+            || self.acked.ids.contains(&clip.clip_id)
         {
             self.dropped_duplicate += 1;
             return EnqueueStatus::Duplicate;
@@ -1934,7 +1945,7 @@ impl UploadQueue {
     }
 
     /// Update queue clip and byte limits in-place, evicting lowest-priority / oldest queued clips
-    /// first while preserving higher-priority safety clips, `in_flight_ids`, and `acked_ids`.
+    /// first while preserving higher-priority safety clips, `in_flight_ids`, and the ACK history.
     #[inline(never)]
     pub(crate) fn update_limits(&mut self, max_clips: usize, max_bytes: usize) {
         self.max_clips = max_clips;
@@ -1980,7 +1991,7 @@ impl UploadQueue {
     /// Returns `true` if this call newly transitioned `clip_id` to acknowledged, or `false` if it
     /// was already acknowledged (or unknown and newly recorded for duplicate suppression).
     pub fn ack_uploaded(&mut self, clip_id: [u8; 32]) -> bool {
-        if self.acked_ids.contains(&clip_id) {
+        if self.acked.ids.contains(&clip_id) {
             return false;
         }
         let mut transitioned = self.in_flight_ids.remove(&clip_id);
@@ -2017,11 +2028,15 @@ impl UploadQueue {
     }
 
     fn record_acked(&mut self, clip_id: [u8; 32]) {
-        if self.acked_ids.insert(clip_id) {
-            self.acked_order.push_back(clip_id);
-            while self.acked_order.len() > MAX_ACKED_CLIP_IDS {
-                if let Some(old) = self.acked_order.pop_front() {
-                    self.acked_ids.remove(&old);
+        #[cfg(not(target_arch = "wasm32"))]
+        let acked = Arc::make_mut(&mut self.acked);
+        #[cfg(target_arch = "wasm32")]
+        let acked = &mut self.acked;
+        if acked.ids.insert(clip_id) {
+            acked.order.push_back(clip_id);
+            while acked.order.len() > MAX_ACKED_CLIP_IDS {
+                if let Some(old) = acked.order.pop_front() {
+                    acked.ids.remove(&old);
                 }
             }
         }
@@ -2060,7 +2075,7 @@ impl UploadQueue {
     /// Returns `true` if `clip_id` has been acknowledged.
     #[inline]
     pub fn is_acked(&self, clip_id: &[u8; 32]) -> bool {
-        self.acked_ids.contains(clip_id)
+        self.acked.ids.contains(clip_id)
     }
 
     /// Returns `true` if `clip_id` is currently drained and awaiting acknowledgement.
@@ -2152,6 +2167,10 @@ fn backfill_ring_into_pending(
     ts: i64,
     max_pending_bytes: usize,
 ) {
+    // The ring is ordered by sequence number. Walk it and the known numbers from newest to oldest
+    // and merge them once, instead of inserting each older number at the front of a sorted list.
+    let mut known = std::mem::take(&mut pending.seen_seqs);
+    let mut merged = Vec::new();
     for entry in ring.iter().rev() {
         let ets = entry.frame.timestamp_ms;
         if ets >= pre_start_ms && ets <= ts {
@@ -2160,12 +2179,19 @@ fn backfill_ring_into_pending(
             {
                 break;
             }
-            if insert_unique_u64(&mut pending.seen_seqs, entry.seq) {
+            while known.last().is_some_and(|&seq| seq > entry.seq) {
+                merged.extend(known.pop());
+            }
+            if known.last() != Some(&entry.seq) {
+                merged.push(entry.seq);
                 pending.frames.push((entry.seq, Arc::clone(&entry.frame)));
                 pending.estimated_bytes = pending.estimated_bytes.saturating_add(entry.byte_size);
             }
         }
     }
+    merged.extend(known.into_iter().rev());
+    merged.reverse();
+    pending.seen_seqs = merged;
 }
 
 #[inline]
@@ -3407,6 +3433,72 @@ mod tests {
 
     fn test_key() -> EdgeEncryptionKey {
         EdgeEncryptionKey::from_bytes([0x42u8; 32])
+    }
+
+    fn metric_rule(metric: &str, pre_trigger_ms: i64) -> TriggerRule {
+        TriggerRule {
+            rule_id: format!("rule-{metric}"),
+            condition: TriggerCondition::MetricThreshold {
+                metric: metric.into(),
+                op: ThresholdOp::Gt,
+                value: 0.0,
+            },
+            priority: 1,
+            pre_trigger_ms,
+            post_trigger_ms: 1_000,
+            cooldown_ms: 0,
+            max_clips_per_hour: 60,
+        }
+    }
+
+    fn recorder_with_rules(rules: Vec<TriggerRule>) -> EdgeFlightRecorder {
+        let mut rec = EdgeFlightRecorder::new(FlightRecorderConfig::default()).unwrap();
+        rec.deploy_trigger_policy(TriggerPolicy::new("backfill", 1, rules).unwrap()).unwrap();
+        rec
+    }
+
+    #[test]
+    fn backfill_of_a_full_ring_is_not_quadratic() {
+        const FRAMES: i64 = 300_000;
+        let mut rec = recorder_with_rules(vec![metric_rule("t", 60_000)]);
+        for i in 0..FRAMES {
+            rec.ingest_frame(RecorderFrame::new(i / 5, FrameModality::Imu, Vec::new())).unwrap();
+        }
+        let trigger =
+            RecorderFrame::new(60_000, FrameModality::CanBus, Vec::new()).with_metric("t", 1.0);
+        let start = std::time::Instant::now();
+        assert_eq!(rec.ingest_frame(trigger).unwrap().len(), 1);
+        let elapsed = start.elapsed();
+        assert_eq!(rec.pending_clips.len(), 1);
+        let clip = &rec.pending_clips[0];
+        assert_eq!(clip.frames.len(), FRAMES as usize + 1);
+        assert_eq!(clip.seen_seqs.len(), FRAMES as usize + 1);
+        assert!(clip.seen_seqs.is_sorted_by(|a, b| a < b));
+        assert!(elapsed < std::time::Duration::from_secs(2), "backfill took {elapsed:?}");
+    }
+
+    #[test]
+    fn merged_backfill_keeps_each_frame_once() {
+        let mut rec = recorder_with_rules(vec![metric_rule("a", 100), metric_rule("b", 5_000)]);
+        for ts in (0..=6_000).step_by(100) {
+            rec.ingest_frame(RecorderFrame::new(ts, FrameModality::Imu, vec![1])).unwrap();
+        }
+        let can = |ts: i64, metric: &str| {
+            RecorderFrame::new(ts, FrameModality::CanBus, vec![2]).with_metric(metric, 1.0)
+        };
+        rec.ingest_frame(can(6_000, "a")).unwrap();
+        rec.ingest_frame(RecorderFrame::new(6_100, FrameModality::Imu, vec![1])).unwrap();
+        rec.ingest_frame(can(6_200, "b")).unwrap();
+        assert_eq!(rec.pending_clips.len(), 1);
+        let clip = &rec.pending_clips[0];
+        assert!(clip.seen_seqs.is_sorted_by(|a, b| a < b));
+        assert_eq!(clip.seen_seqs.len(), clip.frames.len());
+        let mut times: Vec<i64> = clip.frames.iter().map(|(_, f)| f.timestamp_ms).collect();
+        times.sort_unstable();
+        let mut want: Vec<i64> = (1_200..=6_100).step_by(100).collect();
+        want.extend([6_000, 6_200]);
+        want.sort_unstable();
+        assert_eq!(times, want);
     }
 
     #[test]

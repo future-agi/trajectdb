@@ -402,48 +402,83 @@ fn push_target_trigram_needle(target: &Expr, needle: &str, hints: &mut PushdownH
     }
 }
 
-/// Extract a sound `(haystack_expr, needle_str)` from ClickHouse `positionCaseInsensitive(col, 'x') > 0`
-/// (and `>= 1`, `!= 0`, or flipped `0 < pos(...)`), plus `CONTAINS` / `LIKE` / `ILIKE` on a single branch.
-fn extract_single_text_branch_needles(expr: &Expr) -> Option<Vec<(String, bool)>> {
-    // Returns Vec<(lowercase_needle, is_bloom_covered)> if this branch guarantees every match
-    // contains all returned needles in core/attr/payload trigram blooms.
-    let mut tmp = PushdownHints::default();
-    match expr {
-        Expr::Binary {
-            left,
-            op: BinOp::Or,
-            right,
-        } => {
-            let l = extract_single_text_branch_needles(left)?;
-            let r = extract_single_text_branch_needles(right)?;
-            let shared: Vec<(String, bool)> = l
-                .into_iter()
-                .filter(|(ln, _)| r.iter().any(|(rn, _)| rn == ln))
-                .collect();
-            if shared.is_empty() {
-                None
-            } else {
-                Some(shared)
-            }
+/// Default visit budget for disjunctive `OR` pushdown hint extraction so nested alternating
+/// `OR`/`AND` predicates stay bounded in linear time.
+pub const DEFAULT_OR_HINT_VISIT_BUDGET: usize = 1024;
+
+#[derive(Debug)]
+struct HintExtractBudget {
+    remaining: usize,
+    visits: usize,
+    exhausted: bool,
+}
+
+impl HintExtractBudget {
+    fn new(limit: usize) -> Self {
+        Self {
+            remaining: limit,
+            visits: 0,
+            exhausted: false,
         }
-        _ => {
-            extract_pushdown_hints(expr, &mut tmp);
-            let mut all: Vec<String> = Vec::new();
-            all.extend(tmp.core_trigram_needles);
-            all.extend(tmp.attr_trigram_needles);
-            all.extend(tmp.payload_trigram_needles);
-            all.extend(tmp.any_text_trigram_needles);
-            if all.is_empty() {
-                None
-            } else {
-                Some(
-                    all.into_iter()
-                        .map(|n| (n.to_ascii_lowercase(), true))
-                        .collect(),
-                )
+    }
+
+    #[inline]
+    fn try_visit(&mut self) -> bool {
+        if self.exhausted || self.remaining == 0 {
+            self.exhausted = true;
+            return false;
+        }
+        self.remaining -= 1;
+        self.visits += 1;
+        true
+    }
+}
+
+fn collect_branch_text_needles(h: &PushdownHints) -> Vec<String> {
+    let mut out = Vec::new();
+    for src in [
+        &h.core_trigram_needles,
+        &h.attr_trigram_needles,
+        &h.payload_trigram_needles,
+        &h.any_text_trigram_needles,
+    ] {
+        for needle in src {
+            let low = needle.to_ascii_lowercase();
+            if !out.contains(&low) {
+                out.push(low);
             }
         }
     }
+    out
+}
+
+fn flatten_or_branches_budgeted<'a>(
+    expr: &'a Expr,
+    out: &mut Vec<&'a Expr>,
+    max_branches: usize,
+    budget: &mut HintExtractBudget,
+) -> bool {
+    let mut stack = vec![expr];
+    while let Some(cur) = stack.pop() {
+        if let Expr::Binary {
+            left,
+            op: BinOp::Or,
+            right,
+        } = cur
+        {
+            if !budget.try_visit() {
+                return false;
+            }
+            stack.push(right);
+            stack.push(left);
+        } else {
+            if out.len() >= max_branches {
+                return false;
+            }
+            out.push(cur);
+        }
+    }
+    true
 }
 
 /// Extract `(haystack, needle)` from `positionCaseInsensitive(h, 'n') > 0`, `>= 1`, `!= 0`,
@@ -491,25 +526,7 @@ fn push_project_id(hints: &mut PushdownHints, s: &str) {
     }
 }
 
-fn flatten_or_branches<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>, max_branches: usize) -> bool {
-    match expr {
-        Expr::Binary {
-            left,
-            op: BinOp::Or,
-            right,
-        } => {
-            flatten_or_branches(left, out, max_branches)
-                && flatten_or_branches(right, out, max_branches)
-        }
-        other => {
-            if out.len() >= max_branches {
-                return false;
-            }
-            out.push(other);
-            true
-        }
-    }
-}
+
 
 fn is_trace_id_expr(expr: &Expr) -> bool {
     match expr {
@@ -531,60 +548,113 @@ fn is_trace_id_expr(expr: &Expr) -> bool {
 }
 
 pub fn extract_pushdown_hints(expr: &Expr, hints: &mut PushdownHints) {
-    extract_pushdown_hints_depth(expr, hints, 0);
+    let _ = extract_pushdown_hints_with_budget(expr, hints, DEFAULT_OR_HINT_VISIT_BUDGET);
 }
 
-fn extract_pushdown_hints_depth(expr: &Expr, hints: &mut PushdownHints, or_depth: usize) {
+/// Extract pushdown hints with an explicit visit allowance for disjunctive `OR` subtrees,
+/// returning the total AST node visits performed inside `OR` analysis. When the allowance is
+/// exhausted, the affected `OR` group is discarded completely while independently safe top-level
+/// `AND` predicates remain intact.
+pub fn extract_pushdown_hints_with_budget(
+    expr: &Expr,
+    hints: &mut PushdownHints,
+    max_or_visits: usize,
+) -> usize {
+    let mut budget = HintExtractBudget::new(max_or_visits);
+    extract_pushdown_hints_depth(expr, hints, 0, &mut budget);
+    budget.visits
+}
+
+fn extract_pushdown_hints_depth(
+    expr: &Expr,
+    hints: &mut PushdownHints,
+    or_depth: usize,
+    budget: &mut HintExtractBudget,
+) {
+    if or_depth > 0 && !budget.try_visit() {
+        return;
+    }
     match expr {
         Expr::Binary {
             left,
             op: BinOp::And,
             right,
         } => {
-            extract_pushdown_hints_depth(left, hints, or_depth);
-            extract_pushdown_hints_depth(right, hints, or_depth);
+            extract_pushdown_hints_depth(left, hints, or_depth, budget);
+            if or_depth == 0 || !budget.exhausted {
+                extract_pushdown_hints_depth(right, hints, or_depth, budget);
+            }
         }
         Expr::Binary {
-            left,
-            op: BinOp::Or,
-            right,
+            op: BinOp::Or, ..
         } => {
-            // Sound OR-chain segment bloom pushdown when every branch requires the same >=3-byte
-            // trigram needle on bloom-indexed columns (e.g. `positionCaseInsensitive(input, 'x') > 0
-            // OR positionCaseInsensitive(output, 'x') > 0 OR positionCaseInsensitive(name, 'x') > 0`).
-            if let (Some(l), Some(r)) = (
-                extract_single_text_branch_needles(left),
-                extract_single_text_branch_needles(right),
-            ) {
-                for (ln, _) in l {
-                    if r.iter().any(|(rn, _)| rn == &ln)
-                        && !hints.any_text_trigram_needles.contains(&ln)
-                    {
+            if budget.exhausted {
+                return;
+            }
+            // Single bounded postorder pass over the flattened OR spine: computes BOTH common
+            // cross-branch text trigram needles and disjunctive `or_groups` without re-walking
+            // any child subtree.
+            let mut branches = Vec::new();
+            let max_branches = 64;
+            if !flatten_or_branches_budgeted(expr, &mut branches, max_branches, budget)
+                || branches.len() < 2
+            {
+                return;
+            }
+            let want_or_group =
+                or_depth < 4 && branches.len() <= 16 && hints.or_groups.len() < 16;
+            let mut branch_hints = if want_or_group {
+                Vec::with_capacity(branches.len())
+            } else {
+                Vec::new()
+            };
+            let mut all_prunable = want_or_group;
+            let mut common_needles: Option<Vec<String>> = None;
+            let mut need_needles = true;
+
+            for b in branches {
+                let mut bh = PushdownHints::default();
+                extract_pushdown_hints_depth(b, &mut bh, or_depth + 1, budget);
+                if budget.exhausted {
+                    // Discard this entire OR group on budget exhaustion (0% false negatives).
+                    return;
+                }
+                if need_needles {
+                    let b_needles = collect_branch_text_needles(&bh);
+                    if b_needles.is_empty() {
+                        common_needles = None;
+                        need_needles = false;
+                    } else if let Some(ref mut cur) = common_needles {
+                        cur.retain(|n| b_needles.iter().any(|bn| bn == n));
+                        if cur.is_empty() {
+                            common_needles = None;
+                            need_needles = false;
+                        }
+                    } else {
+                        common_needles = Some(b_needles);
+                    }
+                }
+                if all_prunable {
+                    if bh.has_no_pruning_hints() {
+                        all_prunable = false;
+                        branch_hints.clear();
+                    } else {
+                        branch_hints.push(bh);
+                    }
+                }
+                if !need_needles && !all_prunable {
+                    break;
+                }
+            }
+            if let Some(shared) = common_needles {
+                for ln in shared {
+                    if !hints.any_text_trigram_needles.contains(&ln) {
                         hints.any_text_trigram_needles.push(ln);
                     }
                 }
             }
-            // Sound disjunctive OR-branch pruning (up to 16 branches, depth <= 4):
-            // if EVERY flattened OR branch has at least one prunable zonemap/bloom hint, record the
-            // group so segments where NO branch can match are pruned with 0% false negatives!
-            if or_depth < 4 && hints.or_groups.len() < 16 {
-                let mut branches = Vec::new();
-                if flatten_or_branches(expr, &mut branches, 16) && branches.len() >= 2 {
-                    let mut branch_hints = Vec::with_capacity(branches.len());
-                    let mut all_prunable = true;
-                    for b in branches {
-                        let mut bh = PushdownHints::default();
-                        extract_pushdown_hints_depth(b, &mut bh, or_depth + 1);
-                        if bh.has_no_pruning_hints() {
-                            all_prunable = false;
-                            break;
-                        }
-                        branch_hints.push(bh);
-                    }
-                    if all_prunable {
-                        hints.or_groups.push(branch_hints);
-                    }
-                }
+            if all_prunable && !branch_hints.is_empty() {
+                hints.or_groups.push(branch_hints);
             }
         }
         Expr::Binary { left, op, right } => {
@@ -1201,6 +1271,14 @@ fn apply_col_hint(col: &str, op: BinOp, lit: &Literal, hints: &mut PushdownHints
 /// For trace/conversation/user aggregations, `trace_id`/`user_id`/`conversation_id`/`project_id`
 /// always prune segments soundly!
 pub fn segment_may_match(zm: &SegmentZoneMap, hints: &PushdownHints, is_span_table: bool) -> bool {
+    // A conversation without an own or session ID is named by its trace ID, which the conversation
+    // filter does not hold. A replicated log entry keeps the earlier pruning.
+    let may_match_conversation = |name: &str| {
+        zm.may_match_conversation(name)
+            || (!is_span_table
+                && crate::cluster::apply_level::forwarded_apply_level().is_none()
+                && zm.may_match_trace(&TraceId::parse_lossless(name).0))
+    };
     if let Some(tid) = &hints.trace_id
         && !zm.may_match_trace(tid) {
             return false;
@@ -1215,12 +1293,12 @@ pub fn segment_may_match(zm: &SegmentZoneMap, hints: &PushdownHints, is_span_tab
             return false;
         }
     if let Some(c) = &hints.conversation_id
-        && !zm.may_match_conversation(c) {
+        && !may_match_conversation(c) {
             return false;
         }
     if !is_span_table
         && let Some(s) = &hints.session_id
-        && !zm.may_match_conversation(s)
+        && !may_match_conversation(s)
     {
         return false;
     }

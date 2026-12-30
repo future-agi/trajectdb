@@ -376,7 +376,7 @@ fn test_01_bp128_view_alp_raw_decoded_u64_and_compressed_str_morsel_parity() {
             .filter(|&v| (11_000..=14_000).contains(&v))
             .collect();
         assert_eq!(cnt, expected_vals.len() as u64);
-        assert_eq!(u128::from(sum), expected_vals.iter().map(|&v| v as u128).sum::<u128>());
+        assert_eq!(sum, expected_vals.iter().map(|&v| v as u128).sum::<u128>());
         assert_eq!(mn, *expected_vals.iter().min().unwrap());
         assert_eq!(mx, *expected_vals.iter().max().unwrap());
     }

@@ -2994,6 +2994,94 @@ mod tests {
         }
     }
 
+    /// A broker that closes the connection during the login can be about to restart, so the
+    /// delivery is tried again.
+    #[test]
+    fn cdc_kafka_delivery_is_tried_again_when_the_connection_ends_during_the_login() {
+        use crate::streaming::kafka_nats::{
+            KafkaWireReader, KafkaWireWriter, KAFKA_API_SASL_AUTHENTICATE, KAFKA_API_SASL_HANDSHAKE,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Closes the first connection after its first request and serves the second one.
+        let broker = thread::spawn(move || {
+            for connection in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut len_buf = [0u8; 4];
+                while sock.read_exact(&mut len_buf).is_ok() {
+                    let mut frame = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+                    sock.read_exact(&mut frame).unwrap();
+                    if connection == 0 {
+                        break;
+                    }
+                    let mut r = KafkaWireReader::new(&frame);
+                    let api_key = r.read_i16().unwrap();
+                    let _api_version = r.read_i16().unwrap();
+                    let corr_id = r.read_i32().unwrap();
+                    let mut w = KafkaWireWriter::new();
+                    w.write_i32(corr_id);
+                    match api_key {
+                        KAFKA_API_SASL_HANDSHAKE => {
+                            w.write_i16(0);
+                            w.write_i32(1);
+                            w.write_string("PLAIN").unwrap();
+                        }
+                        KAFKA_API_SASL_AUTHENTICATE => {
+                            w.write_i16(0);
+                            w.write_nullable_string(None).unwrap();
+                            w.write_bytes(&[]).unwrap();
+                            w.write_i64(0);
+                        }
+                        // Produce: one topic with partition 0, stored at offset 0.
+                        _ => {
+                            w.write_i32(1);
+                            w.write_string("tdb.cdc").unwrap();
+                            w.write_i32(1);
+                            w.write_i32(0);
+                            w.write_i16(0);
+                            w.write_i64(0);
+                            w.write_i64(-1);
+                            w.write_i32(0);
+                        }
+                    }
+                    let answer = w.into_bytes();
+                    sock.write_all(&(answer.len() as u32).to_be_bytes())
+                        .unwrap();
+                    sock.write_all(&answer).unwrap();
+                }
+            }
+        });
+
+        let target = CdcSinkTarget::KafkaProduce {
+            broker: addr.to_string(),
+            topic: "tdb.cdc".into(),
+            partition: 0,
+            acks: 1,
+            sasl_plain: Some(KafkaSaslPlain {
+                username: "u".into(),
+                password: SecretString::new("p"),
+            }),
+            use_tls: false,
+            tls_server_name: None,
+            timeout_ms: 5_000,
+            max_retries: 2,
+            initial_backoff_ms: 10,
+            allow_private_endpoints_for_test: true,
+        };
+        let (ok, attempts, _status, err) = CdcSinkManager::replay_dlq_entry_unlocked(
+            &sample_dlq_entry("kf_login"),
+            &target,
+            None,
+            None,
+            Some(Instant::now() + Duration::from_secs(10)),
+        )
+        .unwrap();
+        assert!(ok, "the second attempt must deliver the batch: {err:?}");
+        assert_eq!(attempts, 2);
+        broker.join().unwrap();
+    }
+
     #[test]
     fn cdc_replay_nats_enforces_wall_clock_deadline_and_cancel_on_stalled_broker() {
         fn spawn_mock_nats(

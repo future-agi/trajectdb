@@ -37,7 +37,7 @@ spec:
       containers:
         - name: coordinator
           # Pin to immutable @sha256:<digest> in release CI
-          image: ghcr.io/future-agi/trajectdb:v1.14.2
+          image: ghcr.io/future-agi/trajectdb:v1.14.4
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
@@ -164,6 +164,20 @@ spec:
     - name: https-otlp
       port: 4318
       targetPort: 4318
+---
+# Plaintext probes and /metrics stay on an internal Service, whatever type Service trajectdb has.
+apiVersion: v1
+kind: Service
+metadata:
+  name: trajectdb-health
+  namespace: trajectdb
+  labels:
+    app: trajectdb-coordinator
+spec:
+  type: ClusterIP
+  selector:
+    app: trajectdb-coordinator
+  ports:
     - name: health
       port: 8081
       targetPort: 8081

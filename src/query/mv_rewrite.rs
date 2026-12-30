@@ -31,7 +31,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use crate::codec::json::JsonValue;
-use crate::engine::TrajectDb;
+use crate::engine::{BuiltinColumnExtension, TrajectDb};
 use crate::error::Result;
 use crate::query::ast::{BinOp, Expr, Literal, OrderByItem, SelectItem, SelectStmt, TableRef};
 use crate::query::executor::QueryResult;
@@ -179,6 +179,246 @@ fn canonical_mv_group_key(k: &MvGroupKey) -> Option<(CanonKey, Option<TimeBucket
     }
 }
 
+/// Columns that a view on spans fills from the span itself, spelled as `SpanAccessor::get_value`
+/// in `storage/materialized_views.rs` matches them. For any other name it stores the attribute
+/// of that name, which is `NULL` for a second name such as `end_user_id` or `model_name`.
+fn span_view_reads_core_name(name: &str) -> bool {
+    matches!(
+        name,
+        "trace_id"
+            | "span_id"
+            | "parent_span_id"
+            | "project_id"
+            | "session_id"
+            | "trace_session_id"
+            | "conversation_id"
+            | "user_id"
+            | "agent_name"
+            | "agent_version"
+            | "generation_id"
+            | "rollout_group_id"
+            | "embodiment_id"
+            | "name"
+            | "operation_name"
+            | "kind"
+            | "observation_type"
+            | "provider"
+            | "model"
+            | "status"
+            | "status_code"
+            | "status_message"
+            | "finish_reason"
+            | "start_time"
+            | "start_ns"
+            | "end_time"
+            | "end_ns"
+            | "duration_ns"
+            | "duration_ms"
+            | "latency_ms"
+            | "input_tokens"
+            | "prompt_tokens"
+            | "output_tokens"
+            | "completion_tokens"
+            | "total_tokens"
+            | "cache_read_tokens"
+            | "cache_write_tokens"
+            | "reasoning_tokens"
+            | "cost"
+            | "cost_usd"
+            | "step_index"
+            | "tool_name"
+            | "mcp_method"
+            | "experiment_id"
+            | "dataset_item_id"
+            | "is_deleted"
+    )
+}
+
+/// Attribute named by `text` when it carries the prefix of an attribute.
+fn prefixed_attr_key(text: &str) -> Option<&str> {
+    ["attr:", "attributes.", "attrs."]
+        .iter()
+        .find_map(|prefix| text.strip_prefix(prefix))
+        .map(str::trim)
+}
+
+/// Identity of an attribute. A tenant attribute doubles as a column of `spans`, but only in its
+/// own spelling: `ORG_ID` is another attribute than `org_id`.
+fn canonical_attr_key(key: &str) -> CanonKey {
+    let clean = key.trim();
+    if is_promoted_tenant_key(clean) {
+        CanonKey::Col(clean.to_string())
+    } else {
+        CanonKey::Attr(clean.to_string())
+    }
+}
+
+/// Identity of a column text stored in a view definition, following what ingest reads for it.
+/// A text with an attribute prefix or with a dot, such as `gen_ai.usage.cost`, names an
+/// attribute and never the built-in column that its last part spells.
+fn canonical_mv_field_key(text: &str) -> CanonKey {
+    let text = text.trim();
+    if let Some(key) = prefixed_attr_key(text) {
+        canonical_attr_key(key)
+    } else if text.contains('.') {
+        CanonKey::Attr(text.to_string())
+    } else {
+        CanonKey::Col(canonical_col_name(text))
+    }
+}
+
+/// Whether a direct query on the attribute `key` reads just what a view keeps for it. A view
+/// reads an attribute by its flat key only. A query also reaches into nested objects for a key
+/// with a dot or a bracket, and takes a key that starts with `$` for a path.
+fn is_plain_attr_key(key: &str) -> bool {
+    let key = key.trim();
+    let low = key.to_ascii_lowercase();
+    !key.contains(['.', '['])
+        && !key.starts_with('$')
+        && (key == low || !is_promoted_tenant_key(&low))
+}
+
+/// Whether `qualifier` in `qualifier.column` names the spans table of the query.
+fn is_spans_table_qualifier(qualifier: &str, from_alias: Option<&str>) -> bool {
+    let qualifier = qualifier.trim();
+    if from_alias.is_some_and(|alias| qualifier.eq_ignore_ascii_case(alias)) {
+        return true;
+    }
+    let table = qualifier.rsplit('.').next().unwrap_or(qualifier);
+    matches!(
+        table.to_ascii_lowercase().as_str(),
+        "spans" | "observations" | "tracer_observation_span" | "tracer_observation_span_v2"
+    )
+}
+
+/// Whether `expr` is a column or attribute that a view keeps the way a direct query reads it.
+fn is_plain_query_key(expr: &Expr, from_alias: Option<&str>) -> bool {
+    match expr {
+        Expr::Column(name) => {
+            let name = name.trim();
+            if let Some(key) = prefixed_attr_key(name) {
+                is_plain_attr_key(key)
+            } else {
+                name.rsplit_once('.')
+                    .is_none_or(|(qualifier, _)| is_spans_table_qualifier(qualifier, from_alias))
+            }
+        }
+        Expr::JsonExtract { path, .. } => is_plain_attr_key(path),
+        _ => true,
+    }
+}
+
+/// Which names stored in a view definition the rewrite may trust.
+struct StoredNames<'a> {
+    /// `true` for a direct statement and for a migration on a single server. `false` inside a
+    /// Multi-Raft entry and on its worker threads, where the matching must stay as it was,
+    /// because every replica has to answer the entry in the same way.
+    direct: bool,
+    db: &'a TrajectDb,
+    /// Alias of `spans` in the query.
+    from_alias: Option<&'a str>,
+    /// The added columns of `spans`, read when the first name needs them.
+    added: std::cell::OnceCell<Vec<BuiltinColumnExtension>>,
+}
+
+impl<'a> StoredNames<'a> {
+    fn new(db: &'a TrajectDb, from_alias: Option<&'a str>) -> Self {
+        Self {
+            direct: crate::cluster::apply_level::forwarded_apply_level().is_none(),
+            db,
+            from_alias,
+            added: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// Whether the groups or aggregates that a view keeps under the column `name` hold what a
+    /// query on that column reads. `name` is the text in the view definition.
+    fn trusts(&self, name: &str) -> bool {
+        let name = name.trim();
+        if !self.direct
+            || name.starts_with("attributes.")
+            || name.starts_with("attr:")
+            || span_view_reads_core_name(name)
+        {
+            return true;
+        }
+        let added = self
+            .added
+            .get_or_init(|| self.db.builtin_table_extensions("spans"));
+        match added.iter().find(|ext| ext.name.eq_ignore_ascii_case(name)) {
+            // The view reads the attribute as it was sent: without the default, without the
+            // effect of CLEAR COLUMN, and under the present name of the column.
+            Some(ext) => {
+                ext.name == name
+                    && ext.attr_key == name
+                    && ext.default_value.is_none()
+                    && ext.default_expr.is_none()
+                    && !ext.is_cleared()
+            }
+            None => is_promoted_tenant_key(name),
+        }
+    }
+
+    /// [`Self::trusts`] for the column that a group key names.
+    fn trusts_group_key(&self, key: &MvGroupKey) -> bool {
+        match key {
+            MvGroupKey::Column(name) | MvGroupKey::TimeBucket { column: name, .. } => {
+                self.trusts(name)
+            }
+            MvGroupKey::Attribute { .. } | MvGroupKey::Expr { .. } => true,
+        }
+    }
+
+    /// [`canonical_mv_group_key`] for a group key that [`Self::trusts_group_key`].
+    fn group_key(&self, key: &MvGroupKey) -> Option<(CanonKey, Option<TimeBucketGranularity>)> {
+        if !self.direct {
+            return canonical_mv_group_key(key);
+        }
+        if !self.trusts_group_key(key) {
+            return None;
+        }
+        match key {
+            MvGroupKey::Column(name) => Some((canonical_mv_field_key(name), None)),
+            MvGroupKey::TimeBucket {
+                column,
+                granularity,
+                ..
+            } => Some((canonical_mv_field_key(column), Some(*granularity))),
+            MvGroupKey::Attribute { key, .. } => Some((canonical_attr_key(key), None)),
+            MvGroupKey::Expr { .. } => None,
+        }
+    }
+
+    /// Identity of the argument of a view aggregate, or `None` when it cannot be trusted.
+    fn aggregate_key(&self, text: &str) -> Option<CanonKey> {
+        if self.direct {
+            return self.trusts(text).then(|| canonical_mv_field_key(text));
+        }
+        let trimmed = text.trim();
+        let attribute = trimmed
+            .strip_prefix("attributes.")
+            .or_else(|| trimmed.strip_prefix("attrs."));
+        Some(if let Some(rest) = attribute {
+            let rl = rest.trim().to_ascii_lowercase();
+            if is_promoted_tenant_key(&rl) {
+                CanonKey::Col(rl)
+            } else {
+                CanonKey::Attr(rest.trim().to_string())
+            }
+        } else {
+            CanonKey::Col(canonical_col_name(text))
+        })
+    }
+
+    /// Identity of a column or attribute in the query, or `None` when only the spans answer it.
+    fn query_key(&self, expr: &Expr) -> Option<CanonKey> {
+        if self.direct && !is_plain_query_key(expr, self.from_alias) {
+            return None;
+        }
+        canonical_expr_key(expr)
+    }
+}
+
 fn granularity_step_ns(g: TimeBucketGranularity) -> u64 {
     match g {
         TimeBucketGranularity::Minute => NS_PER_MINUTE,
@@ -207,20 +447,23 @@ fn can_rollup_granularity(finer: TimeBucketGranularity, coarser: TimeBucketGranu
     }
 }
 
-fn parse_time_bucket_expr(expr: &Expr) -> Option<(CanonKey, TimeBucketGranularity)> {
+fn parse_time_bucket_expr(
+    expr: &Expr,
+    names: &StoredNames<'_>,
+) -> Option<(CanonKey, TimeBucketGranularity)> {
     let Expr::Function { name, args } = expr else {
         return None;
     };
     let upper = name.to_ascii_uppercase();
     match upper.as_str() {
         "TOSTARTOFMINUTE" if args.len() == 1 => {
-            Some((canonical_expr_key(&args[0])?, TimeBucketGranularity::Minute))
+            Some((names.query_key(&args[0])?, TimeBucketGranularity::Minute))
         }
         "TOSTARTOFHOUR" if args.len() == 1 => {
-            Some((canonical_expr_key(&args[0])?, TimeBucketGranularity::Hour))
+            Some((names.query_key(&args[0])?, TimeBucketGranularity::Hour))
         }
         "TOSTARTOFDAY" if args.len() == 1 => {
-            Some((canonical_expr_key(&args[0])?, TimeBucketGranularity::Day))
+            Some((names.query_key(&args[0])?, TimeBucketGranularity::Day))
         }
         "DATE_TRUNC" if args.len() == 2 => {
             let Expr::Literal(Literal::Str(unit)) = &args[0] else {
@@ -232,7 +475,7 @@ fn parse_time_bucket_expr(expr: &Expr) -> Option<(CanonKey, TimeBucketGranularit
                 "day" => TimeBucketGranularity::Day,
                 _ => return None,
             };
-            Some((canonical_expr_key(&args[1])?, gran))
+            Some((names.query_key(&args[1])?, gran))
         }
         _ => None,
     }
@@ -385,6 +628,7 @@ fn flatten_and<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
 fn match_where_for_mv(
     where_clause: Option<&Expr>,
     def: &MaterializedViewDef,
+    names: &StoredNames<'_>,
 ) -> Option<Vec<MvWherePred>> {
     let Some(w) = where_clause else {
         return Some(Vec::new());
@@ -395,7 +639,7 @@ fn match_where_for_mv(
     let mut direct_keys: BTreeMap<CanonKey, String> = BTreeMap::new();
     let mut time_keys: Vec<(CanonKey, TimeBucketGranularity, String)> = Vec::new();
     for gk in &def.group_by_keys {
-        if let Some((ck, gran_opt)) = canonical_mv_group_key(gk) {
+        if let Some((ck, gran_opt)) = names.group_key(gk) {
             if let Some(gran) = gran_opt {
                 time_keys.push((ck, gran, gk.output_name().to_string()));
             } else {
@@ -421,7 +665,7 @@ fn match_where_for_mv(
                 if matches!(lit, Literal::Null) {
                     return None;
                 }
-                if let Some(ck) = canonical_expr_key(col_expr)
+                if let Some(ck) = names.query_key(col_expr)
                     && let Some(mv_k) = direct_keys.get(&ck)
                 {
                     preds.push(MvWherePred::Eq {
@@ -433,7 +677,7 @@ fn match_where_for_mv(
                 return None;
             }
             Expr::InList { expr, list } => {
-                let ck = canonical_expr_key(expr)?;
+                let ck = names.query_key(expr)?;
                 let mv_k = direct_keys.get(&ck)?;
                 // SQL 3-valued logic: drop `NULL` entries from `IN (...)` so NULL never matches NULL.
                 preds.push(MvWherePred::In {
@@ -465,7 +709,7 @@ fn match_where_for_mv(
                     }
                     _ => return None,
                 };
-                let ck = canonical_expr_key(col_expr)?;
+                let ck = names.query_key(col_expr)?;
                 let bound_ns = literal_to_timestamp_ns(lit)?;
                 // Only safe for `>=` and `<` when `bound_ns` lies strictly on a bucket boundary!
                 if !matches!(eff_op, BinOp::Ge | BinOp::Lt) {
@@ -496,6 +740,7 @@ fn is_non_null_core_numeric(canon: &str) -> bool {
 fn match_agg_for_mv(
     expr: &Expr,
     def: &MaterializedViewDef,
+    names: &StoredNames<'_>,
 ) -> Option<QueryAggSpec> {
     let find_mv_agg = |func_match: &dyn Fn(&MvAggregateFunc) -> bool,
                        target_col: Option<&CanonKey>|
@@ -508,22 +753,7 @@ fn match_agg_for_mv(
                 continue;
             }
             if let Some(tc) = target_col {
-                let mv_col_canon = if let Some(rest) = a
-                    .expr
-                    .trim()
-                    .strip_prefix("attributes.")
-                    .or_else(|| a.expr.trim().strip_prefix("attrs."))
-                {
-                    let rl = rest.trim().to_ascii_lowercase();
-                    if is_promoted_tenant_key(&rl) {
-                        CanonKey::Col(rl)
-                    } else {
-                        CanonKey::Attr(rest.trim().to_string())
-                    }
-                } else {
-                    CanonKey::Col(canonical_col_name(&a.expr))
-                };
-                if &mv_col_canon != tc {
+                if names.aggregate_key(&a.expr).as_ref() != Some(tc) {
                     continue;
                 }
             } else if matches!(a.func, MvAggregateFunc::Count)
@@ -559,7 +789,7 @@ fn match_agg_for_mv(
                     })
                 }
                 "SUM" if args.len() == 1 => {
-                    let ck = canonical_expr_key(&args[0])?;
+                    let ck = names.query_key(&args[0])?;
                     let mv_alias = find_mv_agg(&|f| matches!(f, MvAggregateFunc::Sum), Some(&ck))?;
                     Some(QueryAggSpec::DirectState {
                         mv_alias,
@@ -567,7 +797,7 @@ fn match_agg_for_mv(
                     })
                 }
                 "AVG" if args.len() == 1 => {
-                    let ck = canonical_expr_key(&args[0])?;
+                    let ck = names.query_key(&args[0])?;
                     if let Some(mv_alias) =
                         find_mv_agg(&|f| matches!(f, MvAggregateFunc::Avg), Some(&ck))
                     {
@@ -592,7 +822,7 @@ fn match_agg_for_mv(
                     None
                 }
                 "MIN" if args.len() == 1 => {
-                    let ck = canonical_expr_key(&args[0])?;
+                    let ck = names.query_key(&args[0])?;
                     let mv_alias = find_mv_agg(&|f| matches!(f, MvAggregateFunc::Min), Some(&ck))?;
                     Some(QueryAggSpec::DirectState {
                         mv_alias,
@@ -600,7 +830,7 @@ fn match_agg_for_mv(
                     })
                 }
                 "MAX" if args.len() == 1 => {
-                    let ck = canonical_expr_key(&args[0])?;
+                    let ck = names.query_key(&args[0])?;
                     let mv_alias = find_mv_agg(&|f| matches!(f, MvAggregateFunc::Max), Some(&ck))?;
                     Some(QueryAggSpec::DirectState {
                         mv_alias,
@@ -608,7 +838,7 @@ fn match_agg_for_mv(
                     })
                 }
                 "UNIQ" | "UNIQCOMBINED" | "UNIQHLL12" if args.len() == 1 => {
-                    let ck = canonical_expr_key(&args[0])?;
+                    let ck = names.query_key(&args[0])?;
                     let mv_alias = find_mv_agg(&|f| matches!(f, MvAggregateFunc::Uniq), Some(&ck))?;
                     Some(QueryAggSpec::DirectState {
                         mv_alias,
@@ -623,7 +853,7 @@ fn match_agg_for_mv(
                         (e, Expr::Literal(Literal::Float(f))) => (*f, e),
                         _ => return None,
                     };
-                    let ck = canonical_expr_key(col_expr)?;
+                    let ck = names.query_key(col_expr)?;
                     let mv_alias = find_mv_agg(
                         &|f| matches!(f, MvAggregateFunc::Quantile(_) | MvAggregateFunc::Quantiles(_)),
                         Some(&ck),
@@ -789,6 +1019,7 @@ pub fn try_transparent_mv_rewrite(
     if cand_defs.is_empty() {
         return Ok(None);
     }
+    let names = StoredNames::new(db, stmt.from_alias.as_deref());
 
     // Build effective GROUP BY expression list
     let gb_exprs: Vec<Expr> = if !stmt.group_by_exprs.is_empty() {
@@ -829,17 +1060,17 @@ pub fn try_transparent_mv_rewrite(
         }
 
         // Match WHERE predicates against MV group keys
-        let Some(where_preds) = match_where_for_mv(stmt.where_clause.as_ref(), def) else {
+        let Some(where_preds) = match_where_for_mv(stmt.where_clause.as_ref(), def, &names) else {
             continue;
         };
 
         // Match GROUP BY expressions (exact OR coarser time-bucket roll-up!)
         let mut group_specs: Vec<(Expr, QueryGroupSpec)> = Vec::with_capacity(gb_exprs.len());
         for gbe in &gb_exprs {
-            if let Some((ck, q_gran)) = parse_time_bucket_expr(gbe) {
+            if let Some((ck, q_gran)) = parse_time_bucket_expr(gbe, &names) {
                 let mut found = None;
                 for gk in &def.group_by_keys {
-                    if let Some((mck, Some(m_gran))) = canonical_mv_group_key(gk)
+                    if let Some((mck, Some(m_gran))) = names.group_key(gk)
                         && mck == ck
                         && can_rollup_granularity(m_gran, q_gran)
                     {
@@ -854,10 +1085,10 @@ pub fn try_transparent_mv_rewrite(
                     continue 'cand;
                 };
                 group_specs.push((gbe.clone(), spec));
-            } else if let Some(ck) = canonical_expr_key(gbe) {
+            } else if let Some(ck) = names.query_key(gbe) {
                 let mut found = None;
                 for gk in &def.group_by_keys {
-                    if let Some((mck, None)) = canonical_mv_group_key(gk)
+                    if let Some((mck, None)) = names.group_key(gk)
                         && mck == ck
                     {
                         found = Some(QueryGroupSpec::Direct {
@@ -890,7 +1121,7 @@ pub fn try_transparent_mv_rewrite(
                 .unwrap_or_else(|| default_col_name_for_expr(expr, pidx));
             if let Some(gidx) = group_specs.iter().position(|(ge, _)| ge == expr) {
                 proj_plans.push((out_name, QueryProjPlan::GroupKey(gidx)));
-            } else if let Some(aspec) = match_agg_for_mv(expr, def) {
+            } else if let Some(aspec) = match_agg_for_mv(expr, def, &names) {
                 let aidx = agg_specs.len();
                 agg_specs.push(aspec);
                 has_any_agg = true;
@@ -1418,6 +1649,357 @@ mod tests {
             "absent project_id must return NULL, not empty string"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Run `sql` on this thread and on two threads of the scoped worker pool, and require the
+    /// same first cell and the same answering view everywhere.
+    fn same_on_workers(db: &TrajectDb, sql: &str) -> (JsonValue, Option<String>) {
+        let run = || {
+            let res = db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let view = res
+                .extra_json
+                .as_ref()
+                .and_then(|v| v.get("mv_rewrite"))
+                .and_then(JsonValue::as_str)
+                .map(str::to_string);
+            (res.rows[0][0].clone(), view)
+        };
+        let here = run();
+        let barrier = std::sync::Barrier::new(2);
+        let on_workers = std::sync::Mutex::new(Vec::new());
+        crate::query::morsel::run_scoped_limited(2, 2, |_| {
+            barrier.wait();
+            let res = run();
+            on_workers.lock().unwrap().push((std::thread::current().id(), res));
+        });
+        let on_workers = on_workers.into_inner().unwrap();
+        assert_eq!(on_workers.len(), 2);
+        let caller = std::thread::current().id();
+        assert!(on_workers.iter().any(|(thread, _)| *thread != caller));
+        for (_, res) in on_workers {
+            assert_eq!(res, here, "{sql}");
+        }
+        here
+    }
+
+    #[test]
+    fn test_mv_rewrite_keeps_dotted_and_prefixed_cost_attribute_distinct_from_builtin_cost_usd() {
+        let attr = |key: &str| CanonKey::Attr(key.into());
+        for (text, key) in [
+            ("gen_ai.usage.cost", attr("gen_ai.usage.cost")),
+            ("attr:gen_ai.usage.cost", attr("gen_ai.usage.cost")),
+            ("attr:cost", attr("cost")),
+            ("attributes.cost", attr("cost")),
+            ("attr:org_id", CanonKey::Col("org_id".into())),
+            ("cost", CanonKey::Col("cost_usd".into())),
+            (" cost_usd ", CanonKey::Col("cost_usd".into())),
+        ] {
+            assert_eq!(canonical_mv_field_key(text), key, "{text}");
+        }
+
+        let dir = test_temp_dir("dotted_cost");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let names = StoredNames::new(&db, Some("s"));
+        let col = |name: &str| names.query_key(&Expr::Column(name.into()));
+        for name in ["cost_usd", "s.cost_usd", "S.cost", "spans.cost_usd", "db.spans.cost_usd"] {
+            assert_eq!(col(name), Some(CanonKey::Col("cost_usd".into())), "{name}");
+        }
+        for name in ["gen_ai.usage.cost", "usage.cost_usd", "x.cost", "attributes.usage.cost"] {
+            assert_eq!(col(name), None, "{name}");
+        }
+        assert_eq!(col("attributes.cost"), Some(attr("cost")));
+        let subscript = |path: &str| {
+            names.query_key(&Expr::JsonExtract {
+                column: "attributes".into(),
+                path: path.into(),
+                source_column: crate::query::ast::SubscriptSource::default(),
+            })
+        };
+        assert_eq!(subscript("cost"), Some(attr("cost")));
+        assert_eq!(subscript("org_id"), Some(CanonKey::Col("org_id".into())));
+        for path in ["gen_ai.usage.cost", "$.cost", "$", "items[0]", "ORG_ID"] {
+            assert_eq!(subscript(path), None, "{path}");
+        }
+
+        // Both ways to store the argument: from SQL, and with the prefix of an attribute.
+        db.query(
+            "CREATE MATERIALIZED VIEW by_sql ENGINE = AggregatingMergeTree() AS SELECT model, count() AS cnt, \
+             sum(attributes['gen_ai.usage.cost']) AS c FROM spans GROUP BY model",
+        )
+        .unwrap();
+        db.mv_catalog()
+            .create_mv(
+                MaterializedViewDef::new(
+                    "by_prefix",
+                    MvSourceTable::Spans,
+                    None,
+                    vec![MvGroupKey::Column("model".into())],
+                    None,
+                    vec![
+                        MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "*"),
+                        MvAggregateSpec::new("c", MvAggregateFunc::Sum, "attr:gen_ai.usage.cost"),
+                    ],
+                ),
+                false,
+            )
+            .unwrap();
+        let mut span =
+            make_test_span(TraceId::new_random(), SpanId::new_random(), "s", SpanKind::Llm, 1, 2);
+        span.model = "m1".into();
+        span.cost_usd = 1.25;
+        span.attributes.insert("gen_ai.usage.cost".into(), JsonValue::Float(99.0));
+        span.attributes.insert("cost".into(), JsonValue::Float(77.0));
+        db.ingest_spans(vec![span]).unwrap();
+        for (arg, expected) in [
+            ("cost_usd", 1.25),
+            ("cost", 1.25),
+            ("attributes['gen_ai.usage.cost']", 99.0),
+            ("attributes['cost']", 77.0),
+        ] {
+            let res = db
+                .query(&format!("SELECT model, sum({arg}) FROM spans GROUP BY model"))
+                .unwrap();
+            assert_eq!(res.rows[0][1].as_f64(), Some(expected), "{arg}");
+            let view = res.extra_json.as_ref().and_then(|v| v.get("mv_rewrite"));
+            assert_eq!(view, None, "{arg}");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Attribute values are texts and numbers here. A scan shows an object as text until the
+    /// spans are flushed, so for objects the two stores differ without any view.
+    #[test]
+    fn attribute_views_never_change_the_answer_of_a_direct_query() {
+        let open = |tag: &str| {
+            let dir = test_temp_dir(tag);
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            (TrajectDb::open(cfg).unwrap(), dir)
+        };
+        let (views, views_dir) = open("attr_views");
+        let (plain, plain_dir) = open("attr_plain");
+        let keys = [
+            "status", "model", "cost", "region", "user.name", "usage.cost", "a.b.cost", "items[0]",
+            "org_id", "ORG_ID", "Region", "project_id", "end_user_id", "id",
+        ];
+        for (i, key) in keys.iter().enumerate() {
+            views
+                .query(&format!(
+                    "CREATE MATERIALIZED VIEW v{i} ENGINE = AggregatingMergeTree() AS SELECT attributes['{key}'] AS k, \
+                     count() AS n, sum(attributes['{key}']) AS s, uniqState(attributes['{key}']) AS u \
+                     FROM spans GROUP BY attributes['{key}']"
+                ))
+                .unwrap_or_else(|e| panic!("{key}: {e}"));
+        }
+        for (i, text) in ["attr:region", "attr:user.name", "usage.cost", "attrs.region"].iter().enumerate() {
+            views
+                .mv_catalog()
+                .create_mv(
+                    MaterializedViewDef::new(
+                        format!("w{i}"),
+                        MvSourceTable::Spans,
+                        None,
+                        vec![MvGroupKey::Column((*text).into())],
+                        None,
+                        vec![
+                            MvAggregateSpec::new("n", MvAggregateFunc::Count, "*"),
+                            MvAggregateSpec::new("s", MvAggregateFunc::Sum, *text),
+                        ],
+                    ),
+                    false,
+                )
+                .unwrap();
+        }
+
+        let span = |n: u8, attributes: &str| {
+            let mut span = make_test_span(
+                TraceId([n; 16]),
+                SpanId([n; 8]),
+                "s",
+                SpanKind::Llm,
+                u64::from(n),
+                u64::from(n) + 1,
+            );
+            span.model = "builtin-model".into();
+            span.user_id = "builtin-user".into();
+            span.cost_usd = 1.0;
+            let JsonValue::Object(map) = crate::codec::json::parse(attributes).unwrap() else {
+                panic!("an object");
+            };
+            span.attributes = map;
+            span
+        };
+        let spans = vec![
+            // Flat keys.
+            span(1, r#"{"status":"gold","model":"m1","cost":5,"region":"eu","user.name":"ann",
+                       "usage.cost":7,"a.b.cost":9,"items[0]":"x","org_id":"acme","project_id":"p1",
+                       "end_user_id":"e1","id":"i1"}"#),
+            // The same names inside objects and arrays.
+            span(2, r#"{"status":"gold","user":{"name":"bob"},"usage":{"cost":11},
+                       "a":{"b":{"cost":13}},"items":["y"],"Region":"us","ORG_ID":"umbrella"}"#),
+            // Nothing.
+            span(3, "{}"),
+        ];
+        for db in [&views, &plain] {
+            db.ingest_spans(spans.clone()).unwrap();
+        }
+
+        let mut queries = vec![
+            "SELECT count() FROM spans".to_string(),
+            "SELECT sum(cost_usd) FROM spans".into(),
+            "SELECT sum(s.cost_usd) FROM spans AS s".into(),
+            "SELECT s.model, count() FROM spans AS s GROUP BY s.model".into(),
+            "SELECT status, count() FROM spans GROUP BY status".into(),
+            "SELECT org_id, count() FROM spans GROUP BY org_id".into(),
+            "SELECT project_id, count() FROM spans GROUP BY project_id".into(),
+        ];
+        for key in keys.iter().copied().chain(["name", "user", "$.region", "$.user.name", "items"]) {
+            let read = format!("attributes['{key}']");
+            queries.push(format!("SELECT {read}, count() FROM spans GROUP BY {read}"));
+            queries.push(format!("SELECT sum({read}) FROM spans"));
+            queries.push(format!("SELECT uniq({read}) FROM spans"));
+            for value in ["'gold'", "'eu'", "'ann'", "'bob'", "'x'", "'acme'"] {
+                queries.push(format!("SELECT count() FROM spans WHERE {read} = {value}"));
+                queries.push(format!("SELECT count() FROM spans WHERE {read} IN ({value}, 'zz')"));
+            }
+            if !key.contains(['[', '$']) {
+                let read = format!("attributes.{key}");
+                queries.push(format!("SELECT {read}, count() FROM spans GROUP BY {read}"));
+            }
+        }
+        let run = |db: &TrajectDb, sql: &str| {
+            let res = db.query(sql).map_err(|e| e.to_string());
+            res.map(|res| {
+                let mut rows = res.rows.clone();
+                rows.sort_by_key(|r| format!("{r:?}"));
+                let view = res.extra_json.as_ref().and_then(|v| v.get("mv_rewrite")).cloned();
+                (rows, view)
+            })
+        };
+        let mut wrong = Vec::new();
+        let mut answered_by_views = Vec::new();
+        for flushed in [false, true] {
+            if flushed {
+                views.flush().unwrap();
+                plain.flush().unwrap();
+            }
+            for sql in &queries {
+                let with_views = run(&views, sql);
+                let without = run(&plain, sql).map(|(rows, _)| rows);
+                if let Ok((_, Some(view))) = &with_views {
+                    answered_by_views.push(sql.clone());
+                    if with_views.as_ref().map(|(rows, _)| rows) != without.as_ref() {
+                        wrong.push(format!("{sql} (flushed={flushed}) from {view:?}: {with_views:?}, spans: {without:?}"));
+                    }
+                } else if with_views.map(|(rows, _)| rows) != without {
+                    wrong.push(format!("{sql} (flushed={flushed}): the scans differ"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} wrong answers:\n{}", wrong.len(), wrong.join("\n"));
+        for sql in [
+            "SELECT count() FROM spans",
+            "SELECT attributes['status'], count() FROM spans GROUP BY attributes['status']",
+            "SELECT attributes.status, count() FROM spans GROUP BY attributes.status",
+            "SELECT count() FROM spans WHERE attributes['status'] = 'gold'",
+        ] {
+            assert!(answered_by_views.iter().any(|q| q == sql), "{sql} must still use a view");
+        }
+        drop((views, plain));
+        for dir in [views_dir, plain_dir] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Up to level 3 an entry matches attributes and columns as the previous release does, so
+    /// that all replicas store the same value.
+    #[test]
+    fn entries_keep_the_old_view_matching_up_to_level_3() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        let dir = test_temp_dir("entry_cost");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE kpi (id INT PRIMARY KEY, total DOUBLE PRECISION)").unwrap();
+        db.query("INSERT INTO kpi VALUES (1, 0)").unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW v ENGINE = AggregatingMergeTree() AS SELECT model, count() AS cnt, \
+             sum(attributes['gen_ai.usage.cost']) AS c FROM spans GROUP BY model",
+        )
+        .unwrap();
+        let mut span =
+            make_test_span(TraceId::new_random(), SpanId::new_random(), "s", SpanKind::Llm, 1, 2);
+        span.cost_usd = 1.25;
+        span.attributes.insert("gen_ai.usage.cost".into(), JsonValue::Float(99.0));
+        db.ingest_spans(vec![span]).unwrap();
+        let store = || {
+            db.query("UPDATE kpi SET total = 0 WHERE id = 1").unwrap();
+            db.query("UPDATE kpi SET total = (SELECT sum(cost_usd) FROM spans) WHERE id = 1")
+                .unwrap();
+            db.query("SELECT total FROM kpi WHERE id = 1").unwrap().rows[0][0].as_f64()
+        };
+        assert_eq!(store(), Some(1.25));
+        for level in 1..=3 {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 950 + u64::from(level), || {
+                let _level = ApplyLevelScope::enter(level);
+                assert_eq!(store(), Some(99.0), "level {level}");
+            });
+        }
+        {
+            let _migration = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(store(), Some(1.25), "migration on a single server");
+        }
+        assert_eq!(store(), Some(1.25));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_threads_of_an_entry_keep_the_old_matching() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        let dir = test_temp_dir("workers");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE MATERIALIZED VIEW v ENGINE = AggregatingMergeTree() AS SELECT end_user_id, count() AS c FROM spans GROUP BY end_user_id")
+            .unwrap();
+        let mut span =
+            make_test_span(TraceId::new_random(), SpanId::new_random(), "s", SpanKind::Llm, 1, 2);
+        span.user_id = "u1".into();
+        db.ingest_spans(vec![span]).unwrap();
+        let sql = "SELECT end_user_id, count() FROM spans GROUP BY end_user_id";
+        let direct = (JsonValue::String("u1".into()), None);
+        let entry = (JsonValue::Null, Some("v".to_string()));
+        for _ in 0..2 {
+            assert_eq!(same_on_workers(&db, sql), direct);
+            for level in 1..=3 {
+                {
+                    let _level = ApplyLevelScope::enter(level);
+                    assert_eq!(same_on_workers(&db, sql), entry, "level {level}");
+                }
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 940, || {
+                    let _level = ApplyLevelScope::enter(level);
+                    assert_eq!(same_on_workers(&db, sql), entry, "entry at level {level}");
+                });
+            }
+            // A migration on a single server is not a log entry and gets the right rows.
+            let _migration = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(same_on_workers(&db, sql), direct);
+        }
+        drop(db);
+
+        // With the query cache on, an entry never gets the cached answer of a direct statement.
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let first = |db: &TrajectDb| db.query(sql).unwrap().rows[0][0].clone();
+        for _ in 0..2 {
+            assert_eq!(first(&db), direct.0);
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 941, || {
+                let _level = ApplyLevelScope::enter(3);
+                assert_eq!(first(&db), entry.0);
+            });
+        }
+        assert!(db.stats().unwrap().query_cache_hits > 0);
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

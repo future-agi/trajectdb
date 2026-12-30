@@ -1329,7 +1329,7 @@ fn test_14_strict_json_ints_all_exec_ops_and_compaction_wal_recovery() {
         let delta_bytes = extra.encode_binary().unwrap();
         src.apply_compaction_sync_delta(&delta_bytes).unwrap();
 
-        let wal = src.export_wal_bytes();
+        let wal = src.export_wal_bytes().unwrap();
         assert!(wal.len() > 20);
         if encrypted {
             assert_eq!(&wal[5..9], b"TEWE");

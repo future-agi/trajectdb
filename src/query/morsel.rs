@@ -500,11 +500,14 @@ where
     let budget = crate::storage::custom_tables::current_ct_query_budget();
     let dict_apply = crate::cluster::apply_level::dict_worker_apply_context();
     let leader_trial = crate::engine::active_leader_trial();
+    let non_direct_read = crate::query::executor::in_non_direct_read_scope();
     ScopedWorkerPool::global().run_scoped(num_tasks, |idx| {
         let _epoch_guard =
             crate::cluster::apply_level::LegacyEpochCompareScope::enter(legacy_epoch);
         let _budget_guard = crate::storage::custom_tables::enter_ct_query_budget(budget.clone());
         let _leader_trial_guard = crate::engine::LeaderTrialGuard::enter_opt(leader_trial.clone());
+        let _non_direct_guard =
+            crate::query::executor::WorkerNonDirectReadGuard::enter(non_direct_read);
         crate::cluster::apply_level::with_worker_apply_level_state(apply_state, || {
             crate::cluster::apply_level::with_worker_skip_eval_budget(skip_eval_budget, || {
                 crate::cluster::apply_level::with_worker_legacy_range_truncate(legacy_range, || {
@@ -588,11 +591,14 @@ where
     let budget = crate::storage::custom_tables::current_ct_query_budget();
     let dict_apply = crate::cluster::apply_level::dict_worker_apply_context();
     let leader_trial = crate::engine::active_leader_trial();
+    let non_direct_read = crate::query::executor::in_non_direct_read_scope();
     let task = |idx: usize| {
         let _epoch_guard =
             crate::cluster::apply_level::LegacyEpochCompareScope::enter(legacy_epoch);
         let _budget_guard = crate::storage::custom_tables::enter_ct_query_budget(budget.clone());
         let _leader_trial_guard = crate::engine::LeaderTrialGuard::enter_opt(leader_trial.clone());
+        let _non_direct_guard =
+            crate::query::executor::WorkerNonDirectReadGuard::enter(non_direct_read);
         crate::cluster::apply_level::with_worker_apply_level_state(apply_state, || {
             crate::cluster::apply_level::with_worker_skip_eval_budget(skip_eval_budget, || {
                 crate::cluster::apply_level::with_worker_legacy_range_truncate(legacy_range, || {
@@ -679,10 +685,26 @@ where
         return (0..num_tasks).map(f).collect();
     }
     let slots: Vec<Mutex<Option<T>>> = (0..num_tasks).map(|_| Mutex::new(None)).collect();
-    run_scoped_limited(max_workers, num_tasks, |idx| {
-        let val = f(idx);
-        *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(val);
-    });
+    // Named-key encrypted-column tracking is thread-local. Preserve it across worker
+    // dispatch so co-partitioned and other parallel query paths still force the
+    // coordinator cache control header when a worker reads an encrypted column.
+    let track_encrypted = crate::storage::custom_tables::current_named_encrypted_col_tracking();
+    if track_encrypted {
+        let saw = std::sync::atomic::AtomicBool::new(false);
+        run_scoped_limited(max_workers, num_tasks, |idx| {
+            let (val, touched) = crate::storage::custom_tables::track_named_encrypted_col_reads(|| f(idx));
+            saw.fetch_or(touched, std::sync::atomic::Ordering::Relaxed);
+            *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(val);
+        });
+        if saw.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::storage::custom_tables::mark_named_encrypted_col_read();
+        }
+    } else {
+        run_scoped_limited(max_workers, num_tasks, |idx| {
+            let val = f(idx);
+            *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(val);
+        });
+    }
     slots
         .into_iter()
         .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()).expect("scoped map task missing"))
@@ -3870,6 +3892,67 @@ mod tests {
             assert!(strict_text, "task {idx}: helper must not inherit whole apply level for strict text");
             assert_eq!(lvl, APPLY_LEVEL_MAX, "task {idx}: helper must keep default apply level");
             assert!(dt64_legacy, "task {idx}: helper must inherit dedicated DateTime64 legacy flag");
+        }
+    }
+
+    /// Run `f` on the calling thread and on at least one pool helper at once.
+    fn on_caller_and_helper(f: impl Fn() + Sync) {
+        let barrier = std::sync::Barrier::new(2);
+        let caller = std::thread::current().id();
+        let helped = std::sync::atomic::AtomicBool::new(false);
+        run_scoped_map(2, 2, |_| {
+            barrier.wait();
+            if std::thread::current().id() != caller {
+                helped.store(true, Ordering::SeqCst);
+            }
+            f();
+        });
+        assert!(helped.load(Ordering::SeqCst), "no pool helper took part");
+    }
+
+    #[test]
+    fn scoped_map_reports_encrypted_column_reads_of_helpers() {
+        use crate::storage::custom_tables::{
+            mark_named_encrypted_col_read, track_named_encrypted_col_reads,
+        };
+        let caller = std::thread::current().id();
+        let (_, saw) = track_named_encrypted_col_reads(|| {
+            on_caller_and_helper(|| {
+                if std::thread::current().id() != caller {
+                    mark_named_encrypted_col_read();
+                }
+            });
+        });
+        assert!(saw, "a read on a pool helper must reach the caller");
+        let (_, saw) = track_named_encrypted_col_reads(|| on_caller_and_helper(|| {}));
+        assert!(!saw);
+    }
+
+    /// Helpers of a log entry read SQL text and patterns like the thread that applies it, and
+    /// those of a direct statement or of a single-server migration by the current rules.
+    #[test]
+    fn pool_helpers_follow_the_reading_of_the_log_entry() {
+        let reads = |earlier: bool| {
+            on_caller_and_helper(|| {
+                let tokens = crate::query::lexer::tokenize_query(r"E'\x41'").unwrap();
+                let want = if earlier { "x41" } else { "A" };
+                assert_eq!(tokens[0], crate::query::lexer::Token::StringLit(want.into()));
+                let range = crate::query::regex::LinearRegex::compile("[a-Z]", false);
+                assert_eq!(range.is_ok(), earlier);
+                let table = crate::query::parser::parse_query(
+                    "CREATE TABLE t (id Int64) ENGINE = Distributed(a, b, c) ORDER BY id",
+                );
+                assert_eq!(table.is_ok(), earlier);
+            });
+        };
+        reads(false);
+        {
+            let _migration = crate::engine::ReplicatedApplyGuard::enter(0);
+            reads(false);
+        }
+        for level in 1..=3 {
+            let _entry = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+            reads(true);
         }
     }
 }

@@ -12,6 +12,7 @@ use crate::error::{DbError, Result};
 use crate::model::eval::EvalScore;
 use crate::model::ids::{Hash256, TraceId};
 use crate::model::span::{ChatMessage, Span, SpanStatus};
+use crate::query::executor::QueryScratch;
 use crate::storage::merkle_dag::{DagNode, MerkleReadHandle};
 
 /// Hard depth safety ceiling for Merkle-DAG parent-pointer traversals so corrupt or
@@ -49,6 +50,22 @@ pub(crate) fn resolve_dag_chain_cached(
     merkle: &MerkleReadHandle,
     cache: &mut HashMap<Hash256, DagNode>,
 ) -> Result<Vec<DagNode>> {
+    resolve_dag_chain_within_limit(head, merkle, cache)?.ok_or_else(|| {
+        DbError::InvalidArgument(format!(
+            "the prompt chain at Merkle-DAG node {} is longer than the {MAX_MERKLE_DEPTH} messages this analysis reads",
+            head.to_hex()
+        ))
+    })
+}
+
+/// [`resolve_dag_chain_cached`] that returns `None` for a chain of more than [`MAX_MERKLE_DEPTH`]
+/// nodes. Such a chain is valid, since ingest has no message limit, so a scan over many traces
+/// can leave it out and go on.
+pub(crate) fn resolve_dag_chain_within_limit(
+    head: Hash256,
+    merkle: &MerkleReadHandle,
+    cache: &mut HashMap<Hash256, DagNode>,
+) -> Result<Option<Vec<DagNode>>> {
     let mut chain = Vec::new();
     let mut visited = HashSet::new();
     let mut curr = Some(head);
@@ -60,10 +77,7 @@ pub(crate) fn resolve_dag_chain_cached(
             )));
         }
         if chain.len() >= MAX_MERKLE_DEPTH {
-            return Err(DbError::Corruption(format!(
-                "Merkle-DAG depth exceeded safety cap {MAX_MERKLE_DEPTH} at node {}",
-                h.to_hex()
-            )));
+            return Ok(None);
         }
         let node = if let Some(&cached) = cache.get(&h) {
             cached
@@ -81,7 +95,7 @@ pub(crate) fn resolve_dag_chain_cached(
         chain.push(node);
     }
     chain.reverse();
-    Ok(chain)
+    Ok(Some(chain))
 }
 
 /// Walk parent pointers from `head` to root using ONLY DAG metadata headers (`0` payload chunk
@@ -366,22 +380,51 @@ fn span_step_signature(s: &Span) -> String {
     }
 }
 
-fn span_fallback_preview(s: &Span) -> Option<String> {
-    let raw = if !s.tool_args.is_empty() {
-        format!("{}({})", span_display_name(s), s.tool_args)
-    } else if !s.output_text.is_empty() {
-        s.output_text.clone()
+/// Text that shows what a span did: its tool call, else its output, status message or input.
+/// Fields that ingest moved out of the span are read from the blob store one at a time, only until
+/// one has text, and `scratch` is charged for the bytes read. A blob that is gone is passed over.
+fn span_fallback_preview(
+    s: &Span,
+    merkle: &MerkleReadHandle,
+    scratch: &mut Option<&mut QueryScratch<'_>>,
+) -> Result<Option<String>> {
+    let mut charge = |bytes: usize| match scratch {
+        Some(scratch) => scratch.reserve(bytes),
+        None => Ok(()),
+    };
+    let mut field = |inline: &str, blob: Option<Hash256>| -> Result<Option<String>> {
+        if !inline.is_empty() {
+            return Ok(Some(inline.to_string()));
+        }
+        let Some(hash) = blob else {
+            return Ok(None);
+        };
+        let bytes = merkle.read_blob_optional(hash)?.unwrap_or_default();
+        charge(bytes.len())?;
+        Ok((!bytes.is_empty()).then(|| String::from_utf8_lossy(&bytes).into_owned()))
+    };
+    let raw = if let Some(args) = field(&s.tool_args, s.tool_args_ref)? {
+        format!("{}({args})", span_display_name(s))
+    } else if let Some(output) = field(&s.output_text, s.output_blob_ref)? {
+        output
     } else if !s.status_message.is_empty() {
         s.status_message.clone()
-    } else {
-        let inp = s.input_text();
-        if !inp.is_empty() {
-            inp
-        } else {
-            return None;
+    } else if let Some(stored) = s.attributes.get("input") {
+        let mut value = stored.clone();
+        match crate::engine::hydrate_attr_value(&mut value, merkle) {
+            Ok(bytes) => charge(bytes)?,
+            Err(DbError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
         }
+        match value {
+            JsonValue::Null => String::new(),
+            JsonValue::String(text) => text,
+            other => other.to_canonical_string(),
+        }
+    } else {
+        s.input_text()
     };
-    Some(truncate_chars(&raw, MAX_PREVIEW_CHARS))
+    Ok((!raw.is_empty()).then(|| truncate_chars(&raw, MAX_PREVIEW_CHARS)))
 }
 
 /// Find the deepest `context_dag_head` across a trace's spans using O(1) metadata lookups.
@@ -466,6 +509,27 @@ pub fn diff_trajectories_merkle(
     spans_b: &[Span],
     merkle: &MerkleReadHandle,
     hydrate_divergence: bool,
+) -> Result<MerkleBranchDiff> {
+    diff_trajectories_merkle_charged(
+        trace_a,
+        spans_a,
+        trace_b,
+        spans_b,
+        merkle,
+        hydrate_divergence,
+        None,
+    )
+}
+
+/// Like [`diff_trajectories_merkle`], charging `scratch` for the stored text read for previews.
+pub(crate) fn diff_trajectories_merkle_charged(
+    trace_a: TraceId,
+    spans_a: &[Span],
+    trace_b: TraceId,
+    spans_b: &[Span],
+    merkle: &MerkleReadHandle,
+    hydrate_divergence: bool,
+    mut scratch: Option<&mut QueryScratch<'_>>,
 ) -> Result<MerkleBranchDiff> {
     let reads_before = merkle.chunk_reads();
     let ordered_a = sort_spans_chronological(spans_a);
@@ -672,12 +736,18 @@ pub fn diff_trajectories_merkle(
     let branch_a_div_span_name = ordered_a.get(common).map(|s| span_display_name(s));
     let branch_b_div_span_name = ordered_b.get(common).map(|s| span_display_name(s));
     let branch_a_div_preview = if hydrate_divergence {
-        ordered_a.get(common).and_then(|s| span_fallback_preview(s))
+        match ordered_a.get(common) {
+            Some(s) => span_fallback_preview(s, merkle, &mut scratch)?,
+            None => None,
+        }
     } else {
         None
     };
     let branch_b_div_preview = if hydrate_divergence {
-        ordered_b.get(common).and_then(|s| span_fallback_preview(s))
+        match ordered_b.get(common) {
+            Some(s) => span_fallback_preview(s, merkle, &mut scratch)?,
+            None => None,
+        }
     } else {
         None
     };
@@ -785,9 +855,23 @@ pub fn diff_failure_clusters_merkle(
     hydrate_top_k: usize,
     limit: usize,
 ) -> Result<Vec<FailureClusterMerkleDiff>> {
+    diff_failure_clusters_counting_skipped(spans, scores, merkle, hydrate_top_k, limit)
+        .map(|(clusters, _)| clusters)
+}
+
+/// [`diff_failure_clusters_merkle`] with the number of traces it left out because their prompt
+/// chain is longer than [`MAX_MERKLE_DEPTH`] messages.
+pub(crate) fn diff_failure_clusters_counting_skipped(
+    spans: &[Span],
+    scores: &[EvalScore],
+    merkle: &MerkleReadHandle,
+    hydrate_top_k: usize,
+    limit: usize,
+) -> Result<(Vec<FailureClusterMerkleDiff>, usize)> {
     if limit == 0 || spans.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
+    let mut over_limit = 0usize;
 
     // Group spans by trace_id deterministically.
     let mut spans_by_trace: BTreeMap<TraceId, Vec<&Span>> = BTreeMap::new();
@@ -847,8 +931,12 @@ pub fn diff_failure_clusters_merkle(
         let Some(head) = find_deepest_dag_head(&trace_spans, merkle, &mut node_cache)? else {
             continue;
         };
-        let chain = match resolve_dag_chain_cached(head, merkle, &mut node_cache) {
-            Ok(c) => c,
+        let chain = match resolve_dag_chain_within_limit(head, merkle, &mut node_cache) {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                over_limit += 1;
+                continue;
+            }
             Err(DbError::NotFound(_)) => continue,
             Err(e) => return Err(e),
         };
@@ -1009,7 +1097,7 @@ pub fn diff_failure_clusters_merkle(
         item.cluster.passing_branch_preview = hydrate_chunk_preview(merkle, item.pass_chunk_hash)?;
     }
 
-    Ok(ranked.into_iter().map(|r| r.cluster).collect())
+    Ok((ranked.into_iter().map(|r| r.cluster).collect(), over_limit))
 }
 
 pub fn failure_clusters_to_sql_rows(
@@ -1507,6 +1595,48 @@ mod tests {
     }
 
     #[test]
+    fn diff_previews_read_one_stored_field_and_charge_it() {
+        use crate::query::executor::QueryExecutionContext;
+        let dir = temp_merkle_dir("preview_blobs");
+        let mut store = MerkleDagStore::open(&dir).unwrap();
+        let args = "x".repeat(100_000);
+        let args_ref = store.intern_blob(args.as_bytes()).unwrap();
+        let handle = store.read_handle();
+        let (a, b) = (TraceId::new_random(), TraceId::new_random());
+        let mut left = make_trace_span(a, 0, "left", None, 0, SpanStatus::Ok);
+        left.tool_args_ref = Some(args_ref);
+        // Neither of these is read when the tool call has text.
+        left.output_blob_ref = Some(Hash256([9; 32]));
+        left.attributes.insert(
+            "input".into(),
+            JsonValue::String(format!("__tdb_cdc__:{}", Hash256([8; 32]).to_hex())),
+        );
+        // A blob that is gone leaves the preview empty and never shows its storage marker.
+        let mut right = make_trace_span(b, 0, "right", None, 0, SpanStatus::Ok);
+        right.output_blob_ref = left.output_blob_ref;
+        right.attributes = left.attributes.clone();
+
+        let diff = |budget: usize| {
+            let qctx = QueryExecutionContext {
+                max_memory_bytes: budget,
+                ..QueryExecutionContext::default()
+            };
+            let mut scratch = QueryScratch::new(&qctx);
+            let (left, right) = (left.clone(), right.clone());
+            diff_trajectories_merkle_charged(
+                a, &[left], b, &[right], &handle, true, Some(&mut scratch),
+            )
+            .map(|d| (d, scratch.charged_bytes()))
+        };
+        let (found, charged) = diff(1 << 20).unwrap();
+        assert!(found.branch_a_div_preview.unwrap().starts_with("left(xxx"));
+        assert_eq!(found.branch_b_div_preview, None);
+        assert_eq!(charged, args.len());
+        assert!(matches!(diff(50_000), Err(DbError::ResourceExhausted(_))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_failure_cluster_fork_identification_and_selective_hydration() {
         let dir = temp_merkle_dir("failure_clusters");
         let mut store = MerkleDagStore::open(&dir).unwrap();
@@ -1666,8 +1796,8 @@ mod tests {
 
         let depth_err = merkle_chain_metadata(deep_head, &handle).unwrap_err();
         assert!(
-            matches!(depth_err, DbError::Corruption(ref s) if s.contains("depth exceeded")),
-            "expected max-depth corruption error, got {depth_err:?}"
+            matches!(depth_err, DbError::InvalidArgument(ref s) if s.contains("4096 messages")),
+            "expected a limit error, got {depth_err:?}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

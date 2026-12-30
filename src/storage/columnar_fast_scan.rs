@@ -268,6 +268,9 @@ fn parse_raw_block_dict_slice(raw: &Arc<Vec<u8>>) -> Result<LoadedSegDict> {
 
 /// Load ONLY the dictionary bytes of `dist_cid` for `seg` (zero row-code scan on cached OR cold
 /// `CTSEG_CODEC_RAW + COL_ENC_DICT_STR_FDBP` with `flags & 0x08`!).
+///
+/// A dictionary read from the segment file is charged to `dict_mem`, which must live as long as
+/// the returned backing. One found in `block_cache` is not charged: the cache size bounds it.
 fn load_seg_dict_backing_header_only(
     seg: &CtsegMeta,
     schema: &CustomTableSchema,
@@ -275,6 +278,7 @@ fn load_seg_dict_backing_header_only(
     dist_cid: u32,
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
+    dict_mem: &CtAtomicMemGuard,
 ) -> Result<LoadedSegDict> {
     if schema
         .col_cleared_before_seq
@@ -347,6 +351,9 @@ fn load_seg_dict_backing_header_only(
                         if hdr.dict_len() >= DictRadixEntry::EMPTY_OFF as usize {
                             return Ok(LoadedSegDict::NotApplicable);
                         }
+                        // The decoded size is known only now, so one header per worker can
+                        // briefly exceed the budget.
+                        dict_mem.reserve(hdr.heap_bytes())?;
                         return Ok(LoadedSegDict::ReadyFlat(hdr));
                     }
                     return Ok(LoadedSegDict::NotApplicable);
@@ -378,6 +385,7 @@ fn load_seg_dict_backing_header_only(
                     if dict_bytes_len >= DictRadixEntry::EMPTY_OFF as usize {
                         return Ok(LoadedSegDict::NotApplicable);
                     }
+                    dict_mem.reserve(total_needed)?;
                     if total_needed > probe.len() {
                         let tail = rdr.read_range_exact(
                             col_entry.offset + probe.len() as u64,
@@ -385,6 +393,9 @@ fn load_seg_dict_backing_header_only(
                         )?;
                         probe.extend_from_slice(&tail);
                     }
+                    // Keep only the charged bytes: the probe can also hold row codes.
+                    probe.truncate(total_needed);
+                    probe.shrink_to_fit();
                     return Ok(LoadedSegDict::Ready {
                         backing: DictSegBacking::LenPrefixed {
                             buf: Arc::new(probe),
@@ -432,8 +443,11 @@ fn load_seg_dict_backing_header_only(
                                     "corrupt inner-zstd FDBP dict header".into(),
                                 ));
                             }
+                            dict_mem.reserve(dict_bytes_len)?;
                             let mut dict_buf = vec![0u8; dict_bytes_len];
                             if std::io::Read::read_exact(&mut dec, &mut dict_buf).is_err() {
+                                // The stream ends early, so step 3 loads and charges the block.
+                                dict_mem.release(dict_bytes_len);
                                 return Ok(None);
                             }
                             Ok(Some((dict_len, dict_buf)))
@@ -462,6 +476,7 @@ fn load_seg_dict_backing_header_only(
                                 require_exact_end: true,
                             });
                         }
+                        dict_mem.release(dlen);
                     }
                 }
             }
@@ -487,7 +502,11 @@ fn load_seg_dict_backing_header_only(
             block_cache,
         )?;
         if let Some(raw) = raw_map.remove(&dist_cid) {
-            return parse_raw_block_dict_slice(&raw);
+            let loaded = parse_raw_block_dict_slice(&raw)?;
+            if matches!(loaded, LoadedSegDict::Ready { .. }) {
+                dict_mem.reserve(raw.capacity())?;
+            }
+            return Ok(loaded);
         }
     }
 
@@ -547,6 +566,9 @@ fn try_execute_multi_seg_ungrouped_count_distinct_dict_fast_inner(
         .saturating_mul(std::mem::size_of::<DictRadixEntry>());
     mem.reserve(scatter_bytes.max(num_parts.saturating_mul(256)))?;
     let part_chunks: RadixPartChunks<DictRadixEntry> = RadixPartChunks::new(num_parts);
+    // Pass 2 compares entries inside the dictionaries, so they stay loaded, and charged, until it
+    // ends. Declared before the backings, so that the charge outlives them.
+    let dict_mem = CtAtomicMemGuard::current();
     let seg_backings: Vec<OnceLock<DictSegBacking>> =
         (0..active_segs.len()).map(|_| OnceLock::new()).collect();
     let seen_empty = AtomicBool::new(false);
@@ -555,6 +577,7 @@ fn try_execute_multi_seg_ungrouped_count_distinct_dict_fast_inner(
 
     let parts_ref = &part_chunks;
     let backings_ref = seg_backings.as_slice();
+    let dict_mem_ref = &dict_mem;
     let seen_empty_ref = &seen_empty;
     let fb_ref = &fallback;
     let next_ref = &next_seg;
@@ -579,6 +602,7 @@ fn try_execute_multi_seg_ungrouped_count_distinct_dict_fast_inner(
                 dist_cid,
                 key_ring,
                 block_cache,
+                dict_mem_ref,
             )? {
                 LoadedSegDict::Empty => continue,
                 LoadedSegDict::NotApplicable => {
@@ -2672,6 +2696,95 @@ mod columnar_fast_scan_tests {
         assert_eq!(hot[0].1[0], JsonValue::Int(expected.len() as i64));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Create table `t` with 8 segments of 512 rows. Every segment repeats the same 64 random
+    /// 4 KiB strings, so each dictionary holds 256 KiB of text. `compact` selects the current
+    /// dictionary layout, else the one that replicated apply writes.
+    fn write_wide_dict_segments(dir: &Path, compact: bool) {
+        let db = crate::TrajectDb::open(crate::DbConfig::new(dir)).unwrap();
+        db.query("CREATE TABLE t (id Int64, s String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let strings: Vec<String> = (0..64)
+            .map(|_| {
+                (0..4096)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        char::from(b'0' + ((state >> 32) % 64) as u8)
+                    })
+                    .collect()
+            })
+            .collect();
+        for seg in 0..8i64 {
+            let rows: Vec<CustomRow> = (0..512i64)
+                .map(|r| {
+                    CustomRow::from([
+                        ("id".into(), JsonValue::Int(seg * 512 + r)),
+                        ("s".into(), JsonValue::String(strings[r as usize % 64].clone())),
+                    ])
+                })
+                .collect();
+            db.insert_custom_rows("t", rows).unwrap();
+            with_ct_int_expr_legacy_for_test(!compact, || db.custom_tables().flush_table("t"))
+                .unwrap();
+        }
+        assert_eq!(db.custom_tables().tables.get("t").unwrap().segments.len(), 8);
+    }
+
+    /// Open the data again with an empty block cache, no result cache and a query memory limit.
+    fn reopen_with_query_memory(dir: &Path, bytes: usize) -> crate::TrajectDb {
+        let mut cfg = crate::DbConfig::new(dir);
+        cfg.max_query_memory_bytes = bytes;
+        cfg.enable_query_cache = false;
+        crate::TrajectDb::open(cfg).unwrap()
+    }
+
+    #[test]
+    fn count_distinct_dict_fast_charges_cold_dictionaries() {
+        for compact in [true, false] {
+            let dir = micro_tmp_dir("dict_charge");
+            write_wide_dict_segments(&dir, compact);
+
+            // One worker reserves 256 KiB of scatter buffers, so the third dictionary of at least
+            // 256 KiB no longer fits into 1 MiB.
+            let db = reopen_with_query_memory(&dir, 1024 * 1024);
+            let res = with_ct_worker_cap_for_test(1, || {
+                db.query("SELECT count(DISTINCT s) FROM t")
+            });
+            assert!(
+                matches!(res, Err(DbError::ResourceExhausted(_))),
+                "compact={compact}: {:?}",
+                res.map(|r| r.rows)
+            );
+
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn count_distinct_dict_fast_keeps_result_with_enough_memory() {
+        for compact in [true, false] {
+            let dir = micro_tmp_dir("dict_fits");
+            write_wide_dict_segments(&dir, compact);
+
+            let db = reopen_with_query_memory(&dir, 16 * 1024 * 1024);
+            for run in ["cold", "warm"] {
+                let before = DICT_DISTINCT_RADIX_FAST_EXECUTIONS.load(AtomicOrdering::Relaxed);
+                let rows = db.query("SELECT count(DISTINCT s) FROM t").unwrap().rows;
+                assert_eq!(rows, [vec![JsonValue::Int(64)]], "compact={compact}: {run} run");
+                assert!(
+                    DICT_DISTINCT_RADIX_FAST_EXECUTIONS.load(AtomicOrdering::Relaxed) > before,
+                    "compact={compact}: the {run} run must use the dictionary path"
+                );
+            }
+
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

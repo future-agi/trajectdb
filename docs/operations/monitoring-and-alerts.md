@@ -58,6 +58,9 @@ Every `trajectdb serve` instance exports the following metrics at `GET /metrics`
 | `trajectdb_columnar_segments` | `gauge` | Active `.tseg` columnar segment count (alert if unbounded bloat occurs) |
 | `trajectdb_columnar_disk_bytes` | `gauge` | Total bytes on disk across active `.tseg` columnar segments |
 | `trajectdb_merkle_dedup_ratio` | `gauge` | Merkle-DAG content-addressed prompt/prefix deduplication savings multiplier (e.g., `4.2500`) |
+| `trajectdb_merkle_reclaim_queue_hashes` | `gauge` | Prompt and message payloads of expired and superseded spans that wait for `VACUUM`. Only `VACUUM` lowers it. It uses 36 bytes on disk per payload |
+| `trajectdb_merkle_reclaim_queue_retention_limit` | `gauge` | Queue size (4,194,304) at which `APPLY RETENTION` stops adding payloads. Run `VACUUM` well before this |
+| `trajectdb_retention_payloads_not_queued_total` | `counter` | Payloads of expired spans that did not fit into the queue since the start. The spans are gone, but these payloads stay on disk (**should remain `0`**) |
 | `trajectdb_tape_segments_total` | `gauge` | Segments archived to sequential WORM `.ttape` containers |
 
 #### Throughput, WAL Group Commit & Query Counters
@@ -210,7 +213,7 @@ Thresholds in `monitoring.prometheusRule.thresholds` default to `shardSkewRatio:
 | `TrajectDbWalOrFlushErrors` | `critical` | `increase(trajectdb_wal_errors_total[5m]) > 0` or `increase(trajectdb_flush_errors_total[5m]) > 0` | `1m` | [WAL or flush errors](alerts/wal-flush-errors.md) |
 | `TrajectDbIngestLatched` | `critical` | `trajectdb_ingest_latched == 1` | `0m` (immediate) | [WAL or flush errors](alerts/wal-flush-errors.md) |
 | `TrajectDbObjectStoreErrors` | `critical` | `increase(trajectdb_s3_errors_total[5m]) > 0` | `2m` | [Object-store errors](alerts/object-store-errors.md) |
-| `TrajectDbShardEndpointsEjected` | `critical` | `sum(trajectdb_coordinator_ejected_endpoints) > 0` | `1m` | [Shard endpoint ejected](alerts/shard-endpoint-ejected.md) |
+| `TrajectDbShardEndpointsEjected` | `critical` | `max(trajectdb_coordinator_ejected_endpoints) > 0` | `1m` | [Shard endpoint ejected](alerts/shard-endpoint-ejected.md) |
 | `TrajectDbRaftQuorumDegraded` | `critical` | Fewer ready Raft pods (`trajectdb_component_ready{role="raft"}`) than a majority of `raft.replicas`, `2` of the default `3`. Rendered only with `raft.enabled=true` | `1m` | [Raft quorum degraded](alerts/raft-quorum-degraded.md) |
 | `TrajectDbComponentNotReady` | `critical` | `trajectdb_component_ready == 0` for any role except `pg_mirror` | `2m` | [Component not ready](alerts/component-not-ready.md) |
 | `TrajectDbBackupVerifyJobFailed` | `critical` | Latest finished `<release>-backup-verify-*` Job failed (requires `kube_job_status_failed`, `kube_job_status_succeeded`, `kube_job_status_active`, and `kube_job_status_start_time`) | `0m` (immediate) | [Backup verification failed](alerts/backup-verify-failed.md) |

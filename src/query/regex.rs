@@ -228,6 +228,7 @@ mod abort_hook {
     }
 }
 
+pub(crate) use abort_hook::tick as abort_tick;
 pub use abort_hook::{
     AbortGuard, current_abort_hook, install_abort, install_abort_shared, is_cancelled, is_tripped,
     suspend_abort,
@@ -1854,6 +1855,13 @@ impl<'a> Parser<'a> {
                 } else {
                     raw_end
                 };
+                if start > end
+                    && crate::cluster::apply_level::forwarded_apply_level().is_none()
+                {
+                    return Err(DbError::InvalidArgument(format!(
+                        "invalid reversed character class range '{start}-{end}'"
+                    )));
+                }
                 ranges.push((start.min(end), start.max(end)));
             } else {
                 ranges.push((start, start));

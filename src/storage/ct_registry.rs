@@ -2,11 +2,14 @@
 //! serialize per table. Readers pin an immutable state across callbacks and
 //! disk I/O. Only whole-store replacements, key changes and backups need a
 //! maintenance barrier. Lock order: maintenance, DDL, writer, publication.
-use super::{DbError, HashMap, HashSet, PathBuf, Result, TableState, remove_ctseg_and_sidecars};
+use super::{
+    DbError, HashMap, HashSet, PathBuf, Result, TableState, estimate_memtable_bytes,
+    remove_ctseg_and_sidecars,
+};
 use std::{
     ops::{Deref, DerefMut},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
         atomic::{AtomicU64, Ordering as AtomicOrdering},
     },
 };
@@ -41,6 +44,11 @@ pub(super) struct Slot {
     building: std::sync::atomic::AtomicBool,
     writer: Mutex<()>,
     published: RwLock<Option<Arc<TableState>>>,
+    /// Segment files that the manifest on disk lists and the published state does not hold: a
+    /// rewrite saved that manifest and then failed. The next state with a new segment replaces
+    /// that manifest, and then they are removed (see [`Self::swap_unpublished_files`]). When the
+    /// slot itself is replaced first, the next open removes them.
+    unpublished_files: Mutex<Vec<PathBuf>>,
     pins: Mutex<Pins>,
     drained: Condvar,
     // Set once a caller waits, or is about to wait, for every pin of this slot to drop. A long
@@ -62,6 +70,7 @@ impl Slot {
             building: std::sync::atomic::AtomicBool::new(false),
             writer: Mutex::new(()),
             published: RwLock::new(Some(Arc::new(state))),
+            unpublished_files: Mutex::default(),
             pins: Mutex::default(),
             drained: Condvar::new(),
             release_requested: std::sync::atomic::AtomicBool::new(false),
@@ -99,21 +108,67 @@ impl Slot {
     }
 
     fn publish(&self, mut state: TableState) {
-        let retired = std::mem::take(&mut state.retired_files);
-        *self.published.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(state));
+        let mut retired = std::mem::take(&mut state.retired_files);
+        let has_unpublished_files = !self
+            .unpublished_files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        let mut published = self.published.write().unwrap_or_else(|e| e.into_inner());
+        if has_unpublished_files
+            && let Some(old) = published.as_ref()
+            && !added_files(old, &state).is_empty()
+        {
+            retired.append(&mut self.swap_unpublished_files(&state, Vec::new()));
+        }
+        *published = Some(Arc::new(state));
+        drop(published);
         bump(&self.writes);
-        if !retired.is_empty() {
-            let mut pins = self.pins.lock().unwrap_or_else(|e| e.into_inner());
-            if pins.count > 0 {
-                pins.retired.extend(retired);
-            } else {
-                drop(pins);
-                for p in retired {
-                    remove_ctseg_and_sidecars(&p);
-                }
+        self.remove_when_unpinned(retired);
+    }
+
+    /// Remove segment files that no manifest and no later state uses, once the readers that
+    /// pinned an earlier state are done.
+    fn remove_when_unpinned(&self, files: Vec<PathBuf>) {
+        if files.is_empty() {
+            return;
+        }
+        let mut pins = self.pins.lock().unwrap_or_else(|e| e.into_inner());
+        if pins.count > 0 {
+            pins.retired.extend(files);
+        } else {
+            drop(pins);
+            for p in files {
+                remove_ctseg_and_sidecars(&p);
             }
         }
     }
+
+    /// Put `files` in the place of `unpublished_files`, and return the earlier files for removal.
+    /// Call this only after a manifest that lists exactly the segments of `saved` was written:
+    /// the earlier files are in no manifest from then on.
+    fn swap_unpublished_files(&self, saved: &TableState, files: Vec<PathBuf>) -> Vec<PathBuf> {
+        let mut unlisted = std::mem::replace(
+            &mut *self
+                .unpublished_files
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            files,
+        );
+        unlisted.retain(|file| !saved.segments.iter().any(|s| s.path == *file));
+        unlisted
+    }
+}
+
+/// Files of the segments that `next` holds and `old`, the state it was built from, does not. A
+/// state gets a new segment only after a manifest that lists exactly its segments was written.
+fn added_files(old: &TableState, next: &TableState) -> Vec<PathBuf> {
+    let held: HashSet<u64> = old.segments.iter().map(|s| s.seg_id).collect();
+    next.segments
+        .iter()
+        .filter(|s| !held.contains(&s.seg_id))
+        .map(|s| s.path.clone())
+        .collect()
 }
 
 pub(super) struct Snapshot {
@@ -340,6 +395,34 @@ impl Registry {
         Ok(Lease { _gate: gate, slot })
     }
 
+    /// [`Self::lease`] for optional work that must not wait. `None` when the table is gone, when
+    /// its writers are paused, and while a whole-store maintenance operation holds or waits for
+    /// the maintenance gate.
+    pub fn try_lease(&self, name: &str) -> Option<Lease<'_>> {
+        if self.paused_writers.0.lock().ok()?.contains(name) {
+            return None;
+        }
+        let gate = self.maintenance.try_read().ok()?;
+        let slot = self.names.read().ok()?.find(name, false).cloned()?;
+        Some(Lease { _gate: gate, slot })
+    }
+
+    /// Estimated memtable bytes of every table, read without a table pin. `None` while a
+    /// whole-store maintenance operation holds or waits for the maintenance gate.
+    pub fn try_memtable_heap_bytes(&self) -> Option<Vec<(String, u64)>> {
+        let _gate = self.maintenance.try_read().ok()?;
+        let entries = self.names.read().ok()?.exact.clone();
+        Some(
+            entries
+                .into_iter()
+                .filter_map(|(name, slot)| {
+                    let bytes = slot.current().ok()?.memtable_heap_bytes;
+                    Some((name, bytes))
+                })
+                .collect(),
+        )
+    }
+
     pub fn ddl(&self) -> Result<Ddl<'_>> {
         Ok(Ddl {
             registry: self,
@@ -552,6 +635,42 @@ impl Slot {
         build: impl FnOnce(&mut TableState) -> Result<T>,
         reset_wal: impl FnOnce() -> Result<()>,
     ) -> Result<T> {
+        let locks = self.lock(name)?;
+        self.rewrite_locked(locks, build, reset_wal)
+    }
+
+    /// [`Self::rewrite`] that does not wait to start: it returns `Ok(None)` at once, without
+    /// running `build`, while another rewrite, a schema change or an append of this table runs.
+    /// Like `rewrite`, it waits after `build` for appends that started in the meantime; these do
+    /// not flush while a rewrite runs.
+    pub fn try_rewrite<T>(
+        &self,
+        build: impl FnOnce(&mut TableState) -> Result<T>,
+        reset_wal: impl FnOnce() -> Result<()>,
+    ) -> Result<Option<T>> {
+        fn try_lock(lock: &Mutex<()>) -> Result<Option<MutexGuard<'_, ()>>> {
+            match lock.try_lock() {
+                Ok(guard) => Ok(Some(guard)),
+                Err(TryLockError::WouldBlock) => Ok(None),
+                Err(TryLockError::Poisoned(e)) => Err(poison(e)),
+            }
+        }
+        let Some(rewrite) = try_lock(&self.rewrite)? else {
+            return Ok(None);
+        };
+        let Some(writer) = try_lock(&self.writer)? else {
+            return Ok(None);
+        };
+        self.rewrite_locked((rewrite, writer), build, reset_wal).map(Some)
+    }
+
+    /// `locks` are those of [`Self::lock`]. The writer lock is released while `build` runs.
+    fn rewrite_locked<T>(
+        &self,
+        (_rewrite, writer): (MutexGuard<'_, ()>, MutexGuard<'_, ()>),
+        build: impl FnOnce(&mut TableState) -> Result<T>,
+        reset_wal: impl FnOnce() -> Result<()>,
+    ) -> Result<T> {
         use std::sync::atomic::Ordering;
         struct BuildingGuard<'a>(&'a std::sync::atomic::AtomicBool);
         impl Drop for BuildingGuard<'_> {
@@ -559,8 +678,6 @@ impl Slot {
                 self.0.store(false, Ordering::Release);
             }
         }
-        let _rewrite = self.rewrite.lock().map_err(poison)?;
-        let writer = self.lock_append(name)?;
         let snapshot = self.current()?;
         let start = snapshot.next_seq;
         self.building.store(true, Ordering::Release);
@@ -581,7 +698,29 @@ impl Slot {
         let result = build(&mut staged);
         let _writer = self.writer.lock().map_err(poison)?;
         drop(building_guard);
-        let value = result?;
+        let value = match result {
+            Ok(value) => value,
+            Err(err) => {
+                // The build may have committed a manifest of its own before it failed, so the
+                // segment ids it took stay used. Nothing else of the failed build is published.
+                // The files that manifest lists stay on disk; those of an earlier failed build,
+                // which it no longer lists, are removed.
+                let mut unlisted = Vec::new();
+                let mut published = self.published.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(st) = published.as_mut()
+                    && staged.next_seg_id > st.next_seg_id
+                {
+                    let added = added_files(st, &staged);
+                    if !added.is_empty() {
+                        unlisted = self.swap_unpublished_files(&staged, added);
+                    }
+                    Arc::make_mut(st).next_seg_id = staged.next_seg_id;
+                }
+                drop(published);
+                self.remove_when_unpinned(unlisted);
+                return Err(err);
+            }
+        };
         let current = self.current()?;
         staged.defer_wal_reset = false;
         let mut wal_reset_failed = false;
@@ -589,9 +728,11 @@ impl Slot {
             // A durable manifest may cover only rows below the snapshot's
             // next sequence. Keep the complete WAL; replay skips its prefix.
             let offset = current.memtable.partition_point(|r| r.write_seq < start);
-            staged
-                .memtable
-                .extend_from_slice(&current.memtable[offset..]);
+            let appended = &current.memtable[offset..];
+            staged.memtable.extend_from_slice(appended);
+            staged.memtable_heap_bytes = staged
+                .memtable_heap_bytes
+                .saturating_add(estimate_memtable_bytes(appended));
             staged.next_seq = current.next_seq;
             staged.clean_deduped = false;
             staged.tde_encrypted_memtable |= current.tde_encrypted_memtable;
@@ -613,6 +754,9 @@ impl Slot {
                 let slot = staged.applied_raft_steps.entry(shard_id).or_insert(step);
                 *slot = (*slot).max(step);
             }
+            // Only an append records the row range of a step, so the published ranges are the
+            // complete ones. A step that is applied again passes its range on to the views.
+            staged.applied_raft_step_seqs = current.applied_raft_step_seqs.clone();
             // The op_id ledger must cover every batch published so far, or
             // a retry of an op_id appended during the build would insert
             // its rows a second time.
@@ -755,6 +899,152 @@ mod tests {
         assert!(panicked.is_err());
         assert!(!slot.building.load(Ordering::Acquire));
         assert_eq!(slot.current().unwrap().next_seq, 1);
+    }
+
+    /// The segment ids a failed build took stay used, because it may have committed a manifest
+    /// that lists them. Every other change of the failed build is dropped, and no state change
+    /// is counted.
+    #[test]
+    fn slot_rewrite_error_keeps_used_segment_ids() {
+        let slot = Slot::new(test_state("t_ids"));
+        let writes = slot.writes.load(Ordering::Acquire);
+        let err = slot
+            .rewrite::<()>(
+                "t_ids",
+                |staged| {
+                    assert_eq!((staged.next_seg_id, staged.next_seq), (1, 1));
+                    staged.next_seg_id = 7;
+                    staged.next_seq = 999;
+                    staged.wal_reset_pending = true;
+                    Err(DbError::Storage("simulated build I/O failure".into()))
+                },
+                || panic!("reset_wal must not run when build fails"),
+            )
+            .unwrap_err();
+        assert!(matches!(err, DbError::Storage(m) if m == "simulated build I/O failure"));
+        let current = slot.current().unwrap();
+        assert_eq!(current.next_seg_id, 7);
+        assert_eq!(current.next_seq, 1);
+        assert!(!current.wal_reset_pending);
+        assert!(!slot.building.load(Ordering::Acquire));
+        assert_eq!(slot.writes.load(Ordering::Acquire), writes);
+
+        // A failed build that took fewer ids never lowers the published value.
+        slot.rewrite::<()>(
+            "t_ids",
+            |staged| {
+                staged.next_seg_id = 2;
+                Err(DbError::Storage("simulated build I/O failure".into()))
+            },
+            || panic!("reset_wal must not run when build fails"),
+        )
+        .unwrap_err();
+        assert_eq!(slot.current().unwrap().next_seg_id, 7);
+    }
+
+    #[test]
+    fn slot_try_rewrite_does_not_wait_for_a_rewrite_or_an_append() {
+        let slot = Slot::new(test_state("t_try"));
+        let attempt = || {
+            slot.try_rewrite(
+                |staged| {
+                    staged.next_seq += 1;
+                    Ok(())
+                },
+                || Ok(()),
+            )
+            .unwrap()
+        };
+        let rewrite = slot.rewrite.lock().unwrap();
+        assert!(attempt().is_none());
+        drop(rewrite);
+        let writer = slot.lock_append("t_try").unwrap();
+        assert!(attempt().is_none());
+        drop(writer);
+        assert_eq!(slot.current().unwrap().next_seq, 1);
+        assert!(attempt().is_some());
+        assert_eq!(slot.current().unwrap().next_seq, 2);
+    }
+
+    /// Rows appended while a build runs stay in the memtable, and so does their memory in the
+    /// estimate; the rows the build wrote to segments leave both.
+    #[test]
+    fn slot_rewrite_counts_the_memory_of_rows_appended_during_the_build() {
+        use crate::codec::json::JsonValue;
+
+        let row = |seq: u64, name: &str| super::super::StoredRow {
+            write_seq: seq,
+            data: Arc::new(super::super::CustomRow::from([(
+                "id".into(),
+                JsonValue::String(name.into()),
+            )])),
+        };
+        // One map node, the two bytes of the key `id`, and the text.
+        let (first_bytes, second_bytes) = (632 + 2 + 5, 632 + 2 + 6);
+        let schema = test_state("t_tail").schema;
+        let rows = vec![row(1, "first")];
+        let state = TableState::new(schema, rows, Vec::new(), 1, 2, 0, true, 1, 64);
+        assert_eq!(state.memtable_heap_bytes, first_bytes);
+        let slot = Slot::new(state);
+        slot.rewrite(
+            "t_tail",
+            |staged| {
+                let _writer = slot.lock_append("t_tail")?;
+                slot.append(
+                    |st| {
+                        let batch = [row(2, "second")];
+                        st.next_seq = 3;
+                        st.memtable_heap_bytes += estimate_memtable_bytes(&batch);
+                        st.memtable.extend(batch);
+                        true
+                    },
+                    |_| panic!("no flush while a build runs"),
+                )?;
+                assert_eq!(slot.current()?.memtable_heap_bytes, first_bytes + second_bytes);
+                staged.memtable.clear();
+                staged.memtable_heap_bytes = 0;
+                Ok(())
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        let current = slot.current().unwrap();
+        assert_eq!(current.memtable.len(), 1);
+        assert_eq!(current.memtable_heap_bytes, second_bytes);
+    }
+
+    /// A step that an append records while a build runs keeps its row range, next to the range of
+    /// another shard from before the build.
+    #[test]
+    fn slot_rewrite_keeps_the_row_range_of_a_step_appended_during_the_build() {
+        let mut state = test_state("t_range");
+        state.next_seq = 8;
+        state.record_raft_step(1, 40, 0);
+        state.record_raft_step_seq(1, 40, 0, 1, 3);
+        state.record_raft_step(2, 49, 0);
+        state.record_raft_step_seq(2, 49, 0, 4, 7);
+        let slot = Slot::new(state);
+        slot.rewrite(
+            "t_range",
+            |_| {
+                let _writer = slot.lock_append("t_range")?;
+                slot.append(
+                    |st| {
+                        st.next_seq = 12;
+                        st.record_raft_step(2, 50, 1);
+                        st.record_raft_step_seq(2, 50, 1, 8, 11);
+                        false
+                    },
+                    |_| Ok(()),
+                )
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        let current = slot.current().unwrap();
+        assert!(current.is_raft_step_applied(2, 50, 1));
+        assert_eq!(current.applied_raft_step_seqs.get(&2), Some(&(50, 1, 8, 11)));
+        assert_eq!(current.applied_raft_step_seqs.get(&1), Some(&(40, 0, 1, 3)));
     }
 
     #[test]

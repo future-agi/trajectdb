@@ -826,6 +826,11 @@ export class TrajectEdgeInstance {
     values: ArrayLike<number>
   ): { ok: boolean };
 
+  /**
+   * Trace ids that match a pattern such as `llm -> tool:bash`. Here `->` means "later in the
+   * trace"; the server uses `>>` for that and `->` for the very next span. Server operators (`>>`,
+   * `TOOL(name)`, `{>=3}`) throw. Write a name that contains `(` or `{` as `name:...`.
+   */
   matchTrajectory(pattern: string): string[];
   detectAgentLoops(minRepeats?: number): EdgeLoopFinding[];
   kvCacheStats(): EdgeKvCacheStats;
@@ -855,7 +860,12 @@ export class TrajectEdgeInstance {
 
   prollySyncSummary(): ProllySyncSummary;
   prollyChildrenForHashes(parentHashes: Iterable<string>): ProllyNodeDetail[];
-  buildSyncDeltaForKeys(neededKeys: Iterable<string>, cursor?: number): EdgeSyncDelta;
+  /** Set `includeAncestors` when `neededKeys` is not the full result of a reconciliation. */
+  buildSyncDeltaForKeys(
+    neededKeys: Iterable<string>,
+    cursor?: number,
+    includeAncestors?: boolean
+  ): EdgeSyncDelta;
   prollyReconcileWith(remoteInstance: TrajectEdgeInstance): ProllyReconcileResult;
 
   recordCompaction(req: EdgeCompactionRecordRequest | string): Record<string, unknown>;

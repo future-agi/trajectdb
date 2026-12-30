@@ -180,16 +180,40 @@ impl TrajectEdgeDb {
     /// Apply a page before passing its next_cursor. Restart from a fresh
     /// manifest if either peer changes independently during the exchange.
     pub fn build_sync_page(&self, remote: &EdgeSyncManifest, cursor: usize) -> EdgeSyncDelta {
-        self.sync_page_inner(remote, None, &[], cursor)
+        self.sync_page_inner(remote, None, &[], cursor, true)
     }
 
-    /// First page for the keys returned by Prolly reconciliation.
+    /// First page for the keys returned by Prolly reconciliation. See
+    /// [`Self::build_sync_page_for_keys`].
     pub fn build_sync_delta_for_keys(&self, keys: &[String]) -> EdgeSyncDelta {
         self.build_sync_page_for_keys(keys, 0)
     }
 
-    #[inline(never)]
+    /// Page through the items named by `keys`. A Merkle node is sent only when its own `node:` key
+    /// is in the list, so the list must name every node that the receiver lacks, as a complete
+    /// reconciliation does. Otherwise the receiver refuses the page; use
+    /// [`Self::build_sync_page_for_keys_with_ancestors`] for a partial list.
     pub fn build_sync_page_for_keys(&self, keys: &[String], cursor: usize) -> EdgeSyncDelta {
+        self.keyed_sync_page(keys, cursor, false)
+    }
+
+    /// Like [`Self::build_sync_page_for_keys`], but also sends every ancestor of the requested
+    /// nodes and spans, which grows with the length of the conversation.
+    pub fn build_sync_page_for_keys_with_ancestors(
+        &self,
+        keys: &[String],
+        cursor: usize,
+    ) -> EdgeSyncDelta {
+        self.keyed_sync_page(keys, cursor, true)
+    }
+
+    #[inline(never)]
+    pub(crate) fn keyed_sync_page(
+        &self,
+        keys: &[String],
+        cursor: usize,
+        include_ancestors: bool,
+    ) -> EdgeSyncDelta {
         let mut key_set = Hash32Set::with_capacity(keys.len());
         let mut extra_nodes = Vec::new();
         for k in keys {
@@ -205,6 +229,7 @@ impl TrajectEdgeDb {
             Some(&key_set),
             &extra_nodes,
             cursor,
+            include_ancestors,
         )
     }
 
@@ -215,6 +240,7 @@ impl TrajectEdgeDb {
         keys: Option<&Hash32Set>,
         extra_nodes: &[[u8; 32]],
         cursor: usize,
+        include_ancestors: bool,
     ) -> EdgeSyncDelta {
         let mut page = Page::new(self.next_seq, cursor);
         let mut known_set = Hash32Set::new();
@@ -301,7 +327,10 @@ impl TrajectEdgeDb {
                     .saturating_add(n.raw_len as usize)
                     .saturating_add(128),
             );
-            if !known_set.contains(&h) {
+            // `pos_map` needs the whole chain, but a key list already names the missing nodes.
+            if !known_set.contains(&h)
+                && (include_ancestors || key_requested(keys, b"node:", &hex_encode(&h)))
+            {
                 referenced.insert(n.content_blob);
                 nodes.push((h, n));
             }
@@ -496,7 +525,7 @@ impl TrajectEdgeDb {
     }
 
     #[inline(never)]
-    fn blob_raw_len(&self, h: [u8; 32]) -> usize {
+    pub(super) fn blob_raw_len(&self, h: [u8; 32]) -> usize {
         self.chunks
             .blobs
             .get(&h)

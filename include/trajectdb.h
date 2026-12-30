@@ -6,6 +6,8 @@
  *
  * Thread Safety:
  * - A `TrajectDbHandle*` is thread-safe for concurrent queries and writes.
+ * - On a `.tdb` handle, `trajectdb_save` waits for running calls and holds new calls until the
+ *   bundle is written. `trajectdb_close` must not overlap any other call on the handle.
  * - `trajectdb_last_error()` returns a thread-local UTF-8 error string valid until the next FFI call
  *   on the same thread.
  * - Every non-NULL `char*` returned by `trajectdb_*_json` MUST be freed with `trajectdb_free_string`.
@@ -62,13 +64,16 @@ char *trajectdb_query_json(TrajectDbHandle *handle, const char *sql);
 /**
  * Ingest a single JSON span object OR a JSON array of span objects in-process.
  * Returns JSON: `{"ingested":N}`. Caller must free with `trajectdb_free_string`.
+ * The call is not transactional: between `BEGIN` and `COMMIT` or `ROLLBACK` on the same handle it
+ * stores nothing and returns NULL with an SQLSTATE 0A000 error. Use SQL `INSERT INTO spans` there.
  */
 char *trajectdb_ingest_spans_json(TrajectDbHandle *handle, const char *spans_json);
 
 /**
  * Build a disk-paged `.tivf` IVF-RaBitQ + SQ8 + exact `TV01` vector index in-process.
  * `req_json`: `{"dim":128,"metric":"cosine","nlist":0,"store_exact_f32":true,"items":[{"trace_id":"...","span_id":"...","tenant_id":"...","vector":[...]}]}`
- * Returns JSON index summary. Caller must free with `trajectdb_free_string`.
+ * `metric` accepts `cosine`, `l2`/`euclidean`, or `dot`/`ip`. Unknown names and non-string values are refused.
+ * The returned summary includes the normalized `metric` name. Caller must free with `trajectdb_free_string`.
  */
 char *trajectdb_build_ivf_json(TrajectDbHandle *handle, const char *req_json);
 
