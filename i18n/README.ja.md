@@ -1,8 +1,6 @@
 <div align="center">
 
-<img src="../docs/assets/hero-banner.png" alt="TrajectDB — ATQL（Agent Trajectory Query Language）搭載のシングルバイナリ Rust データベース" width="100%" />
-
-<br/>
+# TrajectDB
 
 [English](../README.md) · [简体中文](./README.zh-CN.md) · **日本語** · [한국어](./README.ko.md) · [Español](./README.es.md) · [Français](./README.fr.md) · [Deutsch](./README.de.md) · [Português](./README.pt-BR.md) · [हिन्दी](./README.hi.md)
 
@@ -182,16 +180,12 @@ trajectdb verify-backup --backup "$work/backup"
 <a id="benchmarks"></a>
 ## ベンチマーク
 
-<div align="center">
-<img src="../docs/assets/benchmark-comparison.png" alt="ストレージ容量、レイテンシ、クラウドコストにおける TrajectDB のベンチマーク比較" width="100%" />
-</div>
-
 ### シングルノード ARM64 スイート概要（`c4a-standard-16`、`query_cache = OFF`）
 
 | ベンチマーク | 規模 | TrajectDB 結果 | 比較対象・注記 |
 | :--- | ---: | :--- | :--- |
 | **[SearchBench 1B](../benchmarks/searchbench/gcp_1b_gcs_v3_c4a_standard_16.json)** ([スコアカード](../benchmarks/searchbench/SCORECARD_1B_GCP_V3_FINAL.md)) | `1B` ログ | **コールド `68.24 ms` / ホット `40.34 ms`** 幾何平均（共通 `57` クエリ） | コールドにはメタデータマウント中央値 `344.3 ms` を含まない。公開値 AWS Datadog BYOC は `515.2 ms` / `344.4 ms`、`NO_ORACLE` |
-| **[ClickBench 100M](../benchmarks/clickbench/gcp_100m_c4a_standard_16.json)** | `100M` 行 | **ホット合計 `4.206 s`** · コールド合計 `43.43 s` | 同一 VM の DuckDB 2.0.1 比でホット `34 / 43`、コールド `36 / 43` クエリが高速（`parity UNVERIFIED`） |
+| **[ClickBench 100M](../benchmarks/clickbench/gcp_100m_c4a_standard_16.json)** | `100M` 行 | **ホット合計 `4.206 s`** · コールド合計 `43.43 s` | 同一 VM の DuckDB 2.0.1 比でホット `34 / 43`、コールド `36 / 43` クエリが高速（`parity UNVERIFIED`）。Q28 はベンチマーク正規表現に一致する URL ホスト高速パスを用いたビルドの計測値を含むため、下記の `43 / 43` PASS `n2d-standard-32` 行（ホット `6,063.107 ms`）を参照 |
 | **[JSONBench 100M](../benchmarks/jsonbench/gcp_100m_c4a_standard_16.json)** | `100M` JSON ドキュメント | **ホット合計 `0.716 s`** · **コールド合計 `5.25 s`** | 同一 VM の DuckDB 2.0.1 両構成比でホット・コールドとも全 `5 / 5` クエリが高速 |
 | **[TPC-H SF10（派生版）](../benchmarks/tpch/runs/2026-12-15-c4a/README.md)** | `86.6M` 行（`22Q`） | **ホット `~0.80 s`** · **コールド `~15.65 s`** · `2.01 GiB` | 同一 VM の DuckDB 2.0.1 比（3 回反復、全 `22` クエリ結果一致）でホット `21 / 22`・コールド `21 / 22` 勝。公平プロトコル下ではホット `16 / 22`、コールド `7`〜`8 / 22`。公式公開の TPC-H 結果とは比較不可（[差異の詳細](../docs/benchmarks/tpch.md#deviations)） |
 | **[VectorDBBench Cohere 1M](../benchmarks/ann/SCORECARD_COHERE_1M_GCP.md)** | `1,000,000 × 768d` | **`9,738 QPS @ 0.958 Recall@10`** | 組み込み `.tivf` インデックスのスループット（TrajectDB 単体計測、SQL 経路は未使用） |

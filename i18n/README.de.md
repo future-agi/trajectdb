@@ -1,8 +1,6 @@
 <div align="center">
 
-<img src="../docs/assets/hero-banner.png" alt="TrajectDB — Single-Binary-Datenbank in Rust, angetrieben von ATQL (Agent Trajectory Query Language)" width="100%" />
-
-<br/>
+# TrajectDB
 
 [English](../README.md) · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md) · [한국어](./README.ko.md) · [Español](./README.es.md) · [Français](./README.fr.md) · **Deutsch** · [Português](./README.pt-BR.md) · [हिन्दी](./README.hi.md)
 
@@ -182,16 +180,12 @@ trajectdb verify-backup --backup "$work/backup"
 <a id="benchmarks"></a>
 ## Benchmarks
 
-<div align="center">
-<img src="../docs/assets/benchmark-comparison.png" alt="TrajectDB-Benchmark-Vergleich über Speicherbedarf, Latenz und Cloud-Kosten" width="100%" />
-</div>
-
 ### Single-Node-ARM64-Suite im Überblick (`c4a-standard-16`, `query_cache = OFF`)
 
 | Benchmark | Datenumfang | TrajectDB-Ergebnis | Vergleichssystem & Hinweise |
 | :--- | ---: | :--- | :--- |
 | **[SearchBench 1B](../benchmarks/searchbench/gcp_1b_gcs_v3_c4a_standard_16.json)** ([Scorecard](../benchmarks/searchbench/SCORECARD_1B_GCP_V3_FINAL.md)) | `1B` Logs | **`68.24 ms` kalt / `40.34 ms` warm** geom. Mittel (`57` gemeinsame Queries) | Kaltwert ohne `344.3 ms` Median-Metadaten-Mount; publiziertes AWS Datadog BYOC `515.2 ms` / `344.4 ms`; `NO_ORACLE` |
-| **[ClickBench 100M](../benchmarks/clickbench/gcp_100m_c4a_standard_16.json)** | `100M` Zeilen | **`4.206 s` warm** · `43.43 s` Kalt-Summe | Schneller bei `34 / 43` warmen und `36 / 43` kalten Queries gegenüber DuckDB 2.0.1 auf derselben VM (`parity UNVERIFIED`) |
+| **[ClickBench 100M](../benchmarks/clickbench/gcp_100m_c4a_standard_16.json)** | `100M` Zeilen | **`4.206 s` warm** · `43.43 s` Kalt-Summe | Schneller bei `34 / 43` warmen und `36 / 43` kalten Queries gegenüber DuckDB 2.0.1 auf derselben VM (`parity UNVERIFIED`); enthält Q28 aus einem Build mit einem auf den Benchmark-Regex abgestimmten URL-Host-Fast-Path — siehe die Zeile `n2d-standard-32` mit `43 / 43` PASS (`6,063.107 ms` warm) unten |
 | **[JSONBench 100M](../benchmarks/jsonbench/gcp_100m_c4a_standard_16.json)** | `100M` JSON-Docs | **`0.716 s` warm** · **`5.25 s` kalt** Summe | Schneller als beide DuckDB-2.0.1-Setups auf derselben VM bei `5 / 5` Queries (warm und kalt) |
 | **[TPC-H SF10 (abgeleitet)](../benchmarks/tpch/runs/2026-12-15-c4a/README.md)** | `86.6M` Zeilen (`22Q`) | **`~0.80 s` warm** · **`~15.65 s` kalt** · `2.01 GiB` | `21 / 22` Siege warm und `21 / 22` kalt gegenüber DuckDB 2.0.1 auf derselben VM (3 Durchläufe, alle `22` identisch); `16 / 22` warm und `7` bis `8` von `22` kalt unter dem fairen Protokoll; nicht vergleichbar mit publizierten TPC-H-Ergebnissen ([Abweichungen](../docs/benchmarks/tpch.md#deviations)) |
 | **[VectorDBBench Cohere 1M](../benchmarks/ann/SCORECARD_COHERE_1M_GCP.md)** | `1,000,000 × 768d` | **`9,738 QPS @ 0.958 Recall@10`** | Durchsatz des eingebetteten `.tivf`-Index (nur TrajectDB; SQL-Pfad nicht verwendet) |

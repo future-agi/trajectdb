@@ -1,8 +1,6 @@
 <div align="center">
 
-<img src="../docs/assets/hero-banner.png" alt="TrajectDB — 由 ATQL（Agent 轨迹查询语言）驱动的单二进制 Rust 数据库" width="100%" />
-
-<br/>
+# TrajectDB
 
 [English](../README.md) · **简体中文** · [日本語](./README.ja.md) · [한국어](./README.ko.md) · [Español](./README.es.md) · [Français](./README.fr.md) · [Deutsch](./README.de.md) · [Português](./README.pt-BR.md) · [हिन्दी](./README.hi.md)
 
@@ -182,16 +180,12 @@ trajectdb verify-backup --backup "$work/backup"
 <a id="benchmarks"></a>
 ## 性能基准
 
-<div align="center">
-<img src="../docs/assets/benchmark-comparison.png" alt="TrajectDB 在存储占用、查询延迟与云成本维度的基准测试对比" width="100%" />
-</div>
-
 ### 单节点 ARM64 基准套件汇总（`c4a-standard-16`，`query_cache = OFF`）
 
 | 基准测试 | 数据规模 | TrajectDB 结果 | 对比基线与说明 |
 | :--- | ---: | :--- | :--- |
 | **[SearchBench 1B](../benchmarks/searchbench/gcp_1b_gcs_v3_c4a_standard_16.json)** ([评分卡](../benchmarks/searchbench/SCORECARD_1B_GCP_V3_FINAL.md)) | `1B` 条日志 | **冷查询 `68.24 ms` / 热查询 `40.34 ms`** 几何均值（`57` 条共享查询） | 冷查询不含 `344.3 ms` 中位元数据挂载耗时；公开的 AWS Datadog BYOC 数据为 `515.2 ms` / `344.4 ms`；`NO_ORACLE` |
-| **[ClickBench 100M](../benchmarks/clickbench/gcp_100m_c4a_standard_16.json)** | `100M` 行 | **热查询总计 `4.206 s`** · 冷查询总计 `43.43 s` | 对比同机 DuckDB 2.0.1，热查询 `34 / 43` 项更快，冷查询 `36 / 43` 项更快（`parity UNVERIFIED`） |
+| **[ClickBench 100M](../benchmarks/clickbench/gcp_100m_c4a_standard_16.json)** | `100M` 行 | **热查询总计 `4.206 s`** · 冷查询总计 `43.43 s` | 对比同机 DuckDB 2.0.1，热查询 `34 / 43` 项更快，冷查询 `36 / 43` 项更快（`parity UNVERIFIED`）；包含来自早期构建的 Q28（其 URL 主机快速路径按基准正则匹配），请以文下 `43 / 43` PASS 的 `n2d-standard-32` 行（热查询 `6,063.107 ms`）为准 |
 | **[JSONBench 100M](../benchmarks/jsonbench/gcp_100m_c4a_standard_16.json)** | `100M` 份 JSON 文档 | **热查询总计 `0.716 s`** · **冷查询总计 `5.25 s`** | 在全部 `5 / 5` 条冷热查询上均快于同机两种 DuckDB 2.0.1 配置 |
 | **[TPC-H SF10（衍生基准）](../benchmarks/tpch/runs/2026-12-15-c4a/README.md)** | `86.6M` 行（`22Q`） | **热查询 `~0.80 s`** · **冷查询 `~15.65 s`** · `2.01 GiB` | 对比同机 DuckDB 2.0.1（重复 3 轮，全部 `22` 项结果一致），热查询 `21 / 22` 胜出、冷查询 `21 / 22` 胜出；公平协议下为热查询 `16 / 22`、冷查询 `7` 至 `8 / 22`；不可直接与官方公布的 TPC-H 结果对比（详见[差异说明](../docs/benchmarks/tpch.md#deviations)） |
 | **[VectorDBBench Cohere 1M](../benchmarks/ann/SCORECARD_COHERE_1M_GCP.md)** | `1,000,000 × 768d` | **`9,738 QPS @ 0.958 Recall@10`** | 嵌入式 `.tivf` 索引吞吐（仅测 TrajectDB；未经过 SQL 路径） |

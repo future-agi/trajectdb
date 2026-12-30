@@ -1,8 +1,6 @@
 <div align="center">
 
-<img src="../docs/assets/hero-banner.png" alt="TrajectDB — ATQL (Agent Trajectory Query Language) द्वारा संचालित सिंगल-बाइनरी Rust डेटाबेस" width="100%" />
-
-<br/>
+# TrajectDB
 
 [English](../README.md) · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md) · [한국어](./README.ko.md) · [Español](./README.es.md) · [Français](./README.fr.md) · [Deutsch](./README.de.md) · [Português](./README.pt-BR.md) · **हिन्दी**
 
@@ -182,16 +180,12 @@ trajectdb verify-backup --backup "$work/backup"
 <a id="benchmarks"></a>
 ## बेंचमार्क
 
-<div align="center">
-<img src="../docs/assets/benchmark-comparison.png" alt="स्टोरेज फ़ुटप्रिंट, लेटेंसी और क्लाउड लागत के आधार पर TrajectDB बेंचमार्क तुलना" width="100%" />
-</div>
-
 ### सिंगल-नोड ARM64 सूट सारांश (`c4a-standard-16`, `query_cache = OFF`)
 
 | बेंचमार्क | स्केल | TrajectDB परिणाम | तुलना और टिप्पणियाँ |
 | :--- | ---: | :--- | :--- |
 | **[SearchBench 1B](../benchmarks/searchbench/gcp_1b_gcs_v3_c4a_standard_16.json)** ([स्कोरकार्ड](../benchmarks/searchbench/SCORECARD_1B_GCP_V3_FINAL.md)) | `1B` लॉग्स | **`68.24 ms` कोल्ड / `40.34 ms` हॉट** जियोमीन (`57` साझा क्वेरीज़) | कोल्ड में `344.3 ms` मीडियन मेटाडेटा माउंट शामिल नहीं; प्रकाशित AWS Datadog BYOC `515.2 ms` / `344.4 ms`; `NO_ORACLE` |
-| **[ClickBench 100M](../benchmarks/clickbench/gcp_100m_c4a_standard_16.json)** | `100M` पंक्तियाँ | **`4.206 s` हॉट** · `43.43 s` कोल्ड योग | समान VM पर DuckDB 2.0.1 की तुलना में `34 / 43` हॉट और `36 / 43` कोल्ड पर तेज़ (`parity UNVERIFIED`) |
+| **[ClickBench 100M](../benchmarks/clickbench/gcp_100m_c4a_standard_16.json)** | `100M` पंक्तियाँ | **`4.206 s` हॉट** · `43.43 s` कोल्ड योग | समान VM पर DuckDB 2.0.1 की तुलना में `34 / 43` हॉट और `36 / 43` कोल्ड पर तेज़ (`parity UNVERIFIED`); इसमें एक पुराने बिल्ड का Q28 शामिल है जिसका URL-host फ़ास्ट पाथ बेंचमार्क regex से जुड़ा था — नीचे `43 / 43` PASS वाली `n2d-standard-32` पंक्ति (`6,063.107 ms` हॉट) देखें |
 | **[JSONBench 100M](../benchmarks/jsonbench/gcp_100m_c4a_standard_16.json)** | `100M` JSON डॉक्स | **`0.716 s` हॉट** · **`5.25 s` कोल्ड** योग | समान VM पर दोनों DuckDB 2.0.1 सेटअप से हॉट और कोल्ड दोनों में `5 / 5` क्वेरीज़ पर तेज़ |
 | **[TPC-H SF10 (व्युत्पन्न)](../benchmarks/tpch/runs/2026-12-15-c4a/README.md)** | `86.6M` पंक्तियाँ (`22Q`) | **`~0.80 s` हॉट** · **`~15.65 s` कोल्ड** · `2.01 GiB` | समान VM पर DuckDB 2.0.1 के मुकाबले `21 / 22` हॉट और `21 / 22` कोल्ड जीत (3 दोहराव, सभी `22` मेल खाते हैं); फेयर प्रोटोकॉल के तहत `16 / 22` हॉट और `22` में से `7` से `8` कोल्ड; प्रकाशित TPC-H परिणामों से तुलनीय नहीं ([विचलन](../docs/benchmarks/tpch.md#deviations)) |
 | **[VectorDBBench Cohere 1M](../benchmarks/ann/SCORECARD_COHERE_1M_GCP.md)** | `1,000,000 × 768d` | **`9,738 QPS @ 0.958 Recall@10`** | एम्बेडेड `.tivf` इंडेक्स थ्रूपुट (केवल TrajectDB; SQL पाथ का उपयोग नहीं) |
