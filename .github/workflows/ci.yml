@@ -175,6 +175,11 @@ jobs:
           node --experimental-strip-types sdk/typescript/test_sdk_e2e.ts
       - name: Go SDK E2E
         run: cd sdk/go && go test -v ./...
+      - name: SDK README examples with the HTTP and embedded install checks
+        # The virtual environment holds the package installed from sdk/python above.
+        run: |
+          /tmp/tdb-py-venv/bin/python sdk/test_readme_examples.py \
+            --binary target/release/trajectdb --library target/release/libtrajectdb.so
       - name: Documentation Snippet & Reference Checks
         run: |
           python3 -m unittest discover -s scripts -p 'test_check_docs_snippets.py' -v

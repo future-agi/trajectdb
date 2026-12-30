@@ -152,7 +152,9 @@ python3 -m pip install ./trajectdb-*.whl
 ```
 
 The HTTP client works without a native library. For `trajectdb.open()` see
-[embedded mode](embedded.md).
+[embedded mode](embedded.md#python). The SDK page has a separate install check
+for [HTTP](../sdk/python.md#check-the-http-install) and for
+[embedded use](../sdk/python.md#check-the-embedded-install).
 
 ## TypeScript and Node.js
 
