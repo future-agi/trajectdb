@@ -24,10 +24,16 @@ use crate::crypto::aead::{is_aead_envelope, KeyRing};
 use crate::error::{DbError, Result};
 use crate::model::ids::now_unix_nanos;
 use crate::security::{GrantedRole, RlsPolicy};
+use crate::storage::external_lake::open_regular_file_under_root;
 use crate::storage::custom_tables::{
     atomic_write_bytes, check_create_owner, check_owner_access, quarantine_corrupt_file,
     remove_file_if_exists, validate_identifier, CustomTableStore,
 };
+
+#[cfg(test)]
+thread_local! {
+    static ROWS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Ownership, schema, and unique identity metadata for a custom table backing a dictionary source.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1268,6 +1274,7 @@ impl DictionaryDef {
     }
 }
 
+#[derive(Clone)]
 struct LoadedDictionary {
     def: DictionaryDef,
     /// Map of attribute name -> index in `def.attributes` for O(1) validation.
@@ -1696,7 +1703,7 @@ impl LoadedDictionary {
         Ok(())
     }
 
-    fn to_persisted_json(&self) -> JsonValue {
+    fn persisted_header_json(&self) -> JsonValue {
         let mut root = BTreeMap::new();
         root.insert("version".into(), JsonValue::Int(1));
         if self.has_raw_rls_values {
@@ -1721,45 +1728,58 @@ impl LoadedDictionary {
             root.insert("source_table_id".into(), JsonValue::String(src_id.clone()));
         }
         root.insert("def".into(), self.def.to_json());
+        root.insert("rows".into(), JsonValue::Array(Vec::new()));
+        JsonValue::Object(root)
+    }
 
+    fn persisted_row_json(&self, canon_key: &str) -> JsonValue {
+        #[cfg(test)]
+        ROWS_BUILT.with(|c| c.set(c.get() + 1));
+        let mut row_obj = BTreeMap::new();
+        let overrides = if self.has_raw_rls_values {
+            self.raw_attr_overrides.get(canon_key)
+        } else {
+            None
+        };
+        if let Some(pk_vals) = self.key_columns.get(canon_key) {
+            for (pk_name, pk_val) in self.def.primary_keys.iter().zip(pk_vals.iter()) {
+                let pk_low = pk_name.to_ascii_lowercase();
+                let val = if let Some(Some(raw)) = overrides.and_then(|m| m.get(&pk_low)) {
+                    raw.to_json()
+                } else {
+                    JsonValue::String(pk_val.clone())
+                };
+                row_obj.insert(pk_name.clone(), val);
+            }
+        }
+        if let Some(attrs) = self.entries.get(canon_key) {
+            for attr in &self.def.attributes {
+                let attr_low = attr.name.to_ascii_lowercase();
+                if let Some(ov) = overrides.and_then(|m| m.get(&attr_low)) {
+                    if let Some(raw) = ov {
+                        row_obj.insert(attr.name.clone(), raw.to_json());
+                    }
+                    continue;
+                }
+                if let Some(val) = attrs.get(&attr.name) {
+                    row_obj.insert(attr.name.clone(), val.to_json());
+                }
+            }
+        }
+        JsonValue::Object(row_obj)
+    }
+
+    fn to_persisted_json(&self) -> JsonValue {
+        let mut root = match self.persisted_header_json() {
+            JsonValue::Object(root) => root,
+            _ => unreachable!(),
+        };
         let mut sorted_keys: Vec<&String> = self.entries.keys().collect();
         sorted_keys.sort();
-        let mut rows = Vec::with_capacity(sorted_keys.len());
-        for canon_key in sorted_keys {
-            let mut row_obj = BTreeMap::new();
-            let overrides = if self.has_raw_rls_values {
-                self.raw_attr_overrides.get(canon_key)
-            } else {
-                None
-            };
-            if let Some(pk_vals) = self.key_columns.get(canon_key) {
-                for (pk_name, pk_val) in self.def.primary_keys.iter().zip(pk_vals.iter()) {
-                    let pk_low = pk_name.to_ascii_lowercase();
-                    let val = if let Some(Some(raw)) = overrides.and_then(|m| m.get(&pk_low)) {
-                        raw.to_json()
-                    } else {
-                        JsonValue::String(pk_val.clone())
-                    };
-                    row_obj.insert(pk_name.clone(), val);
-                }
-            }
-            if let Some(attrs) = self.entries.get(canon_key) {
-                for attr in &self.def.attributes {
-                    let attr_low = attr.name.to_ascii_lowercase();
-                    if let Some(ov) = overrides.and_then(|m| m.get(&attr_low)) {
-                        if let Some(raw) = ov {
-                            row_obj.insert(attr.name.clone(), raw.to_json());
-                        }
-                        continue;
-                    }
-                    if let Some(val) = attrs.get(&attr.name) {
-                        row_obj.insert(attr.name.clone(), val.to_json());
-                    }
-                }
-            }
-            rows.push(JsonValue::Object(row_obj));
-        }
-        root.insert("rows".into(), JsonValue::Array(rows));
+        root.insert(
+            "rows".into(),
+            JsonValue::Array(sorted_keys.into_iter().map(|key| self.persisted_row_json(key)).collect()),
+        );
         JsonValue::Object(root)
     }
 
@@ -2087,7 +2107,7 @@ type ReloadInstallHook = Arc<dyn Fn(&str) + Send + Sync>;
 pub struct DictionaryStore {
     root_dir: PathBuf,
     allowed_file_dirs: RwLock<Vec<PathBuf>>,
-    dicts: RwLock<HashMap<String, LoadedDictionary>>,
+    dicts: RwLock<HashMap<String, Arc<LoadedDictionary>>>,
     key_ring: RwLock<Option<KeyRing>>,
     /// When `true`, rejects all mutating dictionary operations (stateless read-only replica guard).
     read_only: AtomicBool,
@@ -2166,7 +2186,7 @@ impl DictionaryStore {
                 DictLoadOutcome::Loaded(loaded) => {
                     let mut loaded = *loaded;
                     loaded.reload_gen = next_reload_gen.fetch_add(1, Ordering::Relaxed);
-                    dicts.insert(loaded.def.name.clone(), loaded);
+                    dicts.insert(loaded.def.name.clone(), Arc::new(loaded));
                 }
                 DictLoadOutcome::FailClosed(err) => {
                     return Err(err);
@@ -2223,7 +2243,7 @@ impl DictionaryStore {
         }
     }
 
-    fn recompute_next_expiry_locked(&self, guard: &HashMap<String, LoadedDictionary>) {
+    fn recompute_next_expiry_locked(&self, guard: &HashMap<String, Arc<LoadedDictionary>>) {
         let mut earliest = u64::MAX;
         for d in guard.values() {
             let refreshable = match d.def.source {
@@ -2335,7 +2355,7 @@ impl DictionaryStore {
         let now_secs = now_unix_nanos() / 1_000_000_000;
         if let Ok(mut guard) = self.dicts.write() {
             if let Some(loaded) = guard.get_mut(dict_name) {
-                loaded.last_failed_refresh_epoch_secs = now_secs;
+                Arc::make_mut(loaded).last_failed_refresh_epoch_secs = now_secs;
             }
             self.recompute_next_expiry_locked(&guard);
         }
@@ -2583,7 +2603,7 @@ impl DictionaryStore {
         loaded.data_version = ver;
         loaded.reload_gen = self.bump_reload_gen();
         self.persist_dict_file(&loaded)?;
-        guard.insert(loaded.def.name.clone(), loaded);
+        guard.insert(loaded.def.name.clone(), Arc::new(loaded));
         self.recompute_next_expiry_locked(&guard);
         self.bump_generation();
         Ok(true)
@@ -2626,7 +2646,7 @@ impl DictionaryStore {
         loaded.data_version = ver;
         loaded.reload_gen = self.bump_reload_gen();
         self.persist_dict_file(&loaded)?;
-        guard.insert(loaded.def.name.clone(), loaded);
+        guard.insert(loaded.def.name.clone(), Arc::new(loaded));
         self.recompute_next_expiry_locked(&guard);
         self.bump_generation();
         Ok(())
@@ -2689,9 +2709,9 @@ impl DictionaryStore {
             .dicts
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let loaded = guard
+        let loaded = Arc::make_mut(guard
             .get_mut(dict_name)
-            .ok_or_else(|| DbError::NotFound(format!("dictionary '{dict_name}' not found")))?;
+            .ok_or_else(|| DbError::NotFound(format!("dictionary '{dict_name}' not found")))?);
         for row in &rows {
             loaded.upsert_row(row)?;
         }
@@ -2830,20 +2850,23 @@ impl DictionaryStore {
         };
         let mut invalidated = false;
         for loaded in guard.values_mut() {
-            if let DictionarySource::Table(ref src) = loaded.def.source {
-                let src_low = src
-                    .rsplit_once('.')
-                    .map(|(_, bare)| bare)
-                    .unwrap_or(src.as_str())
-                    .to_ascii_lowercase();
-                if src_low == target_low {
-                    loaded.source_table_identity = Some(INVALIDATED_SOURCE_IDENTITY.to_string());
-                    loaded.data_version = self.alloc_version();
-                    loaded.reload_gen = self.bump_reload_gen();
-                    let _ = self.persist_dict_file(loaded);
-                    invalidated = true;
-                }
+            let DictionarySource::Table(ref src) = loaded.def.source else {
+                continue;
+            };
+            let src_low = src
+                .rsplit_once('.')
+                .map(|(_, bare)| bare)
+                .unwrap_or(src.as_str())
+                .to_ascii_lowercase();
+            if src_low != target_low {
+                continue;
             }
+            let loaded = Arc::make_mut(loaded);
+            loaded.source_table_identity = Some(INVALIDATED_SOURCE_IDENTITY.to_string());
+            loaded.data_version = self.alloc_version();
+            loaded.reload_gen = self.bump_reload_gen();
+            let _ = self.persist_dict_file(loaded);
+            invalidated = true;
         }
         if invalidated {
             self.bump_generation();
@@ -3270,7 +3293,7 @@ impl DictionaryStore {
                 fresh.reload_gen = self.bump_reload_gen();
                 self.persist_dict_file(&fresh)?;
                 let count = fresh.entries.len();
-                *loaded = fresh;
+                *loaded = Arc::new(fresh);
                 self.recompute_next_expiry_locked(&guard);
                 self.bump_generation();
                 return Ok(count);
@@ -3289,6 +3312,7 @@ impl DictionaryStore {
             if loaded.data_version != start_data_version && !retry_on_data_conflict {
                 return Ok(loaded.entries.len());
             }
+            let loaded = Arc::make_mut(loaded);
             let now = now_unix_nanos();
             loaded.def.last_reloaded_ns = now;
             loaded.def.last_loaded_epoch_secs = now / 1_000_000_000;
@@ -3515,7 +3539,7 @@ impl DictionaryStore {
             fresh.reload_gen = self.bump_reload_gen();
             self.persist_dict_file(&fresh)?;
             let count = fresh.entries.len();
-            *loaded = fresh;
+            *loaded = Arc::new(fresh);
             self.recompute_next_expiry_locked(&guard);
             self.bump_generation();
             return Ok(count);
@@ -3613,40 +3637,37 @@ impl DictionaryStore {
     where
         F: FnMut(DictStateExportPart) -> Result<()>,
     {
-        let mut exported: Vec<(String, JsonValue, Vec<JsonValue>)> = Vec::new();
-        {
+        let exported: Vec<(String, Arc<LoadedDictionary>)> = {
             let guard = self
                 .dicts
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let mut names: Vec<&String> = guard.keys().collect();
             names.sort();
-            for name in names {
-                let mut header = guard[name].to_persisted_json();
-                let rows = match &mut header {
-                    JsonValue::Object(map) => match map.insert("rows".into(), JsonValue::Array(Vec::new())) {
-                        Some(JsonValue::Array(rows)) => rows,
-                        _ => Vec::new(),
-                    },
-                    _ => Vec::new(),
-                };
-                exported.push((name.clone(), header, rows));
-            }
-        }
-        let headers: Vec<JsonValue> = exported.iter().map(|(_, h, _)| h.clone()).collect();
+            names
+                .into_iter()
+                .map(|name| (name.clone(), Arc::clone(&guard[name])))
+                .collect()
+        };
+        let headers: Vec<JsonValue> = exported
+            .iter()
+            .map(|(_, dict)| dict.persisted_header_json())
+            .collect();
         let mut root = BTreeMap::new();
         root.insert("version".into(), JsonValue::Int(1));
         root.insert("dictionaries".into(), JsonValue::Array(headers));
         emit(DictStateExportPart::Defs(
             JsonValue::Object(root).to_canonical_string(),
         ))?;
-        for (name, _, rows) in exported {
+        for (name, dict) in exported {
             let owner = JsonValue::String(name).to_canonical_string();
+            let mut keys: Vec<&String> = dict.entries.keys().collect();
+            keys.sort();
             crate::storage::materialized_views::emit_json_array_parts(
                 "dict",
                 &owner,
                 "rows",
-                rows,
+                keys.into_iter().map(|key| dict.persisted_row_json(key)),
                 target_part_bytes,
                 |s| emit(DictStateExportPart::Part(s)),
             )?;
@@ -3713,16 +3734,28 @@ impl DictionaryStore {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut remapped = false;
         for loaded in guard.values_mut() {
-            if let Some(ref cur) = loaded.source_table_identity
-                && let Some(new_id) = id_remap.get(cur)
-                && new_id != cur
-            {
-                loaded.source_table_identity = Some(new_id.clone());
-                loaded.data_version = self.alloc_version();
-                loaded.reload_gen = self.bump_reload_gen();
-                self.persist_dict_file(loaded)?;
-                remapped = true;
+            let Some(cur) = loaded.source_table_identity.clone() else {
+                continue;
+            };
+            let Some(new_id) = id_remap.get(&cur) else {
+                continue;
+            };
+            if new_id == &cur {
+                continue;
             }
+            let previous = cur;
+            let loaded = Arc::make_mut(loaded);
+            loaded.source_table_identity = Some(new_id.clone());
+            if let Err(err) = self.persist_dict_file(loaded) {
+                loaded.source_table_identity = Some(previous);
+                if remapped {
+                    self.bump_generation();
+                }
+                return Err(err);
+            }
+            loaded.data_version = self.alloc_version();
+            loaded.reload_gen = self.bump_reload_gen();
+            remapped = true;
         }
         if remapped {
             self.bump_generation();
@@ -3755,16 +3788,78 @@ impl DictionaryStore {
             .dicts
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let old_names: Vec<String> = guard.keys().cloned().collect();
-        *guard = fresh;
-        for old_name in old_names {
-            if !guard.contains_key(&old_name) {
-                let _ = fs::remove_file(self.dict_path(&old_name));
+        let fresh_names: HashSet<String> = fresh.keys().cloned().collect();
+        let stage_paths: Vec<PathBuf> = fresh
+            .values()
+            .map(|loaded| self.root_dir.join(format!(".{}.json.import.tmp", loaded.def.name)))
+            .collect();
+        let cleanup_stages = |paths: &[PathBuf]| {
+            for path in paths {
+                let _ = fs::remove_file(path);
             }
+        };
+        let result: Result<()> = (|| {
+            // Remove stale staging artifacts left by a crashed import, including the nested
+            // temporary names produced by atomic_write_bytes.
+            if let Ok(entries) = fs::read_dir(&self.root_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if name.starts_with('.') && name.contains(".json.import.tmp") {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+            // Stage and encode every new file before touching a live dictionary or its file.
+            for loaded in fresh.values() {
+                let stage = self.root_dir.join(format!(".{}.json.import.tmp", loaded.def.name));
+                let bytes = self.encode_dict_file(loaded)?;
+                atomic_write_bytes(&stage, &bytes)?;
+            }
+            // Remove every live dictionary file the snapshot does not hold. The directory is read rather
+            // than the map, because an earlier failed install can have left files the map never held.
+            let mut obsolete = Vec::new();
+            for entry in fs::read_dir(&self.root_dir)? {
+                let path = entry?.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if stem.starts_with('.') || fresh_names.contains(stem) {
+                    continue;
+                }
+                obsolete.push(path);
+            }
+            for path in obsolete {
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(DbError::Storage(format!(
+                            "cannot remove dictionary file '{}', which the snapshot no longer holds: {e}",
+                            path.display()
+                        )));
+                    }
+                }
+            }
+            for loaded in fresh.values() {
+                let stage = self.root_dir.join(format!(".{}.json.import.tmp", loaded.def.name));
+                fs::rename(&stage, self.dict_path(&loaded.def.name))?;
+            }
+            crate::storage::kernel_io::sync_dir(&self.root_dir).map_err(DbError::Io)?;
+            Ok(())
+        })();
+        if let Err(err) = result {
+            cleanup_stages(&stage_paths);
+            return Err(err);
         }
-        for loaded in guard.values() {
-            self.persist_dict_file(loaded)?;
-        }
+        let fresh: HashMap<String, Arc<LoadedDictionary>> = fresh
+            .into_iter()
+            .map(|(name, loaded)| (name, Arc::new(loaded)))
+            .collect();
+        *guard = fresh;
         self.recompute_next_expiry_locked(&guard);
         self.bump_generation();
         Ok(())
@@ -3774,14 +3869,18 @@ impl DictionaryStore {
         self.root_dir.join(format!("{name}.json"))
     }
 
-    fn persist_dict_file(&self, loaded: &LoadedDictionary) -> Result<()> {
+    fn encode_dict_file(&self, loaded: &LoadedDictionary) -> Result<Vec<u8>> {
         self.ensure_writable()?;
         let plain = loaded.to_persisted_json().to_canonical_string().into_bytes();
-        let disk_bytes = if let Some(ref kr) = self.active_master_key_ring() {
-            kr.encrypt(&dict_file_aad(&loaded.def.name), &plain)?
+        if let Some(ref kr) = self.active_master_key_ring() {
+            kr.encrypt(&dict_file_aad(&loaded.def.name), &plain)
         } else {
-            plain
-        };
+            Ok(plain)
+        }
+    }
+
+    fn persist_dict_file(&self, loaded: &LoadedDictionary) -> Result<()> {
+        let disk_bytes = self.encode_dict_file(loaded)?;
         atomic_write_bytes(&self.dict_path(&loaded.def.name), &disk_bytes)
     }
 }
@@ -3903,6 +4002,12 @@ fn validate_dict_def(def: &DictionaryDef) -> Result<()> {
     Ok(())
 }
 
+/// Checked canonical path and its optional allowlist root.
+struct CheckedDictFile {
+    path: PathBuf,
+    root: Option<PathBuf>,
+}
+
 /// Validate a `FILE` dictionary source path (P0 #8):
 /// - Canonicalizes path (resolving all symlinks and `..`)
 /// - Requires `metadata.is_file()` (rejecting `/dev/zero`, FIFOs, sockets, dirs)
@@ -3912,7 +4017,7 @@ fn validate_dict_file_path(
     path: &Path,
     allowed_dirs: &[PathBuf],
     enforce_allowlist: bool,
-) -> Result<PathBuf> {
+) -> Result<CheckedDictFile> {
     let canonical = fs::canonicalize(path).map_err(|e| {
         DbError::PermissionDenied(format!(
             "FILE dictionary path '{}' cannot be resolved: {e}",
@@ -3931,19 +4036,30 @@ fn validate_dict_file_path(
             canonical.display()
         )));
     }
-    if enforce_allowlist {
-        let permitted = allowed_dirs.iter().any(|dir| {
+    let root = if enforce_allowlist {
+        let matched = allowed_dirs.iter().find_map(|dir| {
             let canon_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
-            canonical.starts_with(&canon_dir)
+            if canonical.starts_with(&canon_dir) {
+                Some(if canon_dir.is_file() {
+                    canon_dir.parent().unwrap_or(&canon_dir).to_path_buf()
+                } else {
+                    canon_dir
+                })
+            } else {
+                None
+            }
         });
-        if !permitted {
+        if matched.is_none() {
             return Err(DbError::PermissionDenied(format!(
                 "FILE dictionary path '{}' is outside allowed_file_dirs",
                 canonical.display()
             )));
         }
-    }
-    Ok(canonical)
+        matched
+    } else {
+        None
+    };
+    Ok(CheckedDictFile { path: canonical, root })
 }
 
 enum DictLoadOutcome {
@@ -4018,8 +4134,18 @@ fn load_persisted_dict_file(path: &Path, active_kr: Option<&KeyRing>) -> DictLoa
 
 /// Bounded streaming read of a JSON / NDJSON dictionary file capped at
 /// `MAX_DICT_FILE_BYTES` (32 MiB) via `Read::take(limit + 1)` (P0 #8).
-fn load_json_file_bounded(path: &Path, target: &mut LoadedDictionary) -> Result<()> {
-    let file = File::open(path)?;
+fn load_json_file_bounded(checked: &CheckedDictFile, target: &mut LoadedDictionary) -> Result<()> {
+    let path = &checked.path;
+    let file = match &checked.root {
+        Some(root) => open_regular_file_under_root(root, path).map_err(|err| match err {
+            DbError::Io(_) => err,
+            _ => DbError::PermissionDenied(format!(
+                "FILE dictionary path '{}' changed after the allowlist check",
+                path.display()
+            )),
+        })?,
+        None => File::open(path)?,
+    };
     let mut buf = Vec::new();
     file.take(MAX_DICT_FILE_BYTES + 1).read_to_end(&mut buf)?;
     if buf.len() as u64 > MAX_DICT_FILE_BYTES {
@@ -4171,6 +4297,217 @@ mod state_parts_tests {
     }
 
     #[test]
+    fn export_builds_rows_one_part_at_a_time() {
+        let (dir, src) = temp_store("streaming_rows");
+        fill(&src, "alpha", 500);
+        fill(&src, "beta", 500);
+        ROWS_BUILT.with(|c| c.set(0));
+        let mut defs_seen = false;
+        let mut parts = 0usize;
+        let mut emitted = 0usize;
+        src.export_state_parts(1024, |part| {
+            match part {
+                DictStateExportPart::Defs(_) => {
+                    defs_seen = true;
+                    assert_eq!(ROWS_BUILT.with(|c| c.get()), 0);
+                }
+                DictStateExportPart::Part(text) => {
+                    assert!(defs_seen);
+                    assert!(text.len() <= 1024);
+                    let rows = json::parse(&text).unwrap().get("rows").and_then(|v| v.as_array()).unwrap().len();
+                    emitted += rows;
+                    let built = ROWS_BUILT.with(|c| c.get());
+                    assert!(built >= emitted);
+                    assert!(built - emitted <= 1);
+                    parts += 1;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(defs_seen);
+        assert!(parts > 10);
+        assert_eq!(emitted, 1000);
+        ROWS_BUILT.with(|c| c.set(0));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn changes_during_the_export_do_not_change_the_parts() {
+        let (dir, src) = temp_store("export_snapshot");
+        fill(&src, "alpha", 4);
+        fill(&src, "beta", 4);
+        let before = src.export_state_bytes().unwrap();
+        let mut changed = false;
+        let mut defs = None;
+        let mut parts = Vec::new();
+        src.export_state_parts(1024, |part| {
+            match part {
+                DictStateExportPart::Defs(d) => {
+                    defs = Some(d);
+                    if !changed {
+                        src.drop_dictionary("alpha")?;
+                        src.upsert_rows("beta", vec![BTreeMap::from([
+                            ("id".to_string(), DictValue::String("new".into())),
+                            ("label".to_string(), DictValue::String("new".into())),
+                        ])])?;
+                        changed = true;
+                    }
+                }
+                DictStateExportPart::Part(p) => parts.push(p),
+            }
+            Ok(())
+        })
+        .unwrap();
+        let assembled = DictStateImport::assemble_document(&defs.unwrap(), &parts).unwrap();
+        assert_eq!(assembled.as_bytes(), before.as_slice());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn snapshot_import_reports_a_file_it_cannot_remove_and_a_retry_removes_it() {
+        let (dir_src, src) = temp_store("atomic_src");
+        let (defs, parts) = export_parts(&src, 1024);
+        let (dir_dst, dst) = temp_store("atomic_dst");
+        fill(&dst, "stale", 2);
+        let stale_path = dir_dst.join("dictionaries").join("stale.json");
+        let old = fs::read(&stale_path).unwrap();
+        fs::remove_file(&stale_path).unwrap();
+        fs::create_dir(&stale_path).unwrap();
+        let import = DictStateImport::begin(defs.as_bytes()).unwrap();
+        let err = dst.finish_state_import(import).unwrap_err();
+        assert!(format!("{err}").contains("cannot remove dictionary file"));
+        assert!(dst.get_dictionary("stale").unwrap().is_some());
+        fs::remove_dir(&stale_path).unwrap();
+        fs::write(&stale_path, old).unwrap();
+        let mut retry = DictStateImport::begin(defs.as_bytes()).unwrap();
+        for part in &parts {
+            retry.add_part(part.as_bytes()).unwrap();
+        }
+        dst.finish_state_import(retry).unwrap();
+        assert!(dst.get_dictionary("stale").unwrap().is_none());
+        drop(dst);
+        let reopened = DictionaryStore::open(&dir_dst).unwrap();
+        assert!(reopened.list_dictionaries().unwrap().is_empty());
+        let _ = fs::remove_dir_all(dir_src);
+        let _ = fs::remove_dir_all(dir_dst);
+    }
+
+    #[test]
+    fn snapshot_import_removes_ghost_json_after_reopen() {
+        let (dir_src, src) = temp_store("ghost_src");
+        fill(&src, "keep", 2);
+        let (defs, parts) = export_parts(&src, 1024);
+        // A file whose content is also named `ghost`: the name is read from the JSON, not the path.
+        let (dir_other, other) = temp_store("ghost_other");
+        fill(&other, "ghost", 1);
+        let (dir_dst, dst) = temp_store("ghost_dst");
+        fill(&dst, "keep", 1);
+        let ghost = dir_dst.join("dictionaries").join("ghost.json");
+        fs::copy(dir_other.join("dictionaries").join("ghost.json"), &ghost).unwrap();
+        // The left-over file is one that a restart would load.
+        assert!(DictionaryStore::open(&dir_dst)
+            .unwrap()
+            .get_dictionary("ghost")
+            .unwrap()
+            .is_some());
+
+        let mut import = DictStateImport::begin(defs.as_bytes()).unwrap();
+        for part in &parts {
+            import.add_part(part.as_bytes()).unwrap();
+        }
+        dst.finish_state_import(import).unwrap();
+        assert!(!ghost.exists());
+        assert_eq!(dst.entry_count("keep").unwrap(), 2);
+        drop(dst);
+        let reopened = DictionaryStore::open(&dir_dst).unwrap();
+        assert!(reopened.get_dictionary("ghost").unwrap().is_none());
+        assert_eq!(reopened.entry_count("keep").unwrap(), 2);
+        let _ = fs::remove_dir_all(dir_src);
+        let _ = fs::remove_dir_all(dir_other);
+        let _ = fs::remove_dir_all(dir_dst);
+    }
+
+    #[test]
+    fn snapshot_import_that_cannot_write_keeps_the_old_catalog() {
+        let (dir_src, src) = temp_store("write_src");
+        fill(&src, "keep", 5);
+        fill(&src, "beta", 1);
+        let (defs, parts) = export_parts(&src, 1024);
+        let (dir_dst, dst) = temp_store("write_dst");
+        fill(&dst, "keep", 2);
+        fill(&dst, "stale", 1);
+        let beta_path = dir_dst.join("dictionaries").join("beta.json");
+        fs::create_dir(&beta_path).unwrap();
+        let import = DictStateImport::begin(defs.as_bytes()).unwrap();
+        let err = dst.finish_state_import(import).unwrap_err();
+        assert!(!format!("{err}").is_empty());
+        assert!(dst.get_dictionary("stale").unwrap().is_some());
+        assert_eq!(dst.entry_count("keep").unwrap(), 2);
+        assert!(!dir_dst.join("dictionaries").join(".beta.json.import.tmp").exists());
+        fs::remove_dir(&beta_path).unwrap();
+        let mut retry = DictStateImport::begin(defs.as_bytes()).unwrap();
+        for part in &parts {
+            retry.add_part(part.as_bytes()).unwrap();
+        }
+        dst.finish_state_import(retry).unwrap();
+        assert_eq!(dst.entry_count("keep").unwrap(), 5);
+        let _ = fs::remove_dir_all(dir_src);
+        let _ = fs::remove_dir_all(dir_dst);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_import_read_only_directory_keeps_the_old_catalog() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir_src, src) = temp_store("ro_src");
+        fill(&src, "keep", 3);
+        let (defs, parts) = export_parts(&src, 1024);
+        let (dir_dst, dst) = temp_store("ro_dst");
+        fill(&dst, "keep", 2);
+        fill(&dst, "stale", 1);
+        let dicts_dir = dir_dst.join("dictionaries");
+        fs::set_permissions(&dicts_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = dicts_dir.join(".ro_probe");
+        let root_can_write = fs::write(&probe, b"probe").is_ok();
+        let _ = fs::remove_file(&probe);
+        if root_can_write {
+            fs::set_permissions(&dicts_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = fs::remove_dir_all(dir_src);
+            let _ = fs::remove_dir_all(dir_dst);
+            return;
+        }
+        let mut import = DictStateImport::begin(defs.as_bytes()).unwrap();
+        for part in &parts { import.add_part(part.as_bytes()).unwrap(); }
+        assert!(dst.finish_state_import(import).is_err());
+        fs::set_permissions(&dicts_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        drop(dst);
+        let reopened = DictionaryStore::open(&dir_dst).unwrap();
+        assert_eq!(reopened.entry_count("keep").unwrap(), 2);
+        assert!(reopened.get_dictionary("stale").unwrap().is_some());
+        let _ = fs::remove_dir_all(dir_src);
+        let _ = fs::remove_dir_all(dir_dst);
+    }
+
+    #[test]
+    fn failed_identity_remap_keeps_the_old_identity() {
+        let (dir, store) = temp_store("identity_failure");
+        store.create_dictionary(hashed_def("alpha"), false).unwrap();
+        let path = dir.join("dictionaries").join("alpha.json");
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        {
+            let mut guard = store.dicts.write().unwrap();
+            Arc::make_mut(guard.get_mut("alpha").unwrap()).source_table_identity = Some("old_id".into());
+        }
+        let remap = HashMap::from([("old_id".to_string(), "new_id".to_string())]);
+        assert!(store.remap_source_table_identities(&remap).is_err());
+        let guard = store.dicts.read().unwrap();
+        assert_eq!(guard["alpha"].source_table_identity.as_deref(), Some("old_id"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn empty_export_still_clears_the_receiver() {
         let (dir_a, src) = temp_store("empty_src");
         let (defs, parts) = export_parts(&src, 1024);
@@ -4271,7 +4608,7 @@ mod dictionary_semantics_tests {
 
     fn backdate_dict(store: &DictionaryStore, dict_name: &str, secs_ago: u64) {
         let mut guard = store.dicts.write().unwrap();
-        let d = guard.get_mut(dict_name).unwrap();
+        let d = Arc::make_mut(guard.get_mut(dict_name).unwrap());
         d.def.last_loaded_epoch_secs = d.def.last_loaded_epoch_secs.saturating_sub(secs_ago);
         d.last_failed_refresh_epoch_secs = 0;
         store.recompute_next_expiry_locked(&guard);
@@ -7975,6 +8312,43 @@ mod access_control_tests {
     }
 
     #[test]
+    fn invalidating_table_source_preserves_unrelated_arc() {
+        let (_dir, store) = temp_store("invalidate_arc");
+        let table = DictionaryDef::new("table_dict", DictionaryLayout::Hashed, vec!["id".into()], vec![DictionaryAttrDef::new("v", DictionaryAttrType::String, DictValue::String(String::new()))], DictionarySource::Table("src_tbl".into()), 0);
+        let inline = DictionaryDef::new(
+            "inline_dict",
+            DictionaryLayout::Hashed,
+            vec!["id".into()],
+            vec![DictionaryAttrDef::new(
+                "v",
+                DictionaryAttrType::String,
+                DictValue::String(String::new()),
+            )],
+            DictionarySource::Inline,
+            0,
+        );
+        store.create_dictionary(table, false).unwrap();
+        store.create_dictionary(inline, false).unwrap();
+        let before = { store.dicts.read().unwrap().get("inline_dict").unwrap().clone() };
+        store.invalidate_table_source("src_tbl");
+        let after = { store.dicts.read().unwrap().get("inline_dict").unwrap().clone() };
+        assert!(Arc::ptr_eq(&before, &after));
+        assert_eq!(
+            store
+                .dicts
+                .read()
+                .unwrap()
+                .get("table_dict")
+                .unwrap()
+                .source_table_identity
+                .as_deref(),
+            Some(INVALIDATED_SOURCE_IDENTITY)
+        );
+        drop(store);
+        let _ = fs::remove_dir_all(_dir);
+    }
+
+    #[test]
     fn recreated_source_table_with_new_identity_fails_closed_until_reloaded() {
         let (dir, store) = temp_store("recreated_source_id");
         let def = DictionaryDef::new(
@@ -8002,7 +8376,7 @@ mod access_control_tests {
         // Bind dictionary to original table UUID `uuid_old`.
         {
             let mut guard = store.dicts.write().unwrap();
-            let loaded = guard.get_mut("bound_dict").unwrap();
+            let loaded = Arc::make_mut(guard.get_mut("bound_dict").unwrap());
             loaded.source_table_identity = Some("uuid_old".into());
             store.persist_dict_file(loaded).unwrap();
         }
@@ -8148,8 +8522,8 @@ mod access_control_tests {
         }
         {
             let mut guard = src.dicts.write().unwrap();
-            guard.get_mut("live_dict").unwrap().source_table_identity = Some("old_live_uuid".into());
-            guard.get_mut("stale_dict").unwrap().source_table_identity = Some("old_dropped_uuid".into());
+            Arc::make_mut(guard.get_mut("live_dict").unwrap()).source_table_identity = Some("old_live_uuid".into());
+            Arc::make_mut(guard.get_mut("stale_dict").unwrap()).source_table_identity = Some("old_dropped_uuid".into());
         }
         let exported = src.export_state_bytes().unwrap();
         let remap = HashMap::from([("old_live_uuid".to_string(), "new_snap_uuid".to_string())]);
@@ -8234,7 +8608,7 @@ mod access_control_tests {
         }
         {
             let mut guard = store.dicts.write().unwrap();
-            let loaded = guard.get_mut("race_file_dict").unwrap();
+            let loaded = Arc::make_mut(guard.get_mut("race_file_dict").unwrap());
             assert!(!loaded.has_raw_rls_values);
             loaded.def.last_loaded_epoch_secs = 1;
             loaded.def.last_reloaded_ns = 1_000_000_000;
@@ -8323,7 +8697,7 @@ mod access_control_tests {
         // Verify a concurrent CREATE OR REPLACE during passive refresh is also never overwritten.
         {
             let mut guard = store.dicts.write().unwrap();
-            let loaded = guard.get_mut("race_file_dict").unwrap();
+            let loaded = Arc::make_mut(guard.get_mut("race_file_dict").unwrap());
             loaded.def.last_loaded_epoch_secs = 1;
             loaded.def.last_reloaded_ns = 1_000_000_000;
         }
@@ -8411,7 +8785,7 @@ mod access_control_tests {
         }
         {
             let mut guard = store.dicts.write().unwrap();
-            let loaded = guard.get_mut("legacy_passive_dict").unwrap();
+            let loaded = Arc::make_mut(guard.get_mut("legacy_passive_dict").unwrap());
             assert!(!loaded.has_raw_rls_values);
             loaded.def.last_loaded_epoch_secs = 1;
             loaded.def.last_reloaded_ns = 1_000_000_000;
@@ -8516,4 +8890,51 @@ mod access_control_tests {
 
         let _ = fs::remove_dir_all(dir);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_swapped_for_a_symlink_after_the_check_is_refused() {
+        let root = std::env::temp_dir().join(format!("tdb_dict_symlink_leaf_{}", crate::model::ids::SpanId::new_random().to_hex()));
+        fs::create_dir_all(&root).unwrap();
+        let allowed = root.join("allowed");
+        let outside = root.join("outside");
+        fs::create_dir_all(&allowed).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let path = allowed.join("rows.json");
+        fs::write(&path, r#"[{"id":"inside"}]"#).unwrap();
+        fs::write(outside.join("secret.json"), r#"[{"id":"outside"}]"#).unwrap();
+        let checked = validate_dict_file_path(&path, std::slice::from_ref(&allowed), true).unwrap();
+        fs::rename(&path, allowed.join("rows.old")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.json"), &path).unwrap();
+        let mut target = LoadedDictionary::new(DictionaryDef::new(
+            "d", DictionaryLayout::Hashed, vec!["id".into()], vec![], DictionarySource::Inline, 0,
+        ));
+        let err = load_json_file_bounded(&checked, &mut target).unwrap_err();
+        assert!(matches!(err, DbError::PermissionDenied(_)), "{err}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_swapped_for_a_symlink_after_the_check_is_refused() {
+        let root = std::env::temp_dir().join(format!("tdb_dict_symlink_dir_{}", crate::model::ids::SpanId::new_random().to_hex()));
+        fs::create_dir_all(&root).unwrap();
+        let allowed = root.join("allowed");
+        let outside = root.join("outside");
+        fs::create_dir_all(allowed.join("sub")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let path = allowed.join("sub/rows.json");
+        fs::write(&path, r#"[{"id":"inside"}]"#).unwrap();
+        fs::write(outside.join("rows.json"), r#"[{"id":"outside"}]"#).unwrap();
+        let checked = validate_dict_file_path(&path, std::slice::from_ref(&allowed), true).unwrap();
+        fs::rename(allowed.join("sub"), allowed.join("sub.old")).unwrap();
+        std::os::unix::fs::symlink(&outside, allowed.join("sub")).unwrap();
+        let mut target = LoadedDictionary::new(DictionaryDef::new(
+            "d", DictionaryLayout::Hashed, vec!["id".into()], vec![], DictionarySource::Inline, 0,
+        ));
+        let err = load_json_file_bounded(&checked, &mut target).unwrap_err();
+        assert!(matches!(err, DbError::PermissionDenied(_)), "{err}");
+        let _ = fs::remove_dir_all(root);
+    }
+
 }

@@ -796,6 +796,148 @@ fn dml_subquery_regex_deadline_and_kill_never_commit_wrong_rows() {
     }
 }
 
+const PARTIAL_ALTER_CACHED_SUM: &str = "SELECT sum(v) FROM qc_ct";
+
+/// Open a store with a 20-row `MergeTree` table `qc_ct` (`v = 10` everywhere).
+fn open_partial_alter_db(dir: &Dir, max_query_ms: Option<u64>) -> Arc<TrajectDb> {
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.auto_sketch_embeddings = false;
+    cfg.max_query_ms = max_query_ms;
+    let db = Arc::new(TrajectDb::open(cfg).unwrap());
+    db.query("CREATE TABLE qc_ct (id Int64, v Int64, s String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    let rows: Vec<String> = (1..=20).map(|i| format!("({i}, 10, 'x')")).collect();
+    db.query(&format!("INSERT INTO qc_ct VALUES {}", rows.join(", ")))
+        .unwrap();
+    db.custom_tables().flush_table("qc_ct").unwrap();
+    db
+}
+
+/// Put `PARTIAL_ALTER_CACHED_SUM` in the query cache, checked through the cache hit counter.
+fn prime_cached_sum(db: &TrajectDb) {
+    let hits = db.stats().unwrap().query_cache_hits;
+    for _ in 0..20 {
+        assert_eq!(scalar_i64(db, PARTIAL_ALTER_CACHED_SUM), 200);
+        if db.stats().unwrap().query_cache_hits > hits {
+            return;
+        }
+    }
+    panic!("`{PARTIAL_ALTER_CACHED_SUM}` was never served from the query cache");
+}
+
+/// `sum(v)` with new query text on every call, so the answer never comes from the query cache.
+fn uncached_sum(db: &TrajectDb) -> i64 {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    scalar_i64(db, &format!("SELECT sum(v) FROM qc_ct WHERE id >= -{n}"))
+}
+
+/// Wait until action 1 (`v = v + 1` on all 20 rows) of a running ALTER is visible.
+fn wait_for_first_action(db: &TrajectDb) {
+    let give_up = Instant::now() + Duration::from_secs(30);
+    while uncached_sum(db) != 220 {
+        assert!(Instant::now() < give_up, "action 1 never became visible");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// `KILL QUERY` during action 2 of a multi-action ALTER on a `MergeTree` table: action 1 stays
+/// applied, so a SELECT cached before the ALTER must not be served again.
+#[test]
+fn killed_multi_action_alter_invalidates_query_cache() {
+    let heavy_pat = format!("{}b", "a?".repeat(150));
+    let matching_val = format!("{}b", "a".repeat(60_000));
+    let dir = Dir::new("qc_kill");
+    let db = open_partial_alter_db(&dir, None);
+    db.query("CREATE TABLE qc_lkp (id Int64, s String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    // Enough rows that the subquery of action 2 runs for seconds unless it is killed.
+    for i in 1..=120i64 {
+        db.query(&format!("INSERT INTO qc_lkp VALUES ({i}, '{matching_val}')"))
+            .unwrap();
+    }
+    db.custom_tables().flush_table("qc_lkp").unwrap();
+    prime_cached_sum(&db);
+
+    let alter_sql = format!(
+        "ALTER TABLE qc_ct UPDATE v = v + 1 WHERE id > 0, DELETE WHERE id != -991234569 AND EXISTS (SELECT id FROM qc_lkp WHERE NOT arrayExists(x -> match(x, '{heavy_pat}'), tokens(lower(s))))"
+    );
+    let db_bg = Arc::clone(&db);
+    let alter = std::thread::spawn(move || db_bg.query(&alter_sql));
+    wait_for_first_action(&db);
+    kill_matching_query_in_processlist(&db, "991234569");
+    let err = alter
+        .join()
+        .expect("alter thread panicked")
+        .expect_err("killed ALTER must return an error");
+    assert!(
+        matches!(err, DbError::QueryCancelled(_)),
+        "expected QueryCancelled, got: {err:?}"
+    );
+
+    assert_eq!(uncached_sum(&db), 220, "action 1 must stay applied");
+    assert_eq!(
+        scalar_i64(&db, PARTIAL_ALTER_CACHED_SUM),
+        220,
+        "stale cached SELECT after an ALTER killed in action 2"
+    );
+}
+
+/// `max_query_ms` runs out while a multi-action ALTER is still between its first and last
+/// action. Later actions run without the deadline, so the ALTER itself goes on and returns Ok,
+/// but other sessions must see action 1 at once and not the SELECT cached before the ALTER.
+#[test]
+fn multi_action_alter_past_its_deadline_invalidates_query_cache() {
+    const BUDGET_MS: u64 = 1_000;
+    let dir = Dir::new("qc_deadline");
+    let db = open_partial_alter_db(&dir, Some(BUDGET_MS));
+    prime_cached_sum(&db);
+
+    let db_bg = Arc::clone(&db);
+    let started = Instant::now();
+    let alter = std::thread::spawn(move || {
+        // Per thread: only this ALTER waits after each action.
+        let _pause = AlterActionPauseGuard::set(BUDGET_MS * 3);
+        db_bg.query("ALTER TABLE qc_ct UPDATE v = v + 1 WHERE id > 0, UPDATE s = 'z' WHERE id > 0")
+    });
+    wait_for_first_action(&db);
+    std::thread::sleep(Duration::from_millis(BUDGET_MS + 100).saturating_sub(started.elapsed()));
+    assert_eq!(
+        scalar_i64(&db, PARTIAL_ALTER_CACHED_SUM),
+        220,
+        "stale cached SELECT after the ALTER deadline passed with action 1 applied"
+    );
+
+    alter
+        .join()
+        .expect("alter thread panicked")
+        .expect("an ALTER must not time out once an action has committed");
+    assert_eq!(scalar_i64(&db, PARTIAL_ALTER_CACHED_SUM), 220);
+    assert_eq!(
+        scalar_i64(&db, "SELECT count(*) FROM qc_ct WHERE s = 'z'"),
+        20
+    );
+}
+
+/// An error in action 2 of a multi-action ALTER on a `MergeTree` table leaves action 1 applied,
+/// so a SELECT cached before the ALTER must not be served again.
+#[test]
+fn failed_multi_action_alter_invalidates_query_cache() {
+    let dir = Dir::new("qc_error");
+    let db = open_partial_alter_db(&dir, Some(60_000));
+    prime_cached_sum(&db);
+
+    db.query("ALTER TABLE qc_ct UPDATE v = v + 1 WHERE id > 0, DROP COLUMN no_such_column")
+        .expect_err("dropping a missing column must fail");
+
+    assert_eq!(uncached_sum(&db), 220, "action 1 must stay applied");
+    assert_eq!(
+        scalar_i64(&db, PARTIAL_ALTER_CACHED_SUM),
+        220,
+        "stale cached SELECT after an ALTER failed in action 2"
+    );
+}
+
 /// Regression guard from `dev`: in the legacy relational multi-action `ALTER TABLE` loop, once
 /// action 0 commits, action 1 must run with the regex deadline cleared so a regex evaluation in
 /// action 1 never returns a retryable timeout after action 0 committed (preventing a client retry

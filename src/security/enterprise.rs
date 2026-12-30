@@ -9936,54 +9936,69 @@ fn audit_key_id(key: &[u8; 32]) -> String {
     hex_encode(&hmac_sha256(key, b"trajectdb-siem-audit-key-id-v1")[..8])
 }
 
-fn read_verified_audit_checkpoint(
-    anchor_path: &Path,
-    mac_key: &[u8; 32],
-) -> std::result::Result<(u64, String), String> {
-    let file = File::open(anchor_path).map_err(|e| format!("open anchor failed: {e}"))?;
+/// Whether an I/O error on an audit file means its content is gone or damaged. Any other kind
+/// (`EMFILE`, `ENFILE`, `EIO`, ...) is a fault of the moment that says nothing about the content.
+fn audit_io_error_is_permanent(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::NotFound
+            | std::io::ErrorKind::InvalidData
+            | std::io::ErrorKind::UnexpectedEof
+    )
+}
+
+fn checkpoint_io_error(e: std::io::Error, context: &str) -> DbError {
+    if audit_io_error_is_permanent(&e) {
+        DbError::Corruption(format!("{context}: {e}"))
+    } else {
+        DbError::Io(e)
+    }
+}
+
+fn read_verified_audit_checkpoint(anchor_path: &Path, mac_key: &[u8; 32]) -> Result<(u64, String)> {
+    let file = File::open(anchor_path)
+        .map_err(|e| checkpoint_io_error(e, "open anchor failed"))?;
     verify_checkpoint_file(file, mac_key)
 }
 
-fn verify_checkpoint_file(
-    mut file: File,
-    mac_key: &[u8; 32],
-) -> std::result::Result<(u64, String), String> {
+fn verify_checkpoint_file(mut file: File, mac_key: &[u8; 32]) -> Result<(u64, String)> {
     let mut raw = String::new();
     file.read_to_string(&mut raw)
-        .map_err(|e| format!("read anchor failed: {e}"))?;
-    let val = json::parse(raw.trim()).map_err(|e| format!("parse anchor JSON failed: {e}"))?;
+        .map_err(|e| checkpoint_io_error(e, "read anchor failed"))?;
+    let val = json::parse(raw.trim())
+        .map_err(|e| DbError::Corruption(format!("parse anchor JSON failed: {e}")))?;
     let obj = val
         .as_object()
-        .ok_or_else(|| "anchor is not a JSON object".to_string())?;
+        .ok_or_else(|| DbError::Corruption("anchor is not a JSON object".into()))?;
     let ver = obj
         .get("version")
         .and_then(|v| v.as_i64())
-        .ok_or_else(|| "anchor missing version".to_string())?;
+        .ok_or_else(|| DbError::Corruption("anchor missing version".into()))?;
     if ver != 2 {
-        return Err(format!("unsupported anchor version {ver}"));
+        return Err(DbError::Corruption(format!("unsupported anchor version {ver}")));
     }
     if let Some(id) = obj.get("key_id")
         && id.as_str().is_none_or(|id| !ct_str_eq(id, &audit_key_id(mac_key)))
     {
-        return Err("audit MAC key differs from checkpoint".into());
+        return Err(DbError::Corruption("audit MAC key differs from checkpoint".into()));
     }
     let total_entries = obj
         .get("total_entries")
         .and_then(|v| v.as_i64())
         .and_then(|n| u64::try_from(n).ok())
-        .ok_or_else(|| "anchor missing total_entries".to_string())?;
+        .ok_or_else(|| DbError::Corruption("anchor missing total_entries".into()))?;
     let head_hash = obj
         .get("head_hash")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "anchor missing head_hash".to_string())?
+        .ok_or_else(|| DbError::Corruption("anchor missing head_hash".into()))?
         .to_string();
     let mac = obj
         .get("mac")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "anchor missing mac".to_string())?;
+        .ok_or_else(|| DbError::Corruption("anchor missing mac".into()))?;
     let expected_mac = compute_audit_checkpoint_mac(mac_key, total_entries, &head_hash);
     if !ct_str_eq(mac, &expected_mac) {
-        return Err("anchor MAC mismatch".to_string());
+        return Err(DbError::Corruption("anchor MAC mismatch".into()));
     }
     Ok((total_entries, head_hash))
 }
@@ -10393,12 +10408,16 @@ impl AuditLogger {
                 Ok((count, head)) => {
                     audit_recovery::recover(&path, &anchor_path, &mac_key, count, &head)
                 }
-                Err(reason) => {
-                    let message = match reason.as_str() {
-                        "audit MAC key differs from checkpoint" => {
+                // Every checkpoint failure at startup, an I/O error included, opens the ledger
+                // with appends disabled instead of refusing to open the database.
+                Err(err) => {
+                    let message = match &err {
+                        DbError::Corruption(reason)
+                            if reason == "audit MAC key differs from checkpoint" =>
+                        {
                             "audit MAC key differs from checkpoint"
                         }
-                        "anchor MAC mismatch" => {
+                        DbError::Corruption(reason) if reason == "anchor MAC mismatch" => {
                             "audit checkpoint MAC mismatch; check the original key source"
                         }
                         _ => "audit checkpoint unreadable or invalid",
@@ -11032,9 +11051,14 @@ impl AuditLogger {
                 g.committed_bytes = prev_committed_bytes;
                 g.next_seq = prev_next_seq;
                 g.head_hash = prev_head_hash;
-                let _ = file.set_len(prev_committed_bytes);
-                let _ = file.sync_data();
-                g.checkpoint_problem = Some(format!("transient audit I/O failure: {err}"));
+                // Recovery removes the refused records before the next append if this fails.
+                let taken_back =
+                    crate::storage::kernel_io::truncate_and_sync(&g.path, prev_committed_bytes);
+                let mut problem = format!("transient audit I/O failure: {err}");
+                if let Err(rollback) = taken_back {
+                    problem.push_str(&format!("; the refused records are still in the ledger: {rollback}"));
+                }
+                g.checkpoint_problem = Some(problem);
                 g.transient_problem = true;
             } else {
                 g.checkpoint_problem =
@@ -11206,7 +11230,7 @@ impl AuditLogger {
         // Check against persisted MAC-authenticated checkpoint (catches offline truncation/rewrite).
         if total_entries > 0 || !matches!(&checkpoint, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
             match checkpoint
-                .map_err(|e| e.to_string())
+                .map_err(|e| checkpoint_io_error(e, "open anchor failed"))
                 .and_then(|file| verify_checkpoint_file(file, &mac_key))
             {
                 Ok((ckpt_total, ckpt_head))
@@ -11246,6 +11270,67 @@ impl AuditLogger {
         let mut found = count == 0 && ct_str_eq(tip_hash, AUDIT_GENESIS_HASH);
         let report = self.verify_snapshot(Some((tip_hash, Some(count))), &mut found)?;
         Ok(report.valid && found)
+    }
+
+    /// The `mutation.intent` records with the sequence numbers `seqs`, which must ascend. A
+    /// number is left out when the ledger has no such record, or a record that no longer matches
+    /// its own hash. A ledger that needs an operator is an error, because its records cannot be
+    /// judged. Only the file name and its length are taken under the append lock; the records are
+    /// then found by binary search, because the numbers ascend through the file.
+    pub(crate) fn intent_records(&self, seqs: &[u64]) -> Result<Vec<AuditEvent>> {
+        let (path, end, mac_key) = {
+            let g = self
+                .shared
+                .inner
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if let Some(problem) = g.checkpoint_problem.as_ref().filter(|_| !g.transient_problem) {
+                return Err(DbError::Storage(format!("audit checkpoint unavailable: {problem}")));
+            }
+            (g.path.clone(), g.committed_bytes, g.mac_key)
+        };
+        if end == 0 || seqs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut ledger = BufReader::with_capacity(4 * 1024, File::open(path)?);
+        let mut found = Vec::new();
+        let mut from = 0u64;
+        for &seq in seqs {
+            // The record starts in `from..to`, and `from` is the start of a record.
+            let mut to = end;
+            while from < to {
+                let middle = from + (to - from) / 2;
+                let Some((next, event)) = ledger_record_from(&mut ledger, middle, end)? else {
+                    to = middle;
+                    continue;
+                };
+                match event.seq.cmp(&seq) {
+                    std::cmp::Ordering::Less => from = next,
+                    std::cmp::Ordering::Greater => to = middle,
+                    std::cmp::Ordering::Equal => {
+                        from = next;
+                        let hash = compute_audit_entry_hash_keyed(
+                            &mac_key,
+                            event.seq,
+                            event.ts_ns,
+                            &event.prev_hash,
+                            &event.actor,
+                            &event.role,
+                            &event.tenant,
+                            &event.action,
+                            &event.resource,
+                            &event.outcome,
+                        );
+                        if event.action == "mutation.intent" && ct_str_eq(&hash, &event.entry_hash)
+                        {
+                            found.push(event);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(found)
     }
 
     /// Return the last matching events in ascending sequence order. Only
@@ -11324,6 +11409,36 @@ impl AuditLogger {
         events.reverse();
         Ok(events)
     }
+}
+
+/// The first ledger record that starts at or after byte `offset`, with the offset behind it, or
+/// `None` when no record starts before `end`.
+fn ledger_record_from(
+    ledger: &mut BufReader<File>,
+    offset: u64,
+    end: u64,
+) -> Result<Option<(u64, AuditEvent)>> {
+    let mut start = offset;
+    let mut line = Vec::new();
+    if offset > 0 {
+        // Read from one byte earlier: that byte ends the line before when `offset` starts one.
+        ledger.seek(SeekFrom::Start(offset - 1))?;
+        start = offset - 1 + ledger.read_until(b'\n', &mut line)? as u64;
+        line.clear();
+    } else {
+        ledger.seek(SeekFrom::Start(0))?;
+    }
+    if start >= end {
+        return Ok(None);
+    }
+    let next = start + ledger.read_until(b'\n', &mut line)? as u64;
+    if line.is_empty() {
+        return Ok(None);
+    }
+    let unreadable = || DbError::Corruption(format!("unreadable audit record at byte {start}"));
+    let text = std::str::from_utf8(&line).map_err(|_| unreadable())?;
+    let event = json::parse(text.trim()).ok().and_then(|v| AuditEvent::from_json(&v).ok());
+    Ok(Some((next, event.ok_or_else(unreadable)?)))
 }
 
 // ============================================================================
@@ -11413,7 +11528,7 @@ impl MediaAclState {
                     return Err(DbError::Corruption("truncated media grant journal".into()));
                 }
                 if len > self.valid_bytes {
-                    file.set_len(self.valid_bytes)?;
+                    crate::storage::kernel_io::truncate_and_sync(&self.journal, self.valid_bytes)?;
                 }
                 file
             }
@@ -12016,6 +12131,30 @@ mod tests {
     }
 
     #[test]
+    fn media_grant_replaces_the_torn_end_of_the_journal() {
+        let dir = std::env::temp_dir().join(format!("media_grants_torn_{}", SpanId::new_random()));
+        let path = dir.join("media_acl.json");
+        let journal = path.with_extension("grants.0");
+        let hash = "b".repeat(64);
+        MediaAclStore::open(&path).unwrap().grant_owner(&hash, "one").unwrap();
+        let complete = fs::read(&journal).unwrap();
+        let mut torn = complete.clone();
+        torn.extend_from_slice(&complete[..complete.len() / 2]);
+        fs::write(&journal, torn).unwrap();
+
+        let acl = MediaAclStore::open(&path).unwrap();
+        acl.grant_owner(&hash, "two").unwrap();
+        drop(acl);
+        let lines = fs::read_to_string(&journal).unwrap();
+        assert_eq!(lines.as_bytes()[..complete.len()], complete[..]);
+        assert_eq!(lines.lines().count(), 2);
+        let acl = MediaAclStore::open(&path).unwrap();
+        assert!(acl.can_read(&hash, "one", false) && acl.can_read(&hash, "two", false));
+        drop(acl);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn test_media_acl_store_dedup_isolation_and_restart() {
         let dir = std::env::temp_dir().join(format!("trajectdb_acl_unit_{}", SpanId::new_random().to_hex()));
         let path = dir.join("media_acl.json");
@@ -12150,6 +12289,36 @@ mod tests {
         assert_eq!(rep.total_entries, 3);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The process can stop before the next append, which would remove the record otherwise.
+    #[test]
+    fn a_refused_audit_record_is_not_in_the_ledger_after_a_restart() {
+        let dir = std::env::temp_dir().join(format!("audit_refused_{}", SpanId::new_random()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.jsonl");
+        let fault = audit_anchor_paths(&path).1.with_extension("json.tmp");
+        let log = |logger: &AuditLogger, what: &str| {
+            logger.log_event("admin", "admin", "*", "mutation.intent", what, "requested")
+        };
+
+        let logger = AuditLogger::open(&path, true).unwrap();
+        log(&logger, "kept").unwrap();
+        let before = fs::read(&path).unwrap();
+        fs::create_dir(&fault).unwrap();
+        assert!(log(&logger, "refused").is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(logger.is_transient_degraded());
+        drop(logger);
+        fs::remove_dir(&fault).unwrap();
+
+        let logger = AuditLogger::open(&path, true).unwrap();
+        let report = logger.verify_chain().unwrap();
+        assert!(report.valid);
+        assert_eq!(report.total_entries, 1);
+        assert_eq!(log(&logger, "next").unwrap().seq, 2);
+        drop(logger);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -12630,6 +12799,192 @@ mod tests {
         assert!(rep.valid);
         assert_eq!(rep.total_entries, 3);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An audit ledger with one stored event and a second one whose checkpoint write failed, so
+    /// the ledger is degraded for the moment. The checkpoint itself is moved aside and a
+    /// directory stands in its place: reading it fails with an I/O error that is not permanent.
+    struct UnreadableCheckpoint {
+        dir: PathBuf,
+        log: AuditLogger,
+        anchor: PathBuf,
+    }
+
+    impl UnreadableCheckpoint {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_audit_{tag}_{}",
+                SpanId::new_random().to_hex()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("siem_audit.jsonl");
+            let (_, anchor) = audit_anchor_paths(&path);
+            let log = AuditLogger::open(&path, true).unwrap();
+            log.log_event("admin", "admin", "*", "sql.query", "SELECT 1", "allow").unwrap();
+            let tmp = anchor.with_extension("json.tmp");
+            fs::create_dir(&tmp).unwrap();
+            let err = log
+                .log_event("admin", "admin", "*", "sql.query", "SELECT 2", "allow")
+                .unwrap_err();
+            assert!(matches!(err, DbError::Io(_)), "{err:?}");
+            assert!(log.is_transient_degraded());
+            fs::rename(&anchor, anchor.with_extension("aside")).unwrap();
+            fs::create_dir(&anchor).unwrap();
+            fs::remove_dir(&tmp).unwrap();
+            Self { dir, log, anchor }
+        }
+
+        fn restore(&self) {
+            fs::remove_dir(&self.anchor).unwrap();
+            fs::rename(self.anchor.with_extension("aside"), &self.anchor).unwrap();
+        }
+    }
+
+    impl Drop for UnreadableCheckpoint {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn checkpoint_read_io_error_stays_transient_and_recovers() {
+        let t = UnreadableCheckpoint::new("read_io");
+        let err = t.log.try_recover_transient().unwrap_err();
+        assert!(matches!(err, DbError::Io(_)), "{err:?}");
+        assert!(t.log.is_transient_degraded());
+        t.restore();
+        assert!(t.log.try_recover_transient().unwrap());
+        assert!(t.log.checkpoint_problem().is_none());
+        let event = t
+            .log
+            .log_event("admin", "admin", "*", "sql.query", "SELECT 3", "allow")
+            .unwrap();
+        assert_eq!(event.seq, 2);
+        assert!(t.log.verify_chain().unwrap().valid);
+    }
+
+    #[test]
+    fn append_during_checkpoint_read_error_does_not_latch() {
+        let t = UnreadableCheckpoint::new("append_io");
+        let append = || t.log.log_event("admin", "admin", "*", "sql.query", "SELECT 3", "allow");
+        let err = append().unwrap_err();
+        assert!(matches!(err, DbError::Io(_)), "{err:?}");
+        t.restore();
+        assert_eq!(append().unwrap().seq, 2);
+    }
+
+    #[test]
+    fn edited_checkpoint_during_transient_fault_still_latches() {
+        let t = UnreadableCheckpoint::new("edited");
+        t.restore();
+        let text = fs::read_to_string(&t.anchor).unwrap();
+        let mut value = json::parse(text.trim()).unwrap();
+        if let JsonValue::Object(ref mut fields) = value {
+            fields.insert("total_entries".into(), JsonValue::Int(7));
+        }
+        fs::write(&t.anchor, value.to_canonical_string()).unwrap();
+        let err = t.log.try_recover_transient().unwrap_err();
+        assert!(matches!(err, DbError::Corruption(_)), "{err:?}");
+        assert!(!t.log.is_transient_degraded());
+        let err = t.log.try_recover_transient().unwrap_err();
+        assert!(err.to_string().contains("audit checkpoint unavailable"), "{err}");
+    }
+
+    /// `NotFound`, `InvalidData` and `UnexpectedEof` say the content is gone or damaged; they
+    /// never count as a fault of the moment.
+    #[test]
+    fn missing_or_damaged_audit_content_is_permanent() {
+        use std::io::{Error, ErrorKind};
+        for kind in [ErrorKind::NotFound, ErrorKind::InvalidData, ErrorKind::UnexpectedEof] {
+            let err = checkpoint_io_error(Error::from(kind), "open anchor failed");
+            assert!(matches!(err, DbError::Corruption(_)), "{kind:?}");
+        }
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::Other, ErrorKind::IsADirectory] {
+            let err = checkpoint_io_error(Error::from(kind), "open anchor failed");
+            assert!(matches!(err, DbError::Io(_)), "{kind:?}");
+        }
+    }
+
+    /// Opening with an unreadable checkpoint keeps the ledger open with appends disabled.
+    #[test]
+    fn unreadable_checkpoint_at_open_disables_appends() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_audit_open_unreadable_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("siem_audit.jsonl");
+        let (_, anchor) = audit_anchor_paths(&path);
+        {
+            let log = AuditLogger::open(&path, true).unwrap();
+            log.log_event("admin", "admin", "*", "sql.query", "SELECT 1", "allow").unwrap();
+        }
+        fs::remove_file(&anchor).unwrap();
+        fs::create_dir(&anchor).unwrap();
+        let log = AuditLogger::open(&path, true).expect("open must not fail");
+        assert_eq!(
+            log.checkpoint_problem().as_deref(),
+            Some("audit checkpoint unreadable or invalid")
+        );
+        assert!(!log.is_transient_degraded());
+        assert!(log
+            .log_event("admin", "admin", "*", "sql.query", "SELECT 2", "allow")
+            .is_err());
+        drop(log);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The sealed older ledger that the first entry names is part of the chain. When it is
+    /// missing, a running ledger latches for good, and a reopened one has appends disabled.
+    #[test]
+    fn missing_sealed_archive_is_permanent_and_does_not_stop_open() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_audit_missing_archive_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let (old, path) = (dir.join("old.jsonl"), dir.join("current.jsonl"));
+        let mut event = AuditEvent {
+            seq: 1,
+            ts_ns: 1_700_000_000_000_000_000,
+            actor: "fixture".into(),
+            role: "reader".into(),
+            tenant: "demo".into(),
+            action: "sql.query".into(),
+            resource: "SELECT 1".into(),
+            outcome: "allow".into(),
+            prev_hash: AUDIT_GENESIS_HASH.to_owned(),
+            entry_hash: String::new(),
+        };
+        event.entry_hash = event.compute_expected_hash();
+        fs::write(&old, format!("{}\n", event.to_json().to_canonical_string())).unwrap();
+        AuditLogger::upgrade_legacy(&old, &path, 1, &event.entry_hash).unwrap();
+
+        let log = AuditLogger::open(&path, true).unwrap();
+        assert!(log.checkpoint_problem().is_none());
+        let (_, anchor) = audit_anchor_paths(&path);
+        let tmp = anchor.with_extension("json.tmp");
+        fs::create_dir(&tmp).unwrap();
+        assert!(log
+            .log_event("admin", "admin", "*", "sql.query", "SELECT 2", "allow")
+            .is_err());
+        assert!(log.is_transient_degraded());
+        fs::remove_dir(&tmp).unwrap();
+        let aside = dir.join("aside.jsonl");
+        fs::rename(&old, &aside).unwrap();
+        let err = log.try_recover_transient().unwrap_err();
+        assert!(matches!(err, DbError::Corruption(_)), "{err:?}");
+        fs::rename(&aside, &old).unwrap();
+        assert!(log.try_recover_transient().is_err(), "the latch outlives the file's return");
+        assert!(!log.is_transient_degraded());
+        drop(log);
+
+        assert!(AuditLogger::open(&path, true).unwrap().checkpoint_problem().is_none());
+        fs::rename(&old, &aside).unwrap();
+        let log = AuditLogger::open(&path, true).expect("open must not fail");
+        assert!(log.checkpoint_problem().is_some());
+        drop(log);
         let _ = fs::remove_dir_all(&dir);
     }
 }

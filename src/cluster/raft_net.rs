@@ -12,7 +12,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,9 +28,29 @@ use crate::codec::json::{self, JsonValue};
 use crate::crypto::crc32c::crc32c;
 use crate::crypto::tls::{MaybeTlsStream, TlsClientConfig, TlsServerConfig};
 use crate::error::{DbError, Result};
+use crate::server::http::upload_time;
+
+pub(super) mod admission;
+
+pub use admission::{
+    admission_prometheus_metrics, AdmissionCounts, DEFAULT_MAX_CONNECTIONS_PER_ADDRESS,
+};
 
 const FRAME_MAGIC: &[u8; 4] = b"TRFT";
 const MAX_FRAME_BYTES: usize = 96 * 1024 * 1024;
+/// A frame whose sender was checked is dropped when nothing more arrives for this long.
+const FRAME_STALL: Duration = Duration::from_millis(1500);
+/// Readers of the control-plane listener. As many consensus frames may wait for a worker.
+const READERS: usize = 16;
+/// Forwarded proposals that may wait for a worker. Two workers wait for their quorum, so a short
+/// burst needs more room than the consensus frames.
+const MAX_QUEUED_PROPOSALS: usize = 64;
+/// Memory that the frames in one of the two queues may hold. One frame can have 96 MiB, so their
+/// number does not limit it.
+const MAX_QUEUED_BYTES: usize = 128 * 1024 * 1024;
+/// A forwarded proposal that waited longer is not started. Its sender stops waiting after 4 s
+/// and tries again, so the commit could come too late and the command would be proposed twice.
+const MAX_PROPOSAL_WAIT: Duration = Duration::from_secs(1);
 const LEADER_NOOP_CMD: &[u8] = br#"{"op":"noop"}"#;
 
 const MSG_REQUEST_VOTE_REQ: u8 = 1;
@@ -401,6 +422,13 @@ pub struct RaftNetConfig {
     pub election_timeout_ms: u64,
     /// Auto-compact Raft log into a snapshot once uncompacted log reaches this entry count.
     pub snapshot_threshold: usize,
+    /// Most connections one address may hold on this listener, waiting and being read. IPv6
+    /// addresses count per /64 network.
+    pub max_connections_per_address: usize,
+    /// Time an inbound connection has from accept until its sender is checked.
+    admission_budget: Duration,
+    /// Memory that the frames in one work queue may hold.
+    max_queued_bytes: usize,
 }
 
 impl RaftNetConfig {
@@ -418,6 +446,9 @@ impl RaftNetConfig {
             heartbeat_ms: 40,
             election_timeout_ms: 180,
             snapshot_threshold: 128,
+            max_connections_per_address: DEFAULT_MAX_CONNECTIONS_PER_ADDRESS,
+            admission_budget: Duration::from_millis(1500),
+            max_queued_bytes: MAX_QUEUED_BYTES,
         }
     }
 }
@@ -469,7 +500,41 @@ impl RaftRuntime {
         } else {
             // Fail closed on disk error during no-op append so leader never serves stale quorum reads!
             self.leader_noop_index = u64::MAX;
+            // With other voters, give up leadership at once so one that can write its log leads.
+            // A node without peers keeps its role: stepping down would only raise its term on
+            // every timeout.
+            if !self.node.peers.is_empty() {
+                self.node.step_down_quorum_lost();
+            }
         }
+    }
+
+    /// Step down after the local Raft log refused an append with an I/O error, when a quorum of
+    /// *other* voters acknowledged recently and one of them holds every committed entry. This
+    /// node cannot store a vote on the failed disk, so it does not count itself.
+    fn retire_after_append_failure(&mut self, err: &DbError, election_timeout_ms: u64) -> bool {
+        if !matches!(err, DbError::Io(_)) || self.node.role != RaftRole::Leader {
+            return false;
+        }
+        let now = Instant::now();
+        let window = Duration::from_millis(election_timeout_ms.saturating_mul(2).max(400));
+        let mut healthy = 0usize;
+        let mut caught_up = false;
+        for (peer_id, acked_at) in &self.peer_last_ack {
+            if now.saturating_duration_since(*acked_at) > window {
+                continue;
+            }
+            healthy += 1;
+            caught_up |= self.node.match_index.get(peer_id).copied().unwrap_or(0)
+                >= self.node.commit_index;
+        }
+        if healthy < self.node.quorum() || !caught_up {
+            return false;
+        }
+        self.node.step_down_quorum_lost();
+        self.election_deadline =
+            now + Duration::from_millis(election_timeout_ms.saturating_mul(3).max(900));
+        true
     }
 
     /// Strict Raft §6.4 lease window: ALWAYS strictly shorter than minimum follower election timeout
@@ -564,6 +629,79 @@ enum PeerRpc {
     Snapshot(InstallSnapshotReq),
 }
 
+enum Inbound {
+    Vote(RequestVoteReq),
+    Append(AppendEntriesReq),
+    Snapshot(InstallSnapshotReq),
+    Propose(Vec<u8>),
+    Status,
+}
+
+impl Inbound {
+    /// Memory for the part of the frame that has no fixed length.
+    fn size(&self) -> usize {
+        match self {
+            Self::Append(req) => req.entries.iter().map(|e| size_of_val(e) + e.command.len()).sum(),
+            Self::Snapshot(req) => req.data.len(),
+            Self::Propose(command) => command.len(),
+            Self::Vote(_) | Self::Status => 0,
+        }
+    }
+}
+
+/// A complete frame, when it was queued, and its share of the memory its queue may hold.
+type QueuedFrame = (MaybeTlsStream, Inbound, Instant, QueuedBytes);
+
+/// Given back when a worker takes the frame.
+struct QueuedBytes {
+    queue: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for QueuedBytes {
+    fn drop(&mut self) {
+        self.queue.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+/// Complete frames that wait for one pool of workers, limited by number and by size.
+struct FrameQueue {
+    frames: SyncSender<QueuedFrame>,
+    bytes: Arc<AtomicUsize>,
+    max_bytes: usize,
+}
+
+impl FrameQueue {
+    fn new(max_frames: usize, max_bytes: usize) -> (Self, Receiver<QueuedFrame>) {
+        let (frames, receiver) = std::sync::mpsc::sync_channel(max_frames);
+        (Self { frames, bytes: Arc::default(), max_bytes }, receiver)
+    }
+
+    /// Returns the connection when there is no room. An empty queue takes a frame of any size.
+    fn push(
+        &self,
+        stream: MaybeTlsStream,
+        request: Inbound,
+    ) -> std::result::Result<(), MaybeTlsStream> {
+        let bytes = request.size();
+        let mut held = self.bytes.load(Ordering::Relaxed);
+        loop {
+            let total = held.saturating_add(bytes);
+            if held != 0 && total > self.max_bytes {
+                return Err(stream);
+            }
+            match self.bytes.compare_exchange_weak(held, total, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(now) => held = now,
+            }
+        }
+        let bytes = QueuedBytes { queue: self.bytes.clone(), bytes };
+        self.frames.try_send((stream, request, Instant::now(), bytes)).map_err(|e| match e {
+            TrySendError::Full((stream, ..)) | TrySendError::Disconnected((stream, ..)) => stream,
+        })
+    }
+}
+
 /// Live multi-threaded networked Raft node communicating over TCP or native TLS 1.3 / mTLS.
 pub struct NetworkedRaftNode {
     pub node_id: u64,
@@ -578,6 +716,7 @@ pub struct NetworkedRaftNode {
     peer_wake_cv: Arc<Condvar>,
     peer_wake_lock: Arc<Mutex<u64>>,
     shutdown: Arc<AtomicBool>,
+    admission: Arc<admission::Admission>,
     #[cfg(test)]
     test_inject_accept_errors: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
@@ -638,6 +777,7 @@ impl NetworkedRaftNode {
             peer_wake_cv: Arc::new(Condvar::new()),
             peer_wake_lock: Arc::new(Mutex::new(0)),
             shutdown: Arc::new(AtomicBool::new(false)),
+            admission: Arc::default(),
             #[cfg(test)]
             test_inject_accept_errors: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
@@ -647,42 +787,78 @@ impl NetworkedRaftNode {
             joins: Mutex::new(Vec::new()),
         });
 
-        // 1. Bounded RPC listener & worker thread pool
-        let (tx, rx) = std::sync::mpsc::sync_channel::<TcpStream>(128);
-        let rx = Arc::new(Mutex::new(rx));
+        // Only verified, fully decoded frames enter the dispatch queues. Keep
+        // blocking client proposals separate from votes and replication.
         let mut joins = Vec::new();
-        for _ in 0..8 {
-            let rx_w = rx.clone();
-            let me = shared.clone();
-            let tls_s = cfg.tls_server.clone();
-            let snap_thresh = cfg.snapshot_threshold;
-            joins.push(thread::spawn(move || loop {
-                let stream = {
-                    let Ok(g) = rx_w.lock() else {
-                        break;
+        let (consensus, rpc_rx) = FrameQueue::new(READERS, cfg.max_queued_bytes);
+        let (proposals, proposal_rx) = FrameQueue::new(MAX_QUEUED_PROPOSALS, cfg.max_queued_bytes);
+        for (workers, receiver) in [(8, rpc_rx), (2, proposal_rx)] {
+            let rx = Arc::new(Mutex::new(receiver));
+            for _ in 0..workers {
+                let rx = rx.clone();
+                let me = shared.clone();
+                joins.push(thread::spawn(move || loop {
+                    let item = {
+                        let Ok(queue) = rx.lock() else { break };
+                        queue.recv()
                     };
-                    g.recv()
-                };
-                match stream {
-                    Ok(s) => {
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            let deadline = Instant::now() + Duration::from_millis(1500);
-                            let _ = s.set_read_timeout(Some(Duration::from_millis(1500)));
-                            let _ = s.set_write_timeout(Some(Duration::from_millis(1500)));
-                            let transport = match &tls_s {
-                                Some(tcfg) => match tcfg.accept_with_deadline(s, deadline) {
-                                    Ok(ts) => ts,
-                                    Err(_) => return,
-                                },
-                                None => MaybeTlsStream::Plain(s),
-                            };
-                            me.handle_incoming_rpc(transport, snap_thresh);
-                        }));
-                    }
-                    Err(_) => break,
-                }
-            }));
+                    let Ok((stream, request, queued, bytes)) = item else { break };
+                    drop(bytes);
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        me.handle_incoming_rpc(stream, request, queued);
+                    }));
+                }));
+            }
         }
+        let me = shared.clone();
+        let limits = admission::Limits {
+            listener: admission::Listener::Catalog,
+            node_id: shared.node_id,
+            readers: READERS,
+            waiting: admission::MAX_WAITING,
+            per_address: cfg.max_connections_per_address,
+            budget: cfg.admission_budget,
+            // Every sender repeats a control-plane request that got no reply.
+            min_left: Duration::ZERO,
+            // A control-plane peer gives up after 500 ms without a reply.
+            min_age: Duration::from_millis(500),
+            ready: if cfg.tls_server.is_some() {
+                admission::tls_hello_complete
+            } else {
+                frame_sender_arrived
+            },
+            refusal: Vec::new(),
+        };
+        let readers = shared.admission.readers(
+            limits,
+            &mut joins,
+            move |socket, mut permit| {
+                let _ = socket.set_write_timeout(Some(Duration::from_millis(1500)));
+                let mut stream = match &cfg.tls_server {
+                    Some(tls) => match tls.accept_with_deadline(socket, permit.deadline) {
+                        Ok(stream) => stream,
+                        Err(_) => return permit.reject(),
+                    },
+                    None => MaybeTlsStream::Plain(socket),
+                };
+                let Ok(request) = me.read_permitted_frame(&mut stream, &mut permit) else {
+                    return permit.reject();
+                };
+                if !permit.complete() {
+                    return;
+                }
+                let is_proposal = matches!(request, Inbound::Propose(_));
+                let target = if is_proposal { &proposals } else { &consensus };
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(1500)));
+                if let Err(mut stream) = target.push(stream, request) {
+                    permit.refuse();
+                    // The other frames have no reply for this. Their sender repeats them.
+                    if is_proposal {
+                        refuse_proposal(&mut stream, "Raft proposal queue is full");
+                    }
+                }
+            },
+        );
 
         let sd_accept = shared.shutdown.clone();
         let node_id_accept = shared.node_id;
@@ -696,6 +872,7 @@ impl NetworkedRaftNode {
             let mut last_err_log: Option<Instant> = None;
             let mut suppressed_err_logs: u64 = 0;
             while !sd_accept.load(Ordering::SeqCst) {
+                readers.tick();
                 #[cfg(test)]
                 let inject_err = {
                     let mut injected = false;
@@ -723,13 +900,13 @@ impl NetworkedRaftNode {
                 #[cfg(not(test))]
                 let accept_res = listener.accept();
                 match accept_res {
-                    Ok((stream, _)) => {
+                    Ok((stream, remote)) => {
                         if sd_accept.load(Ordering::SeqCst) {
                             drop(stream);
                             break;
                         }
                         let _ = stream.set_nonblocking(false);
-                        let _ = tx.try_send(stream);
+                        readers.submit(stream, remote.ip());
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -763,7 +940,7 @@ impl NetworkedRaftNode {
                     }
                 }
             }
-            drop(tx);
+            drop(readers);
         }));
 
         // 2. Independent per-peer replication & vote worker threads (ZERO head-of-line blocking!)
@@ -819,6 +996,9 @@ impl NetworkedRaftNode {
                                         && prev_role != RaftRole::Leader
                                     {
                                         rt.on_became_leader();
+                                        if rt.node.role != RaftRole::Leader {
+                                            rt.reset_election_deadline(me_p.election_timeout_ms);
+                                        }
                                         drop(rt);
                                         me_p.wake_peers();
                                         me_p.commit_cv.notify_all();
@@ -971,6 +1151,11 @@ impl NetworkedRaftNode {
         }
     }
 
+    /// Inbound connections held now and closed early since start.
+    pub fn admission_counts(&self) -> AdmissionCounts {
+        self.admission.counts()
+    }
+
     pub fn peer_count(&self) -> usize {
         self.peers.len()
     }
@@ -1072,7 +1257,11 @@ impl NetworkedRaftNode {
                     .lock()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                 if rt.node.role == RaftRole::Leader {
-                    let idx = rt.node.propose(command.clone())?;
+                    let idx = rt.node.propose(command.clone()).inspect_err(|err| {
+                        if rt.retire_after_append_failure(err, self.election_timeout_ms) {
+                            self.commit_cv.notify_all();
+                        }
+                    })?;
                     let term = rt.node.current_term;
                     if rt.node.quorum() == 1 {
                         rt.apply_committed_and_maybe_compact(self.snapshot_threshold);
@@ -1183,18 +1372,78 @@ impl NetworkedRaftNode {
             .any(|&pid| self.verify_peer_rpc_sender(stream, pid))
     }
 
-    fn handle_incoming_rpc(&self, mut stream: MaybeTlsStream, snapshot_threshold: usize) {
-        let Ok((msg_type, payload)) = read_frame(&mut stream) else {
-            return;
-        };
-        match msg_type {
-            MSG_REQUEST_VOTE_REQ => {
-                let Ok(req) = decode_request_vote_req(&payload) else {
-                    return;
-                };
-                if !self.verify_peer_rpc_sender(&stream, req.candidate_id) {
-                    return;
-                }
+    fn read_permitted_frame(
+        &self,
+        stream: &mut MaybeTlsStream,
+        permit: &mut admission::Permit,
+    ) -> Result<Inbound> {
+        let deadline = permit.deadline;
+        let mut header = [0u8; 9];
+        stream.read_exact_with_deadline_cancel(&mut header, Some(deadline), Some(&self.shutdown))?;
+        let kind = header[4];
+        let len = u32::from_le_bytes(header[5..9].try_into().unwrap()) as usize;
+        if &header[..4] != FRAME_MAGIC || len > MAX_FRAME_BYTES {
+            return Err(DbError::Corruption("invalid Raft frame header".into()));
+        }
+        let mut frame = Vec::from(&header[4..]);
+        match kind {
+            MSG_REQUEST_VOTE_REQ if len == 32 => {}
+            MSG_APPEND_ENTRIES_REQ if len >= 44 => {}
+            MSG_INSTALL_SNAPSHOT_REQ if len >= 36 => {}
+            MSG_CLIENT_PROPOSE_REQ | MSG_STATUS_REQ if self.verify_any_known_raft_peer(stream) => {}
+            _ => return Err(DbError::Corruption("unexpected Raft request".into())),
+        }
+        if !matches!(kind, MSG_CLIENT_PROPOSE_REQ | MSG_STATUS_REQ) {
+            // Every consensus message starts with term:u64, sender:u64.
+            // Check the binding before accepting the variable-length payload.
+            let mut prefix = [0u8; 16];
+            stream.read_exact_with_deadline_cancel(&mut prefix, Some(deadline), Some(&self.shutdown))?;
+            let sender = u64::from_le_bytes(prefix[8..].try_into().unwrap());
+            if !self.verify_peer_rpc_sender(stream, sender) {
+                return Err(DbError::PermissionDenied("unrecognized Raft sender".into()));
+            }
+            frame.extend_from_slice(&prefix);
+        }
+        // A large frame, such as a snapshot, may need more time on a slow link. A small one keeps
+        // the short deadline.
+        if !permit.verified() || !permit.extend(upload_time(len)) {
+            return Err(DbError::Timeout("Raft frame was not read in time".into()));
+        }
+        let step = || Some(permit.deadline.min(Instant::now() + FRAME_STALL));
+        // Grow with bytes received, never with an unconfirmed frame length.
+        let mut scratch = [0u8; 16 * 1024];
+        while frame.len() < 5 + len {
+            let n = (5 + len - frame.len()).min(scratch.len());
+            stream.read_exact_with_deadline_cancel(
+                &mut scratch[..n], step(), Some(&self.shutdown),
+            )?;
+            frame.extend_from_slice(&scratch[..n]);
+        }
+        let mut checksum = [0u8; 4];
+        stream.read_exact_with_deadline_cancel(&mut checksum, step(), Some(&self.shutdown))?;
+        if crc32c(&frame) != u32::from_le_bytes(checksum) {
+            return Err(DbError::Corruption("Raft RPC CRC32C mismatch".into()));
+        }
+        let body = &frame[5..];
+        match kind {
+            MSG_REQUEST_VOTE_REQ => decode_request_vote_req(body).map(Inbound::Vote),
+            MSG_APPEND_ENTRIES_REQ => decode_append_entries_req(body).map(Inbound::Append),
+            MSG_INSTALL_SNAPSHOT_REQ => decode_install_snapshot_req(body).map(Inbound::Snapshot),
+            MSG_CLIENT_PROPOSE_REQ => {
+                frame.drain(..5);
+                Ok(Inbound::Propose(frame))
+            }
+            MSG_STATUS_REQ => Ok(Inbound::Status),
+            _ => unreachable!(),
+        }
+    }
+
+    fn handle_incoming_rpc(&self, mut stream: MaybeTlsStream, request: Inbound, queued: Instant) {
+        match request {
+            Inbound::Propose(_) if queued.elapsed() > MAX_PROPOSAL_WAIT => {
+                refuse_proposal(&mut stream, "Raft proposal waited too long for a worker");
+            }
+            Inbound::Vote(req) => {
                 let resp = {
                     let Ok(mut rt) = self.runtime.lock() else {
                         return;
@@ -1215,13 +1464,7 @@ impl NetworkedRaftNode {
                     );
                 }
             }
-            MSG_APPEND_ENTRIES_REQ => {
-                let Ok(req) = decode_append_entries_req(&payload) else {
-                    return;
-                };
-                if !self.verify_peer_rpc_sender(&stream, req.leader_id) {
-                    return;
-                }
+            Inbound::Append(req) => {
                 let resp = {
                     let Ok(mut rt) = self.runtime.lock() else {
                         return;
@@ -1232,7 +1475,7 @@ impl NetworkedRaftNode {
                     {
                         rt.record_leader_rpc(self.election_timeout_ms);
                         let prev_applied = rt.node.last_applied;
-                        rt.apply_committed_and_maybe_compact(snapshot_threshold);
+                        rt.apply_committed_and_maybe_compact(self.snapshot_threshold);
                         if rt.node.last_applied > prev_applied {
                             self.commit_cv.notify_all();
                         }
@@ -1247,13 +1490,7 @@ impl NetworkedRaftNode {
                     );
                 }
             }
-            MSG_INSTALL_SNAPSHOT_REQ => {
-                let Ok(req) = decode_install_snapshot_req(&payload) else {
-                    return;
-                };
-                if !self.verify_peer_rpc_sender(&stream, req.leader_id) {
-                    return;
-                }
+            Inbound::Snapshot(req) => {
                 // Validate snapshot state-machine bytes BEFORE mutating Raft snapshot_index / last_applied!
                 let parsed_catalog = match ClusterCatalogStateMachine::from_snapshot_bytes(&req.data) {
                     Ok(c) => c,
@@ -1288,7 +1525,7 @@ impl NetworkedRaftNode {
                             let (si, st) = (rt.node.snapshot_index, rt.node.snapshot_term);
                             rt.catalog = parsed_catalog;
                             rt.applied_terms.insert(si, st);
-                            rt.apply_committed_and_maybe_compact(snapshot_threshold);
+                            rt.apply_committed_and_maybe_compact(self.snapshot_threshold);
                             self.commit_cv.notify_all();
                         }
                     }
@@ -1302,10 +1539,7 @@ impl NetworkedRaftNode {
                     );
                 }
             }
-            MSG_CLIENT_PROPOSE_REQ => {
-                if !self.verify_any_known_raft_peer(&stream) {
-                    return;
-                }
+            Inbound::Propose(payload) => {
                 let is_leader = self
                     .runtime
                     .lock()
@@ -1337,10 +1571,7 @@ impl NetworkedRaftNode {
                     &encode_client_propose_resp(&wire),
                 );
             }
-            MSG_STATUS_REQ => {
-                if !self.verify_any_known_raft_peer(&stream) {
-                    return;
-                }
+            Inbound::Status => {
                 if let Ok(rt) = self.runtime.lock() {
                     let mut obj = rt.node.snapshot().to_json();
                     if let JsonValue::Object(ref mut m) = obj {
@@ -1356,7 +1587,6 @@ impl NetworkedRaftNode {
                     );
                 }
             }
-            _ => {}
         }
     }
 
@@ -1478,6 +1708,15 @@ pub static RAFT_RPC_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 // ── Binary CRC32C-verified Wire Framing ────────────────────────────────────────────────────────────
 
+/// Whether `bytes` hold everything `read_permitted_frame` needs to check the sender.
+fn frame_sender_arrived(bytes: &[u8]) -> bool {
+    let needed = match bytes.get(4) {
+        Some(&(MSG_CLIENT_PROPOSE_REQ | MSG_STATUS_REQ)) => 9,
+        _ => 9 + 16,
+    };
+    bytes.len() >= needed
+}
+
 fn write_frame(stream: &mut MaybeTlsStream, msg_type: u8, payload: &[u8]) -> Result<()> {
     if payload.len() > MAX_FRAME_BYTES {
         return Err(DbError::InvalidArgument("Raft RPC frame exceeds 16 MiB".into()));
@@ -1530,6 +1769,12 @@ struct ClientProposeResp {
     committed: bool,
     index: u64,
     error: Option<String>,
+}
+
+/// Tell the sender of a forwarded proposal that it was not started. The sender tries again.
+fn refuse_proposal(stream: &mut MaybeTlsStream, reason: &str) {
+    let resp = ClientProposeResp { committed: false, index: 0, error: Some(reason.into()) };
+    let _ = write_frame(stream, MSG_CLIENT_PROPOSE_RESP, &encode_client_propose_resp(&resp));
 }
 
 fn encode_request_vote_req(r: &RequestVoteReq) -> Vec<u8> {
@@ -1618,6 +1863,9 @@ fn decode_append_entries_req(b: &[u8]) -> Result<AppendEntriesReq> {
             command: b[pos..pos + clen].to_vec(),
         });
         pos += clen;
+    }
+    if pos != b.len() {
+        return Err(DbError::Corruption("trailing AppendEntries data".into()));
     }
     Ok(AppendEntriesReq {
         term,
@@ -1737,6 +1985,209 @@ fn decode_client_propose_resp(b: &[u8]) -> Result<ClientProposeResp> {
 mod tests {
     use super::*;
     use crate::cluster::raft::{MAX_RAFT_TERM, MAX_RAFT_TERM_JUMP, TERM_ADVANCE_RATE_PER_SEC};
+
+    #[test]
+    fn catalog_admission_keeps_a_peer_slot_for_complete_frames() {
+        let mut cfg = RaftNetConfig::new(
+            1, "127.0.0.1:0", HashMap::from([(2, "127.0.0.1:1".to_string())]),
+        );
+        cfg.election_timeout_ms = 60_000;
+        let node = NetworkedRaftNode::spawn(cfg).unwrap();
+        let mut pending = Vec::new();
+        for _ in 0..12 {
+            let mut socket = TcpStream::connect(&node.addr).unwrap();
+            socket.write_all(b"TR").unwrap();
+            pending.push(socket);
+        }
+        let send = |sender, term| {
+            let socket = TcpStream::connect(&node.addr).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut stream = MaybeTlsStream::Plain(socket);
+            let vote = RequestVoteReq {
+                term, candidate_id: sender, last_log_index: 0, last_log_term: 0,
+            };
+            write_frame(&mut stream, MSG_REQUEST_VOTE_REQ, &encode_request_vote_req(&vote)).unwrap();
+            read_frame(&mut stream).ok()
+        };
+        let term = node.status().unwrap().current_term;
+        assert!(send(3, term + 2).is_none());
+        assert_eq!(node.status().unwrap().current_term, term);
+        let (kind, body) = send(2, term + 1).expect("roster vote");
+        assert_eq!(kind, MSG_REQUEST_VOTE_RESP);
+        assert!(decode_request_vote_resp(&body).unwrap().vote_granted);
+        let counts = node.admission_counts();
+        assert!(counts.reading <= 16, "{counts:?}");
+        assert_eq!(counts.refused, 0, "waiting connections are not turned away: {counts:?}");
+        assert!(counts.reclaimed > 0 && counts.denied > 0, "{counts:?}");
+        node.stop();
+        assert_eq!(node.admission_counts().reading, 0);
+    }
+
+    #[test]
+    fn a_slow_large_frame_is_read_to_its_end_after_the_sender_check() {
+        let mut cfg = RaftNetConfig::new(
+            1, "127.0.0.1:0", HashMap::from([(2, "127.0.0.1:1".to_string())]),
+        );
+        cfg.election_timeout_ms = 60_000;
+        cfg.admission_budget = Duration::from_millis(300);
+        let node = NetworkedRaftNode::spawn(cfg).unwrap();
+        let body = encode_install_snapshot_req(&InstallSnapshotReq {
+            term: 1,
+            leader_id: 2,
+            last_included_index: 1,
+            last_included_term: 1,
+            data: vec![b'x'; 1024 * 1024],
+        });
+        let mut checked = vec![MSG_INSTALL_SNAPSHOT_REQ];
+        checked.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        checked.extend_from_slice(&body);
+        let mut frame = FRAME_MAGIC.to_vec();
+        frame.extend_from_slice(&checked);
+        frame.extend_from_slice(&crc32c(&checked).to_le_bytes());
+
+        let mut peer = TcpStream::connect(&node.addr).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        for piece in frame.chunks(frame.len() / 8) {
+            peer.write_all(piece).unwrap();
+            thread::sleep(Duration::from_millis(100));
+        }
+        // The data is not a catalog, so the reply refuses the snapshot.
+        let (kind, reply) = read_frame(&mut MaybeTlsStream::Plain(peer)).expect("a reply");
+        assert_eq!(kind, MSG_INSTALL_SNAPSHOT_RESP);
+        assert!(!decode_install_snapshot_resp(&reply).unwrap().success);
+        assert_eq!(node.admission_counts().timed_out, 0);
+
+        // The same frame does not get that time while its sender is unknown.
+        let mut stranger = TcpStream::connect(&node.addr).unwrap();
+        stranger.write_all(&frame[..9 + 8]).unwrap();
+        let start = Instant::now();
+        while node.admission_counts().timed_out == 0 {
+            assert!(start.elapsed() < Duration::from_secs(5), "{:?}", node.admission_counts());
+            thread::sleep(Duration::from_millis(5));
+        }
+        node.stop();
+    }
+
+    fn read_propose_reply(stream: &mut MaybeTlsStream) -> ClientProposeResp {
+        let (kind, reply) = read_frame(stream).expect("every sender gets a reply");
+        assert_eq!(kind, MSG_CLIENT_PROPOSE_RESP);
+        decode_client_propose_resp(&reply).unwrap()
+    }
+
+    #[test]
+    fn forwarded_proposals_beyond_the_queue_get_a_reply() {
+        let mut cfg = RaftNetConfig::new(
+            1, "127.0.0.1:0", HashMap::from([(2, "127.0.0.1:1".to_string())]),
+        );
+        cfg.election_timeout_ms = 60_000;
+        let node = NetworkedRaftNode::spawn(cfg).unwrap();
+        // The two proposal workers stop at this lock.
+        let held = node.runtime.lock().unwrap();
+        let senders: Vec<_> = (0..MAX_QUEUED_PROPOSALS + 16)
+            .map(|_| send_frame(&node, MSG_CLIENT_PROPOSE_REQ, LEADER_NOOP_CMD))
+            .collect();
+        wait_for_refused(&node, 14);
+        drop(held);
+        let mut full = 0;
+        for mut sender in senders {
+            let reply = read_propose_reply(&mut sender);
+            assert!(!reply.committed);
+            full += usize::from(reply.error.is_some_and(|e| e.contains("queue is full")));
+        }
+        // The workers may have taken their two proposals only after the queue was full.
+        assert!((14..=16).contains(&full), "{full}");
+        node.stop();
+    }
+
+    fn send_frame(node: &NetworkedRaftNode, kind: u8, body: &[u8]) -> MaybeTlsStream {
+        let socket = TcpStream::connect(&node.addr).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut stream = MaybeTlsStream::Plain(socket);
+        write_frame(&mut stream, kind, body).unwrap();
+        stream
+    }
+
+    fn wait_for_refused(node: &NetworkedRaftNode, least: u64) {
+        let start = Instant::now();
+        while node.admission_counts().refused < least {
+            assert!(start.elapsed() < Duration::from_secs(10), "{:?}", node.admission_counts());
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn queued_frames_are_limited_by_their_size() {
+        let mut cfg = RaftNetConfig::new(
+            1, "127.0.0.1:0", HashMap::from([(2, "127.0.0.1:1".to_string())]),
+        );
+        cfg.election_timeout_ms = 60_000;
+        cfg.max_queued_bytes = 1024 * 1024;
+        let node = NetworkedRaftNode::spawn(cfg).unwrap();
+        let send = |bytes| send_frame(&node, MSG_CLIENT_PROPOSE_REQ, &vec![b' '; bytes]);
+        let is_full = |stream: &mut MaybeTlsStream| {
+            read_propose_reply(stream).error.is_some_and(|e| e.contains("queue is full"))
+        };
+        let held = node.runtime.lock().unwrap();
+        // Two are taken by the workers and two fit into the queue.
+        let mut senders: Vec<_> = (0..12).map(|_| send(400 * 1024)).collect();
+        wait_for_refused(&node, 8);
+        drop(held);
+        let full = senders.iter_mut().map(is_full).filter(|full| *full).count();
+        assert!((8..=10).contains(&full), "{full}");
+        // The room is given back, and an empty queue takes a frame above the limit.
+        assert!(!is_full(&mut send(400 * 1024)));
+        assert!(!is_full(&mut send(2 * 1024 * 1024)));
+        node.stop();
+    }
+
+    #[test]
+    fn the_consensus_queue_holds_one_frame_for_each_reader() {
+        let mut cfg = RaftNetConfig::new(
+            1, "127.0.0.1:0", HashMap::from([(2, "127.0.0.1:1".to_string())]),
+        );
+        cfg.election_timeout_ms = 60_000;
+        let node = NetworkedRaftNode::spawn(cfg).unwrap();
+        let vote = encode_request_vote_req(&RequestVoteReq {
+            term: 1, candidate_id: 2, last_log_index: 0, last_log_term: 0,
+        });
+        // The eight consensus workers stop at this lock.
+        let held = node.runtime.lock().unwrap();
+        let mut senders: Vec<_> =
+            (0..8 + READERS + 6).map(|_| send_frame(&node, MSG_REQUEST_VOTE_REQ, &vote)).collect();
+        wait_for_refused(&node, 6);
+        drop(held);
+        let answered = senders.iter_mut().filter_map(|s| read_frame(s).ok()).count();
+        assert_eq!(answered + node.admission_counts().refused as usize, senders.len());
+        assert!((READERS..=8 + READERS).contains(&answered), "{answered}");
+        node.stop();
+    }
+
+    #[test]
+    fn a_forwarded_proposal_that_waited_too_long_is_not_started() {
+        let node =
+            NetworkedRaftNode::spawn(RaftNetConfig::new(1, "127.0.0.1:0", HashMap::new())).unwrap();
+        let start = Instant::now();
+        while !node.has_fresh_quorum() {
+            assert!(start.elapsed() < Duration::from_secs(10), "no leader");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let propose = |queued: Instant| {
+            let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (socket, _) = listener.accept().unwrap();
+            let request = Inbound::Propose(LEADER_NOOP_CMD.to_vec());
+            node.handle_incoming_rpc(MaybeTlsStream::Plain(socket), request, queued);
+            read_propose_reply(&mut MaybeTlsStream::Plain(peer))
+        };
+        let before = node.status().unwrap().commit_index;
+        let late = Instant::now().checked_sub(MAX_PROPOSAL_WAIT * 2).unwrap();
+        let reply = propose(late);
+        assert!(!reply.committed && reply.error.is_some());
+        assert_eq!(node.status().unwrap().commit_index, before);
+        assert!(propose(Instant::now()).committed);
+        assert_eq!(node.status().unwrap().commit_index, before + 1);
+        node.stop();
+    }
 
     /// The control-plane Raft runs the same `RaftNode` handlers as Multi-Raft, so its listener
     /// applies the peer-term admission ceiling: an `AppendEntries` from a roster peer at
@@ -1935,6 +2386,81 @@ mod tests {
             stop_start.elapsed()
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A control-plane leader whose log cannot be written steps down only when the other voters
+    /// are a quorum without it, and a new leader with peers does so at once when its first append
+    /// fails. A node without peers keeps its role.
+    #[test]
+    fn control_plane_leader_steps_down_when_its_log_cannot_be_written() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_raft_net_write_failure_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let io = || DbError::Io(std::io::Error::other("no space left on device"));
+        for (case, peers, acked, steps_down) in [
+            ("both", vec![2u64, 3], vec![2u64, 3], true),
+            ("one_down", vec![2, 3], vec![2], false),
+            ("two_voters", vec![2], vec![2], false),
+        ] {
+            let peers = peers.into_iter().map(|p| (p, "127.0.0.1:1".to_string())).collect();
+            let mut cfg = RaftNetConfig::new(1, "127.0.0.1:0", peers);
+            cfg.election_timeout_ms = 60_000;
+            cfg.persist_dir = Some(dir.join(case));
+            let node = NetworkedRaftNode::spawn(cfg).unwrap();
+            let log = dir.join(case).join("raft_log.bin");
+            {
+                let mut rt = node.runtime.lock().unwrap();
+                rt.node.start_election().unwrap();
+                rt.node.role = RaftRole::Leader;
+                rt.on_became_leader();
+                assert_eq!(rt.node.role, RaftRole::Leader, "{case}");
+                rt.node.commit_index = rt.node.last_log_index();
+                let last = rt.node.last_log_index();
+                for &peer in &acked {
+                    rt.peer_last_ack.insert(peer, Instant::now());
+                    rt.node.match_index.insert(peer, last);
+                }
+                assert!(!rt.retire_after_append_failure(
+                    &DbError::PayloadTooLarge("too large".into()),
+                    60_000
+                ));
+            }
+            std::fs::remove_file(&log).unwrap();
+            std::fs::create_dir(&log).unwrap();
+            let err = node
+                .propose_raw_and_wait(b"cmd".to_vec(), Duration::from_secs(2))
+                .unwrap_err();
+            assert!(matches!(err, DbError::Io(_)), "{case}: {err:?}");
+            {
+                let mut rt = node.runtime.lock().unwrap();
+                let role = if steps_down { RaftRole::Follower } else { RaftRole::Leader };
+                assert_eq!(rt.node.role, role, "{case}");
+                // A leader that cannot even append its first entry never keeps leading.
+                rt.node.role = RaftRole::Leader;
+                rt.on_became_leader();
+                assert_eq!(rt.node.role, RaftRole::Follower, "{case}");
+                assert!(!rt.retire_after_append_failure(&io(), 60_000));
+            }
+            node.stop();
+        }
+
+        let mut cfg = RaftNetConfig::new(1, "127.0.0.1:0", HashMap::new());
+        cfg.election_timeout_ms = 60_000;
+        cfg.persist_dir = Some(dir.join("alone"));
+        let node = NetworkedRaftNode::spawn(cfg).unwrap();
+        {
+            let mut rt = node.runtime.lock().unwrap();
+            let log = dir.join("alone").join("raft_log.bin");
+            let _ = std::fs::remove_file(&log);
+            std::fs::create_dir_all(&log).unwrap();
+            rt.node.role = RaftRole::Leader;
+            rt.on_became_leader();
+            assert_eq!(rt.node.role, RaftRole::Leader);
+            assert_eq!(rt.leader_noop_index, u64::MAX);
+        }
+        node.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

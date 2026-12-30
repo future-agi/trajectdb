@@ -213,6 +213,19 @@ async function main(): Promise<void> {
         assert.equal(result.rows[0].start_ns, start);
         assert.equal(result.rows[0].end_ns, start + 50n);
         assert.equal(result.rows[0].status, "ERROR");
+
+        // A new span with a start and a latency keeps that latency instead of ending "now".
+        const latencyTrace = newTraceId();
+        await writer.ingestSpan({
+          trace_id: latencyTrace,
+          name: "timed_by_latency",
+          start_ns: Date.now() * 1e6 - 60e9,
+          latency_ms: 1450,
+        });
+        const byLatency = await writer.query(
+          "SELECT duration_ms FROM spans WHERE trace_id = '" + latencyTrace + "'"
+        );
+        assert.equal(Number(byLatency.rows[0].duration_ms), 1450);
       } finally {
         writer.close();
       }

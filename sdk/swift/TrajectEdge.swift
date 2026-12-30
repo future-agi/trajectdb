@@ -1590,9 +1590,17 @@ public final class TrajectEdge: @unchecked Sendable {
         }
     }
 
-    /// Page through the fixed set of Prolly keys and their Merkle ancestors.
-    public func buildDelta(forKeys keys: [String], cursor: Int = 0) throws -> String {
-        let request: [String: Any] = ["needed_keys": keys, "cursor": cursor]
+    /// Page through a fixed set of Prolly keys. A Merkle node is sent only when the list names it,
+    /// as the full result of a reconciliation does. A partial list needs `includeAncestors`.
+    public func buildDelta(
+        forKeys keys: [String],
+        cursor: Int = 0,
+        includeAncestors: Bool = false
+    ) throws -> String {
+        var request: [String: Any] = ["needed_keys": keys, "cursor": cursor]
+        if includeAncestors {
+            request["include_ancestors"] = true
+        }
         let jsonData = try JSONSerialization.data(withJSONObject: request, options: [])
         return try withHandle { h -> String in
             let ptr: UnsafeMutablePointer<CChar>? = jsonData.withUnsafeBytes { rawBuf in

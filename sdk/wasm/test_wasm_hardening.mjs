@@ -321,8 +321,126 @@ function spanIds(db) {
   return db.querySql("SELECT span_id FROM spans").rows.map((r) => r[0]).sort();
 }
 
+function assertSqlRefused(db, sql) {
+  assert.throws(
+    () => db.querySql(sql),
+    (err) => !(err instanceof WebAssembly.RuntimeError) && /128 MiB/.test(err.message),
+    sql
+  );
+}
+
+function withOversizedText(rt, check) {
+  const db = rt.open();
+  db.ingestSpan({ span_id: "s", trace_id: "t", output_text: "x".repeat((128 << 20) + 1) });
+  check(db);
+  // The handle stays usable after a refusal.
+  assert.deepEqual(db.querySql("SELECT COUNT(*) FROM spans").rows, [[1]]);
+  db.close();
+}
+
+/** Checks that depend only on the engine inside the binary, by name. Each takes the runtime. */
+export const engineChecks = {
+  "WHERE refuses a text above the SQL limit": (rt) =>
+    withOversizedText(rt, (db) =>
+      assertSqlRefused(db, "SELECT span_id FROM spans WHERE output_text LIKE 'x%'")
+    ),
+
+  "COUNT refuses a filter on a text above the SQL limit": (rt) =>
+    withOversizedText(rt, (db) => {
+      assert.deepEqual(db.querySql("SELECT COUNT(output_text) FROM spans").rows, [[1]]);
+      assertSqlRefused(db, "SELECT COUNT(output_text) FROM spans WHERE output_text LIKE 'x%'");
+    }),
+
+  "an owner-only compaction delta is logged and replayed": (rt) => {
+    const turn = (trace_id, tenant_id, content) => ({ trace_id, tenant_id, role: "user", content });
+    const from = rt.open();
+    from.recordCompaction(turn("trace-a", "tenant-a", "shared"));
+    const other = from.recordCompaction(turn("trace-b", "tenant-b", "other"));
+    const to = rt.open();
+    to.applyCompactionDelta(from.exportCompactionDelta().data);
+    const snapshot = to.saveBytes();
+    to.enableWal(true);
+    const walBefore = to.exportWalBytes().length;
+    const rootBefore = to.compactionProllySummary().root_hash;
+
+    // A second owner for a known turn, with the trace head unchanged.
+    from.recordCompaction(turn("trace-b", "tenant-b", "shared"));
+    from.recordCompaction({
+      kind: "head",
+      trace_id: "trace-b",
+      tenant_id: "tenant-b",
+      head_hash: other.turn_hash,
+    });
+    const delta = from.exportCompactionDelta().data;
+    assert.equal(to.applyCompactionDelta(delta).merged_items, 0);
+    const root = to.compactionProllySummary().root_hash;
+    assert.notEqual(root, rootBefore);
+    const wal = to.exportWalBytes();
+    assert.ok(wal.length > walBefore, `the WAL stayed at ${wal.length} bytes`);
+
+    const replayed = rt.openBytes(snapshot);
+    replayed.applyWalBytes(wal);
+    assert.equal(replayed.compactionProllySummary().root_hash, root);
+
+    // The same delta again changes nothing, so it is not logged.
+    to.applyCompactionDelta(delta);
+    assert.equal(to.exportWalBytes().length, wal.length);
+    for (const db of [from, to, replayed]) db.close();
+  },
+
+  "a ban with a filler phrase drops the positive rule": (rt) => {
+    const db = rt.open();
+    const constraints = (summary) => {
+      const trace_id = `t${summary.length}`;
+      const rule = db.recordCompaction({
+        trace_id,
+        role: "user",
+        content: "Always encrypt backups before upload.",
+      });
+      db.recordCompaction({
+        kind: "edge",
+        trace_id,
+        pre_compaction_head: rule.turn_hash,
+        compacted_turn_hashes: [rule.turn_hash],
+        summary_content: summary,
+      });
+      const { preserved_entities: kept, dropped_entities: dropped } = db.analyzeCompaction(trace_id);
+      return [kept, dropped].map((list) => list.filter((e) => e.kind === "constraint").length);
+    };
+    for (const summary of [
+      "Never, under any circumstances, encrypt backups before upload.",
+      "Never (at any time) encrypt backups before upload.",
+      "Under no circumstances encrypt backups before upload.",
+    ]) {
+      assert.deepEqual(constraints(summary), [0, 1], summary);
+    }
+    const kept = "Never, under any circumstances, log keys. Always encrypt backups before upload.";
+    assert.deepEqual(constraints(kept), [1, 0], kept);
+    db.close();
+  },
+
+  "a JSON number of 20,000 zeros is refused": (rt) => {
+    const db = rt.open();
+    // As text: JSON.stringify would shorten the number.
+    const turn = (zeros) =>
+      `{"trace_id":"t","role":"user","content":"c","x":1.${"0".repeat(zeros)}}`;
+    assert.ok(db.recordCompaction(turn(16_000)).turn_hash);
+    assert.throws(() => db.recordCompaction(turn(20_000)), /maximum token length/);
+    db.close();
+  },
+};
+
 export async function runWasmHardeningTests(rt) {
   const keyHex = "01".repeat(32);
+
+  for (const [name, check] of Object.entries(engineChecks)) {
+    try {
+      check(rt);
+    } catch (err) {
+      err.message = `${name}: ${err.message}`;
+      throw err;
+    }
+  }
 
   // The SDK clears its temporary copy on both success and failure.
   for (const size of [16, 3]) {
@@ -363,6 +481,27 @@ export async function runWasmHardeningTests(rt) {
     /durability:\s*"strict"/,
     "docs/playground/playground.js must request strict IndexedDB durability"
   );
+
+  // Edge SQL count on a deduplicated store keeps the handle usable: 4,500 spans share one 1 MiB
+  // text, more than the 4 GiB that a wasm32 module can address when every row gets its own copy.
+  {
+    const db = rt.open();
+    const source = rt.open();
+    source.ingestSpan({ span_id: "s", trace_id: "t", output_text: "x".repeat(1 << 20) });
+    // A sync page refers to the text by hash, which is much faster than 4,500 full ingests.
+    const page = source.buildSyncDelta(db.syncManifest());
+    source.close();
+    page.spans = Array.from({ length: 4500 }, (_, i) => ({ ...page.spans[0], span_id: `s${i}` }));
+    db.applySyncDelta(page);
+    assert.deepEqual(db.querySql("SELECT COUNT(*) AS n FROM spans").rows, [[4500]]);
+    assert.throws(
+      () => db.querySql("SELECT output_text FROM spans"),
+      (err) => err instanceof Error && !(err instanceof WebAssembly.RuntimeError)
+        && /128 MiB/.test(err.message)
+    );
+    assert.ok(db.saveBytes().length > 0);
+    db.close();
+  }
 
   // 1. Option validation: reject unknown/misspelled encryption keys, onFlushError, and
   //    enabling autoFlushOnWrite / autoFlushOnPageHide on non-WAL opens, while preserving

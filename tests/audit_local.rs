@@ -456,7 +456,7 @@ fn http_migration_record_and_rollback_wait_for_the_ledger() {
         .audit_logger()
         .query_logs(10_000, Some("mutation.intent"))
         .unwrap();
-    for resource in ["migration.record:0001", "migration.rollback:0001"] {
+    for resource in ["migration.record", "migration.rollback"] {
         assert!(
             intents
                 .iter()
@@ -465,6 +465,78 @@ fn http_migration_record_and_rollback_wait_for_the_ledger() {
         );
     }
     assert_verify_endpoint_valid(&db);
+}
+
+/// The version of a migration is text of the caller. However long it is, and whatever it looks
+/// like, no `mutation.intent` record holds any of it, with PII redaction on or off: a migration
+/// that is recorded, rolled back or cleared over HTTP, or applied from a local directory, is
+/// recorded under a fixed name.
+#[test]
+fn migration_intents_never_hold_the_version() {
+    const RECORD: &str = "/api/v1/admin/migrations/record";
+    const ROLLBACK: &str = "/api/v1/admin/migrations/rollback";
+    // The shape of an access key, a password setting, an email address and an identity number,
+    // put together here so that the source holds none of them.
+    let shaped = [
+        format!("{}{}", ["AK", "IA"].concat(), "Z".repeat(16)),
+        [["pass", "word"].concat(), "placeholder".into()].join("="),
+        ["first.last", "mail.invalid"].join("@"),
+        ["123", "45", "6789"].join("-"),
+    ];
+    let root = Temp::new();
+    for enable_pii_redaction in [false, true] {
+        let name = if enable_pii_redaction { "filtered" } else { "plain" };
+        let mut config = DbConfig::new(root.0.join(name));
+        config.api_keys = vec![SINK_ADMIN_KEY.into()];
+        config.enable_pii_redaction = enable_pii_redaction;
+        let db = TrajectDb::open(config).unwrap();
+        let intents = || {
+            db.audit_logger().query_logs(10_000, Some("mutation.intent")).unwrap()
+        };
+
+        let long = "9".repeat(100_000);
+        for version in shaped.iter().chain([&long]) {
+            let shown = &version[..version.len().min(30)];
+            for (path, extra, operation) in [
+                (RECORD, r#","name":"probe","statements":["SELECT 1"]"#, "migration.record"),
+                (ROLLBACK, r#","clear_progress":true"#, "migration.clear_progress"),
+                (ROLLBACK, "", "migration.rollback"),
+            ] {
+                let before = intents().len();
+                let body = format!(r#"{{"version":"{version}"{extra}}}"#);
+                let (status, reply) = admin_request(&db, "POST", path, &body);
+                let reply = &reply[..reply.len().min(200)];
+                assert!((200..300).contains(&status), "{operation} {shown}: {status} {reply}");
+                let recorded = intents();
+                assert_eq!(recorded.len(), before + 1, "{operation} {shown}");
+                let intent = recorded.last().unwrap();
+                assert_eq!((intent.resource.as_str(), intent.outcome.as_str()), (operation, "requested"));
+            }
+        }
+
+        // The version of a local migration is its file name, so the file system limits it.
+        let files = root.0.join(format!("{name}-migrations"));
+        fs::create_dir_all(&files).unwrap();
+        let longest = "9".repeat(250);
+        for version in shaped.iter().chain([&longest]) {
+            fs::write(files.join(format!("{version}.sql")), "SELECT 1;").unwrap();
+        }
+        let before = intents().len();
+        let applied = db.apply_migrations_dir(&files, None).unwrap();
+        assert_eq!(applied.len(), shaped.len() + 1);
+        assert!(applied.iter().any(|m| m.version == longest));
+        let recorded = intents();
+        assert_eq!(recorded.len(), before + applied.len());
+        assert!(recorded[before..].iter().all(|e| e.resource == "migration.apply"));
+
+        for intent in intents() {
+            assert!(intent.resource.len() <= 256, "{} bytes", intent.resource.len());
+            for part in shaped.iter().map(String::as_str).chain(["99999999"]) {
+                assert!(!intent.resource.contains(part), "{}", intent.resource);
+            }
+        }
+        assert_verify_endpoint_valid(&db);
+    }
 }
 
 /// With PII redaction on, the SQL previews in the audit ledger, `query_log` and `SHOW PROCESSES`

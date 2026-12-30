@@ -541,3 +541,247 @@ fn group_by_attr_min_max_tie_breaking_spill_parity_cdc_and_string_budget() {
         assert_eq!(res.rows[799][1], JsonValue::String(expected_last));
     }
 }
+
+#[test]
+fn aggregate_payload_budget_tracks_live_groups_and_limit_winners() {
+    use trajectdb::query::executor::{QueryExecutionContext, execute_statement_with_ctx};
+    use trajectdb::query::parser::parse_query;
+    use trajectdb::DbError;
+
+    let dir = DirGuard(temp_dir("payloads"));
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    let prompt = |id| format!("input-{id:03}-{}", "p".repeat(32 * 1024));
+    let response = |id| format!("output-{id:03}-{}", "r".repeat(32 * 1024));
+    db.ingest_spans((1..=128u64).map(|id| {
+        let mut sp = Span {
+            trace_id: TraceId(u128::from(id).to_be_bytes()),
+            span_id: SpanId(id.to_be_bytes()),
+            start_ns: 1_790_000_000_000_000_000 + id,
+            end_ns: 1_790_000_000_000_000_500 + id,
+            output_text: response(id),
+            ..Span::default()
+        };
+        sp.attributes.insert("input".into(), JsonValue::String(prompt(id)));
+        sp
+    }).collect()).unwrap();
+    for flushed in [false, true] {
+        if flushed {
+            db.flush().unwrap();
+        }
+        let run = |sql: &str, cancelled: bool| {
+            let qc = QueryExecutionContext::new(None, 1024 * 1024, None);
+            qc.cancel.store(cancelled, Ordering::Relaxed);
+            let result = execute_statement_with_ctx(&db, parse_query(sql).unwrap(), None, "", &qc);
+            if result.is_ok() {
+                assert_eq!(qc.exec_stats.vectorized_span_aggs(), 1);
+            }
+            (result, qc.used_bytes.load(Ordering::Relaxed))
+        };
+        for sql in [
+            "SELECT trace_id, any(input) AS p FROM spans GROUP BY trace_id HAVING length(any(input)) > 0",
+            "SELECT trace_id, anyLast(output) AS o FROM spans GROUP BY trace_id ORDER BY o LIMIT 1",
+            "SELECT trace_id, any(input) AS p FROM spans GROUP BY trace_id",
+        ] {
+            let (result, used) = run(sql, false);
+            assert!(matches!(result, Err(DbError::ResourceExhausted(_))), "{sql}, flushed={flushed}: {:?}", result.as_ref().map(|r| r.rows.len()));
+            assert_eq!(used, 0, "{sql}, flushed={flushed}");
+        }
+        let sql = "SELECT trace_id, any(input), anyLast(output), anyLast(input) FROM spans GROUP BY trace_id ORDER BY trace_id LIMIT 1";
+        let (result, used) = run(sql, false);
+        let rows = result.unwrap().rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][1], JsonValue::String(prompt(1)));
+        assert_eq!(rows[0][2], JsonValue::String(response(1)));
+        assert_eq!(rows[0][3], rows[0][1]);
+        assert_eq!(used, 0);
+        assert!(matches!(run(sql, true).0, Err(DbError::QueryCancelled(_))));
+    }
+}
+
+/// Each path of the vectorized aggregation charges groups, keys, segment buffers and samples in
+/// amounts of its own. Whatever it charged, it returns, and never bytes that the query around it
+/// holds. Checked for finished queries and for ones that stop at any point of the budget.
+#[test]
+fn vectorized_aggregation_returns_exactly_what_it_reserved() {
+    use trajectdb::DbError;
+    use trajectdb::query::executor::{QueryExecutionContext, execute_statement_with_ctx};
+    use trajectdb::query::parser::parse_query;
+
+    const HELD: usize = 4096 + 7;
+    let dir = DirGuard(temp_dir("exact_release"));
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    let ingest = |part: u64| {
+        let spans = (0..600u64).map(|i| {
+            let id = part * 600 + i;
+            let start_ns = 1_790_000_000_000_000_000 + id * 60_000_000_000;
+            let mut sp = Span {
+                trace_id: TraceId(u128::from(id / 3 + 1).to_be_bytes()),
+                span_id: SpanId((id + 1).to_be_bytes()),
+                name: format!("name-{}", i % 40),
+                model: format!("model-{}", i % 7),
+                start_ns,
+                end_ns: start_ns + 1_000_000 * (i % 50 + 1),
+                input_tokens: i % 90,
+                output_text: format!("answer {id}"),
+                ..Span::default()
+            };
+            sp.attributes.insert("input".into(), JsonValue::String(format!("question {id}")));
+            if i % 4 != 0 {
+                sp.attributes.insert("tier".into(), JsonValue::Int((i % 5) as i64));
+                sp.attributes.insert("label".into(), JsonValue::String(format!("label-{}", i % 60)));
+            }
+            sp
+        });
+        db.ingest_spans(spans.collect()).unwrap();
+    };
+    let aggregations = [
+        "SELECT trace_id AS g, count() AS c FROM spans GROUP BY trace_id",
+        "SELECT trace_id AS g, any(input) AS c FROM spans GROUP BY trace_id",
+        "SELECT trace_id AS g, anyLast(output) AS c FROM spans GROUP BY trace_id ORDER BY c LIMIT 3",
+        "SELECT model AS g, count() AS c FROM spans GROUP BY model",
+        "SELECT model AS g, any(input) AS c FROM spans GROUP BY model",
+        "SELECT model AS g, uniqExact(trace_id) AS c FROM spans GROUP BY model",
+        "SELECT name AS g, count(DISTINCT span_id) AS c FROM spans WHERE input_tokens > 3 GROUP BY name",
+        "SELECT name AS g, quantileExact(0.5)(duration_ms) AS c FROM spans GROUP BY name",
+        "SELECT toStartOfHour(start_time) AS g, count() AS c FROM spans GROUP BY g",
+        "SELECT toStartOfHour(start_time) AS g, any(output) AS c FROM spans GROUP BY g",
+        "SELECT attributes.tier AS g, count() AS c FROM spans GROUP BY attributes.tier",
+        "SELECT attributes.tier AS g, max(attributes.label) AS c FROM spans GROUP BY attributes.tier",
+        "SELECT attributes.label AS g, uniqExact(model) AS c FROM spans GROUP BY attributes.label",
+        "SELECT model AS g, name, min(attributes.label) AS c FROM spans GROUP BY model, name",
+        "SELECT 1 AS g, uniqExact(span_id) AS c, median(duration_ms) FROM spans",
+        "SELECT model AS g, hex(model) AS c FROM spans GROUP BY model",
+        "SELECT trace_id AS g, count() AS c FROM spans GROUP BY trace_id ORDER BY hex(trace_id) LIMIT 5",
+    ];
+    db.query("CREATE TABLE wide (n Int64, pad String) ENGINE = MergeTree ORDER BY n").unwrap();
+    let wide = (0..500).map(|n| {
+        let pad = JsonValue::String("x".repeat(200));
+        [("n".to_string(), JsonValue::Int(n)), ("pad".to_string(), pad)].into()
+    });
+    db.custom_tables().insert_rows("wide", wide.collect()).unwrap();
+    // These rows are charged while the aggregation inside the query runs.
+    let outer = "WITH held AS (SELECT n, pad FROM wide)";
+    let nested = [
+        format!("{outer} SELECT count(), max(length(pad)) FROM held WHERE n < (SELECT count() FROM ({{}}) a)"),
+        format!("{outer}, a AS ({{}}) SELECT count(), max(length(pad)) FROM held WHERE n < (SELECT count() FROM a)"),
+    ];
+    let execute = |sql: &str, limit: usize| {
+        let qc = QueryExecutionContext::new(None, limit, None);
+        qc.reserve_memory(HELD).unwrap();
+        let result = execute_statement_with_ctx(&db, parse_query(sql).unwrap(), None, "", &qc);
+        (result, qc.used_bytes.load(Ordering::Relaxed), qc.exec_stats.vectorized_span_aggs())
+    };
+    let run = |sql: &str, limit: usize| {
+        let (result, used, vectorized) = execute(sql, limit);
+        assert_eq!(used, HELD, "limit {limit}: {sql}");
+        if result.is_ok() {
+            assert_eq!(vectorized, 1, "{sql}");
+        }
+        result
+    };
+    // Unflushed rows, one segment, then two segments with rows in memory.
+    for part in 0..3 {
+        ingest(part);
+        for aggregation in aggregations {
+            let mut statements = vec![aggregation.to_string()];
+            statements.extend(nested.iter().map(|sql| sql.replace("{}", aggregation)));
+            for sql in statements {
+                let rows = run(&sql, 256 << 20).unwrap_or_else(|e| panic!("{sql}: {e:?}")).rows;
+                assert!(!rows.is_empty(), "{sql}");
+                let mut refused = 0;
+                for limit in (6..=20).map(|shift| HELD + (1usize << shift)) {
+                    match run(&sql, limit) {
+                        Ok(result) => assert_eq!(result.rows.len(), rows.len(), "{sql}"),
+                        Err(DbError::ResourceExhausted(_)) => refused += 1,
+                        Err(e) => panic!("limit {limit}: {sql}: {e:?}"),
+                    }
+                }
+                assert!(refused > 0, "no limit stopped {sql}");
+            }
+        }
+        // A search keeps its hits until the query ends. The aggregation works on copies of them,
+        // here one for WHERE and one for the condition, and returns those.
+        let search = "SELECT model, count(), countIf(MATCHES 'answer') FROM spans WHERE MATCHES 'answer' GROUP BY model";
+        let (result, used, vectorized) = execute(search, 256 << 20);
+        let hits: i64 = result.unwrap().rows.iter().map(|row| row[1].as_i64().unwrap()).sum();
+        assert_eq!((hits as usize, vectorized), ((part as usize + 1) * 600, 1));
+        assert_eq!(used, HELD + hits as usize * 64);
+        // A join keeps the charge of its output rows until the query ends. It is the same whether
+        // the joined rows come from the aggregation or from a table that holds its result.
+        for (i, aggregation) in aggregations.into_iter().enumerate().filter(|(i, _)| [0, 3, 4, 8].contains(i)) {
+            let copy = format!("copy_{part}_{i}");
+            db.query(&format!("CREATE TABLE {copy} (g String, c String) ENGINE = MergeTree ORDER BY g")).unwrap();
+            let text = |v: &JsonValue| match v {
+                JsonValue::String(s) => JsonValue::String(s.clone()),
+                other => JsonValue::String(other.to_canonical_string()),
+            };
+            let rows = db.query(aggregation).unwrap().rows;
+            let rows = rows.iter().map(|row| {
+                [("g".to_string(), text(&row[0])), ("c".to_string(), text(&row[1]))].into()
+            });
+            db.custom_tables().insert_rows(&copy, rows.collect()).unwrap();
+            let join = |source: &str| {
+                let sql = format!(
+                    "{outer} SELECT count(), max(length(h.pad)) FROM held h CROSS JOIN \
+                     (SELECT toString(g) AS g, toString(c) AS c FROM ({source}) x) a WHERE h.n < 20"
+                );
+                let (result, used, vectorized) = execute(&sql, 256 << 20);
+                (result.unwrap().rows, used, vectorized)
+            };
+            let (rows, used, vectorized) = join(aggregation);
+            assert_eq!(vectorized, 1);
+            assert_eq!((rows, used, 0), join(&format!("SELECT g, c FROM {copy}")), "{aggregation}");
+        }
+        if part < 2 {
+            db.flush().unwrap();
+        }
+    }
+}
+
+#[test]
+fn vectorized_join_governs_live_duplicate_key_probes() {
+    use std::time::{Duration, Instant};
+    use trajectdb::query::executor::{QueryExecutionContext, execute_statement_with_ctx};
+    use trajectdb::query::parser::parse_query;
+    use trajectdb::DbError;
+
+    let dir = DirGuard(temp_dir("join_limits"));
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    cfg.max_query_ms = Some(10_000);
+    let db = TrajectDb::open(cfg).unwrap();
+    for (table, value) in [("lhs", "v"), ("rhs", "w")] {
+        db.query(&format!("CREATE TABLE {table} (k Int64, {value} Int64) ENGINE = MergeTree ORDER BY k")).unwrap();
+        let rows = (0..65536).map(|i| {
+            [(String::from("k"), JsonValue::Int(1)), (value.to_string(), JsonValue::Int(i))].into()
+        }).collect();
+        db.custom_tables().insert_rows_bulk_no_wal(table, rows).unwrap();
+        db.custom_tables().flush_table(table).unwrap();
+    }
+    let sql = "SELECT a.v, count(), sum(b.w) FROM lhs a INNER JOIN rhs b ON a.k=b.k GROUP BY a.v";
+    let qc = QueryExecutionContext::new(Some(500), 16 << 20, None);
+    let start = Instant::now();
+    let result = execute_statement_with_ctx(&db, parse_query(sql).unwrap(), None, "", &qc);
+    assert!(matches!(result, Err(DbError::ResourceExhausted(_) | DbError::Timeout(_))), "{:?}", result.as_ref().map(|r| r.rows.len()));
+    assert!(start.elapsed() < Duration::from_secs(5));
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| db.query(sql));
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(4) && !worker.is_finished() {
+            let active = db.query("SHOW PROCESSLIST").unwrap();
+            if let Some(id) = active.rows.iter().find_map(|row| {
+                if row.get(2)?.as_str()?.contains("FROM lhs a") { row.first()?.as_str() } else { None }
+            }) {
+                db.query(&format!("KILL QUERY '{id}'")).unwrap();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        assert!(matches!(worker.join().unwrap(), Err(DbError::QueryCancelled(_))));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    });
+}

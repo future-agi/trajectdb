@@ -3447,8 +3447,10 @@ fn test_2pc_replay_consistency_with_truncate_and_hold_carry() {
             .spawn()
             .expect("spawn probe 1a worker");
 
+        // The slot is active once the initial copy has ended. A table that is truncated before that
+        // is copied after its TRUNCATE, which the stream then does not apply.
         let slot_dl = Instant::now() + Duration::from_secs(15);
-        while pg.psql("SELECT two_phase FROM pg_replication_slots WHERE slot_name = 'slot_p1a';")
+        while pg.psql("SELECT two_phase AND active FROM pg_replication_slots WHERE slot_name = 'slot_p1a';")
             != "t"
         {
             assert!(Instant::now() < slot_dl, "slot_p1a did not appear");
@@ -3572,7 +3574,7 @@ fn test_2pc_replay_consistency_with_truncate_and_hold_carry() {
             .expect("spawn probe 1b2 worker");
 
         let slot_dl = Instant::now() + Duration::from_secs(15);
-        while pg.psql("SELECT two_phase FROM pg_replication_slots WHERE slot_name = 'slot_p1b2';")
+        while pg.psql("SELECT two_phase AND active FROM pg_replication_slots WHERE slot_name = 'slot_p1b2';")
             != "t"
         {
             assert!(Instant::now() < slot_dl, "slot_p1b2 did not appear");

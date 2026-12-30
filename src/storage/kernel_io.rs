@@ -599,10 +599,43 @@ pub fn open_file_for_sync(path: impl AsRef<std::path::Path>) -> io::Result<File>
     }
 }
 
+/// Shorten the existing file `path` to `len` bytes and sync it. Used to take back a failed append.
+///
+/// This opens the file again with write access, because Windows cannot shorten a file through a
+/// handle that may only append.
+pub fn truncate_and_sync(path: impl AsRef<std::path::Path>, len: u64) -> io::Result<()> {
+    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+    file.set_len(len)?;
+    file.sync_data()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn truncate_and_sync_takes_back_an_append_while_the_append_handle_is_open() {
+        let path = std::env::temp_dir().join(format!(
+            "trajectdb_truncate_and_sync_{}.bin",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let missing = truncate_and_sync(&path, 0).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        assert!(!path.exists(), "a missing file is not created");
+
+        std::fs::write(&path, b"kept").unwrap();
+        let mut appender = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        appender.write_all(b"torn").unwrap();
+        truncate_and_sync(&path, 4).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"kept");
+
+        appender.write_all(b"next").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"keptnext");
+        drop(appender);
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn test_mmap_region_and_batch_pread_and_kernel_hints() {

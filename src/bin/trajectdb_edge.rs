@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 use std::process;
 use std::time::Instant;
@@ -15,7 +15,7 @@ use std::time::Instant;
 use trajectdb::codec::base64::hex_encode;
 use trajectdb::codec::json::{self, JsonValue};
 use trajectdb::crypto::xchacha20;
-use trajectdb::edge::{EdgeSpan, EdgeSpanMeta, TrajectEdgeDb};
+use trajectdb::edge::{EdgeSpan, EdgeSpanMeta, MAX_EDGE_SNAPSHOT_BYTES, TrajectEdgeDb};
 use trajectdb::edge_abi::edge_stats_to_json;
 use trajectdb::edge_compaction::EdgeCompactionRecord;
 
@@ -291,6 +291,93 @@ fn open_existing(path: &str, enc_key: Option<&[u8; 32]>) -> Result<TrajectEdgeDb
     } else {
         TrajectEdgeDb::open_file(path).map_err(|e| format!("failed to open '{path}': {e}"))
     }
+}
+
+type NdjsonInput = BufReader<Box<dyn Read>>;
+
+fn open_ndjson_input(path: &str) -> Result<NdjsonInput, String> {
+    let input: Box<dyn Read> = if path == "-" {
+        Box::new(io::stdin().lock())
+    } else {
+        Box::new(fs::File::open(path).map_err(|e| format!("failed to read '{path}': {e}"))?)
+    };
+    // Larger than the buffer of stdin, so that no input waits there unseen.
+    Ok(BufReader::with_capacity(1 << 20, input))
+}
+
+/// Read one line without its line end into `buf`. Returns `None` at the end of the input.
+fn read_ndjson_line<'a>(
+    reader: &mut impl BufRead,
+    buf: &'a mut Vec<u8>,
+    line_no: usize,
+    limit: usize,
+) -> Result<Option<&'a str>, String> {
+    buf.clear();
+    let read = reader
+        .take(limit as u64 + 1)
+        .read_until(b'\n', buf)
+        .map_err(|e| format!("read error at line {line_no}: {e}"))?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+    }
+    if buf.len() > limit {
+        return Err(format!("line {line_no} exceeds {limit} bytes"));
+    }
+    std::str::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| format!("line {line_no} is not valid UTF-8: {e}"))
+}
+
+/// Read the whole input of an import without `--wal`.
+fn read_ndjson_input(
+    reader: &mut impl BufRead,
+    line_limit: usize,
+    total_limit: usize,
+) -> Result<String, String> {
+    let mut content = String::new();
+    let mut buf = Vec::new();
+    let mut line_no = 1;
+    while let Some(line) = read_ndjson_line(reader, &mut buf, line_no, line_limit)? {
+        // Include each appended newline in the aggregate input cap.
+        if content
+            .len()
+            .saturating_add(line.len())
+            .saturating_add(1)
+            > total_limit
+        {
+            return Err(format!(
+                "input exceeds {total_limit} bytes; use --wal to ingest a larger input"
+            ));
+        }
+        content.push_str(line);
+        content.push('\n');
+        line_no += 1;
+    }
+    Ok(content)
+}
+
+/// Store each input line as it arrives. Whenever the next line has not arrived yet, and at least
+/// every 1,000 lines, the WAL is synced. `stored` counts the spans, also when an error is returned.
+fn stream_ndjson_to_wal(
+    db: &mut TrajectEdgeDb,
+    reader: &mut NdjsonInput,
+    stored: &mut usize,
+) -> Result<(), String> {
+    let mut buf = Vec::new();
+    let mut line_no = 1;
+    while let Some(line) = read_ndjson_line(reader, &mut buf, line_no, MAX_EDGE_SNAPSHOT_BYTES)? {
+        *stored += db
+            .import_spans_ndjson(line)
+            .map_err(|e| format!("line {line_no}: {e}"))?;
+        if line_no % 1_000 == 0 || !reader.buffer().contains(&b'\n') {
+            db.sync_wal().map_err(|e| format!("wal sync error: {e}"))?;
+        }
+        line_no += 1;
+    }
+    Ok(())
 }
 
 fn run_benchmark(turns: usize, num_vectors: usize, dim: usize) {
@@ -660,6 +747,10 @@ fn run_cli(args: &[String], enc_key: Option<&[u8; 32]>, used_stdin_key: bool) ->
             0
         }
         "open" => {
+            if !(args.len() == 3 || args.len() == 4) {
+                eprintln!("usage: trajectdb-edge open [--wal] <file.tedge>");
+                return 1;
+            }
             let (use_wal, path_arg) = match (args.get(2).map(String::as_str), args.get(3).map(String::as_str)) {
                 (Some("--wal"), Some(p)) => (true, p),
                 (Some(p), Some("--wal")) => (true, p),
@@ -685,7 +776,7 @@ fn run_cli(args: &[String], enc_key: Option<&[u8; 32]>, used_stdin_key: bool) ->
             }
         }
         "stats" | "info" => {
-            if args.len() < 3 {
+            if args.len() != 3 {
                 eprintln!("usage: trajectdb-edge stats|info <file.tedge>");
                 return 1;
             }
@@ -712,9 +803,28 @@ fn run_cli(args: &[String], enc_key: Option<&[u8; 32]>, used_stdin_key: bool) ->
             }
         }
         "checkpoint" => {
-            if args.len() < 3 {
+            if args.len() != 3 {
                 eprintln!("usage: trajectdb-edge checkpoint <file.tedge>");
                 return 1;
+            }
+            // A persistent open creates a missing database, so a mistyped path would look like
+            // a successful checkpoint.
+            let snapshot = Path::new(&args[2]);
+            match snapshot.try_exists().and_then(|found| {
+                Ok(found || TrajectEdgeDb::wal_path_for(snapshot).try_exists()?)
+            }) {
+                Ok(true) => {}
+                Ok(false) => {
+                    eprintln!(
+                        "error opening '{}': no such database (neither the .tedge file nor its .wal exists)",
+                        args[2]
+                    );
+                    return 1;
+                }
+                Err(e) => {
+                    eprintln!("error opening '{}': {e}", args[2]);
+                    return 1;
+                }
             }
             let open_res = match enc_key {
                 Some(k) => TrajectEdgeDb::open_persistent_encrypted(&args[2], *k),
@@ -748,7 +858,7 @@ fn run_cli(args: &[String], enc_key: Option<&[u8; 32]>, used_stdin_key: bool) ->
             }
         }
         "sync-manifest" => {
-            if args.len() < 3 {
+            if args.len() != 3 {
                 eprintln!("usage: trajectdb-edge sync-manifest <file.tedge>");
                 return 1;
             }
@@ -764,7 +874,7 @@ fn run_cli(args: &[String], enc_key: Option<&[u8; 32]>, used_stdin_key: bool) ->
             }
         }
         "prolly-summary" => {
-            if args.len() < 3 {
+            if args.len() != 3 {
                 eprintln!("usage: trajectdb-edge prolly-summary <file.tedge>");
                 return 1;
             }
@@ -780,7 +890,7 @@ fn run_cli(args: &[String], enc_key: Option<&[u8; 32]>, used_stdin_key: bool) ->
             }
         }
         "query" => {
-            if args.len() < 4 {
+            if args.len() != 4 {
                 eprintln!("usage: trajectdb-edge query <file.tedge> \"<SQL>\"");
                 return 1;
             }
@@ -819,6 +929,10 @@ fn run_cli(args: &[String], enc_key: Option<&[u8; 32]>, used_stdin_key: bool) ->
             for a in &args[2..] {
                 if a == "--wal" {
                     use_wal = true;
+                } else if a.starts_with('-') && a != "-" {
+                    eprintln!("error: unknown option {a}");
+                    eprintln!("usage: trajectdb-edge ingest-ndjson [--wal] <file.tedge> <input.ndjson | ->");
+                    return 1;
                 } else {
                     positional.push(a.as_str());
                 }
@@ -827,14 +941,44 @@ fn run_cli(args: &[String], enc_key: Option<&[u8; 32]>, used_stdin_key: bool) ->
                 eprintln!("usage: trajectdb-edge ingest-ndjson [--wal] <file.tedge> <input.ndjson | ->");
                 return 1;
             }
+            if positional.len() > 2 {
+                eprintln!("error: ingest-ndjson takes one input file, unexpected argument {}", positional[2]);
+                eprintln!("usage: trajectdb-edge ingest-ndjson [--wal] <file.tedge> <input.ndjson | ->");
+                return 1;
+            }
             let db_path = positional[0];
             let input_path = positional[1];
+            if db_path == "-" {
+                eprintln!("error: database path cannot be '-'");
+                eprintln!("usage: trajectdb-edge ingest-ndjson [--wal] <file.tedge> <input.ndjson | ->");
+                return 1;
+            }
             if input_path == "-" && used_stdin_key {
                 eprintln!(
                     "error: cannot read both encryption key (--encryption-key-stdin) and NDJSON ('-') from stdin; use --encryption-key-file"
                 );
                 return 1;
             }
+            // Open the input first, so that a missing file does not create an empty database.
+            let mut input = match open_ndjson_input(input_path) {
+                Ok(input) => input,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            };
+            // Without --wal the database is opened only after the whole input was read.
+            let content = if use_wal {
+                String::new()
+            } else {
+                match read_ndjson_input(&mut input, MAX_EDGE_SNAPSHOT_BYTES, MAX_EDGE_SNAPSHOT_BYTES) {
+                    Ok(content) => content,
+                    Err(e) => {
+                        eprintln!("ingest error: {e}");
+                        return 1;
+                    }
+                }
+            };
             let mut db = match load_or_create(db_path, use_wal, enc_key) {
                 Ok(d) => d,
                 Err(e) => {
@@ -842,29 +986,29 @@ fn run_cli(args: &[String], enc_key: Option<&[u8; 32]>, used_stdin_key: bool) ->
                     return 1;
                 }
             };
-            let content = if input_path == "-" {
-                let mut buf = String::new();
-                if let Err(e) = io::stdin().read_to_string(&mut buf) {
-                    eprintln!("stdin read error: {e}");
-                    return 1;
-                }
-                buf
-            } else {
-                match fs::read_to_string(input_path) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("failed to read '{input_path}': {e}");
-                        return 1;
+            let imported = if use_wal {
+                let mut stored = 0;
+                let streamed = stream_ndjson_to_wal(&mut db, &mut input, &mut stored);
+                match (streamed, db.sync_wal()) {
+                    (Ok(()), Ok(())) => Ok(stored),
+                    (Err(e), Ok(())) => {
+                        Err(format!("{e} ({stored} spans were stored before the error)"))
+                    }
+                    (streamed, Err(sync)) => {
+                        let first = streamed.err().map(|e| format!("{e}; ")).unwrap_or_default();
+                        Err(format!(
+                            "{first}wal sync error: {sync} ({stored} spans were written, but may not survive a power loss)"
+                        ))
                     }
                 }
+            } else {
+                // An existing WAL file must not receive the lines before a bad one.
+                db.enable_wal(false);
+                db.import_spans_ndjson(&content).map_err(|e| e.to_string())
             };
-            match db.import_spans_ndjson(&content) {
+            match imported {
                 Ok(count) => {
                     if use_wal {
-                        if let Err(e) = db.sync_wal() {
-                            eprintln!("wal sync error: {e}");
-                            return 1;
-                        }
                         let mut m = BTreeMap::new();
                         m.insert("ingested".into(), JsonValue::Int(count as i64));
                         m.insert("encrypted".into(), JsonValue::Bool(db.is_encrypted()));
@@ -876,7 +1020,12 @@ fn run_cli(args: &[String], enc_key: Option<&[u8; 32]>, used_stdin_key: bool) ->
                         println!("{}", JsonValue::Object(m).to_canonical_string());
                         0
                     } else {
-                        match db.save_file(db_path) {
+                        let saved = if db.wal_stats().persistent_file {
+                            db.checkpoint().map(|report| report.snapshot_bytes)
+                        } else {
+                            db.save_file(db_path)
+                        };
+                        match saved {
                             Ok(written) => {
                                 let mut m = BTreeMap::new();
                                 m.insert("ingested".into(), JsonValue::Int(count as i64));
@@ -903,7 +1052,7 @@ fn run_cli(args: &[String], enc_key: Option<&[u8; 32]>, used_stdin_key: bool) ->
             }
         }
         "export-ndjson" | "export" => {
-            if args.len() < 3 {
+            if !(args.len() == 3 || args.len() == 4) {
                 eprintln!("usage: trajectdb-edge export-ndjson|export <file.tedge> [output.ndjson]");
                 return 1;
             }
@@ -960,5 +1109,48 @@ fn run_cli(args: &[String], enc_key: Option<&[u8; 32]>, used_stdin_key: bool) ->
             print_usage();
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ndjson_line_reader_refuses_a_line_over_the_limit() {
+        let input = format!("{{}}\n{}\n", "x".repeat(17));
+        let mut reader = input.as_bytes();
+        let mut line = Vec::new();
+        assert_eq!(read_ndjson_line(&mut reader, &mut line, 1, 16).unwrap(), Some("{}"));
+        let err = read_ndjson_line(&mut reader, &mut line, 2, 16).unwrap_err();
+        assert!(err.contains("line 2") && err.contains("16 bytes"), "{err}");
+
+        let full = "x".repeat(16);
+        let mut reader = full.as_bytes();
+        assert_eq!(
+            read_ndjson_line(&mut reader, &mut line, 1, 16).unwrap(),
+            Some(full.as_str())
+        );
+        assert_eq!(read_ndjson_line(&mut reader, &mut line, 2, 16).unwrap(), None);
+
+        let short_lines = b"{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n";
+        let err = read_ndjson_input(&mut &short_lines[..], 16, 20).unwrap_err();
+        assert!(err.contains("20 bytes") && err.contains("--wal"), "{err}");
+        assert_eq!(
+            read_ndjson_input(&mut &short_lines[..], 16, 24).unwrap().as_bytes(),
+            short_lines
+        );
+
+        // The separator bytes count toward the total cap as well as line data.
+        let two_lines = b"123\n456\n";
+        let err = read_ndjson_input(&mut &two_lines[..], 16, 7).unwrap_err();
+        assert!(err.contains("7 bytes") && err.contains("--wal"), "{err}");
+        assert_eq!(
+            read_ndjson_input(&mut &two_lines[..], 16, 8).unwrap().as_bytes(),
+            two_lines
+        );
+
+        let err = read_ndjson_line(&mut &b"\xff\n"[..], &mut line, 3, 16).unwrap_err();
+        assert!(err.contains("line 3") && err.contains("UTF-8"), "{err}");
     }
 }

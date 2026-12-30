@@ -172,6 +172,8 @@ pub enum AlterTableAction {
         codec: Option<String>,
         comment: Option<String>,
         ttl: Option<String>,
+        /// Properties named in `REMOVE <property>` clauses, upper case.
+        remove: Vec<String>,
     },
     RenameColumn {
         if_exists: bool,

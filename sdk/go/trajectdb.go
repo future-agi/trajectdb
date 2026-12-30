@@ -26,9 +26,9 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"os"
-	"regexp"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -54,6 +54,7 @@ type HTTPError struct {
 }
 
 var flattenedAmbiguousRe = regexp.MustCompile(`"(?:ambiguous|outcome_unknown)"\s*:\s*true\b`)
+var committedTrueRe = regexp.MustCompile(`"committed"\s*:\s*true\b`)
 
 func sanitizeErrorText(text string, maxLen int) string {
 	if text == "" {
@@ -126,6 +127,11 @@ type AmbiguousWriteError struct {
 	Status         int
 	Body           string
 	Err            error
+
+	// serverReported is set when a reply itself said that the write may be stored.
+	serverReported bool
+	// definiteConflict marks a 409 without Retry-After, which is not worth retrying.
+	definiteConflict bool
 }
 
 func (e *AmbiguousWriteError) Error() string {
@@ -183,20 +189,20 @@ type ClientConfig struct {
 	BackoffBase    time.Duration
 	// BackoffMax caps both exponential backoff and server Retry-After delays.
 	// Zero defaults to DefaultBackoffMax (10s).
-	BackoffMax         time.Duration
-	CACertPath             string
-	ClientCertPath         string
-	ClientKeyPath          string
-	InsecureSkip           bool
+	BackoffMax     time.Duration
+	CACertPath     string
+	ClientCertPath string
+	ClientKeyPath  string
+	InsecureSkip   bool
 	// TrustedRedirectOrigins lists additional normalized origins (scheme://host[:port])
 	// allowed for 307/308 credentialed redirects beyond the exact request origin.
 	// HTTPS-to-HTTP downgrades and userinfo are always refused.
 	TrustedRedirectOrigins []string
 	BatchExport            bool
-	BatchSize          int
-	BatchFlushInterval time.Duration
-	MaxQueueSize       int
-	MaxBatchAge        time.Duration
+	BatchSize              int
+	BatchFlushInterval     time.Duration
+	MaxQueueSize           int
+	MaxBatchAge            time.Duration
 	// OnDrop is invoked when a span is dropped because the queue is full or
 	// closed. Spans that were encoded before dropping arrive in their JSON form
 	// (numbers as json.Number).
@@ -216,7 +222,9 @@ type Client struct {
 	backoffBase            time.Duration
 	backoffMax             time.Duration
 	trustedRedirectOrigins map[string]struct{}
+	timeout                time.Duration
 	httpClient             *http.Client
+	downloadClient         *http.Client
 	BatchProcessor         *BatchSpanProcessor
 }
 
@@ -388,6 +396,9 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 			}
 		}
 	}
+	checkRedirect := func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 	cli := &Client{
 		baseURL:                strings.TrimRight(cfg.BaseURL, "/"),
 		apiKey:                 cfg.APIKey,
@@ -395,12 +406,15 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		backoffBase:            cfg.BackoffBase,
 		backoffMax:             cfg.BackoffMax,
 		trustedRedirectOrigins: trustedOrigins,
+		timeout:                cfg.Timeout,
 		httpClient: &http.Client{
-			Transport: tr,
-			Timeout:   cfg.Timeout,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
+			Transport:     tr,
+			Timeout:       cfg.Timeout,
+			CheckRedirect: checkRedirect,
+		},
+		downloadClient: &http.Client{
+			Transport:     tr,
+			CheckRedirect: checkRedirect,
 		},
 	}
 	if cfg.BatchExport {
@@ -422,6 +436,9 @@ func (c *Client) Close() {
 		_ = c.BatchProcessor.Close()
 	}
 	c.httpClient.CloseIdleConnections()
+	if c.downloadClient != nil {
+		c.downloadClient.CloseIdleConnections()
+	}
 }
 
 // EnqueueSpan enqueues a span on the attached BatchSpanProcessor.
@@ -455,6 +472,45 @@ type pendingBatchState struct {
 	retainedAt  time.Time
 	lastErr     error
 	timeoutHits int
+	split       *splitTracker
+}
+
+// maxConsecutiveSingleRejects is how many one-span refusals in a row end a split while the
+// server has accepted nothing from the original batch.
+const maxConsecutiveSingleRejects = 8
+
+// splitTracker is shared by all parts of one original batch and bounds how long it is split.
+type splitTracker struct {
+	acceptedSpans            int
+	consecutiveSingleRejects int
+	splitRequests            int
+	maxSplitRequests         int
+}
+
+func newSplitTracker(rootSize int) *splitTracker {
+	return &splitTracker{maxSplitRequests: max(64, 2*rootSize)}
+}
+
+func (s *splitTracker) accepted(spans int) {
+	if s == nil {
+		return
+	}
+	s.acceptedSpans += spans
+	s.consecutiveSingleRejects = 0
+}
+
+// refused counts a refused part and reports whether splitting must stop. A nil tracker means
+// that the batch has not been split yet.
+func (s *splitTracker) refused(spans int) bool {
+	if s == nil {
+		return false
+	}
+	s.splitRequests++
+	if spans == 1 {
+		s.consecutiveSingleRejects++
+	}
+	return (s.acceptedSpans == 0 && s.consecutiveSingleRejects >= maxConsecutiveSingleRejects) ||
+		s.splitRequests >= s.maxSplitRequests
 }
 
 type exportErrorEvent struct {
@@ -1009,7 +1065,7 @@ func isRetryableOutageErr(err error) bool {
 	var amb *AmbiguousWriteError
 	if errors.As(err, &amb) {
 		if amb.Status != 0 {
-			return amb.Status == http.StatusConflict ||
+			return (amb.Status == http.StatusConflict && !amb.definiteConflict) ||
 				amb.Status == http.StatusTooManyRequests ||
 				amb.Status == http.StatusBadGateway ||
 				amb.Status == http.StatusServiceUnavailable ||
@@ -1292,26 +1348,133 @@ func (p *BatchSpanProcessor) drainAllRemaining() []json.RawMessage {
 
 // Each half has a different body and needs its own receipt. Keep both
 // ahead of newer items, including any siblings of an earlier split.
-func (p *BatchSpanProcessor) splitBatch(items []json.RawMessage, retainedAt time.Time, err error) {
+func (p *BatchSpanProcessor) splitBatch(items []json.RawMessage, retainedAt time.Time, err error, split *splitTracker) {
 	if retainedAt.IsZero() {
 		retainedAt = time.Now()
 	}
+	if split == nil {
+		split = newSplitTracker(len(items))
+	}
 	mid := len(items) / 2
 	p.pendingBatches = append([]*pendingBatchState{
-		{items: items[:mid], idempKey: NewTraceID(), retainedAt: retainedAt, lastErr: err},
-		{items: items[mid:], idempKey: NewTraceID(), retainedAt: retainedAt, lastErr: err},
+		{items: items[:mid], idempKey: NewTraceID(), retainedAt: retainedAt, lastErr: err, split: split},
+		{items: items[mid:], idempKey: NewTraceID(), retainedAt: retainedAt, lastErr: err, split: split},
 	}, p.pendingBatches...)
 }
 
+// takeSplitSiblings removes and returns the spans of every pending part that shares split.
+func (p *BatchSpanProcessor) takeSplitSiblings(split *splitTracker) []json.RawMessage {
+	if split == nil {
+		return nil
+	}
+	var items []json.RawMessage
+	var kept []*pendingBatchState
+	for _, pb := range p.pendingBatches {
+		if pb.split == split {
+			items = append(items, pb.items...)
+		} else {
+			kept = append(kept, pb)
+		}
+	}
+	p.pendingBatches = kept
+	return items
+}
+
+// isSplittableRejection reports whether a smaller batch may avoid this refusal. It also holds
+// after a lost reply, but not when the server itself said that the rows may be stored, because
+// each half is sent under a new idempotency key.
+func isSplittableRejection(err error) bool {
+	var amb *AmbiguousWriteError
+	if errors.As(err, &amb) {
+		return (amb.Status == http.StatusBadRequest || amb.Status == http.StatusForbidden || amb.Status == http.StatusRequestEntityTooLarge || amb.Status == http.StatusUnprocessableEntity) && !amb.serverReported
+	}
+	var httpErr *HTTPError
+	return errors.As(err, &httpErr) && (httpErr.Status == http.StatusBadRequest || httpErr.Status == http.StatusForbidden || httpErr.Status == http.StatusRequestEntityTooLarge || httpErr.Status == http.StatusUnprocessableEntity)
+}
+
+// rejectionReply returns the status and body of a refusal, also when an earlier reply was lost.
+func rejectionReply(err error) (int, string) {
+	var amb *AmbiguousWriteError
+	if errors.As(err, &amb) {
+		return amb.Status, amb.Body
+	}
+	var httpErr *HTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.Status, httpErr.Body
+	}
+	return 0, ""
+}
+
+// requestLevelMarkers are the 400 and 422 error texts that refuse the request itself.
+var requestLevelMarkers = []string{
+	"malformed host",
+	"host header",
+	"invalid host",
+	"missing host",
+	"malformed request",
+	"invalid request line",
+	"unsupported media type",
+	"invalid content-type",
+	"missing content-type",
+	"invalid authorization",
+	"unauthorized",
+	"forbidden",
+	"unknown route",
+	"method not allowed",
+}
+
+// classifyBatch4xx reads a 4xx batch reply. It returns how many spans and shards were written
+// despite the refusal, and whether the refusal applies to the whole request, in which case a
+// smaller batch would only be refused again.
+func classifyBatch4xx(body string, status int) (ingested, shardsWritten int64, requestLevel bool) {
+	errText := body
+	var reply map[string]any
+	if unmarshalJSONLossless([]byte(body), &reply) == nil && reply != nil {
+		count := func(key string) int64 {
+			num, _ := reply[key].(json.Number)
+			n, err := num.Int64()
+			if err != nil || n < 0 {
+				return 0
+			}
+			return n
+		}
+		ingested, shardsWritten = count("ingested"), count("shards_written")
+		errText, _ = reply["error"].(string)
+		if errText == "" {
+			errText, _ = reply["message"].(string)
+		}
+	}
+	if status == http.StatusRequestEntityTooLarge {
+		return ingested, shardsWritten, false
+	}
+	errText = strings.ToLower(errText)
+	// A tenant or region rule may refuse single spans of a batch. Every other 403 refuses the
+	// whole request, so splitting it would only repeat the refusal.
+	if status == http.StatusForbidden {
+		perSpanPolicy := (strings.Contains(errText, "cross-tenant span write rejected") &&
+			!strings.Contains(errText, "unknown role") &&
+			!strings.Contains(errText, "invalid trace_id policy")) ||
+			(strings.Contains(errText, "must specify") && strings.Contains(errText, "on span write")) ||
+			strings.Contains(errText, "geo_residency_violation:")
+		return ingested, shardsWritten, !perSpanPolicy
+	}
+	for _, marker := range requestLevelMarkers {
+		if strings.Contains(errText, marker) {
+			return ingested, shardsWritten, true
+		}
+	}
+	return ingested, shardsWritten, false
+}
+
 // exportBatch returns (keepDraining, outagePaused).
-func (p *BatchSpanProcessor) exportBatch(items []json.RawMessage, idempKey string, retainedAt time.Time, timeoutHits int, allowRequeue bool) (bool, bool) {
+func (p *BatchSpanProcessor) exportBatch(items []json.RawMessage, idempKey string, retainedAt time.Time, timeoutHits int, allowRequeue bool, split *splitTracker) (bool, bool) {
 	if len(items) == 0 {
 		return true, false
 	}
 	if !spanBatchFits(items, maxSpanBatchBytes) {
 		err := errors.New("trajectdb span batch exceeds the HTTP request size limit")
 		if len(items) > 1 {
-			p.splitBatch(items, retainedAt, err)
+			p.splitBatch(items, retainedAt, err, split)
 		} else {
 			p.failedSpans.Add(1)
 			p.notifyExportErrorRaw(items, err)
@@ -1339,10 +1502,20 @@ func (p *BatchSpanProcessor) exportBatch(items []json.RawMessage, idempKey strin
 		}
 	}
 	if err != nil {
-		var httpErr *HTTPError
-		if len(items) > 1 && errors.As(err, &httpErr) && httpErr.Status == http.StatusRequestEntityTooLarge {
-			p.splitBatch(items, retainedAt, err)
-			return true, false
+		if isSplittableRejection(err) {
+			status, body := rejectionReply(err)
+			ingested, shardsWritten, requestLevel := classifyBatch4xx(body, status)
+			switch {
+			case ingested > 0 || shardsWritten > 0:
+				// Some of these spans are stored, so sending them under new keys could store
+				// them twice. Other parts of the original batch are still sent.
+			case requestLevel || split.refused(len(items)):
+				// The other parts of the original batch would be refused too.
+				items = append(items[:len(items):len(items)], p.takeSplitSiblings(split)...)
+			case len(items) > 1:
+				p.splitBatch(items, retainedAt, err, split)
+				return true, false
+			}
 		}
 		if allowRequeue && p.client.maxRetries > 0 && !p.isClosed() && ctx.Err() == nil && p.rootCtx.Err() == nil && isRetryableOutageErr(err) {
 			now := time.Now()
@@ -1354,7 +1527,7 @@ func (p *BatchSpanProcessor) exportBatch(items []json.RawMessage, idempKey strin
 					timeoutHits++
 				}
 				if timeoutHits >= 2 && len(items) > 1 {
-					p.splitBatch(items, retainedAt, err)
+					p.splitBatch(items, retainedAt, err, split)
 				} else {
 					pb := &pendingBatchState{
 						items:       items,
@@ -1362,6 +1535,7 @@ func (p *BatchSpanProcessor) exportBatch(items []json.RawMessage, idempKey strin
 						retainedAt:  retainedAt,
 						lastErr:     err,
 						timeoutHits: timeoutHits,
+						split:       split,
 					}
 					p.pendingBatches = append([]*pendingBatchState{pb}, p.pendingBatches...)
 				}
@@ -1387,6 +1561,7 @@ func (p *BatchSpanProcessor) exportBatch(items []json.RawMessage, idempKey strin
 		return ctx.Err() == nil && p.rootCtx.Err() == nil, false
 	}
 	p.exportedSpans.Add(int64(len(items)))
+	split.accepted(len(items))
 	p.outageAttempt = 0
 	p.outageUntil = time.Time{}
 	return p.rootCtx.Err() == nil, false
@@ -1442,7 +1617,7 @@ func (p *BatchSpanProcessor) run() {
 			if len(p.pendingBatches) == 0 {
 				p.pendingBatches = nil
 			}
-			ok, paused := p.exportBatch(pb.items, pb.idempKey, pb.retainedAt, pb.timeoutHits, allowRequeue)
+			ok, paused := p.exportBatch(pb.items, pb.idempKey, pb.retainedAt, pb.timeoutHits, allowRequeue, pb.split)
 			if !ok || paused {
 				return ok, paused
 			}
@@ -1478,7 +1653,7 @@ func (p *BatchSpanProcessor) run() {
 				return true
 			}
 			drained += len(batch)
-			ok, paused := p.exportBatch(batch, "", time.Time{}, 0, allowRequeue)
+			ok, paused := p.exportBatch(batch, "", time.Time{}, 0, allowRequeue, nil)
 			if !ok || paused {
 				return false
 			}
@@ -1534,7 +1709,7 @@ func (p *BatchSpanProcessor) run() {
 					if len(batch) == 0 {
 						break
 					}
-					if keepGoing, _ := p.exportBatch(batch, "", time.Time{}, 0, false); !keepGoing {
+					if keepGoing, _ := p.exportBatch(batch, "", time.Time{}, 0, false, nil); !keepGoing {
 						break
 					}
 					if ok, _ := flushPending(false, false); !ok {
@@ -2165,17 +2340,17 @@ func resolveAllowedRedirect(currentRawURL string, status int, location string, t
 	return "", false
 }
 
-func strIndicatesAmbiguousWrite(s string) bool {
-	return strings.Contains(s, "SQLSTATE 40003") || flattenedAmbiguousRe.MatchString(s)
+func strIndicatesAmbiguousWrite(s string, status int) bool {
+	return (status >= 500 && committedTrueRe.MatchString(s)) || strings.Contains(s, "SQLSTATE 40003") || flattenedAmbiguousRe.MatchString(s)
 }
 
-func jsonIndicatesAmbiguousWrite(v any, depth int) bool {
+func jsonIndicatesAmbiguousWrite(v any, status int, depth int) bool {
 	if depth > 6 || v == nil {
 		return false
 	}
 	switch x := v.(type) {
 	case string:
-		return strIndicatesAmbiguousWrite(x)
+		return strIndicatesAmbiguousWrite(x, status)
 	case map[string]any:
 		if amb, ok := x["ambiguous"].(bool); ok && amb {
 			return true
@@ -2183,14 +2358,19 @@ func jsonIndicatesAmbiguousWrite(v any, depth int) bool {
 		if unk, ok := x["outcome_unknown"].(bool); ok && unk {
 			return true
 		}
+		if status >= 500 {
+			if committed, ok := x["committed"].(bool); ok && committed {
+				return true
+			}
+		}
 		for _, val := range x {
-			if jsonIndicatesAmbiguousWrite(val, depth+1) {
+			if jsonIndicatesAmbiguousWrite(val, status, depth+1) {
 				return true
 			}
 		}
 	case []any:
 		for _, item := range x {
-			if jsonIndicatesAmbiguousWrite(item, depth+1) {
+			if jsonIndicatesAmbiguousWrite(item, status, depth+1) {
 				return true
 			}
 		}
@@ -2198,18 +2378,18 @@ func jsonIndicatesAmbiguousWrite(v any, depth int) bool {
 	return false
 }
 
-func responseIndicatesAmbiguousWrite(body []byte) bool {
+func responseIndicatesAmbiguousWrite(body []byte, status int) bool {
 	if len(body) == 0 {
 		return false
 	}
-	if strIndicatesAmbiguousWrite(string(body)) {
+	if strIndicatesAmbiguousWrite(string(body), status) {
 		return true
 	}
 	var parsed any
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return false
 	}
-	return jsonIndicatesAmbiguousWrite(parsed, 0)
+	return jsonIndicatesAmbiguousWrite(parsed, status, 0)
 }
 
 func (c *Client) doRaw(ctx context.Context, method, path string, payload []byte) ([]byte, error) {
@@ -2237,7 +2417,7 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 	for attempt := 0; attempt <= c.maxRetries; attempt++ {
 		if err := ctx.Err(); err != nil {
 			if outcomeAmbiguous && (idempKey != "" || serverReportedAmbiguous || deleteSentAmbiguous) {
-				return nil, &AmbiguousWriteError{IdempotencyKey: idempKey, Path: path, Err: err}
+				return nil, &AmbiguousWriteError{IdempotencyKey: idempKey, Path: path, Err: err, serverReported: serverReportedAmbiguous}
 			}
 			return nil, err
 		}
@@ -2260,8 +2440,24 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 				WroteHeaders: func() { wroteRequest.Store(true) },
 				WroteRequest: func(httptrace.WroteRequestInfo) { wroteRequest.Store(true) },
 			}
-			req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), method, currentURL, bodyReader)
+			progressLimited := path == "/api/v1/export/parquet" || path == "/api/v1/flight/query"
+			requestCtx := ctx
+			var cancelAttempt context.CancelFunc
+			var progressTimer *time.Timer
+			var timedOut atomic.Bool
+			if progressLimited {
+				requestCtx, cancelAttempt = context.WithCancel(ctx)
+				progressTimer = time.AfterFunc(c.timeout, func() {
+					timedOut.Store(true)
+					cancelAttempt()
+				})
+			}
+			req, err := http.NewRequestWithContext(httptrace.WithClientTrace(requestCtx, trace), method, currentURL, bodyReader)
 			if err != nil {
+				if progressTimer != nil {
+					progressTimer.Stop()
+					cancelAttempt()
+				}
 				reqErr = err
 				fatalReq = true
 				break
@@ -2276,13 +2472,54 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 				req.Header.Set("Idempotency-Key", idempKey)
 			}
 
-			resp, reqErr = c.httpClient.Do(req)
+			client := c.httpClient
+			if progressLimited && c.downloadClient != nil {
+				client = c.downloadClient
+			}
+			resp, reqErr = client.Do(req)
 			sent = wroteRequest.Load()
 			if reqErr != nil {
+				if progressTimer != nil {
+					progressTimer.Stop()
+					cancelAttempt()
+				}
+				if timedOut.Load() && ctx.Err() == nil {
+					reqErr = fmt.Errorf("trajectdb: read timed out after %s: %w", c.timeout, context.DeadlineExceeded)
+				}
 				break
 			}
-			data, readErr = io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
+			if progressLimited {
+				progressTimer.Reset(c.timeout)
+				var buf bytes.Buffer
+				chunk := make([]byte, 32*1024)
+				for {
+					n, err := resp.Body.Read(chunk)
+					if n > 0 {
+						_, _ = buf.Write(chunk[:n])
+						if !timedOut.Load() {
+							progressTimer.Reset(c.timeout)
+						}
+					}
+					if err != nil {
+						if errors.Is(err, io.EOF) {
+							readErr = nil
+						} else {
+							readErr = err
+						}
+						break
+					}
+				}
+				data = buf.Bytes()
+				progressTimer.Stop()
+				cancelAttempt()
+				_ = resp.Body.Close()
+				if timedOut.Load() && ctx.Err() == nil {
+					readErr = fmt.Errorf("trajectdb: read timed out after %s: %w", c.timeout, context.DeadlineExceeded)
+				}
+			} else {
+				data, readErr = io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+			}
 			if readErr != nil {
 				break
 			}
@@ -2317,7 +2554,7 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 				}
 			}
 			if outcomeAmbiguous && (idempKey != "" || serverReportedAmbiguous || deleteSentAmbiguous) {
-				return nil, &AmbiguousWriteError{IdempotencyKey: idempKey, Path: path, Err: reqErr}
+				return nil, &AmbiguousWriteError{IdempotencyKey: idempKey, Path: path, Err: reqErr, serverReported: serverReportedAmbiguous}
 			}
 			return nil, reqErr
 		}
@@ -2340,7 +2577,7 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 				}
 			}
 			if outcomeAmbiguous && (idempKey != "" || serverReportedAmbiguous || deleteSentAmbiguous) {
-				return nil, &AmbiguousWriteError{IdempotencyKey: idempKey, Path: path, Err: readErr}
+				return nil, &AmbiguousWriteError{IdempotencyKey: idempKey, Path: path, Err: readErr, serverReported: serverReportedAmbiguous}
 			}
 			return nil, readErr
 		}
@@ -2349,7 +2586,7 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 		isInflight409 := resp.StatusCode == http.StatusConflict && idempKey != "" && retryAfter != ""
 		if isInflight409 {
 			outcomeAmbiguous = true
-			if mutating && responseIndicatesAmbiguousWrite(data) {
+			if mutating && responseIndicatesAmbiguousWrite(data, resp.StatusCode) {
 				serverReportedAmbiguous = true
 			}
 			if attempt < c.maxRetries && ctx.Err() == nil {
@@ -2362,6 +2599,7 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 				Path:           path,
 				Status:         resp.StatusCode,
 				Body:           string(data),
+				serverReported: serverReportedAmbiguous,
 			}
 		}
 
@@ -2373,7 +2611,7 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 			}
 		}
 		if isRetryableStatus && canRetryAfterSend && attempt < c.maxRetries && ctx.Err() == nil {
-			if mutating && responseIndicatesAmbiguousWrite(data) {
+			if mutating && responseIndicatesAmbiguousWrite(data, resp.StatusCode) {
 				outcomeAmbiguous = true
 				serverReportedAmbiguous = true
 			}
@@ -2383,7 +2621,7 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			bodyStr := string(data)
-			if mutating && responseIndicatesAmbiguousWrite(data) {
+			if mutating && responseIndicatesAmbiguousWrite(data, resp.StatusCode) {
 				outcomeAmbiguous = true
 				serverReportedAmbiguous = true
 			}
@@ -2405,12 +2643,15 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 					Body:           bodyStr,
 				}
 			}
-			if mutating && (serverReportedAmbiguous || (isRetryableStatus && outcomeAmbiguous && (idempKey != "" || deleteSentAmbiguous))) {
+			if mutating && (serverReportedAmbiguous || (outcomeAmbiguous && (idempKey != "" || deleteSentAmbiguous))) {
 				return nil, &AmbiguousWriteError{
 					IdempotencyKey: idempKey,
 					Path:           path,
 					Status:         resp.StatusCode,
 					Body:           bodyStr,
+					serverReported: serverReportedAmbiguous,
+					// An in-flight 409 is handled above, so a 409 here is a definite conflict.
+					definiteConflict: resp.StatusCode == http.StatusConflict,
 				}
 			}
 			return nil, &HTTPError{Status: resp.StatusCode, Body: bodyStr, Path: path}
@@ -2418,7 +2659,7 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 		return data, nil
 	}
 	if outcomeAmbiguous && (idempKey != "" || serverReportedAmbiguous || deleteSentAmbiguous) {
-		return nil, &AmbiguousWriteError{IdempotencyKey: idempKey, Path: path, Err: lastErr}
+		return nil, &AmbiguousWriteError{IdempotencyKey: idempKey, Path: path, Err: lastErr, serverReported: serverReportedAmbiguous}
 	}
 	return nil, lastErr
 }

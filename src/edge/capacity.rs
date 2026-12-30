@@ -250,12 +250,12 @@ mod tests {
             db.set_wal_checkpoint_threshold(0);
             let mut control = db.clone();
             control.put_blob(b"small sample").unwrap();
-            let frame_len = control.export_wal_bytes().len() - control.wal_file_header_len();
+            let frame_len = control.export_wal_bytes().unwrap().len() - control.wal_file_header_len();
             db.wal_bytes_since_checkpoint = (WAL_LIMIT - frame_len + 1) as u64;
             let err = db.put_blob(b"small sample").unwrap_err();
             assert!(err.to_string().contains("WAL limit"));
             assert_eq!(db.stats().blobs, 0);
-            assert!(db.export_wal_bytes().is_empty());
+            assert!(db.export_wal_bytes().unwrap().is_empty());
             assert_eq!(db.wal_stats().wal_seq, 0);
             db.wal_bytes_since_checkpoint -= 1;
             db.put_blob(b"small sample").unwrap();
@@ -321,14 +321,14 @@ mod tests {
             );
             // 2 REMEMBER + 1 ADD_MEMORY_EDGE + 2 SYNC_MERKLE_NODE + 1 INGEST_SPAN.
             assert_eq!(control.wal_stats().wal_seq, 6);
-            let batch_len = control.export_wal_bytes().len() - control.wal_file_header_len();
+            let batch_len = control.export_wal_bytes().unwrap().len() - control.wal_file_header_len();
 
             // Room for the first frames but not for the whole batch.
             target.wal_bytes_since_checkpoint = (WAL_LIMIT - batch_len + 1) as u64;
             let err = target.apply_sync_delta(&delta).unwrap_err();
             assert!(err.to_string().contains("WAL limit"), "{err}");
             assert_sync_target_empty(&target);
-            assert!(target.export_wal_bytes().is_empty());
+            assert!(target.export_wal_bytes().unwrap().is_empty());
             assert_eq!(target.wal_stats().wal_seq, 0);
 
             // Exactly enough room: the delta applies and its frames replay to the same rows.
@@ -340,7 +340,7 @@ mod tests {
             );
             if !encrypted {
                 let mut replica = TrajectEdgeDb::new();
-                replica.apply_wal_bytes(&target.export_wal_bytes()).unwrap();
+                replica.apply_wal_bytes(&target.export_wal_bytes().unwrap()).unwrap();
                 let s = replica.stats();
                 assert_eq!((s.spans, s.memories, s.memory_edges), (1, 2, 1));
             }
@@ -381,7 +381,7 @@ mod tests {
         assert_eq!((applied.spans_inserted, applied.merkle_nodes_inserted), (8, 8));
         // 8 node frames plus 8 small span frames. Each span frame re-logging its conversation
         // would add 36 turns of about 4 KiB, about 4.5x the turn bytes.
-        let wal = target.export_wal_bytes();
+        let wal = target.export_wal_bytes().unwrap();
         assert!(
             wal.len() < 2 * turn_bytes,
             "sync WAL is {} bytes for {turn_bytes} bytes of turns",

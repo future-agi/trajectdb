@@ -104,24 +104,45 @@ pub fn simd_sum_f64(data: &[f64]) -> f64 {
     crate::codec::simd_arch::simd_sum_f64_hw(data, None).0
 }
 
-/// Hardware SIMD min & max of `f64` slice in a single pass.
+/// Hardware SIMD min & max of `f64` slice in a single pass. A NaN counts for nothing.
 #[inline]
 pub fn simd_min_max_f64(data: &[f64]) -> (f64, f64) {
+    min_max_f64(data, crate::query::executor::log_entry_keeps_earlier_sql())
+}
+
+/// With `earlier`, a NaN resets the running value of its vector lane, as it did when a replicated
+/// log entry of apply level 1 to 3 was written.
+#[inline]
+fn min_max_f64(data: &[f64], earlier: bool) -> (f64, f64) {
     if data.is_empty() {
         return (f64::INFINITY, f64::NEG_INFINITY);
     }
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: NEON is mandatory on all AArch64 targets.
-        unsafe { min_max_f64_neon(data) }
+        unsafe {
+            if earlier {
+                min_max_f64_neon::<true>(data)
+            } else {
+                min_max_f64_neon::<false>(data)
+            }
+        }
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 support verified at runtime via `is_x86_feature_detected!`.
-            return unsafe { min_max_f64_avx2(data) };
+            return unsafe {
+                if earlier {
+                    min_max_f64_avx2::<true>(data)
+                } else {
+                    min_max_f64_avx2::<false>(data)
+                }
+            };
         }
+        // The scalar loop ignored NaN all along.
+        let _ = earlier;
         let mut mn = f64::INFINITY;
         let mut mx = f64::NEG_INFINITY;
         for &v in data {
@@ -138,7 +159,7 @@ pub fn simd_min_max_f64(data: &[f64]) -> (f64, f64) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn min_max_f64_avx2(data: &[f64]) -> (f64, f64) {
+unsafe fn min_max_f64_avx2<const EARLIER: bool>(data: &[f64]) -> (f64, f64) {
     use std::arch::x86_64::{
         _mm256_loadu_pd, _mm256_max_pd, _mm256_min_pd, _mm256_set1_pd, _mm256_storeu_pd,
     };
@@ -148,8 +169,15 @@ unsafe fn min_max_f64_avx2(data: &[f64]) -> (f64, f64) {
     let n = data.len();
     while i + 4 <= n {
         let v = _mm256_loadu_pd(data.as_ptr().add(i));
-        vmin = _mm256_min_pd(vmin, v);
-        vmax = _mm256_max_pd(vmax, v);
+        // `min_pd`/`max_pd` return their second operand when either one is NaN, so the running
+        // value comes second: a NaN in `v` leaves the lane as it was.
+        if EARLIER {
+            vmin = _mm256_min_pd(vmin, v);
+            vmax = _mm256_max_pd(vmax, v);
+        } else {
+            vmin = _mm256_min_pd(v, vmin);
+            vmax = _mm256_max_pd(v, vmax);
+        }
         i += 4;
     }
     let mut mn_arr = [0.0f64; 4];
@@ -172,16 +200,25 @@ unsafe fn min_max_f64_avx2(data: &[f64]) -> (f64, f64) {
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn min_max_f64_neon(data: &[f64]) -> (f64, f64) {
-    use std::arch::aarch64::{vdupq_n_f64, vgetq_lane_f64, vld1q_f64, vmaxq_f64, vminq_f64};
+unsafe fn min_max_f64_neon<const EARLIER: bool>(data: &[f64]) -> (f64, f64) {
+    use std::arch::aarch64::{
+        vbslq_f64, vcgtq_f64, vcltq_f64, vdupq_n_f64, vgetq_lane_f64, vld1q_f64, vmaxq_f64,
+        vminq_f64,
+    };
     let mut vmin = vdupq_n_f64(f64::INFINITY);
     let mut vmax = vdupq_n_f64(f64::NEG_INFINITY);
     let mut i = 0usize;
     let n = data.len();
     while i + 2 <= n {
         let v = vld1q_f64(data.as_ptr().add(i));
-        vmin = vminq_f64(vmin, v);
-        vmax = vmaxq_f64(vmax, v);
+        // A comparison with NaN is false, so a NaN in `v` leaves the lane as it was.
+        if EARLIER {
+            vmin = vminq_f64(vmin, v);
+            vmax = vmaxq_f64(vmax, v);
+        } else {
+            vmin = vbslq_f64(vcltq_f64(v, vmin), v, vmin);
+            vmax = vbslq_f64(vcgtq_f64(v, vmax), v, vmax);
+        }
         i += 2;
     }
     let mut mn = vgetq_lane_f64(vmin, 0).min(vgetq_lane_f64(vmin, 1));
@@ -198,25 +235,22 @@ unsafe fn min_max_f64_neon(data: &[f64]) -> (f64, f64) {
     (mn, mx)
 }
 
-/// Vectorized sum of `u64` column using 4-way unrolled accumulators.
+/// Exact sum of a `u64` column. The low and high halves of the values are added in separate
+/// 64-bit lanes, which cannot overflow within one block, so the loop still vectorizes.
 #[inline]
-pub fn simd_sum_u64(data: &[u64]) -> u64 {
-    let mut s0 = 0u64;
-    let mut s1 = 0u64;
-    let mut s2 = 0u64;
-    let mut s3 = 0u64;
-    let (chunks, rem) = data.as_chunks::<4>();
-    for c in chunks {
-        s0 = s0.wrapping_add(c[0]);
-        s1 = s1.wrapping_add(c[1]);
-        s2 = s2.wrapping_add(c[2]);
-        s3 = s3.wrapping_add(c[3]);
+pub fn simd_sum_u64(data: &[u64]) -> u128 {
+    const BLOCK: usize = 1 << 20;
+    let mut total = 0u128;
+    for block in data.chunks(BLOCK) {
+        let mut lo = 0u64;
+        let mut hi = 0u64;
+        for &v in block {
+            lo += v & 0xFFFF_FFFF;
+            hi += v >> 32;
+        }
+        total += u128::from(lo) + (u128::from(hi) << 32);
     }
-    let mut sum = s0.wrapping_add(s1).wrapping_add(s2.wrapping_add(s3));
-    for &v in rem {
-        sum = sum.wrapping_add(v);
-    }
-    sum
+    total
 }
 
 /// Hardware SIMD `f64` comparison filter writing a 64-row packed bitmask (AVX2 / NEON / scalar).
@@ -259,6 +293,7 @@ pub fn simd_agg_f64_masked(data: &[f64], mask: &[u64]) -> (f64, f64, f64, u64) {
     let mut mx = f64::NEG_INFINITY;
     let mut cnt = 0u64;
     let n = data.len();
+    let earlier = crate::query::executor::log_entry_keeps_earlier_sql();
     for (w_idx, &word) in mask.iter().enumerate() {
         if word == 0 {
             continue;
@@ -268,7 +303,7 @@ pub fn simd_agg_f64_masked(data: &[f64], mask: &[u64]) -> (f64, f64, f64, u64) {
             // Dense 64-row hot path: dispatch straight to SIMD sum + min/max!
             let blk = &data[base..base + 64];
             sum += simd_sum_f64(blk);
-            let (bmn, bmx) = simd_min_max_f64(blk);
+            let (bmn, bmx) = min_max_f64(blk, earlier);
             if bmn < mn {
                 mn = bmn;
             }
@@ -302,8 +337,8 @@ pub fn simd_agg_f64_masked(data: &[f64], mask: &[u64]) -> (f64, f64, f64, u64) {
 
 /// Masked single-pass `u64` aggregation `(sum, min, max, count)` with dense-block SIMD acceleration.
 #[inline]
-pub fn simd_agg_u64_masked(data: &[u64], mask: &[u64]) -> (u64, u64, u64, u64) {
-    let mut sum = 0u64;
+pub fn simd_agg_u64_masked(data: &[u64], mask: &[u64]) -> (u128, u64, u64, u64) {
+    let mut sum = 0u128;
     let mut mn = u64::MAX;
     let mut mx = 0u64;
     let mut cnt = 0u64;
@@ -315,7 +350,7 @@ pub fn simd_agg_u64_masked(data: &[u64], mask: &[u64]) -> (u64, u64, u64, u64) {
         let base = w_idx * 64;
         if word == u64::MAX && base + 64 <= n {
             let blk = &data[base..base + 64];
-            sum = sum.wrapping_add(simd_sum_u64(blk));
+            sum += simd_sum_u64(blk);
             for &v in blk {
                 if v < mn {
                     mn = v;
@@ -335,7 +370,7 @@ pub fn simd_agg_u64_masked(data: &[u64], mask: &[u64]) -> (u64, u64, u64, u64) {
                 break;
             }
             let v = data[idx];
-            sum = sum.wrapping_add(v);
+            sum += u128::from(v);
             if v < mn {
                 mn = v;
             }
@@ -690,6 +725,21 @@ pub fn simd_rabitq_hamming_u64(a: &[u64], b: &[u64]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn min_max_ignores_nan_in_every_lane() {
+        for lane in 0..4 {
+            let mut v = vec![1.0f64; 64];
+            v[lane] = -5.0;
+            v[4 + lane] = 500.0;
+            for i in (8 + lane..64).step_by(4) {
+                v[i] = f64::NAN;
+            }
+            assert_eq!(simd_min_max_f64(&v), (-5.0, 500.0), "lane {lane}");
+            let (_, mn, mx, cnt) = simd_agg_f64_masked(&v, &[u64::MAX]);
+            assert_eq!((mn, mx, cnt), (-5.0, 500.0, 64), "lane {lane}");
+        }
+    }
 
     #[test]
     fn test_simd_kernels_exact_parity() {

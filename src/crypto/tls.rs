@@ -1266,6 +1266,26 @@ where
     C: std::ops::DerefMut<Target = rustls::ConnectionCommon<D>>,
     D: rustls::SideData,
 {
+    loop {
+        if let Some(n) = tls_read_step(conn, sock, buf, deadline, cancel)? {
+            return Ok(n);
+        }
+    }
+}
+
+/// One step of [`tls_read_chunk_with_deadline_cancel`]. `Ok(None)` means that bytes arrived on the
+/// socket; the data they complete, if any, is returned by the next step.
+fn tls_read_step<C, D>(
+    conn: &mut C,
+    sock: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<usize>>
+where
+    C: std::ops::DerefMut<Target = rustls::ConnectionCommon<D>>,
+    D: rustls::SideData,
+{
     if buf.is_empty() {
         let _ = next_io_slice(
             deadline,
@@ -1273,7 +1293,7 @@ where
             "stream read deadline exceeded",
             "stream read cancelled",
         )?;
-        return Ok(0);
+        return Ok(Some(0));
     }
     loop {
         let slice = match next_io_slice(
@@ -1289,7 +1309,7 @@ where
             }
         };
         match conn.reader().read(buf) {
-            Ok(n) => return Ok(n),
+            Ok(n) => return Ok(Some(n)),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(e) => return Err(DbError::Io(e)),
         }
@@ -1333,7 +1353,7 @@ where
             match conn.read_tls(sock) {
                 Ok(0) => {
                     return match conn.reader().read(buf) {
-                        Ok(n) => Ok(n),
+                        Ok(n) => Ok(Some(n)),
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(DbError::Io(
                             io::Error::new(
                                 io::ErrorKind::UnexpectedEof,
@@ -1346,6 +1366,7 @@ where
                 Ok(_) => {
                     conn.process_new_packets()
                         .map_err(|e| DbError::Io(io::Error::new(io::ErrorKind::InvalidData, e)))?;
+                    return Ok(None);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e)
@@ -1363,8 +1384,8 @@ where
             }
         } else if !conn.wants_write() {
             return match conn.reader().read(buf) {
-                Ok(n) => Ok(n),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(0),
+                Ok(n) => Ok(Some(n)),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(Some(0)),
                 Err(e) => Err(DbError::Io(e)),
             };
         }
@@ -1908,6 +1929,28 @@ impl MaybeTlsStream {
                 )?;
                 Ok(0)
             }
+        }
+    }
+
+    /// One read step that gives up at `deadline`, for a caller that limits the wait between two
+    /// bytes. `Ok(None)` means that bytes of a TLS record arrived on the socket and that there is no
+    /// decrypted data to return yet. They can belong to a TLS message without any data, such as a
+    /// session ticket, so they are not an answer of the peer.
+    pub(crate) fn read_step_with_deadline(
+        &mut self,
+        buf: &mut [u8],
+        deadline: Instant,
+    ) -> Result<Option<usize>> {
+        match self {
+            Self::TlsClient(g) => {
+                tls_read_step(&mut g.0.conn, &mut g.0.sock, buf, Some(deadline), None)
+            }
+            Self::TlsServer(g) => {
+                tls_read_step(&mut g.0.conn, &mut g.0.sock, buf, Some(deadline), None)
+            }
+            Self::Plain(_) | Self::Closed => self
+                .read_chunk_with_deadline_cancel(buf, Some(deadline), None)
+                .map(Some),
         }
     }
 

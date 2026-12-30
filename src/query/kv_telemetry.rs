@@ -13,17 +13,20 @@ use crate::codec::json::JsonValue;
 use crate::crypto::blake3::Blake3Hasher;
 use crate::error::{DbError, Result};
 use crate::model::ids::{Hash256, TraceId};
+use crate::model::pricing::lookup_pricing;
 use crate::model::span::{Span, SpanKind, SpanStatus};
-use crate::query::merkle_diff::{hydrate_chunk_preview, resolve_dag_chain_cached};
+use crate::query::merkle_diff::{hydrate_chunk_preview, resolve_dag_chain_within_limit};
 use crate::storage::merkle_dag::{DagNode, MerkleReadHandle};
 
 /// Configuration for [`analyze_kv_cache_cliffs`].
 #[derive(Debug, Clone)]
 pub struct KvCacheAnalysisConfig {
-    /// USD price per 1,000,000 uncached input tokens (default `$3.00`).
-    pub input_price_per_1m: f64,
-    /// USD price per 1,000,000 KV-cached input tokens (default `$0.30`).
-    pub cached_price_per_1m: f64,
+    /// USD price per 1,000,000 uncached input tokens. `None` uses the price of each span's model,
+    /// or `$3.00` for a model without a known price.
+    pub input_price_per_1m: Option<f64>,
+    /// USD price per 1,000,000 KV-cached input tokens. `None` uses the price of each span's model,
+    /// or `$0.30` when the model has no known price or `input_price_per_1m` is set.
+    pub cached_price_per_1m: Option<f64>,
     /// Minimum distinct divergent child hashes under one shared prefix to emit a cliff (default `2`).
     pub min_cliff_traces: usize,
     /// Maximum number of cliffs returned, ranked by wasted cost descending (default `20`).
@@ -35,8 +38,8 @@ pub struct KvCacheAnalysisConfig {
 impl Default for KvCacheAnalysisConfig {
     fn default() -> Self {
         Self {
-            input_price_per_1m: 3.0,
-            cached_price_per_1m: 0.30,
+            input_price_per_1m: None,
+            cached_price_per_1m: None,
             min_cliff_traces: 2,
             max_cliffs: 20,
             hydrate_cliff_samples: false,
@@ -104,6 +107,10 @@ pub struct KvCacheTelemetryReport {
     pub cache_hit_ratio: f64,
     pub estimated_savings_usd: f64,
     pub wasted_miss_cost_usd: f64,
+    /// Spans whose prompt chain is longer than the analysis reads
+    /// ([`crate::query::merkle_diff::MAX_MERKLE_DEPTH`]). They count with their reported token
+    /// numbers and cannot show up in `cliffs`.
+    pub spans_over_depth_limit: usize,
     pub cliffs: Vec<KvCacheCliff>,
 }
 
@@ -139,6 +146,12 @@ impl KvCacheTelemetryReport {
             "wasted_miss_cost_usd".into(),
             JsonValue::Float(self.wasted_miss_cost_usd),
         );
+        if self.spans_over_depth_limit > 0 {
+            m.insert(
+                "spans_over_depth_limit".into(),
+                JsonValue::Int(self.spans_over_depth_limit as i64),
+            );
+        }
         m.insert(
             "cliffs".into(),
             JsonValue::Array(self.cliffs.iter().map(KvCacheCliff::to_json).collect()),
@@ -178,6 +191,31 @@ impl KvCacheTelemetryReport {
     }
 }
 
+/// USD saved per input token of `model` that is read from the cache. An explicit price in `cfg`
+/// overrides the known price of the model, also when it equals the default.
+fn kv_price_delta(cfg: &KvCacheAnalysisConfig, model: &str) -> Result<f64> {
+    let known = lookup_pricing(model);
+    let input = cfg
+        .input_price_per_1m
+        .or_else(|| known.map(|p| p.input_per_million))
+        .unwrap_or(3.0);
+    let cached = cfg
+        .cached_price_per_1m
+        .or_else(|| {
+            known
+                .filter(|_| cfg.input_price_per_1m.is_none())
+                .map(|p| p.cache_read_per_million)
+        })
+        .unwrap_or(0.30);
+    if cached > input {
+        return Err(DbError::InvalidArgument(format!(
+            "cached price {cached} per million tokens exceeds the input price {input}; give both \
+             input_price and cached_price"
+        )));
+    }
+    Ok((input - cached) / 1_000_000.0)
+}
+
 /// Analyze LLM prompt KV-cache reuse and detect high-fanout prefix-invalidation cliffs in O(N)
 /// using Merkle-DAG metadata headers (ZERO payload chunk reads when `hydrate_cliff_samples == false`),
 /// with seamless columnar `input_tokens` / `cache_read_tokens` fallback for spans lacking `context_dag_head`.
@@ -204,6 +242,7 @@ pub fn analyze_kv_cache_cliffs(
         chunk_hash: Hash256,
         trace_id: TraceId,
         suffix_tokens: u64,
+        wasted_cost_usd: f64,
     }
 
     #[derive(Default)]
@@ -218,11 +257,15 @@ pub fn analyze_kv_cache_cliffs(
     let mut total_prompt_tokens = 0u64;
     let mut cached_prefix_tokens = 0u64;
     let mut uncached_tokens = 0u64;
+    let mut estimated_savings_usd = 0.0;
+    let mut wasted_miss_cost_usd = 0.0;
+    let mut spans_over_depth_limit = 0usize;
 
     for sp in &ordered_spans {
+        let price_delta_per_token = kv_price_delta(cfg, &sp.model)?;
         if let Some(head) = sp.context_dag_head {
-            match resolve_dag_chain_cached(head, merkle, &mut node_cache) {
-                Ok(chain) if !chain.is_empty() => {
+            match resolve_dag_chain_within_limit(head, merkle, &mut node_cache) {
+                Ok(Some(chain)) if !chain.is_empty() => {
                     let n = chain.len();
                     let mut suffix_tokens = vec![0u64; n];
                     let mut running = 0u64;
@@ -243,6 +286,8 @@ pub fn analyze_kv_cache_cliffs(
                     total_prompt_tokens = total_prompt_tokens.saturating_add(span_total);
                     cached_prefix_tokens = cached_prefix_tokens.saturating_add(span_cached);
                     uncached_tokens = uncached_tokens.saturating_add(span_uncached);
+                    estimated_savings_usd += (span_cached as f64) * price_delta_per_token;
+                    wasted_miss_cost_usd += (span_uncached as f64) * price_delta_per_token;
 
                     for node in &chain[hit_len..] {
                         warm_prefix_nodes.insert(node.node_hash);
@@ -265,11 +310,13 @@ pub fn analyze_kv_cache_cliffs(
                             chunk_hash: chain[d].chunk_hash,
                             trace_id: sp.trace_id,
                             suffix_tokens: suffix_tokens[d],
+                            wasted_cost_usd: (suffix_tokens[d] as f64) * price_delta_per_token,
                         });
                     }
                     continue;
                 }
-                Ok(_) => {}
+                Ok(Some(_)) => {}
+                Ok(None) => spans_over_depth_limit += 1,
                 Err(DbError::NotFound(_)) => {
                     // Gracefully fall through to columnar token counters below.
                 }
@@ -292,11 +339,11 @@ pub fn analyze_kv_cache_cliffs(
             total_prompt_tokens = total_prompt_tokens.saturating_add(sp.input_tokens);
             cached_prefix_tokens = cached_prefix_tokens.saturating_add(span_cached);
             uncached_tokens = uncached_tokens.saturating_add(span_uncached);
+            estimated_savings_usd += (span_cached as f64) * price_delta_per_token;
+            wasted_miss_cost_usd += (span_uncached as f64) * price_delta_per_token;
         }
     }
 
-    let price_delta_per_token =
-        (cfg.input_price_per_1m - cfg.cached_price_per_1m).max(0.0) / 1_000_000.0;
     let min_fanout = cfg.min_cliff_traces.max(2);
 
     struct RankedCliff {
@@ -312,12 +359,14 @@ pub fn analyze_kv_cache_cliffs(
         }
         let mut affected: HashSet<TraceId> = HashSet::with_capacity(distinct_divergent_children);
         let mut total_suffix_tokens_invalidated = 0u64;
+        let mut cliff_wasted_cost_usd = 0.0;
         let mut sample: Option<(u64, Hash256, Hash256)> = None;
 
         for (child_hash, miss) in fanout.children {
             affected.insert(miss.trace_id);
             total_suffix_tokens_invalidated =
                 total_suffix_tokens_invalidated.saturating_add(miss.suffix_tokens);
+            cliff_wasted_cost_usd += miss.wasted_cost_usd;
             let take = match sample {
                 None => true,
                 Some((best_tok, best_h, _)) => {
@@ -330,7 +379,7 @@ pub fn analyze_kv_cache_cliffs(
             }
         }
 
-        let wasted_cost_usd = (total_suffix_tokens_invalidated as f64) * price_delta_per_token;
+        let wasted_cost_usd = cliff_wasted_cost_usd;
         let parent_prefix_hash = parent_opt
             .map(|h| h.to_hex())
             .unwrap_or_else(|| "<root>".to_string());
@@ -378,9 +427,6 @@ pub fn analyze_kv_cache_cliffs(
     } else {
         0.0
     };
-    let estimated_savings_usd = (cached_prefix_tokens as f64) * price_delta_per_token;
-    let wasted_miss_cost_usd = (uncached_tokens as f64) * price_delta_per_token;
-
     Ok(KvCacheTelemetryReport {
         traces_analyzed: trace_set.len(),
         spans_analyzed: spans.len(),
@@ -390,6 +436,7 @@ pub fn analyze_kv_cache_cliffs(
         cache_hit_ratio,
         estimated_savings_usd,
         wasted_miss_cost_usd,
+        spans_over_depth_limit,
         cliffs: ranked_cliffs.into_iter().map(|r| r.cliff).collect(),
     })
 }
@@ -795,38 +842,64 @@ pub fn detect_agent_loops(spans: &[Span], cfg: &AgentLoopConfig) -> AgentLoopRep
                 {
                     r_end += 1;
                 }
-                let run_slice = &llm_idxs[r..r_end];
-                if is_bloat_spiral_window(&trace_spans, run_slice, min_bloat) {
-                    let win_start = run_slice[0];
-                    let win_end = *run_slice.last().unwrap();
-                    let wasted = &trace_spans[win_start + 1..=win_end];
-                    let (wasted_tokens, wasted_cost_usd, wasted_latency_ms) =
-                        sum_wasted_metrics(wasted);
-                    let first_span = trace_spans[win_start];
-                    let model_label = if !first_span.model.is_empty() {
-                        first_span.model.as_str()
-                    } else if !first_span.name.is_empty() {
-                        first_span.name.as_str()
+
+                // A run with an error or a truncated reply counts as a whole, however small its
+                // steps are. Only a run that fails as a whole is split at each small step, so a
+                // steep part of it is still found.
+                let whole = is_bloat_spiral_window(&trace_spans, &llm_idxs[r..r_end], min_bloat);
+                let mut candidate_start = r;
+                while candidate_start < r_end {
+                    let mut candidate_end = if whole { r_end } else { candidate_start + 1 };
+                    while candidate_end < r_end {
+                        let prev = trace_spans[llm_idxs[candidate_end - 1]].input_tokens;
+                        let cur = trace_spans[llm_idxs[candidate_end]].input_tokens;
+                        let steep = cur.saturating_sub(prev) >= 1000
+                            || (cur as f64) >= (prev as f64) * 1.5;
+                        if !steep {
+                            break;
+                        }
+                        candidate_end += 1;
+                    }
+                    let run_slice = &llm_idxs[candidate_start..candidate_end];
+                    if is_bloat_spiral_window(&trace_spans, run_slice, min_bloat) {
+                        let win_start = run_slice[0];
+                        let win_end = *run_slice.last().unwrap();
+                        let wasted = &trace_spans[win_start + 1..=win_end];
+                        let (wasted_tokens, wasted_cost_usd, wasted_latency_ms) =
+                            sum_wasted_metrics(wasted);
+                        let first_span = trace_spans[win_start];
+                        let model_label = if !first_span.model.is_empty() {
+                            first_span.model.as_str()
+                        } else if !first_span.name.is_empty() {
+                            first_span.name.as_str()
+                        } else {
+                            "LLM"
+                        };
+                        let signature = format!(
+                            "{model_label} ({} -> {} input_tokens)",
+                            first_span.input_tokens, trace_spans[win_end].input_tokens
+                        );
+                        all_findings.push(AgentLoopFinding {
+                            trace_id: trace_id.clone(),
+                            project_id: project_id.clone(),
+                            loop_kind: AgentLoopKind::ContextBloatRetrySpiral,
+                            signature,
+                            start_step: step_of(win_start),
+                            repeat_count: run_slice.len(),
+                            wasted_spans: wasted.len(),
+                            wasted_tokens,
+                            wasted_cost_usd,
+                            wasted_latency_ms,
+                        });
+                        claimed[win_start..=win_end].fill(true);
+                    }
+                    // A failed short candidate advances one LLM at a time so a later
+                    // steep suffix is still considered. A diagnosed candidate is consumed.
+                    if candidate_end - candidate_start >= min_bloat {
+                        candidate_start = candidate_end;
                     } else {
-                        "LLM"
-                    };
-                    let signature = format!(
-                        "{model_label} ({} -> {} input_tokens)",
-                        first_span.input_tokens, trace_spans[win_end].input_tokens
-                    );
-                    all_findings.push(AgentLoopFinding {
-                        trace_id: trace_id.clone(),
-                        project_id: project_id.clone(),
-                        loop_kind: AgentLoopKind::ContextBloatRetrySpiral,
-                        signature,
-                        start_step: step_of(win_start),
-                        repeat_count: run_slice.len(),
-                        wasted_spans: wasted.len(),
-                        wasted_tokens,
-                        wasted_cost_usd,
-                        wasted_latency_ms,
-                    });
-                    claimed[win_start..=win_end].fill(true);
+                        candidate_start += 1;
+                    }
                 }
                 r = r_end;
             }
@@ -1050,6 +1123,31 @@ mod tests {
             .unwrap()
             .contains("Current timestamp:"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_kv_cache_uses_model_pricing_for_columnar_fallback() {
+        let dir = temp_kv_dir("model_pricing");
+        let store = MerkleDagStore::open(&dir).unwrap();
+        let spans = vec![Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Llm,
+            model: "gpt-4o-mini".into(),
+            input_tokens: 1_000,
+            cache_read_tokens: 0,
+            ..Default::default()
+        }];
+        let report = analyze_kv_cache_cliffs(
+            &spans,
+            &store.read_handle(),
+            &KvCacheAnalysisConfig::default(),
+        )
+        .unwrap();
+        // gpt-4o-mini is $0.15/$0.075 per million, so 1,000 uncached tokens cost $0.000075.
+        assert!((report.wasted_miss_cost_usd - 0.000075).abs() < 1e-12);
+        assert!((report.estimated_savings_usd).abs() < 1e-12);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

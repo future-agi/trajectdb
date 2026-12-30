@@ -2466,6 +2466,269 @@ fi
   }
 }
 
+async function testIngestSpanKeepsCallerEndAliases(): Promise<void> {
+  for (const [label, ClientCtor] of [
+    ["src", TrajectClient],
+    ["dist", DistTrajectClient as unknown as typeof TrajectClient],
+  ] as const) {
+    const bodies: Array<Record<string, unknown>> = [];
+    const srv = await startServer(async (req, res) => {
+      bodies.push(JSON.parse((await readBody(req)).toString("utf8")) as Record<string, unknown>);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end("{}");
+    });
+    const client = new ClientCtor({ baseUrl: srv.url, maxRetries: 0 });
+    try {
+      const startNs = Date.now() * 1e6 - 60e9;
+      const name = "aliased_end";
+      const aliases: Array<Record<string, unknown>> = [
+        { latency_ms: 1450 },
+        { end_time: "2026-01-01T00:00:01Z" },
+        { end_time_unix_nano: startNs + 1e9 },
+        { duration_ms: 1450 },
+      ];
+      for (const alias of aliases) {
+        await client.ingestSpan({ name, start_ns: startNs, ...alias } as unknown as SpanPayload);
+      }
+      await client.ingestSpan({ name, start_ns: startNs } as unknown as SpanPayload);
+      assert.equal(bodies.length, aliases.length + 1);
+      aliases.forEach((alias, i) => {
+        assert.equal("end_ns" in bodies[i], false, `${label}: ${JSON.stringify(alias)} must not gain end_ns`);
+        for (const [key, value] of Object.entries(alias)) assert.equal(bodies[i][key], value);
+      });
+      assert.ok(
+        Number(bodies[aliases.length].end_ns) >= startNs,
+        `${label}: a new span with only start_ns still gets an end`
+      );
+    } finally {
+      client.close();
+      await srv.close();
+    }
+  }
+}
+
+async function testAmbiguousWriteOutcomes(): Promise<void> {
+  type Reply = [status: number, body: string] | undefined;
+  for (const [label, ClientCtor, AmbigErrCtor, HttpErrCtor] of [
+    ["src", TrajectClient, AmbiguousWriteError, TrajectHttpError],
+    ["dist", DistTrajectClient, DistAmbiguousWriteError, DistTrajectHttpError],
+  ] as const) {
+    // `answer(call, names)` returns the reply, or undefined to drop it.
+    const serve = async (answer: (call: number, names: string[]) => Reply) => {
+      let calls = 0;
+      const srv = await startServer(async (req, res) => {
+        const raw = (await readBody(req)).toString("utf8");
+        const rows = raw ? ((JSON.parse(raw) as { spans?: Array<{ name: string }> }).spans ?? []) : [];
+        calls += 1;
+        const reply = answer(calls, rows.map((r) => r.name));
+        if (!reply) {
+          req.socket.destroy();
+          return;
+        }
+        const data = Buffer.from(reply[1]);
+        res.writeHead(reply[0], { "Content-Type": "application/json", "Content-Length": data.length });
+        res.end(data);
+      });
+      return { url: srv.url, close: srv.close, calls: () => calls };
+    };
+    type Client = InstanceType<typeof TrajectClient>;
+    const failure = async (
+      answer: (call: number, names: string[]) => Reply,
+      run: (client: Client) => Promise<unknown>
+    ) => {
+      const srv = await serve(answer);
+      const client = new ClientCtor({ baseUrl: srv.url, maxRetries: 1, backoffBaseMs: 5, backoffMaxMs: 10 });
+      try {
+        const err = await run(client as unknown as Client).then(
+          () => assert.fail(`${label}: the write must fail`),
+          (e: unknown) => e
+        );
+        return { err, calls: srv.calls() };
+      } finally {
+        client.close();
+        await srv.close();
+      }
+    };
+    const exported = async (answer: (call: number, names: string[]) => Reply, names: string[]) => {
+      const srv = await serve(answer);
+      const reported: Array<{ names: unknown[]; err: unknown }> = [];
+      const client = new ClientCtor({
+        baseUrl: srv.url,
+        maxRetries: 1,
+        backoffBaseMs: 5,
+        backoffMaxMs: 10,
+        batchExport: true,
+        batchSize: 16,
+        batchFlushMs: 60_000,
+        onExportError: (batch: SpanPayload[], err: unknown) =>
+          void reported.push({ names: batch.map((s) => s.name), err }),
+      });
+      try {
+        for (const name of names) client.enqueueSpan({ trace_id: "d".repeat(32), name });
+        assert.equal(await client.batchProcessor!.flush(5_000), true, `${label}: batch must not stay pending`);
+        return {
+          ok: client.batchProcessor!.exportedSpans,
+          failed: client.failedSpans,
+          calls: srv.calls(),
+          reported,
+        };
+      } finally {
+        await client.closeAsync(1_000);
+        await srv.close();
+      }
+    };
+    const update = (c: Client) => c.query("UPDATE t SET x = 1");
+    const isAmbiguous = (err: unknown, status: number) => {
+      assert.ok(err instanceof AmbigErrCtor, `${label}: expected AmbiguousWriteError, got ${String(err)}`);
+      assert.equal(err.status, status);
+      return err;
+    };
+
+    // The server says that the write is committed.
+    const committed = await failure(
+      () => [500, '{"error":"write committed at raft_index=7","committed":true,"retryable":false}'],
+      update
+    );
+    isAmbiguous(committed.err, 500);
+    assert.equal(committed.calls, 1);
+
+    // A lost reply followed by a definite status leaves the outcome open.
+    const lost = await failure(
+      (call) => (call === 1 ? undefined : [500, '{"error":"storage error"}']),
+      (c) => c.ingestSpan({ trace_id: "d".repeat(32), name: "lost" })
+    );
+    assert.ok(isAmbiguous(lost.err, 500).idempotencyKey.length > 0);
+    assert.equal(lost.calls, 2);
+
+    // An unkeyed write that the server reports as ambiguous is never a definite failure.
+    const unkeyed = await failure(
+      () => [500, '{"error":"wal fsync failed","ambiguous":true}'],
+      (c) => c.dropStreamSource("src")
+    );
+    assert.equal(isAmbiguous(unkeyed.err, 500).idempotencyKey, "");
+    assert.equal(unkeyed.calls, 1);
+
+    // Definite errors stay definite, also when a 4xx text quotes the marker.
+    for (const [status, body] of [
+      [400, JSON.stringify({ error: 'bad value {"committed": true}' })],
+      [500, '{"error":"storage error"}'],
+    ] as const) {
+      for (const run of [update, (c: Client) => c.dropStreamSource("src")]) {
+        const { err } = await failure(() => [status, body], run);
+        assert.ok(err instanceof HttpErrCtor && err.status === status, `${label}: ${String(err)}`);
+      }
+    }
+
+    // Isolation still works after a lost reply.
+    const nine = Array.from({ length: 9 }, (_, i) => `ok${i}`);
+    const isolated = await exported((call, names) => {
+      if (call === 1) return undefined;
+      return names.includes("bad") ? [400, '{"error":"bad row"}'] : [200, "{}"];
+    }, [...nine, "bad"]);
+    assert.deepEqual([isolated.ok, isolated.failed], [9, 1], label);
+    assert.deepEqual(isolated.reported.map((r) => r.names), [["bad"]]);
+
+    // A plain 409 after a lost reply fails at once.
+    const conflict = await exported((call) => (call === 1 ? undefined : [409, '{"error":"conflict"}']), ["a", "b"]);
+    assert.deepEqual([conflict.ok, conflict.failed, conflict.calls], [0, 2, 2], label);
+    assert.equal(conflict.reported.length, 1);
+    isAmbiguous(conflict.reported[0].err, 409);
+
+    // Rows that the server says may be stored are not sent again under new keys.
+    for (const status of [400, 413, 422]) {
+      const refused = await exported(() => [status, '{"error":"unknown","ambiguous":true}'], ["a", "b", "c", "d"]);
+      assert.deepEqual([refused.ok, refused.failed, refused.calls], [0, 4, 1], `${label}: HTTP ${status}`);
+      assert.equal(refused.reported.length, 1);
+    }
+
+    // The callback gets the counts of a partly accepted batch.
+    const partial = await exported(
+      (call) => (call === 1 ? undefined : [400, '{"error":"bad row","ingested":3,"shards_written":1}']),
+      ["a", "b", "c", "d"]
+    );
+    assert.deepEqual([partial.ok, partial.failed, partial.calls], [0, 4, 2], label);
+    const partialErr = isAmbiguous(partial.reported[0].err, 400);
+    assert.deepEqual([partialErr.ingested, partialErr.shardsWritten], [3, 1]);
+  }
+}
+
+async function testBatchProcessorIsolates403PolicyRefusedSpan(): Promise<void> {
+  const policyTexts = [
+    "Permission denied: cross-tenant span write rejected: project_id='b' violates policy 'project_id=a' for role 'r'",
+    "forbidden: cross-tenant span write rejected (project_id='b' not permitted for role 'r')",
+    "forbidden: role 'r' must specify project_id on span write",
+    "Permission denied: geo_residency_violation: tenant 'b' (EU) forbids write to region 'us'",
+  ];
+  const keyTexts = [
+    "role 'r' lacks WRITE privilege on spans",
+    "cross-tenant span write rejected: unknown role 'r'",
+    "cross-tenant span write rejected: invalid trace_id policy for role 'r'",
+  ];
+  for (const [label, ClientCtor] of [
+    ["src", TrajectClient],
+    ["dist", DistTrajectClient as unknown as typeof TrajectClient],
+  ] as const) {
+    // Exports nine rows of project `a` and one of `b`; `refuses` picks the refused requests.
+    const run = async (
+      text: string,
+      refuses: (projects: string[]) => boolean,
+      opts: { maxRetries: number; dropFirst?: boolean }
+    ) => {
+      let calls = 0;
+      const srv = await startServer(async (req, res) => {
+        const rows = (JSON.parse((await readBody(req)).toString("utf8")) as {
+          spans: Array<{ project_id: string }>;
+        }).spans;
+        calls += 1;
+        if (opts.dropFirst && calls === 1) {
+          req.socket.destroy();
+          return;
+        }
+        const refused = refuses(rows.map((r) => r.project_id));
+        res.writeHead(refused ? 403 : 200, { "Content-Type": "application/json" });
+        res.end(refused ? JSON.stringify({ error: text }) : "{}");
+      });
+      const reported: unknown[][] = [];
+      const client = new ClientCtor({
+        baseUrl: srv.url,
+        maxRetries: opts.maxRetries,
+        backoffBaseMs: 5,
+        backoffMaxMs: 10,
+        batchExport: true,
+        batchSize: 16,
+        batchFlushMs: 60_000,
+        onExportError: (batch) => void reported.push(batch.map((s) => (s as Record<string, unknown>).project_id)),
+      });
+      try {
+        for (let i = 0; i < 10; i++) {
+          client.enqueueSpan({
+            trace_id: "e".repeat(32),
+            name: `span_${i}`,
+            project_id: i === 6 ? "b" : "a",
+          } as unknown as SpanPayload);
+        }
+        assert.equal(await client.batchProcessor!.flush(5_000), true, `${label}: ${text}`);
+        return { ok: client.batchProcessor!.exportedSpans, failed: client.failedSpans, calls, reported };
+      } finally {
+        await client.closeAsync(1_000);
+        await srv.close();
+      }
+    };
+
+    const hasB = (projects: string[]) => projects.includes("b");
+    for (const text of policyTexts) {
+      const got = await run(text, hasB, { maxRetries: 0 });
+      assert.deepEqual([got.ok, got.failed, got.reported], [9, 1, [["b"]]], `${label}: ${text}`);
+    }
+    const afterLostReply = await run(policyTexts[0], hasB, { maxRetries: 1, dropFirst: true });
+    assert.deepEqual([afterLostReply.ok, afterLostReply.failed, afterLostReply.reported], [9, 1, [["b"]]], label);
+    for (const text of keyTexts) {
+      const got = await run(text, () => true, { maxRetries: 0 });
+      assert.deepEqual([got.ok, got.failed, got.calls, got.reported.length], [0, 10, 1, 1], `${label}: ${text}`);
+    }
+  }
+}
+
 export async function runSdkHardeningTests(): Promise<void> {
   await testRedirectRejectedAndParquetPreserved();
   await testExportParquetPreservesFileModeAndFollowsSymlinks();
@@ -2493,6 +2756,9 @@ export async function runSdkHardeningTests(): Promise<void> {
   await testWithSelectAndExplainAnalyzeClassification();
   await testEmbeddedSessionWaitRespectsProcessLivenessAndOptionalTimeout();
   await testTypeScriptSdkHardening();
+  await testIngestSpanKeepsCallerEndAliases();
+  await testAmbiguousWriteOutcomes();
+  await testBatchProcessorIsolates403PolicyRefusedSpan();
 }
 
 const isMain =

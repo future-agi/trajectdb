@@ -1263,7 +1263,7 @@ mod unix_openat {
 }
 
 /// Open a regular file strictly inside `root` without following ANY intermediate or leaf symlinks.
-fn open_regular_file_under_root(root: &Path, target: &Path) -> Result<File> {
+pub(crate) fn open_regular_file_under_root(root: &Path, target: &Path) -> Result<File> {
     #[cfg(unix)]
     {
         unix_openat::open_regular_file_under_root(root, target)

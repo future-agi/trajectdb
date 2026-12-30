@@ -476,9 +476,13 @@ fn assert_top5_matches(label: &str, rows: &[Vec<JsonValue>], expected: &[(f32, &
 }
 
 /// Discriminating recall test: 4,500 random 8-d vectors, nlist=64, 1 memtable row, 20 random
-/// non-item queries -> top-10 exact recall MUST be 1.0 vs brute force!
+/// non-item queries. The index route finds at least 95% of the brute-force top 10, with and
+/// without a filter, and the exact route (a second sort key) finds all of them.
 #[test]
 fn test_discriminating_mem_rows_random_recall_exact() {
+    use trajectdb::query::executor::{QueryExecutionContext, execute_statement_with_ctx};
+    use trajectdb::query::parser::parse_query;
+
     let dir = TempDir::new("random_recall");
     let db = open_nocache(&dir.0);
     let base_ns = 1_700_000_000_000_000_000u64;
@@ -518,6 +522,13 @@ fn test_discriminating_mem_rows_random_recall_exact() {
     db.ingest_spans(vec![mk_span(m_tid, m_sid, base_ns + 9_999, "tenant_a", "mem", m_emb)])
         .unwrap();
 
+    // (WHERE clause, second sort key, index answers per query, wanted hits of 200)
+    let routes = [
+        ("", "", 1u64, 190usize),
+        ("WHERE project_id = 'tenant_a'", "", 1, 190),
+        ("", ", span_id ASC", 0, 200),
+    ];
+    let mut found = [0usize; 3];
     let mut qseed = 0xCAFE_BEEFu64;
     for q_idx in 0..20usize {
         let qv = lcg_vec8(&mut qseed);
@@ -533,18 +544,31 @@ fn test_discriminating_mem_rows_random_recall_exact() {
             .map(|v| format!("{v:.6}"))
             .collect::<Vec<_>>()
             .join(",");
-        let sql = format!(
-            "SELECT span_id, COSINE_DISTANCE(embedding,[{qstr}]) AS d FROM spans ORDER BY d ASC LIMIT 10"
-        );
-        let res = db.query(&sql).unwrap();
-        let got: std::collections::HashSet<&str> = res
-            .rows
-            .iter()
-            .filter_map(|r| r[0].as_str())
-            .collect();
-        assert_eq!(
-            got, expected_top10,
-            "query {q_idx}: mem_rows>0 exact recall must be 1.0 vs brute force"
+        for ((filter, tie, index_answers, _), found) in routes.iter().zip(&mut found) {
+            let sql = format!(
+                "SELECT span_id, COSINE_DISTANCE(embedding,[{qstr}]) AS d FROM spans {filter} ORDER BY d ASC{tie} LIMIT 10"
+            );
+            let qctx = QueryExecutionContext::default();
+            let stmt = parse_query(&sql).unwrap();
+            let res = execute_statement_with_ctx(&db, stmt, None, "__default__", &qctx).unwrap();
+            assert_eq!(res.rows.len(), 10, "query {q_idx} {filter}{tie}");
+            assert_eq!(
+                qctx.exec_stats.vector_index_answers(),
+                *index_answers,
+                "query {q_idx} {filter}{tie}: route"
+            );
+            *found += res
+                .rows
+                .iter()
+                .filter(|r| r[0].as_str().is_some_and(|id| expected_top10.contains(id)))
+                .count();
+        }
+    }
+    println!("nearest found of 200 per route: {found:?}");
+    for ((filter, tie, _, wanted), found) in routes.iter().zip(found) {
+        assert!(
+            found >= *wanted,
+            "{filter}{tie}: {found} of the 200 nearest found, wanted {wanted}"
         );
     }
 }

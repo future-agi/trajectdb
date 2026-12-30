@@ -6,15 +6,66 @@ use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{atomic::{AtomicPtr, Ordering}, Mutex};
 
 use crate::error::{DbError, Result};
 
-static WRITERS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+struct WriterRegistry {
+    pid: u32,
+    paths: Mutex<HashSet<PathBuf>>,
+}
+
+// This pointer is deliberately replaced in a fork child before touching the inherited mutex.
+// The old allocation is intentionally retained so a concurrent parent thread never observes freed state.
+static WRITER_REGISTRY: AtomicPtr<WriterRegistry> = AtomicPtr::new(std::ptr::null_mut());
+
+fn writer_registry() -> &'static WriterRegistry {
+    let pid = std::process::id();
+    loop {
+        let current = WRITER_REGISTRY.load(Ordering::Acquire);
+        if current.is_null() {
+            let fresh = Box::into_raw(Box::new(WriterRegistry {
+                pid,
+                paths: Mutex::new(HashSet::new()),
+            }));
+            if WRITER_REGISTRY
+                .compare_exchange(current, fresh, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                // SAFETY: the allocation is retained for the life of this process.
+                return unsafe { &*fresh };
+            }
+            // SAFETY: no thread can have observed this failed CAS allocation.
+            unsafe { drop(Box::from_raw(fresh)); }
+            continue;
+        }
+        // SAFETY: registry allocations are intentionally never freed.
+        let registry = unsafe { &*current };
+        if registry.pid == pid {
+            return registry;
+        }
+        let fresh = Box::into_raw(Box::new(WriterRegistry {
+            pid,
+            paths: Mutex::new(HashSet::new()),
+        }));
+        if WRITER_REGISTRY
+            .compare_exchange(current, fresh, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            // SAFETY: the child replaced the inherited registry before any mutex access.
+            return unsafe { &*fresh };
+        }
+        // SAFETY: no thread can have observed this failed CAS allocation.
+        unsafe { drop(Box::from_raw(fresh)); }
+    }
+}
 
 pub(super) struct WriterLock {
     pub(super) path: PathBuf,
     _file: File,
+    /// The process that took the lock. After `fork` the child holds a copy of this value and a
+    /// descriptor that shares the lock, but the lock still belongs to the parent.
+    owner_pid: u32,
 }
 
 impl WriterLock {
@@ -41,7 +92,8 @@ impl WriterLock {
             .read(true)
             .write(true)
             .open(sidecar)?;
-        let mut held = WRITERS
+        let mut held = writer_registry()
+            .paths
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         // Check this process's set first: a second open here would also fail the OS lock.
@@ -58,13 +110,25 @@ impl WriterLock {
             )));
         }
         held.insert(path.clone());
-        Ok(Self { path, _file: file })
+        Ok(Self {
+            path,
+            _file: file,
+            owner_pid: std::process::id(),
+        })
     }
 }
 
 impl Drop for WriterLock {
     fn drop(&mut self) {
-        if let Ok(mut held) = WRITERS.lock() {
+        if std::process::id() != self.owner_pid {
+            // Forked child: an unlock here would release the lock of the parent, so only close
+            // the descriptor. Another thread may have held the mutex at fork time; do not wait.
+            if let Ok(mut held) = writer_registry().paths.try_lock() {
+                held.remove(&self.path);
+            }
+            return;
+        }
+        if let Ok(mut held) = writer_registry().paths.lock() {
             // Release the OS lock explicitly before making the path re-acquirable:
             // closing the fd alone leaves flock held if a concurrent fork() child
             // has not yet executed execve(), and drop() runs before _file closes.
@@ -201,6 +265,8 @@ mod tests {
     use std::path::Path;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    #[cfg(unix)]
+    use super::writer_registry;
     use super::{WriterLock, try_exclusive};
 
     fn refusal(path: &Path) -> String {
@@ -208,6 +274,111 @@ mod tests {
             Ok(_) => panic!("a second writer for '{}' must be refused", path.display()),
             Err(e) => e.to_string(),
         }
+    }
+
+    #[test]
+    fn owner_close_releases_the_lock_while_a_descriptor_copy_is_open() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir()
+            .join(format!("edge_writer_lock_copy_{}_{stamp}", std::process::id()));
+        fs::create_dir(&dir).expect("create test directory");
+        let path = dir.join("demo.tedge");
+        let owner = WriterLock::acquire(&path).expect("first writer");
+        // A child between fork and execve holds such a copy of the descriptor.
+        let copy = owner._file.try_clone().expect("copy descriptor");
+        drop(owner);
+        let next = WriterLock::acquire(&path).expect("released by its owner");
+        drop(next);
+        drop(copy);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fork_child_rebases_registry_after_mutex_held_at_fork() {
+        use std::os::raw::c_void;
+
+        unsafe extern "C" {
+            fn fork() -> i32;
+            fn pipe(fds: *mut i32) -> i32;
+            fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
+            fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
+            fn close(fd: i32) -> i32;
+            fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+            fn _exit(code: i32) -> !;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "edge_writer_lock_pid_registry_{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create test directory");
+        let path = dir.join("fork.tedge");
+        let owner = WriterLock::acquire(&path).expect("parent writer");
+        let registry_guard = writer_registry().paths.lock().expect("registry lock");
+        let mut child_ready = [0i32; 2];
+        let mut parent_released = [0i32; 2];
+        // SAFETY: `pipe` receives a valid pointer to two writable file descriptors.
+        assert_eq!(unsafe { pipe(child_ready.as_mut_ptr()) }, 0);
+        // SAFETY: `pipe` receives a valid pointer to two writable file descriptors.
+        assert_eq!(unsafe { pipe(parent_released.as_mut_ptr()) }, 0);
+
+        // SAFETY: the child uses only async-signal-safe operations until _exit, apart from the
+        // lock code under test, which replaces its inherited registry before touching its mutex.
+        let pid = unsafe { fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            // SAFETY: these descriptors were returned by `pipe` in this child.
+            unsafe {
+                close(child_ready[0]);
+                close(parent_released[1]);
+            }
+            drop(owner);
+            let ready = [1u8];
+            // SAFETY: the one-byte buffer is valid and the descriptor is the pipe write end.
+            assert_eq!(unsafe { write(child_ready[1], ready.as_ptr().cast(), 1) }, 1);
+            let mut release = [0u8; 1];
+            // SAFETY: the one-byte buffer is valid and the descriptor is the pipe read end.
+            assert_eq!(unsafe { read(parent_released[0], release.as_mut_ptr().cast(), 1) }, 1);
+            let reopened = WriterLock::acquire(&path).is_ok();
+            let result = [u8::from(reopened)];
+            // SAFETY: the result buffer is valid, and `_exit` terminates this fork child.
+            unsafe {
+                write(child_ready[1], result.as_ptr().cast(), 1);
+                _exit(if reopened { 0 } else { 1 });
+            }
+        }
+
+        // SAFETY: these descriptors were returned by `pipe` in the parent.
+        unsafe {
+            close(child_ready[1]);
+            close(parent_released[0]);
+        }
+        let mut ready = [0u8; 1];
+        // SAFETY: the one-byte buffer is valid and the descriptor is the pipe read end.
+        assert_eq!(unsafe { read(child_ready[0], ready.as_mut_ptr().cast(), 1) }, 1);
+        drop(registry_guard);
+        drop(owner);
+        let release = [1u8];
+        // SAFETY: the one-byte buffer is valid and the descriptor is the pipe write end.
+        assert_eq!(unsafe { write(parent_released[1], release.as_ptr().cast(), 1) }, 1);
+        let mut result = [0u8; 1];
+        // SAFETY: the one-byte buffer is valid and the descriptor is the pipe read end.
+        assert_eq!(unsafe { read(child_ready[0], result.as_mut_ptr().cast(), 1) }, 1);
+        assert_eq!(result[0], 1, "child could not reopen after registry rebase");
+        let mut status = -1;
+        // SAFETY: `status` is writable and `pid` is the child returned by `fork`.
+        assert_eq!(unsafe { waitpid(pid, &mut status, 0) }, pid);
+        assert_eq!(status, 0, "child exited unsuccessfully");
+        // SAFETY: these descriptors were returned by `pipe` and remain open here.
+        unsafe {
+            close(child_ready[0]);
+            close(parent_released[1]);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

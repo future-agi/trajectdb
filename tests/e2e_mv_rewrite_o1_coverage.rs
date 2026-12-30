@@ -939,6 +939,304 @@ fn mv_rewrite_skips_dotted_attr_paths_and_preserves_controls() {
     }
 }
 
+/// A store with views and a store without any, fed with the same statements and spans.
+struct ViewsAndPlain {
+    views: TrajectDb,
+    plain: TrajectDb,
+    _dirs: [TempDirGuard; 2],
+}
+
+impl ViewsAndPlain {
+    fn new(tag: &str) -> Self {
+        let dirs = [
+            TempDirGuard::new(&format!("tdb_{tag}_views")),
+            TempDirGuard::new(&format!("tdb_{tag}_plain")),
+        ];
+        let [views, plain] = dirs.each_ref().map(|dir| {
+            let mut cfg = DbConfig::new(&dir.0);
+            cfg.enable_query_cache = false;
+            TrajectDb::open(cfg).expect("open db")
+        });
+        Self {
+            views,
+            plain,
+            _dirs: dirs,
+        }
+    }
+
+    fn both(&self, sql: &str) {
+        for db in [&self.views, &self.plain] {
+            db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+    }
+
+    fn view(&self, name: &str, select: &str) {
+        let sql = format!("CREATE MATERIALIZED VIEW {name} ENGINE = AggregatingMergeTree() AS SELECT {select}");
+        self.views.query(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+
+    fn ingest(&self, spans: &[Span]) {
+        for db in [&self.views, &self.plain] {
+            db.ingest_spans(spans.to_vec()).expect("ingest spans");
+        }
+    }
+
+    /// Run `sql` on both stores, before and after a flush, and require the same rows. Returns
+    /// the rows and the view that answered, if one did.
+    fn same_rows(&self, sql: &str) -> (Vec<Vec<JsonValue>>, Option<String>) {
+        let run = |db: &TrajectDb| {
+            let res = db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let mut rows = res.rows.clone();
+            rows.sort_by_key(|r| format!("{r:?}"));
+            let view = mv_rewrite_of(&res.extra_json).and_then(|v| v.as_str().map(str::to_string));
+            (rows, view)
+        };
+        let (rows, view) = run(&self.views);
+        assert_eq!(rows, run(&self.plain).0, "{sql}: answered by {view:?}");
+        for db in [&self.views, &self.plain] {
+            db.flush().expect("flush");
+        }
+        assert_eq!(run(&self.views), (rows.clone(), view.clone()), "{sql}: after a flush");
+        (rows, view)
+    }
+
+    /// [`Self::same_rows`] for a query that must read the spans.
+    fn reads_spans(&self, sql: &str) -> Vec<Vec<JsonValue>> {
+        let (rows, view) = self.same_rows(sql);
+        assert_eq!(view, None, "{sql}: {rows:?}");
+        rows
+    }
+}
+
+fn str_val(s: &str) -> JsonValue {
+    JsonValue::String(s.into())
+}
+
+fn user_span(idx: u64, user: &str) -> Span {
+    let mut span = make_span(idx, 0, false, "s");
+    span.user_id = user.into();
+    span
+}
+
+#[test]
+fn direct_query_skips_view_on_end_user_id() {
+    let db = ViewsAndPlain::new("end_user");
+    db.view("v", "end_user_id, count() AS c, uniqState(end_user_id) AS u FROM spans GROUP BY end_user_id");
+    db.ingest(&[user_span(1, "u1"), user_span(2, "u1")]);
+    for column in ["end_user_id", "user_id"] {
+        assert_eq!(
+            db.reads_spans(&format!("SELECT {column}, count() FROM spans GROUP BY {column}")),
+            [[str_val("u1"), JsonValue::Int(2)]]
+        );
+        assert_eq!(
+            db.reads_spans(&format!("SELECT count() FROM spans WHERE {column} = 'u1'")),
+            [[JsonValue::Int(2)]]
+        );
+        db.reads_spans(&format!("SELECT uniq({column}) FROM spans"));
+    }
+    // The count of all spans does not depend on the name.
+    assert_eq!(db.same_rows("SELECT count() FROM spans").1.as_deref(), Some("v"));
+}
+
+#[test]
+fn direct_query_skips_view_on_added_column_with_default() {
+    let db = ViewsAndPlain::new("default");
+    // `environment` is one of the names that a query on spans has a fast path for.
+    let columns = ["tier", "environment"];
+    for column in columns {
+        db.both(&format!("ALTER TABLE spans ADD COLUMN {column} String DEFAULT 'free'"));
+        db.view(
+            &format!("v_{column}"),
+            &format!("{column}, count() AS c, uniqState({column}) AS u FROM spans GROUP BY {column}"),
+        );
+    }
+    let mut paid = user_span(2, "u2");
+    for column in columns {
+        paid.attributes.insert(column.into(), str_val("paid"));
+    }
+    db.ingest(&[user_span(1, "u1"), paid]);
+    for column in columns {
+        assert_eq!(
+            db.reads_spans(&format!("SELECT {column}, count() FROM spans GROUP BY {column}")),
+            [
+                [str_val("free"), JsonValue::Int(1)],
+                [str_val("paid"), JsonValue::Int(1)]
+            ]
+        );
+        assert_eq!(
+            db.reads_spans(&format!("SELECT count() FROM spans WHERE {column} = 'free'")),
+            [[JsonValue::Int(1)]]
+        );
+        db.reads_spans(&format!("SELECT uniq({column}) FROM spans"));
+    }
+}
+
+#[test]
+fn direct_query_skips_view_on_id_parent_id_and_output_text() {
+    let db = ViewsAndPlain::new("names");
+    for name in ["id", "parent_id", "output_text"] {
+        db.view(
+            &format!("v_{name}"),
+            &format!("{name}, count() AS c, uniqState(id) AS u FROM spans GROUP BY {name}"),
+        );
+    }
+    let mut child = user_span(2, "u1");
+    child.parent_span_id = Some(user_span(1, "u1").span_id);
+    child.output_text = "answer".into();
+    db.ingest(&[user_span(1, "u1"), child]);
+    for name in ["id", "parent_id", "output_text"] {
+        db.reads_spans(&format!("SELECT {name}, count() FROM spans GROUP BY {name}"));
+    }
+    assert_eq!(db.reads_spans("SELECT uniq(id) FROM spans"), [[JsonValue::Int(2)]]);
+}
+
+#[test]
+fn direct_query_skips_view_on_renamed_or_cleared_column() {
+    let db = ViewsAndPlain::new("renamed");
+    db.both("ALTER TABLE spans ADD COLUMN team String");
+    db.both("ALTER TABLE spans ADD COLUMN service_name String");
+    db.both("ALTER TABLE spans RENAME COLUMN team TO squad");
+    db.view("v_squad", "squad, count() AS c FROM spans GROUP BY squad");
+    db.view("v_service", "service_name, count() AS c FROM spans GROUP BY service_name");
+    let mut span = user_span(1, "u1");
+    span.attributes.insert("team".into(), str_val("red"));
+    span.attributes.insert("service_name".into(), str_val("api"));
+    db.ingest(&[span]);
+    let by_squad = "SELECT squad, count() FROM spans GROUP BY squad";
+    let by_service = "SELECT service_name, count() FROM spans GROUP BY service_name";
+    assert_eq!(db.reads_spans(by_squad), [[str_val("red"), JsonValue::Int(1)]]);
+    assert_eq!(db.same_rows(by_service).1.as_deref(), Some("v_service"));
+    db.both("ALTER TABLE spans CLEAR COLUMN service_name");
+    let rows = db.reads_spans(by_service);
+    assert_ne!(rows[0][0], str_val("api"), "{rows:?}");
+}
+
+/// Inside an entry every replica must match views as the previous release does, also where the
+/// view stored `NULL`.
+#[test]
+fn entries_keep_the_old_view_matching_at_levels_1_to_3() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+
+    let stores = ViewsAndPlain::new("entries");
+    let db = &stores.views;
+    for name in ["end_user_id", "id"] {
+        db.query(&format!(
+            "CREATE MATERIALIZED VIEW v_{name} ENGINE = AggregatingMergeTree() AS SELECT {name}, count() AS c FROM spans GROUP BY {name}"
+        ))
+        .unwrap();
+    }
+    db.ingest_spans(vec![user_span(1, "u1")]).unwrap();
+    // Without an engine this statement stores the rows of the query.
+    let copy = |name: &str| {
+        db.query(&format!(
+            "CREATE MATERIALIZED VIEW stored AS SELECT {name} AS k, count() AS c FROM spans GROUP BY {name}"
+        ))
+        .unwrap();
+        let rows = db.query("SELECT k, c FROM stored").unwrap().rows;
+        db.query("DROP MATERIALIZED VIEW stored").unwrap();
+        assert_eq!(rows.len(), 1, "{name}");
+        assert_eq!(rows[0][1], JsonValue::Int(1), "{name}");
+        rows[0][0].clone()
+    };
+    for level in 1..=3 {
+        let _level = ApplyLevelScope::enter(level);
+        for name in ["end_user_id", "id"] {
+            assert_eq!(copy(name), JsonValue::Null, "level {level}, {name}");
+            let res = db
+                .query(&format!("SELECT {name}, count() FROM spans GROUP BY {name}"))
+                .unwrap();
+            assert_eq!(
+                mv_rewrite_of(&res.extra_json),
+                Some(str_val(&format!("v_{name}"))),
+                "level {level}, {name}"
+            );
+        }
+    }
+    assert_eq!(copy("end_user_id"), str_val("u1"));
+    assert_ne!(copy("id"), JsonValue::Null);
+}
+
+#[test]
+fn views_on_core_names_and_plain_added_columns_are_still_used() {
+    let db = ViewsAndPlain::new("used");
+    db.both("ALTER TABLE spans ADD COLUMN environment String");
+    db.view("v_user", "user_id, count() AS c FROM spans GROUP BY user_id");
+    db.view("v_env", "environment, count() AS c FROM spans GROUP BY environment");
+    db.view("v_org", "org_id, count() AS c FROM spans GROUP BY org_id");
+    db.view(
+        "v_hour",
+        "toStartOfHour(start_time) AS hour, count() AS c, sum(cost_usd) AS cost, \
+         sum(total_tokens) AS tokens, max(latency_ms) AS slow, uniqState(trace_id) AS traces \
+         FROM spans GROUP BY toStartOfHour(start_time)",
+    );
+    let mut span = user_span(1, "u1");
+    span.attributes.insert("environment".into(), str_val("prod"));
+    span.attributes.insert("org_id".into(), str_val("acme"));
+    db.ingest(&[span, user_span(2, "u2")]);
+    for (view, sql) in [
+        ("v_user", "SELECT user_id, count() FROM spans GROUP BY user_id"),
+        ("v_user", "SELECT end_user_id, count() FROM spans GROUP BY end_user_id"),
+        ("v_user", "SELECT count() FROM spans WHERE user_id = 'u1'"),
+        ("v_env", "SELECT environment, count() FROM spans GROUP BY environment"),
+        ("v_org", "SELECT org_id, count() FROM spans GROUP BY org_id"),
+        ("v_hour", "SELECT toStartOfHour(start_ns), count() FROM spans GROUP BY toStartOfHour(start_ns)"),
+        ("v_hour", "SELECT toStartOfDay(start_time), sum(cost) FROM spans GROUP BY toStartOfDay(start_time)"),
+        ("v_hour", "SELECT avg(cost_usd), max(duration_ms), sum(total_tokens) FROM spans"),
+    ] {
+        assert_eq!(db.same_rows(sql).1.as_deref(), Some(view), "{sql}");
+    }
+}
+
+/// A view keeps an attribute by its flat key. A query also finds `user.name` inside the object
+/// `user`, so for a name with a dot only the spans have the whole answer.
+#[test]
+fn direct_query_on_a_dotted_attribute_reads_the_spans() {
+    let db = ViewsAndPlain::new("dotted");
+    db.view("v_name", "attributes['user.name'] AS n, count() AS c FROM spans GROUP BY attributes['user.name']");
+    db.view("v_region", "attributes['region'] AS r, count() AS c FROM spans GROUP BY attributes['region']");
+    db.view("v_cost", "model, count() AS c, sum(attributes['gen_ai.usage.cost']) AS s FROM spans GROUP BY model");
+    let mut flat = user_span(1, "u1");
+    flat.attributes.insert("user.name".into(), str_val("ann"));
+    flat.attributes.insert("region".into(), str_val("eu"));
+    flat.attributes.insert("gen_ai.usage.cost".into(), JsonValue::Float(99.0));
+    let mut nested = user_span(2, "u2");
+    let user = BTreeMap::from([("name".to_string(), str_val("bob"))]);
+    nested.attributes.insert("user".into(), JsonValue::Object(user));
+    nested.attributes.insert("region".into(), str_val("us"));
+    db.ingest(&[flat, nested]);
+
+    let read = "attributes['user.name']";
+    assert_eq!(
+        db.reads_spans(&format!("SELECT {read}, count() FROM spans GROUP BY {read}")),
+        [
+            [str_val("ann"), JsonValue::Int(1)],
+            [str_val("bob"), JsonValue::Int(1)]
+        ]
+    );
+    assert_eq!(
+        db.reads_spans(&format!("SELECT count() FROM spans WHERE {read} = 'bob'")),
+        [[JsonValue::Int(1)]]
+    );
+    // Each span costs 1. The attribute whose name ends in `.cost` is another number.
+    assert_eq!(
+        db.reads_spans("SELECT sum(cost_usd) FROM spans"),
+        [[JsonValue::Float(2.0)]]
+    );
+    let by_region = "SELECT attributes['region'], count() FROM spans GROUP BY attributes['region']";
+    assert_eq!(db.same_rows(by_region).1.as_deref(), Some("v_region"));
+}
+
+#[test]
+fn view_parent_span_id_stays_null_for_a_root_span() {
+    let db = ViewsAndPlain::new("parent");
+    db.view("v", "parent_span_id, count() AS c FROM spans GROUP BY parent_span_id");
+    let mut root = user_span(1, "u1");
+    root.attributes.insert("parent_span_id".into(), str_val("not-a-parent"));
+    db.ingest(&[root]);
+    let stored = db.views.query("SELECT parent_span_id, c FROM v").unwrap().rows;
+    assert_eq!(stored, [[JsonValue::Null, JsonValue::Int(1)]]);
+}
+
 #[test]
 fn nested_rewrites_do_not_use_views() {
     let dir_views = TempDirGuard::new("tdb_nested_mv_views");

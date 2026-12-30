@@ -1137,3 +1137,56 @@ fn clickhouse_native_tcp_readonly_1_and_2_enforced_with_code_164() {
     let res = db.query("SELECT count() FROM ro_tcp").expect("count");
     assert_eq!(res.rows[0][0].as_i64(), Some(1), "ro_tcp must still have 1 row");
 }
+
+/// A statement refused under `readonly` is audited as a safe preview: filtered for personal data,
+/// at most 256 characters, and without the text of a statement that does not parse.
+#[test]
+fn clickhouse_readonly_refusal_audit_is_filtered_and_cut() {
+    let dir = make_temp_dir("audit_preview");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_pii_redaction = true;
+    let db = TrajectDb::open(cfg).unwrap();
+    db.query("CREATE TABLE events (msg String) ENGINE = MergeTree ORDER BY msg").unwrap();
+    let srv = spawn_server(db.clone(), "127.0.0.1:0", 2).unwrap();
+    let denials = || {
+        let mut rows = db.audit_logger().query_logs(1_000, Some("sql.query")).unwrap();
+        rows.retain(|e| e.outcome == "deny");
+        rows.sort_by_key(|e| e.seq);
+        rows
+    };
+    let long = format!("DROP TABLE x /* {} */", "a".repeat(1 << 20));
+    let mut previews = Vec::new();
+    for sql in [
+        "INSERT INTO events VALUES ('alice.smith@example.com')",
+        "CREATE USER bob IDENTIFIED BY 'hunter2'",
+        long.as_str(),
+        "SET readonly = 0",
+    ] {
+        let before = denials().len();
+        let mut s = TcpStream::connect(&srv.addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        write!(
+            s,
+            "POST /?readonly=1 HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            srv.addr,
+            sql.len()
+        )
+        .unwrap();
+        s.write_all(sql.as_bytes()).unwrap();
+        let mut reply = String::new();
+        s.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 403"), "{:.200}", reply);
+        let after = denials();
+        assert_eq!(after.len(), before + 1, "{sql:.60}");
+        let preview = after.last().unwrap().resource.clone();
+        assert!(preview.chars().count() <= 256, "{}", preview.chars().count());
+        previews.push(preview);
+    }
+    assert!(previews[0].starts_with("INSERT INTO events"), "{}", previews[0]);
+    assert_eq!(previews[1], "[UNPARSEABLE SQL REDACTED]");
+    let ledger = fs::read_to_string(db.audit_logger().path()).unwrap();
+    for secret in ["alice.smith", "hunter2"] {
+        assert!(!ledger.contains(secret), "{secret} must not reach the ledger");
+    }
+    srv.stop();
+}

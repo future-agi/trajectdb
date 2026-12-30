@@ -71,6 +71,7 @@ import urllib.request
 
 
 DEFAULT_FLOAT_TOL = 1e-5
+SPANS_TABLE_SCOPE = "spans table"
 DEFAULT_HTTP_TIMEOUT_SECS = 30.0
 
 
@@ -161,6 +162,7 @@ class StorageAndTcoSummary:
     monthly_savings_usd: float
     annual_savings_usd: float
     tco_reduction_pct: float
+    baseline_storage_scope: str = SPANS_TABLE_SCOPE
 
 
 # ── Built-In 12-Query Production AI Telemetry + Custom-Table Parity Suite ─────
@@ -625,7 +627,51 @@ def load_workload_file(path: Path, backslash_escapes: bool = True) -> List[Query
 # ── HTTP / Engine Query Clients (Zero External Dependencies) ──────────────────
 
 
+def _error_in_body(parsed: Any) -> Optional[str]:
+    """The error text of an answer that came with HTTP 200. An empty `error` field is no error."""
+    if isinstance(parsed, dict):
+        for key in ("error", "exception"):
+            text = str(parsed.get(key) or "").strip()
+            if text:
+                return text[:250]
+    return None
+
+
+def _trajectdb_span_storage(stats: Dict[str, Any]) -> Tuple[Optional[int], Optional[int], Optional[int]]:
+    """
+    Return (disk_bytes, total_spans, columnar_segments) of the spans table from `/api/v1/stats`.
+
+    Ingest moves long text out of the columnar segments into the Merkle packs, while ClickHouse keeps
+    it inside its spans parts, so the bytes of both count. The packs can also hold uploaded blobs,
+    which only lowers the ratio. A coordinator reports the stats of each shard. Its bytes are known
+    only when every shard answered.
+    """
+
+    def number(obj: Any, key: str) -> Optional[int]:
+        value = obj.get(key) if isinstance(obj, dict) else None
+        return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    def total(nodes: List[Any], *keys: str) -> Optional[int]:
+        values = [number(node, key) for node in nodes for key in keys]
+        return sum(v for v in values if v is not None) if values and None not in values else None
+
+    nodes: List[Any] = [stats]
+    if stats.get("role") == "coordinator" or isinstance(stats.get("shards"), list):
+        shards = stats.get("shards") or []
+        nodes = [s.get("stats") if isinstance(s, dict) else None for s in shards]
+        if number(stats, "failed_shards") != 0:
+            nodes = []
+    return (
+        total(nodes, "columnar_disk_bytes", "merkle_physical_bytes"),
+        number(stats, "total_spans"),
+        total(nodes, "columnar_segments"),
+    )
+
+
 class QueryClient:
+    # What probe_storage_bytes measures. Two sizes are comparable only when both cover the spans table.
+    storage_scope = SPANS_TABLE_SCOPE
+
     def execute(self, sql: str) -> QueryExecResult:
         raise NotImplementedError
 
@@ -771,8 +817,15 @@ class ClickHouseHttpClient(QueryClient):
                 error=f"Invalid JSONCompact response ({exc}): {snippet}",
             )
 
+        body_error = _error_in_body(parsed)
+        if body_error:
+            return QueryExecResult(ok=False, latency_ms=elapsed_ms, http_status=status, error=body_error)
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("meta"), list) or not isinstance(parsed.get("data"), list):
+            return QueryExecResult(
+                ok=False, latency_ms=elapsed_ms, http_status=status, error="Unrecognized JSONCompact response shape"
+            )
         meta = parsed.get("meta") or []
-        columns = [str(m.get("name", f"col_{i}")) for i, m in enumerate(meta)]
+        columns = [str(m.get("name", f"col_{i}")) if isinstance(m, dict) else f"col_{i}" for i, m in enumerate(meta)]
         column_types = [str(m.get("type", "")) if isinstance(m, dict) else "" for m in meta]
         data = parsed.get("data") or []
         rows: List[List[Any]] = []
@@ -792,7 +845,8 @@ class ClickHouseHttpClient(QueryClient):
         )
 
     def probe_storage_bytes(self) -> Tuple[Optional[int], Optional[int], Optional[int]]:
-        # Try TrajectDB /api/v1/stats first if endpoint happens to be TrajectDB
+        # Ask the TrajectDB stats route first, because the endpoint may be a TrajectDB server.
+        unknown = (None, None, None)
         try:
             status, raw = _http_request(
                 url=f"{self.base_url}/api/v1/stats",
@@ -800,28 +854,28 @@ class ClickHouseHttpClient(QueryClient):
                 headers=self.headers,
                 timeout=min(self.timeout, 5.0),
             )
-            if status == 200:
-                stats = json.loads(raw.decode("utf-8"))
-                disk = stats.get("columnar_disk_bytes")
-                spans = stats.get("total_spans")
-                segs = stats.get("columnar_segments")
-                if disk is not None:
-                    return (
-                        int(disk),
-                        int(spans) if spans is not None else None,
-                        int(segs) if segs is not None else None,
-                    )
         except Exception:
-            pass
-
-        # Fallback: ClickHouse system.parts active bytes_on_disk
+            return unknown
+        # Only an answer that rules TrajectDB out may lead to system.parts: a coordinator answers a
+        # system query from one shard. A refused, failed or late stats request proves nothing.
+        if status not in (200, 404):
+            return unknown
         try:
-            res = self.execute("SELECT sum(bytes_on_disk) AS bytes FROM system.parts WHERE active = 1")
-            if res.ok and res.rows and res.rows[0] and res.rows[0][0] is not None:
-                return (int(float(res.rows[0][0])), None, None)
-        except Exception:
-            pass
-        return (None, None, None)
+            stats = json.loads(raw) if status == 200 else None
+        except ValueError:
+            stats = None
+        if isinstance(stats, dict) and "total_spans" in stats:
+            return _trajectdb_span_storage(stats)
+        res = self.execute(
+            "SELECT sum(bytes_on_disk) AS bytes FROM system.parts "
+            "WHERE active = 1 AND database = currentDatabase() AND table = 'spans'"
+        )
+        try:
+            size = int(float(res.rows[0][0])) if res.ok else 0
+        except (IndexError, TypeError, ValueError):
+            size = 0
+        # 0 means no such table, a view or a Distributed table, not an empty one.
+        return (size or None, None, None)
 
 
 class TrajectDbJsonClient(QueryClient):
@@ -889,6 +943,13 @@ class TrajectDbJsonClient(QueryClient):
                 error=f"Invalid JSON response ({exc}): {snippet}",
             )
 
+        body_error = _error_in_body(parsed)
+        if body_error:
+            return QueryExecResult(ok=False, latency_ms=elapsed_ms, http_status=status, error=body_error)
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("rows"), list):
+            return QueryExecResult(
+                ok=False, latency_ms=elapsed_ms, http_status=status, error="Unrecognized TrajectDB JSON response shape"
+            )
         columns = [str(c) for c in (parsed.get("columns") or [])]
         raw_rows = parsed.get("rows") or []
         rows: List[List[Any]] = []
@@ -916,14 +977,8 @@ class TrajectDbJsonClient(QueryClient):
             )
             if status == 200:
                 stats = json.loads(raw.decode("utf-8"))
-                disk = stats.get("columnar_disk_bytes")
-                spans = stats.get("total_spans")
-                segs = stats.get("columnar_segments")
-                return (
-                    int(disk) if disk is not None else None,
-                    int(spans) if spans is not None else None,
-                    int(segs) if segs is not None else None,
-                )
+                if isinstance(stats, dict):
+                    return _trajectdb_span_storage(stats)
         except Exception:
             pass
         return (None, None, None)
@@ -938,6 +993,8 @@ class DuckDbClient(QueryClient):
     A database file is opened read-only. An HTTP endpoint has no common read-only switch, so point it
     at a database that is opened read-only.
     """
+
+    storage_scope = "whole DuckDB file"
 
     def __init__(
         self,
@@ -1021,12 +1078,15 @@ class DuckDbClient(QueryClient):
                 http_status=status,
                 error=f"Invalid DuckDB HTTP JSON response ({exc}): {snippet}",
             )
+        body_error = _error_in_body(parsed)
+        if body_error:
+            return QueryExecResult(ok=False, latency_ms=elapsed_ms, http_status=status, error=body_error)
         col_types: List[str] = []
-        if isinstance(parsed, dict) and "data" in parsed and "meta" in parsed:
+        if isinstance(parsed, dict) and isinstance(parsed.get("meta"), list) and isinstance(parsed.get("data"), list):
             cols = [str(m.get("name", f"col_{i}")) for i, m in enumerate(parsed["meta"])]
             col_types = [str(m.get("type", "")) if isinstance(m, dict) else "" for m in parsed["meta"]]
             rows = [list(r) if isinstance(r, list) else [r.get(c) for c in cols] for r in parsed["data"]]
-        elif isinstance(parsed, dict) and "rows" in parsed:
+        elif isinstance(parsed, dict) and isinstance(parsed.get("rows"), list):
             cols = [str(c) for c in (parsed.get("columns") or [])]
             rows = [
                 [r.get(c) for c in cols] if isinstance(r, dict) else list(r)
@@ -1588,6 +1648,19 @@ def compare_row_sets(
 # ── Concurrent Dual-Execution Shadow Runner ───────────────────────────────────
 
 
+def _execute_or_error(client: QueryClient, sql: str) -> QueryExecResult:
+    """An answer that a client cannot read fails its own query. The other queries still run."""
+    t0 = time.perf_counter()
+    try:
+        return client.execute(sql)
+    except Exception as exc:
+        return QueryExecResult(
+            ok=False,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            error=f"unexpected response: {type(exc).__name__}: {exc}",
+        )
+
+
 def run_shadow_suite(
     baseline_client: QueryClient,
     candidate_client: QueryClient,
@@ -1614,8 +1687,8 @@ def run_shadow_suite(
         total_rounds = max(0, warmup) + max(1, iterations)
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pair_pool:
             for r in range(total_rounds):
-                fut_b = pair_pool.submit(baseline_client.execute, spec.sql)
-                fut_c = pair_pool.submit(candidate_client.execute, spec.sql)
+                fut_b = pair_pool.submit(_execute_or_error, baseline_client, spec.sql)
+                fut_c = pair_pool.submit(_execute_or_error, candidate_client, spec.sql)
                 res_b = fut_b.result()
                 res_c = fut_c.result()
 
@@ -1634,9 +1707,20 @@ def run_shadow_suite(
                     c_errors += 1
                     c_last_err = res_c.error
 
-                round_parity = compare_row_sets(
-                    res_b, res_c, ordered=spec.ordered, float_tol=float_tol
-                )
+                try:
+                    round_parity = compare_row_sets(
+                        res_b, res_c, ordered=spec.ordered, float_tol=float_tol
+                    )
+                except Exception as exc:
+                    round_parity = ParityCheck(
+                        passed=False,
+                        match_mode="COMPARE_ERROR",
+                        baseline_hash="",
+                        candidate_hash="",
+                        baseline_rows=res_b.row_count,
+                        candidate_rows=res_c.row_count,
+                        diff_summary=f"could not compare the rows: {type(exc).__name__}: {exc}",
+                    )
                 # Keep first failure if any round diverges; otherwise keep latest pass
                 if parity is None or (parity.passed and not round_parity.passed):
                     parity = round_parity
@@ -1718,6 +1802,7 @@ def compute_storage_and_tco(
     baseline_vcpus: int,
     candidate_vcpus: int,
     vcpu_usd_per_hour: float,
+    baseline_storage_scope: str = SPANS_TABLE_SCOPE,
 ) -> StorageAndTcoSummary:
     measured_ratio: Optional[float] = None
     if (
@@ -1725,6 +1810,7 @@ def compute_storage_and_tco(
         and candidate_measured_bytes is not None
         and candidate_measured_bytes > 0
         and baseline_measured_bytes > 0
+        and baseline_storage_scope == SPANS_TABLE_SCOPE
     ):
         measured_ratio = round(baseline_measured_bytes / candidate_measured_bytes, 2)
 
@@ -1768,6 +1854,7 @@ def compute_storage_and_tco(
         monthly_savings_usd=round(monthly_savings, 2),
         annual_savings_usd=round(annual_savings, 2),
         tco_reduction_pct=round(tco_reduction_pct, 2),
+        baseline_storage_scope=baseline_storage_scope,
     )
 
 
@@ -1952,9 +2039,11 @@ def render_markdown_scorecard(payload: Dict[str, Any]) -> str:
             "",
             "## Storage Footprint & Projected Monthly Cloud TCO Savings",
             "",
-            f"- **Measured Baseline Storage:** `{_fmt_bytes(tco['baseline_measured_bytes'])}`",
+            f"- **Measured Baseline Storage:** `{_fmt_bytes(tco['baseline_measured_bytes'])}` "
+            f"(scope: {tco['baseline_storage_scope']})",
             f"- **Measured Candidate Storage:** `{_fmt_bytes(tco['candidate_measured_bytes'])}` "
-            f"(spans: `{tco['candidate_total_spans']}`, segments: `{tco['candidate_columnar_segments']}`)",
+            f"(spans: `{tco['candidate_total_spans']}`, segments: `{tco['candidate_columnar_segments']}`, "
+            f"scope: {SPANS_TABLE_SCOPE} and its text packs)",
             f"- **Modeled Production Scale:** `{tco['daily_raw_gb']} GB/day` x `{tco['retention_days']}d` = `{tco['total_raw_tb']} TB` raw telemetry",
             "",
             "| Cost Component | Baseline | TrajectDB Candidate | Savings |",
@@ -1995,18 +2084,6 @@ def _pick_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
-
-
-def _dir_size_bytes(path: Path) -> int:
-    total = 0
-    for root, _, files in os.walk(path):
-        for fname in files:
-            fpath = Path(root) / fname
-            try:
-                total += fpath.stat().st_size
-            except OSError:
-                pass
-    return total
 
 
 # What a server started here inherits from the calling shell: the needs of the operating system, the
@@ -2392,10 +2469,6 @@ def run_self_test(args: argparse.Namespace) -> int:
 
         b_disk, _, _ = baseline_client.probe_storage_bytes()
         c_disk, c_spans, c_segs = candidate_client.probe_storage_bytes()
-        if not b_disk:
-            b_disk = _dir_size_bytes(baseline_node.temp_dir)
-        if not c_disk:
-            c_disk = _dir_size_bytes(candidate_node.temp_dir)
 
         storage_tco = compute_storage_and_tco(
             baseline_measured_bytes=args.baseline_storage_bytes or b_disk,
@@ -2456,19 +2529,25 @@ def _build_client(
         else:
             proto = "trajectdb-json"
 
+    # An explicit X-API-Key header, in any letter case, wins over the key option.
+    if any(name.lower() == "x-api-key" for name in headers or {}):
+        api_key = None
+        if proto == "trajectdb-json":
+            password = None
     if proto in ("clickhouse-http", "trajectdb-http"):
+        extra_headers = {**(headers or {}), "X-API-Key": api_key} if api_key else headers
         return ClickHouseHttpClient(
             base_url=url,
             database=database,
             user=user,
             password=password,
-            extra_headers=headers,
+            extra_headers=extra_headers,
             timeout=timeout,
         )
     if proto == "trajectdb-json":
         return TrajectDbJsonClient(
             base_url=url,
-            api_key=api_key,
+            api_key=api_key or password,
             extra_headers=headers,
             timeout=timeout,
         )
@@ -2542,9 +2621,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--baseline-password",
         default=None,
         help=(
-            "Optional baseline ClickHouse password, sent as X-ClickHouse-Key only when "
-            "--baseline-user is also set. For a TrajectDB coordinator baseline, pass "
-            "--baseline-user plus its API key here, or use --baseline-header 'X-API-Key: ...'."
+            "Optional baseline password. With clickhouse-http or trajectdb-http it is sent as "
+            "X-ClickHouse-Key when --baseline-user is set. With trajectdb-json it is sent as "
+            "the TrajectDB API key."
         ),
     )
     p.add_argument(
@@ -2565,7 +2644,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="trajectdb-json",
         help="Wire protocol for candidate TrajectDB endpoint (default: trajectdb-json).",
     )
-    p.add_argument("--candidate-api-key", default=None, help="Optional TrajectDB API key / Bearer token.")
+    p.add_argument("--candidate-api-key", default=None, help="Optional API key sent with every candidate protocol.")
     p.add_argument(
         "--candidate-header",
         action="append",
@@ -2617,8 +2696,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
 
     # Storage & Cloud TCO modeling inputs
-    p.add_argument("--baseline-storage-bytes", type=int, default=None, help="Override measured baseline storage bytes.")
-    p.add_argument("--candidate-storage-bytes", type=int, default=None, help="Override measured candidate storage bytes.")
+    p.add_argument("--baseline-storage-bytes", type=int, default=None, help="Bytes of the baseline's spans table, used instead of a measurement.")
+    p.add_argument(
+        "--candidate-storage-bytes",
+        type=int,
+        default=None,
+        help="Bytes of the candidate's spans table, used instead of a measurement. The measured value is "
+        "columnar_disk_bytes + merkle_physical_bytes, which also holds uploaded blobs.",
+    )
     p.add_argument("--daily-raw-gb", type=float, default=500.0, help="Daily raw telemetry ingest GB for TCO model (default: 500).")
     p.add_argument("--retention-days", type=int, default=90, help="Retention window in days for TCO model (default: 90).")
     p.add_argument("--baseline-compression", type=float, default=3.5, help="Baseline storage compression ratio (default: 3.5x).")
@@ -2699,6 +2784,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         baseline_vcpus=args.baseline_vcpus,
         candidate_vcpus=args.candidate_vcpus,
         vcpu_usd_per_hour=args.vcpu_usd_per_hour,
+        baseline_storage_scope=SPANS_TABLE_SCOPE if args.baseline_storage_bytes else baseline_client.storage_scope,
     )
 
     payload = build_scorecard_payload(

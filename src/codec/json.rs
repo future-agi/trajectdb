@@ -68,6 +68,28 @@ pub(crate) fn strip_json_path_root(path: &str) -> &str {
     rest.strip_prefix('.').unwrap_or(rest)
 }
 
+/// [`JsonValue::json_path`] on an object whose members are at hand as a borrowed map. Follows
+/// references, so nothing is copied unless the path names the whole object.
+#[cfg(feature = "full")]
+pub(crate) fn json_path_in_map<'a>(
+    map: &'a BTreeMap<String, JsonValue>,
+    path: &str,
+) -> Option<std::borrow::Cow<'a, JsonValue>> {
+    use std::borrow::Cow;
+    let rest = strip_json_path_root(path).trim_start_matches('.');
+    if rest.is_empty() {
+        return Some(Cow::Owned(JsonValue::Object(map.clone())));
+    }
+    if rest.starts_with('[') {
+        // An object has no index.
+        return None;
+    }
+    let field = &rest[..rest.find(['.', '[']).unwrap_or(rest.len())];
+    map.get(field)?
+        .walk_json_path(&rest[field.len()..])
+        .map(Cow::Borrowed)
+}
+
 /// Internal sentinel object key used by [`JsonValue::to_internal_string`] and [`parse_internal`]
 /// to round-trip IEEE-754 non-finite `f64` bit patterns (`+inf`, `-inf`, quiet/signaling `NaN`
 /// with exact payloads) losslessly inside valid RFC-8259 JSON frames (WAL, `.ctseg`, `.tseg`).
@@ -365,7 +387,7 @@ impl JsonValue {
             JsonValue::Int(i) => Some(*i as f64),
             #[cfg(feature = "full")]
             JsonValue::UInt(u) => Some(*u as f64),
-            JsonValue::String(s) => s.parse::<f64>().ok(),
+            JsonValue::String(s) => super::float::parse_f64(s),
             _ => None,
         }
     }
@@ -400,8 +422,12 @@ impl JsonValue {
 
     /// Evaluate a JSONPath expression like `$.output.steps[1].error.code` or `output.code`.
     pub fn json_path(&self, path: &str) -> Option<&JsonValue> {
+        self.walk_json_path(strip_json_path_root(path))
+    }
+
+    /// [`Self::json_path`] for a path whose root prefix (`$.`) is already removed.
+    fn walk_json_path(&self, trimmed: &str) -> Option<&JsonValue> {
         let mut curr = self;
-        let trimmed = strip_json_path_root(path);
         if trimmed.is_empty() {
             return Some(curr);
         }
@@ -696,6 +722,35 @@ impl JsonValue {
 
     #[cfg(feature = "full")]
     fn write_compact_with_mode(&self, out: &mut String, mode: NonFiniteWriteMode) {
+        let _ = self.write_compact_checked(out, mode, &mut |_| Some(()));
+    }
+
+    /// Send canonical JSON to a fallible consumer in small, UTF-8 aligned pieces.
+    /// Only the current piece is buffered, including while escaping a single long key or value.
+    #[cfg(feature = "full")]
+    pub(crate) fn write_canonical_chunks(
+        &self,
+        mut emit: impl FnMut(&str) -> Option<()>,
+    ) -> Option<()> {
+        const CHUNK: usize = 4096;
+        let mut buf = String::new();
+        self.write_compact_checked(&mut buf, NonFiniteWriteMode::JsonNull, &mut |part| {
+            if part.len() >= CHUNK {
+                emit(part)?;
+                part.clear();
+            }
+            Some(())
+        })?;
+        emit(&buf)
+    }
+
+    #[cfg(feature = "full")]
+    fn write_compact_checked(
+        &self,
+        out: &mut String,
+        mode: NonFiniteWriteMode,
+        checkpoint: &mut impl FnMut(&mut String) -> Option<()>,
+    ) -> Option<()> {
         enum Frame<'a> {
             Val(&'a JsonValue),
             Arr {
@@ -709,6 +764,7 @@ impl JsonValue {
         }
         let mut stack = vec![Frame::Val(self)];
         while let Some(top) = stack.last_mut() {
+            checkpoint(out)?;
             match top {
                 Frame::Val(v) => {
                     let v = *v;
@@ -749,7 +805,7 @@ impl JsonValue {
                                 }
                             }
                         }
-                        JsonValue::String(s) => write_escaped_str(s, out),
+                        JsonValue::String(s) => write_escaped_str_checked(s, out, checkpoint)?,
                         JsonValue::Array(arr) => {
                             out.push('[');
                             stack.push(Frame::Arr {
@@ -794,7 +850,7 @@ impl JsonValue {
                             escaped_key.push_str(rest);
                             write_escaped_str(&escaped_key, out);
                         } else {
-                            write_escaped_str(k, out);
+                            write_escaped_str_checked(k, out, checkpoint)?;
                         }
                         out.push(':');
                         stack.push(Frame::Val(v));
@@ -805,6 +861,7 @@ impl JsonValue {
                 }
             }
         }
+        Some(())
     }
 
     fn write_pretty(&self, out: &mut String, indent: usize) {
@@ -1038,8 +1095,17 @@ impl fmt::Display for JsonValue {
 }
 
 pub fn write_escaped_str(s: &str, out: &mut String) {
+    let _ = write_escaped_str_checked(s, out, &mut |_| Some(()));
+}
+
+fn write_escaped_str_checked(
+    s: &str,
+    out: &mut String,
+    checkpoint: &mut impl FnMut(&mut String) -> Option<()>,
+) -> Option<()> {
     out.push('"');
     for ch in s.chars() {
+        checkpoint(out)?;
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
@@ -1059,6 +1125,7 @@ pub fn write_escaped_str(s: &str, out: &mut String) {
         }
     }
     out.push('"');
+    Some(())
 }
 
 #[inline(never)]
@@ -1448,6 +1515,15 @@ impl<'a> Parser<'a> {
         }
         let mut is_float = false;
         while self.pos < self.bytes.len() {
+            #[cfg(not(feature = "full"))]
+            if self.pos.saturating_sub(start) >= super::float::MAX_JSON_NUMBER_BYTES
+                && matches!(
+                    self.bytes[self.pos],
+                    b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
+                )
+            {
+                return Err(json_err("JSON number exceeds the maximum token length"));
+            }
             match self.bytes[self.pos] {
                 b'0'..=b'9' => self.pos += 1,
                 b'.' | b'e' | b'E' => {
@@ -1481,7 +1557,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        let f = s.parse::<f64>().map_err(|_| {
+        let f = super::float::parse_f64(s).ok_or_else(|| {
             #[cfg(target_arch = "wasm32")]
             {
                 json_err("invalid JSON number")
@@ -1628,6 +1704,39 @@ mod tests {
         assert_eq!(v, reparsed);
     }
 
+    #[cfg(not(feature = "full"))]
+    #[test]
+    fn rejects_overlong_numeric_tokens() {
+        let limit = crate::codec::float::MAX_JSON_NUMBER_BYTES;
+        let longest = format!("1.{}", "0".repeat(limit - 2));
+        assert_eq!(parse(&longest).unwrap(), JsonValue::Float(1.0));
+        assert_eq!(JsonValue::String(longest.clone()).as_f64(), Some(1.0));
+        let overlong = longest + "0";
+        assert!(parse(&overlong).is_err());
+        assert_eq!(JsonValue::String(overlong).as_f64(), None);
+        assert!(parse(&format!("1{}", "0".repeat(limit))).is_err());
+    }
+
+    /// Each replica parses a replicated write again, so the server must keep accepting numbers of
+    /// any length, with the value that the standard library gives them.
+    #[cfg(feature = "full")]
+    #[test]
+    fn server_build_parses_long_numeric_tokens_like_the_standard_library() {
+        for digits in ["0", "7", "1234567890"] {
+            let fraction = digits.repeat(20_000 / digits.len());
+            for text in [format!("1.{fraction}"), format!("-0.{fraction}"), format!("9.{fraction}e-7")]
+            {
+                let want = text.parse::<f64>().unwrap().to_bits();
+                let JsonValue::Float(got) = parse(&text).unwrap() else {
+                    panic!("a fractional token must parse to a float");
+                };
+                assert_eq!(got.to_bits(), want);
+                let quoted = JsonValue::String(text).as_f64().unwrap();
+                assert_eq!(quoted.to_bits(), want);
+            }
+        }
+    }
+
     #[test]
     fn json_path_keeps_dollar_in_key() {
         let v = parse(r#"{"$a":1,"b":2,"$items":[7]}"#).unwrap();
@@ -1639,6 +1748,34 @@ mod tests {
         assert_eq!(v.json_path("b"), Some(&JsonValue::Int(2)));
         assert_eq!(v.json_path("$.$a"), Some(&JsonValue::Int(1)));
         assert_eq!(v.json_path("$.$items[0]"), Some(&JsonValue::Int(7)));
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn json_path_in_map_matches_json_path_on_the_object() {
+        let v = parse(
+            r#"{"a":1,"":[7],"d.e":2,"n":{"x":{"y":[10,{"z":"deep"}]},"":5},"arr":[[1,2],{"k":3}],"$q":9,"s":"t","nul":null}"#,
+        )
+        .unwrap();
+        let JsonValue::Object(map) = &v else {
+            panic!("object expected");
+        };
+        for path in [
+            "a", "missing", "d.e", "n", "n.x", "n.x.y", "n.x.y[0]", "n.x.y[1].z", "n.x.y.1.z",
+            "n..x", ".a", "..a", "n.", "n.x.", "arr[0]", "arr[0][1]", "arr[1].k", "arr.0.1",
+            "arr[9]", "arr[x]", "arr[0", "[0]", "[0].a", "$", "$.", "$.a", "$.n.x", "$q", "$.$q",
+            "$[0]", "", " a ", ".", "..", "s.x", "s[0]", "nul", "nul.x", "a.b", "missing.x",
+        ] {
+            assert_eq!(
+                json_path_in_map(map, path).as_deref(),
+                v.json_path(path),
+                "path {path:?}"
+            );
+        }
+        assert!(matches!(
+            json_path_in_map(map, "n.x.y[1].z"),
+            Some(std::borrow::Cow::Borrowed(_))
+        ));
     }
 
     #[cfg(feature = "full")]

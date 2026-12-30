@@ -706,8 +706,10 @@ else:
 
     def test_rlvr_dataset_enforces_rank_and_world_size_for_local_files_and_bytes(self):
         stream = _make_tdbdl1_stream(12, rank=0, world_size=1)
-        # Default shard_by_rank=False: a 0/1 stream is not divided by rank (per-rank file written with defaults).
-        ds_default = dlp.TrajectDbRlvrIterableDataset(stream_bytes=stream, rank=1, world_size=4)
+        # shard_by_rank=False: a 0/1 stream is not divided by rank (per-rank file written with defaults).
+        ds_default = dlp.TrajectDbRlvrIterableDataset(
+            stream_bytes=stream, rank=1, world_size=4, shard_by_rank=False
+        )
         default_seqs = []
         for b in ds_default:
             default_seqs.append(b.batch_seq)
@@ -802,7 +804,7 @@ else:
             for i in range(4)
         )
         ds_r1 = dlp.TrajectDbRlvrIterableDataset(
-            stream_bytes=framed_with_cur, rank=1, world_size=2, tenant_id="t1"
+            stream_bytes=framed_with_cur, rank=1, world_size=2, tenant_id="t1", shard_by_rank=False
         )
         first_two = []
         for b in ds_r1:
@@ -813,7 +815,7 @@ else:
         st = ds_r1.state_dict()
         self.assertIsNone(st["cursor"])
         ds_r1_resumed = dlp.TrajectDbRlvrIterableDataset(
-            stream_bytes=framed_with_cur, rank=1, world_size=2, tenant_id="t1"
+            stream_bytes=framed_with_cur, rank=1, world_size=2, tenant_id="t1", shard_by_rank=False
         )
         ds_r1_resumed.load_state_dict(st)
         rest = []
@@ -1415,6 +1417,7 @@ else:
                     ring_path=["/dev/shm/my_r0.ring", "/dev/shm/my_r1.ring"],
                     rank=r,
                     world_size=2,
+                    ring_scope="rank",
                     _worker_info_override=(0, 1),
                 )
                 list(ds)
@@ -1434,6 +1437,7 @@ else:
                     ring_path=["/dev/shm/r2_w0.ring", "/dev/shm/r2_w1.ring"],
                     rank=2,
                     world_size=4,
+                    ring_scope="rank",
                     _worker_info_override=(wid, 2),
                 )
                 list(ds)
@@ -3072,6 +3076,9 @@ else:
 
                     def __iter__(self):
                         return iter(())
+
+                    def stats(self):
+                        return types.SimpleNamespace(read_seq=0)
 
                 with patch.object(dlp, "TrajectDataLoader", _FakeLoader):
                     list(tasks_rel[0]())
@@ -5144,6 +5151,349 @@ class PythonSdkHardeningRegressionTests(unittest.TestCase):
             trajectdb._current_step.reset(s_tok)
             trajectdb._current_trace_id.reset(t_tok)
             cli.close()
+
+class UploadMediaCaptureTimeTests(unittest.TestCase):
+    """Capture time and step index of `upload_media`."""
+
+    TRACE = "00112233445566778899aabbccddeeff"
+
+    def _recording_client(self):
+        cli = trajectdb.TrajectClient("http://127.0.0.1:1")
+        self.addCleanup(cli.close)
+        calls = []
+        cli._req = lambda method, path, body=None, **kw: calls.append((method, path, body)) or {}
+        return cli, calls
+
+    def test_upload_media_sends_capture_time_and_step(self):
+        cli, calls = self._recording_client()
+        cli.upload_media(self.TRACE, b"png", timestamp_ns=1700000000000000123, step_index=0)
+        cli.upload_media(self.TRACE, b"png")
+        self.assertEqual([c[:2] for c in calls], [("POST", "/api/v1/media")] * 2)
+        self.assertEqual(calls[0][2]["timestamp_ns"], 1700000000000000123)
+        self.assertEqual(calls[0][2]["step_index"], 0)
+        self.assertNotIn("timestamp_ns", calls[1][2])
+        self.assertNotIn("step_index", calls[1][2])
+
+    def test_upload_media_refuses_invalid_capture_time(self):
+        cli, calls = self._recording_client()
+        for bad in (
+            {"timestamp_ns": -1},
+            {"timestamp_ns": True},
+            {"timestamp_ns": 1.5},
+            {"timestamp_ns": 2**64},
+            {"step_index": -1},
+            {"step_index": False},
+            {"step_index": 2**32},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                cli.upload_media(self.TRACE, b"png", **bad)
+        self.assertEqual(calls, [])
+
+
+class AmbiguousWriteOutcomeTests(unittest.TestCase):
+    """Which failed writes are reported as unknown, and what the batch exporter does with them."""
+
+    BAD_REQUEST = '{"error":"bad row"}'
+
+    def _serve(self, answer):
+        """Serve `answer(call_number, rows)`: `(status, body)`, or None to drop the reply."""
+        calls = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _answer(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                parsed = json.loads(raw) if raw else {}
+                rows = parsed.get("spans", []) if isinstance(parsed, dict) else []
+                calls.append((self.command, self.headers.get("Idempotency-Key"), len(rows)))
+                reply = answer(len(calls), rows)
+                if reply is None:
+                    self.close_connection = True
+                    return
+                status, body = reply
+                data = body.encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_POST = do_DELETE = _answer
+
+        srv, thr, url = _start_server(Handler)
+        self.addCleanup(_stop_server, srv, thr)
+        return url, calls
+
+    def _export(self, answer, names, *, max_retries=1):
+        """Export one batch; return the processor, the calls and the export error callbacks."""
+        url, calls = self._serve(answer)
+        reported = []
+        cli = trajectdb.TrajectClient(
+            url,
+            max_retries=max_retries,
+            backoff_base_secs=0.01,
+            backoff_max_secs=0.02,
+            batch_export=True,
+            batch_flush_secs=60,
+            on_export_error=lambda rows, exc: reported.append(([r["name"] for r in rows], exc)),
+        )
+        self.addCleanup(cli.close)
+        for name in names:
+            cli.batch_processor.enqueue({"trace_id": "ab" * 16, "name": name})
+        cli.batch_processor.flush(timeout=5)
+        return cli.batch_processor, calls, reported
+
+    def test_committed_body_and_lost_reply_then_500_are_ambiguous(self):
+        # (1) The server says that the write is committed.
+        url, calls = self._serve(
+            lambda n, rows: (
+                500,
+                '{"error":"write committed at raft_index=7","committed":true,"retryable":false}',
+            )
+        )
+        with trajectdb.TrajectClient(url, max_retries=1, backoff_base_secs=0.01) as cli:
+            with self.assertRaises(trajectdb.AmbiguousWriteError) as ctx:
+                cli.query("UPDATE t SET x = 1")
+        self.assertEqual((ctx.exception.status, len(calls)), (500, 1))
+
+        # (2) The first reply is lost, so the 500 of the retry does not settle the outcome.
+        url, calls = self._serve(lambda n, rows: None if n == 1 else (500, '{"error":"storage error"}'))
+        with trajectdb.TrajectClient(url, max_retries=1, backoff_base_secs=0.01) as cli:
+            with self.assertRaises(trajectdb.AmbiguousWriteError) as ctx:
+                cli.ingest_span({"name": "lost"})
+        self.assertEqual((ctx.exception.status, len(calls)), (500, 2))
+        self.assertEqual({c[1] for c in calls}, {ctx.exception.idempotency_key})
+
+        # (3) A 4xx text that only quotes the marker stays a definite error.
+        url, _ = self._serve(lambda n, rows: (400, json.dumps({"error": 'bad value {"committed": true}'})))
+        with trajectdb.TrajectClient(url, max_retries=1, backoff_base_secs=0.01) as cli:
+            with self.assertRaises(trajectdb.TrajectHttpError) as ctx:
+                cli.query("UPDATE t SET x = 1")
+        self.assertEqual(ctx.exception.status, 400)
+
+        # A 500 on the only attempt is definite as well.
+        url, _ = self._serve(lambda n, rows: (500, '{"error":"storage error"}'))
+        with trajectdb.TrajectClient(url, max_retries=0) as cli:
+            with self.assertRaises(trajectdb.TrajectHttpError):
+                cli.ingest_span({"name": "refused"})
+
+    def test_unkeyed_delete_that_the_server_reports_as_ambiguous(self):
+        url, calls = self._serve(lambda n, rows: (500, '{"error":"wal fsync failed","ambiguous":true}'))
+        with trajectdb.TrajectClient(url, max_retries=1, backoff_base_secs=0.01) as cli:
+            with self.assertRaises(trajectdb.AmbiguousWriteError) as ctx:
+                cli.drop_stream_source("src")
+        self.assertEqual((ctx.exception.status, ctx.exception.idempotency_key), (500, ""))
+        self.assertEqual(calls, [("DELETE", None, 0)])
+
+    def test_batch_is_still_isolated_after_a_lost_reply(self):
+        for status in (400, 422):
+            with self.subTest(status=status):
+
+                def answer(n, rows):
+                    if n == 1:
+                        return None
+                    if any(r["name"] == "bad" for r in rows):
+                        return status, self.BAD_REQUEST
+                    return 200, "{}"
+
+                names = [f"ok{i}" for i in range(9)] + ["bad"]
+                bp, _, reported = self._export(answer, names)
+                self.assertEqual((bp.exported_spans, bp.failed_spans), (9, 1))
+                self.assertEqual([r[0] for r in reported], [["bad"]])
+
+        def too_large(n, rows):
+            if n == 1:
+                return None
+            return (413, '{"error":"too large"}') if len(rows) > 2 else (200, "{}")
+
+        bp, _, reported = self._export(too_large, ["a", "b", "c", "d"])
+        self.assertEqual((bp.exported_spans, bp.failed_spans, reported), (4, 0, []))
+
+    def test_plain_409_after_a_lost_reply_fails_at_once(self):
+        bp, calls, reported = self._export(
+            lambda n, rows: None if n == 1 else (409, '{"error":"conflict"}'), ["a", "b"]
+        )
+        self.assertEqual((bp.exported_spans, bp.failed_spans, len(calls)), (0, 2, 2))
+        self.assertEqual([r[0] for r in reported], [["a", "b"]])
+        self.assertIsInstance(reported[0][1], trajectdb.AmbiguousWriteError)
+        self.assertEqual(reported[0][1].status, 409)
+        self.assertFalse(bp._is_retryable_outage_error(reported[0][1]))
+        # Without the mark a 409 still means that the first attempt is in flight.
+        in_flight = trajectdb.AmbiguousWriteError("in flight", idempotency_key="k", status=409)
+        self.assertTrue(bp._is_retryable_outage_error(in_flight))
+
+    def test_batch_is_not_split_when_the_server_reports_ambiguity(self):
+        for status in (400, 413, 422):
+            with self.subTest(status=status):
+                bp, calls, reported = self._export(
+                    lambda n, rows: (status, '{"error":"unknown","ambiguous":true}'), ["a", "b", "c", "d"]
+                )
+                self.assertEqual((bp.exported_spans, bp.failed_spans, len(calls)), (0, 4, 1))
+                self.assertEqual([r[0] for r in reported], [["a", "b", "c", "d"]])
+
+        # An earlier attempt that reported the ambiguity counts as well.
+        bp, calls, _ = self._export(
+            lambda n, rows: (503, '{"error":"busy","ambiguous":true}') if n == 1 else (413, "{}"),
+            ["a", "b", "c", "d"],
+        )
+        self.assertEqual((bp.exported_spans, bp.failed_spans, len(calls)), (0, 4, 2))
+
+    def test_partial_acceptance_after_a_lost_reply_is_not_sent_again(self):
+        bp, calls, reported = self._export(
+            lambda n, rows: None if n == 1 else (400, '{"error":"bad row","ingested":3}'),
+            ["a", "b", "c", "d"],
+        )
+        self.assertEqual((bp.exported_spans, bp.failed_spans, len(calls)), (0, 4, 2))
+        self.assertIsInstance(reported[0][1], trajectdb.AmbiguousWriteError)
+        self.assertEqual(reported[0][1].ingested, 3)
+
+
+class ExplicitRankChoiceTests(unittest.TestCase):
+    """Sources that several ranks may share need an explicit choice."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+
+    def _stream_file(self, stream):
+        path = os.path.join(self.tmp, "shared.tdbdl1")
+        with open(path, "wb") as fh:
+            fh.write(stream)
+        return path
+
+    @staticmethod
+    def _seqs(batches):
+        seqs = []
+        for batch in batches:
+            seqs.append(batch.batch_seq)
+            batch.release()
+        return seqs
+
+    def test_rlvr_shared_stream_needs_explicit_rank_choice(self):
+        stream = _make_tdbdl1_stream(12, rank=0, world_size=1)
+        for source in ({"stream_bytes": stream}, {"endpoint": self._stream_file(stream)}):
+            with self.subTest(source=next(iter(source))):
+
+                def read(rank, **choice):
+                    return self._seqs(
+                        dlp.TrajectDbRlvrIterableDataset(rank=rank, world_size=4, **source, **choice)
+                    )
+
+                for rank in range(4):
+                    with self.assertRaisesRegex(ValueError, "shard_by_rank"):
+                        read(rank)
+                shards = [read(rank, shard_by_rank=True) for rank in range(4)]
+                self.assertEqual([len(s) for s in shards], [3] * 4)
+                self.assertEqual(sorted(sum(shards, [])), list(range(12)))
+                self.assertEqual(read(1, shard_by_rank=False), list(range(12)))
+                # One rank has nothing to choose.
+                self.assertEqual(
+                    self._seqs(dlp.TrajectDbRlvrIterableDataset(**source)), list(range(12))
+                )
+
+    def test_rlvr_ring_list_needs_explicit_scope_for_many_ranks(self):
+        writers = []
+        for i in range(4):
+            writer = _TestShmRingWriter(os.path.join(self.tmp, f"ring{i}.shm"))
+            for seq in range(3):
+                writer.push_int64_batch([i, seq])
+            writer.close_producer()
+            writers.append(writer)
+        paths = [w.path for w in writers]
+        with self.assertRaisesRegex(ValueError, "ring_scope"):
+            dlp.TrajectDbRlvrIterableDataset(ring_path=paths, rank=0, world_size=4)
+        self.assertEqual([w.read_seq() for w in writers], [0] * 4)
+        for rank in range(4):
+            ds = dlp.TrajectDbRlvrIterableDataset(
+                ring_path=paths, rank=rank, world_size=4, ring_scope="global", timeout_s=0.5
+            )
+            self.assertEqual(self._seqs(ds), [0, 1, 2])
+            self.assertEqual([w.read_seq() for w in writers], [3 if i <= rank else 0 for i in range(4)])
+
+    def test_ray_local_endpoint_splits_frames(self):
+        path = self._stream_file(_make_tdbdl1_stream(12, rank=0, world_size=1))
+        tasks = dlp.TrajectDbRayDatasource(endpoint=path).get_read_tasks(4)
+        parts = [self._seqs(task()) for task in tasks]
+        self.assertEqual([len(p) for p in parts], [3] * 4)
+        self.assertEqual(sorted(sum(parts, [])), list(range(12)))
+
+
+class RingPlanTests(unittest.TestCase):
+    """Repeated plans over shared-memory rings."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+
+    def _ring(self, name, batches, *, closed=True):
+        writer = _TestShmRingWriter(os.path.join(self.tmp, name))
+        for i in range(batches):
+            writer.push_int64_batch([i, i + 10])
+        if closed:
+            writer.close_producer()
+        return writer
+
+    @staticmethod
+    def _run(tasks):
+        seqs = []
+        for task in tasks:
+            for batch in task():
+                seqs.append(batch.batch_seq)
+                batch.release()
+        return seqs
+
+    def test_ray_ring_replan_with_parallelism_one_uses_snapshot(self):
+        for as_list in (False, True):
+            with self.subTest(as_list=as_list):
+                ring = self._ring(f"replan_{as_list}.shm", 6).path
+                ds = dlp.TrajectDbRayDatasource(ring_paths=[ring] if as_list else ring, timeout_s=0.2)
+                self.assertEqual(len(ds.get_read_tasks(3)), 3)
+                self.assertEqual(self._run(ds.get_read_tasks(1)), list(range(6)))
+                self.assertEqual(self._run(ds.get_read_tasks(3)), list(range(6)))
+
+    def test_ray_ring_list_with_a_read_ring_is_refused(self):
+        first, second = self._ring("r0.shm", 3), self._ring("r1.shm", 3)
+        self.assertEqual(
+            self._run(dlp.TrajectDbRayDatasource(ring_paths=first.path, timeout_s=0.2).get_read_tasks(1)),
+            [0, 1, 2],
+        )
+        both = dlp.TrajectDbRayDatasource(ring_paths=[first.path, second.path], timeout_s=0.2)
+        with self.assertRaisesRegex(ValueError, "r0.shm was already read"):
+            self._run(both.get_read_tasks(1))
+        self.assertEqual(second.read_seq(), 0)
+
+    def test_ray_ring_plan_after_lazy_read_is_refused(self):
+        ring = self._ring("lazy.shm", 6).path
+        ds = dlp.TrajectDbRayDatasource(ring_paths=ring, timeout_s=0.2)
+        self.assertEqual(self._run(ds.get_read_tasks(1)), list(range(6)))
+        with self.assertRaisesRegex(ValueError, "lazy.shm was already read"):
+            self._run(ds.get_read_tasks(1))
+        # The refusal is not cached as an empty snapshot.
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, "lazy.shm was already read"):
+                ds.get_read_tasks(3)
+        with self.assertRaisesRegex(ValueError, "lazy.shm was already read"):
+            dlp.TrajectDbGrainSource(ring_path=ring, timeout_s=0.2)
+
+    def test_ray_closed_ring_without_batches_stays_empty(self):
+        ring = self._ring("never_used.shm", 0).path
+        ds = dlp.TrajectDbRayDatasource(ring_paths=ring, timeout_s=0.2)
+        self.assertEqual(self._run(ds.get_read_tasks(1)), [])
+        self.assertEqual(self._run(ds.get_read_tasks(3)), [])
+
+    def test_grain_partial_drain_logs_warning(self):
+        ring = self._ring("paused.shm", 6, closed=False).path
+        with self.assertLogs("trajectdb_dlpack", "WARNING") as logs:
+            source = dlp.TrajectDbGrainSource(ring_path=ring, timeout_s=0.05)
+        self.assertEqual(len(source), 6)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn(ring, logs.output[0])
+        self.assertIn("timeout", logs.output[0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -74,7 +74,9 @@ use crate::multimodal::{
     MediaChunkRef, MediaTrack, TimelineEvent, VoiceDiagnosticsReport, VoiceSession, VoiceTurn,
 };
 use crate::query::compaction::{
-    analyze_compaction_with_handle, rehydrate_trajectory_with_handle, CompactionAnalysis,
+    analyze_compaction_any_spelling, analyze_compaction_with_handle,
+    compaction_records_any_spelling, rehydrate_trajectory_from_prompts,
+    rehydrate_trajectory_with_handle, CompactionAnalysis, PromptHead,
     RehydrateMode, RehydratedTrajectory,
 };
 use crate::query::executor::{
@@ -1992,6 +1994,10 @@ struct PendingStatelessPurge {
     purge_lsn: u64,
 }
 
+mod prepared;
+pub(crate) use prepared::is_deallocate_all;
+pub(crate) use prepared::PreparedChange;
+
 pub(crate) struct DbInner {
     pub config: DbConfig,
     pub wal: WriteAheadLog,
@@ -2043,6 +2049,8 @@ pub(crate) struct DbInner {
     pub ingests_total: AtomicU64,
     pub wal_errors_total: AtomicU64,
     pub flush_errors_total: AtomicU64,
+    /// Payloads of expired spans that did not fit into the reclaim queue since the start.
+    pub(crate) retention_payloads_not_queued_total: AtomicU64,
     pub s3_errors_total: AtomicU64,
     pub scrub_corrupted_objects: AtomicU64,
     pub query_cache: Mutex<HashMap<String, ShardQueryCacheEntry>>,
@@ -2058,7 +2066,7 @@ pub(crate) struct DbInner {
     /// Buffered replicated transactional `UserTableDelta` operations keyed by `tx_id`
     /// until their matching `CommitTx` (or `RollbackTx`) arrives.
     pub pending_replicated_user_txs: HashMap<u64, Vec<(u64, UserTableWalRecord)>>,
-    pub prepared_stmts: HashMap<String, PreparedStatementEntry>,
+    prepared_stmts: prepared::Registry,
     pub table_stats: HashMap<String, Vec<ColumnStat>>,
     pub event_bus: EventBus,
     pub last_replicated_lsn: u64,
@@ -4959,6 +4967,12 @@ pub struct TrajectDb {
     trace_tenant_cache: Arc<RwLock<TraceTenantCache>>,
     /// Durable explicit `signal_id -> tenant_id` ownership map for `put_rl_signal_for_tenant`.
     rl_signal_tenants: Arc<RwLock<HashMap<String, String>>>,
+    /// Signals and spans that `training_stores` has not seen, for the next stream call.
+    training_refill: Arc<Mutex<TrainingRefill>>,
+    /// Held while that work is done, so only one stream call does it.
+    training_refill_run: Arc<Mutex<()>>,
+    /// Rollout list of the last stream call.
+    training_finished: Arc<Mutex<Option<FinishedRollouts>>>,
     /// Latch set whenever whole-DB TDE is enabled or encrypted artifacts exist on disk so a locked
     /// or missing master `KeyRing` NEVER downgrades to plaintext writes or serves RAM-cached keys.
     tde_required: Arc<AtomicBool>,
@@ -5058,13 +5072,21 @@ pub struct TrajectDb {
     stateless_rollup_unpublished: Arc<AtomicU64>,
         /// Persisted Kafka / NATS JetStream ingestion source catalog (`<storage_root>/streaming/stream_sources.tsof`).
     stream_sources: Arc<RwLock<StreamSourceCatalog>>,
+    /// Reusable Kafka broker connection pool and metadata/coordinator cache.
+    kafka_session_pool: Arc<crate::streaming::kafka_nats::KafkaSessionPool>,
     /// Operator-configured opt-in allowing background Kafka/NATS stream consumers to dial
     /// loopback/RFC1918 brokers (`--allow-private-stream-brokers`); cloud metadata stays blocked.
     allow_private_stream_brokers: Arc<AtomicBool>,
     stream_poll_lock: Arc<Mutex<()>>,
+    stream_ingest_delay_ms: Arc<AtomicU64>,
     // Serialize registration/drop and publication, but allow health reads
-    // to continue while waiting for a broker response.
+    // to continue. Never held while waiting for a broker response.
     stream_source_edits: Arc<Mutex<()>>,
+    // Lets one stream checkpoint after another be staged, acknowledged by its broker and
+    // published. Held during broker I/O, so only `commit_stream_checkpoint` may take it, before
+    // `tde_transition_lock` and `stream_source_edits`. Registration, drop, key rotation and every
+    // other user of these two never wait for it.
+    stream_commit_turn: Arc<Mutex<()>>,
     /// Persisted outbound CDC sink catalog, cursors, and DLQ (`<storage_root>/streaming/cdc_sinks.tcdc`).
     cdc_sinks: Arc<RwLock<CdcSinkManager>>,
     /// Lock-free ~1 ns fast-path flag indicating whether at least one outbound CDC sink is enabled.
@@ -10625,7 +10647,8 @@ impl TrajectDb {
             record_trace_tenant_entry(&mut full_memtable_tenants, sp.trace_id, tenant.clone());
             initial_trace_tenants.record(sp.trace_id, tenant);
         }
-        if let Ok(recovered_signals) = eval_lsm.all_rl_signals()
+        let mut initial_training_refill = TrainingRefill::default();
+        if let Ok(mut recovered_signals) = eval_lsm.all_rl_signals()
             && !recovered_signals.is_empty()
         {
             // Collect trace_ids needing span-based attribution (i.e. lacking explicit `signal_id -> tenant`
@@ -10653,6 +10676,8 @@ impl TrajectDb {
                     }
                 }
             }
+            // Oldest first, so the memory limits drop the oldest runs.
+            recovered_signals.sort_by_cached_key(|sig| (sig.created_ns, sig.lsm_key()));
             for sig in recovered_signals {
                 let tenant_opt = initial_rl_signal_tenants
                     .get(&sig.signal_id)
@@ -10664,12 +10689,15 @@ impl TrajectDb {
                     });
                 let Some(tenant) = tenant_opt else {
                     // Unknown or contested trace_id -> NEVER leak into `"default"`!
+                    if !resolved_trace_tenants.contains_key(&sig.trace_id) {
+                        initial_training_refill.remember_ownerless(sig.trace_id);
+                    }
                     continue;
                 };
                 let st = initial_training_stores
-                    .entry(tenant.clone())
+                    .entry(tenant)
                     .or_insert_with(TenantTrainingState::new_default);
-                index_rl_signal_into_state(st, &tenant, &sig, false);
+                index_rl_signal_into_state(st, &sig, false);
             }
         }
         let training_stores = Arc::new(RwLock::new(initial_training_stores));
@@ -10808,6 +10836,7 @@ impl TrajectDb {
                 ingests_total: AtomicU64::new(0),
                 wal_errors_total: AtomicU64::new(0),
                 flush_errors_total: AtomicU64::new(0),
+                retention_payloads_not_queued_total: AtomicU64::new(0),
                 s3_errors_total: AtomicU64::new(0),
                 scrub_corrupted_objects: AtomicU64::new(0),
                 query_cache: Mutex::new(HashMap::new()),
@@ -10817,7 +10846,7 @@ impl TrajectDb {
                 expired_tx_order: VecDeque::new(),
                 next_tx_id: initial_next_tx_id,
                 pending_replicated_user_txs: HashMap::new(),
-                prepared_stmts: HashMap::new(),
+                prepared_stmts: prepared::Registry::default(),
                 table_stats: HashMap::new(),
             event_bus: EventBus::with_persistence(2048, cdc_hwm, bus_hwm_path),
             last_replicated_lsn,
@@ -11202,6 +11231,9 @@ impl TrajectDb {
             training_stores,
             trace_tenant_cache,
             rl_signal_tenants,
+            training_refill: Arc::new(Mutex::new(initial_training_refill)),
+            training_refill_run: Arc::new(Mutex::new(())),
+            training_finished: Arc::new(Mutex::new(None)),
             tde_required,
             tde_transition_lock,
             vault_only_db_ring,
@@ -11242,9 +11274,12 @@ impl TrajectDb {
             stateless_rollup_checkpoints_skipped: Arc::new(AtomicU64::new(0)),
             stateless_rollup_unpublished: Arc::new(AtomicU64::new(0)),
             stream_sources,
+            kafka_session_pool: Arc::new(crate::streaming::kafka_nats::KafkaSessionPool::new()),
             allow_private_stream_brokers: Arc::new(AtomicBool::new(false)),
             stream_poll_lock: Arc::new(Mutex::new(())),
+            stream_ingest_delay_ms: Arc::new(AtomicU64::new(0)),
             stream_source_edits: Arc::new(Mutex::new(())),
+            stream_commit_turn: Arc::new(Mutex::new(())),
             cdc_sinks,
             has_enabled_cdc_sinks: Arc::new(AtomicBool::new(initial_has_cdc_sinks)),
             cdc_sink_seq: Arc::new(AtomicU64::new(initial_cdc_seq)),
@@ -11773,7 +11808,7 @@ impl TrajectDb {
             }
             // The statements run as replicated apply, which skips the per-statement intent, so
             // each migration takes one intent before its first statement.
-            self.require_audit_intent(role, &format!("migration.apply:{}", mig.version))?;
+            self.require_operation_intent(role, "migration.apply")?;
             let t0 = Instant::now();
             let stmts = if legacy_migration_split {
                 split_sql_statements(&mig.sql)
@@ -12774,6 +12809,13 @@ impl TrajectDb {
                 .span_rebuild_error()
                 .map_or(JsonValue::Null, |code| JsonValue::String(code.into())),
         );
+        // Views that need a rebuild because part of their state is lost, or null if unknown.
+        root.insert(
+            "damaged_materialized_views".into(),
+            self.mv_catalog.damaged_views().map_or(JsonValue::Null, |names| {
+                JsonValue::Array(names.into_iter().map(JsonValue::String).collect())
+            }),
+        );
         root.insert("merges_paused".into(), JsonValue::Bool(self.merges_paused()));
         // Directories left next to the data directory by the sibling-swap restore of older
         // releases. They are kept until an operator runs the listed command. A node with no
@@ -13241,6 +13283,32 @@ impl TrajectDb {
         if_exists: bool,
         role: Option<&str>,
     ) -> Result<()> {
+        self.alter_builtin_modify_column_with_default_removal(
+            table,
+            col_name,
+            new_type,
+            new_default,
+            new_default_expr,
+            false,
+            if_exists,
+            role,
+        )
+    }
+
+    /// [`Self::alter_builtin_modify_column`] that can also drop the column's default
+    /// (`REMOVE DEFAULT`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn alter_builtin_modify_column_with_default_removal(
+        &self,
+        table: &str,
+        col_name: &str,
+        new_type: CustomColType,
+        new_default: Option<JsonValue>,
+        new_default_expr: Option<String>,
+        remove_default: bool,
+        if_exists: bool,
+        role: Option<&str>,
+    ) -> Result<()> {
         self.ensure_writable()?;
         let canonical = normalize_builtin_ext_table(table).ok_or_else(|| {
             DbError::InvalidArgument(format!(
@@ -13274,7 +13342,7 @@ impl TrajectDb {
             let prev = cols[pos].clone();
             cols[pos].nullable = matches!(new_type, CustomColType::Nullable(_));
             cols[pos].col_type = new_type;
-            if new_default.is_some() || new_default_expr.is_some() {
+            if remove_default || new_default.is_some() || new_default_expr.is_some() {
                 cols[pos].default_value = new_default;
                 cols[pos].default_expr = new_default_expr;
             }
@@ -14614,6 +14682,15 @@ impl TrajectDb {
         }
     }
 
+    /// The stored reply for a key. Unlike [`Self::begin_idempotency`], it reserves nothing.
+    pub(crate) fn completed_idempotency(&self, composite_key: &str) -> Option<CachedIdempResponse> {
+        let st = self.idempotency.lock().ok()?;
+        match st.entries.get(composite_key) {
+            Some(IdempEntry::Done(resp, ts)) if ts.elapsed() < st.ttl => Some(resp.clone()),
+            _ => None,
+        }
+    }
+
     /// Commit or abort an in-flight `Idempotency-Key` reservation (caches 2xx responses, clears on transient 5xx!).
     pub fn finish_idempotency(
         &self,
@@ -14819,6 +14896,10 @@ impl TrajectDb {
         {
             set_lww_dedup_needed_durable(&db);
         }
+        if mounted_new {
+            // The new spans can name the owner of signals that are here already.
+            self.training_refill().look_again = true;
+        }
         let state_changed = mounted_new
             || (pending_before && !db.columnar.has_pending_cold())
             || (deferred_before && !db.columnar.has_deferred_gdpr_purges());
@@ -14840,6 +14921,7 @@ impl TrajectDb {
             db.merkle.attach_remote_store(effective.clone(), &prefix);
             let catalog = crate::storage::compactor::ManifestCatalog::new(effective.clone(), &prefix);
             if let Some(manifest) = catalog.load_latest()? {
+                self.mark_training_refill_full();
                 db.eval_lsm
                     .mount_remote_ssts(&manifest.eval_ssts, effective.clone())?;
             }
@@ -16737,6 +16819,7 @@ impl TrajectDb {
                         .inner
                         .write()
                         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    self.mark_training_refill_full();
                     cli_roles::prune_reader_ephemeral_oidc_roles(&mut db.ephemeral_roles, &staged);
                     let cli = self.plan_reader_roles(&db, &staged);
                     let latch_exists = self.storage_root.join("cli_auth_latched").exists();
@@ -17078,6 +17161,7 @@ impl TrajectDb {
                 // `mount_remote_ssts` FIRST before mutating any other field so any error aborts cleanly
                 // with zero split-brain; for read-only replicas `staged_ro_eval_lsm` swaps infallibly!
                 if eval_ssts_changed && staged_ro_eval_lsm.is_none() {
+                    self.mark_training_refill_full();
                     db.eval_lsm
                         .mount_remote_ssts(&manifest.eval_ssts, store.clone())?;
                 }
@@ -17085,6 +17169,7 @@ impl TrajectDb {
                 // The new role catalog and CLI overlay must agree before either
                 // is installed. Publish the combined cache only once below.
                 if let Some(staged) = staged_ro_eval_lsm {
+                    self.mark_training_refill_full();
                     cli_roles::prune_reader_ephemeral_oidc_roles(&mut db.ephemeral_roles, &staged);
                     let cli = self.plan_reader_roles(&db, &staged);
                     let latch_exists = self.storage_root.join("cli_auth_latched").exists();
@@ -17129,6 +17214,10 @@ impl TrajectDb {
                 else {
                     unreachable!("can_swap_remote_segments verified under the same write lock");
                 };
+                if mounted_new {
+                    // The new spans can name the owner of signals that are here already.
+                    self.training_refill().look_again = true;
+                }
                 if let Some(cp) = manifest.raft_checkpoint {
                     db.columnar.set_manifest_has_raft_checkpoint(true);
                     if self.read_only
@@ -17559,13 +17648,14 @@ impl TrajectDb {
                 spans_b.len()
             )));
         }
-        crate::query::merkle_diff::diff_trajectories_merkle(
+        crate::query::merkle_diff::diff_trajectories_merkle_charged(
             tid_a,
             &spans_a,
             tid_b,
             &spans_b,
             &merkle_handle,
             hydrate_divergence,
+            Some(&mut scratch),
         )
     }
 
@@ -17662,6 +17752,19 @@ impl TrajectDb {
         limit: usize,
         active_role: Option<&str>,
     ) -> Result<Vec<crate::query::merkle_diff::FailureClusterMerkleDiff>> {
+        self.diff_failure_clusters_counting_skipped(project_id, hydrate_top_k, limit, active_role)
+            .map(|(clusters, _)| clusters)
+    }
+
+    /// [`Self::diff_failure_clusters_merkle_with_role`] with the number of traces left out because
+    /// their prompt chain is longer than the analysis reads.
+    pub(crate) fn diff_failure_clusters_counting_skipped(
+        &self,
+        project_id: Option<&str>,
+        hydrate_top_k: usize,
+        limit: usize,
+        active_role: Option<&str>,
+    ) -> Result<(Vec<crate::query::merkle_diff::FailureClusterMerkleDiff>, usize)> {
         let (span_pols, mut merkle_handle) = self.resolve_span_rbac_and_rls(active_role)?;
         let scores = {
             let inner = self
@@ -17684,7 +17787,7 @@ impl TrajectDb {
         if self.is_stateless_s3() {
             merkle_handle.index_inline_prompts(&mut spans, hydrate_top_k > 0);
         }
-        crate::query::merkle_diff::diff_failure_clusters_merkle(
+        crate::query::merkle_diff::diff_failure_clusters_counting_skipped(
             &spans,
             &scores,
             &merkle_handle,
@@ -18272,39 +18375,70 @@ impl TrajectDb {
                 work_items: Vec<IndexWorkItem>,
                 pii_redactions: u64,
             }
+            let run_prep_chunk = |chunk: Vec<Span>| -> PrepChunkOut {
+                crate::cluster::apply_level::with_apply_context(apply_ctx, || {
+                    let mut c_spans = Vec::with_capacity(chunk.len());
+                    let mut c_ids = Vec::with_capacity(chunk.len());
+                    let mut c_wis =
+                        Vec::with_capacity(if is_stateless { 0 } else { chunk.len() });
+                    let mut c_pii = 0u64;
+                    for sp in chunk {
+                        let (psp, ids, wi, pii) = prep_one(sp, per_span_jp);
+                        c_pii += pii;
+                        if let Some(item) = wi {
+                            c_wis.push(item);
+                        }
+                        c_ids.push(ids);
+                        c_spans.push(psp);
+                    }
+                    PrepChunkOut {
+                        spans: c_spans,
+                        ids: c_ids,
+                        work_items: c_wis,
+                        pii_redactions: c_pii,
+                    }
+                })
+            };
+            enum PrepSlotOut<'scope> {
+                Spawned(std::thread::ScopedJoinHandle<'scope, PrepChunkOut>),
+                Inline(PrepChunkOut),
+            }
             let chunk_results: Vec<PrepChunkOut> = std::thread::scope(|s| {
-                let handles: Vec<_> = slots
+                let mut slot_outs = Vec::with_capacity(slots.len());
+                for chunk in slots {
+                    let slot_cell = std::sync::Arc::new(Mutex::new(Some(chunk)));
+                    let worker_cell = std::sync::Arc::clone(&slot_cell);
+                    let run_ref = &run_prep_chunk;
+                    let spawn_res = std::thread::Builder::new()
+                        .name("tdb-span-prep".into())
+                        .spawn_scoped(s, move || {
+                            let c = worker_cell
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take()
+                                .unwrap_or_default();
+                            run_ref(c)
+                        });
+                    match spawn_res {
+                        Ok(h) => slot_outs.push(PrepSlotOut::Spawned(h)),
+                        Err(_) => {
+                            // OS refused to spawn a helper thread: run this chunk synchronously on
+                            // the caller thread without losing any spans or panicking.
+                            let c = slot_cell
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take()
+                                .unwrap_or_default();
+                            slot_outs.push(PrepSlotOut::Inline(run_prep_chunk(c)));
+                        }
+                    }
+                }
+                slot_outs
                     .into_iter()
-                    .map(|chunk| {
-                        s.spawn(move || {
-                            crate::cluster::apply_level::with_apply_context(apply_ctx, || {
-                                let mut c_spans = Vec::with_capacity(chunk.len());
-                                let mut c_ids = Vec::with_capacity(chunk.len());
-                                let mut c_wis =
-                                    Vec::with_capacity(if is_stateless { 0 } else { chunk.len() });
-                                let mut c_pii = 0u64;
-                                for sp in chunk {
-                                    let (psp, ids, wi, pii) = prep_one(sp, per_span_jp);
-                                    c_pii += pii;
-                                    if let Some(item) = wi {
-                                        c_wis.push(item);
-                                    }
-                                    c_ids.push(ids);
-                                    c_spans.push(psp);
-                                }
-                                PrepChunkOut {
-                                    spans: c_spans,
-                                    ids: c_ids,
-                                    work_items: c_wis,
-                                    pii_redactions: c_pii,
-                                }
-                            })
-                        })
+                    .map(|slot| match slot {
+                        PrepSlotOut::Spawned(h) => h.join().expect("span prep worker panicked"),
+                        PrepSlotOut::Inline(out) => out,
                     })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("span prep worker panicked"))
                     .collect()
             });
             for mut cr in chunk_results {
@@ -19221,11 +19355,12 @@ impl TrajectDb {
             self.enqueue_cdc_spans(spans);
         }
 
+        // Feed trace->tenant lookup & live GRPO rollout memory. The flush barrier is still held, so
+        // an erasure of these spans comes after them and takes them out again.
+        self.apply_span_training_hints(training_span_hints);
+
         // Release shared flush barrier BEFORE checking flush thresholds!
         drop(flush_read_guard);
-
-        // Feed trace->tenant lookup & live bounded GRPO rollout sampler (zero DB locks held!).
-        self.apply_span_training_hints(training_span_hints);
 
         // O(1) lock-free atomic flush-threshold check!
         if !defer_auto_flush
@@ -22047,10 +22182,7 @@ impl TrajectDb {
             persist_rl_signal_tenants_file(&self.storage_root, kr.as_ref(), tde_req, &snap)?;
         }
         if let Ok(mut stores) = self.training_stores.write() {
-            let st = stores
-                .entry(tenant.clone())
-                .or_insert_with(TenantTrainingState::new_default);
-            index_rl_signal_into_state(st, &tenant, &sig, true);
+            index_rl_signal_for_tenant(&mut stores, &tenant, &sig, true);
         }
         Ok(())
     }
@@ -26260,6 +26392,11 @@ impl TrajectDb {
         // soft-deleted on main via `.tdv`), and persist both durable `SpanDelete` WAL records
         // and `ivf_exclusions.bin` BEFORE mutating tier/segment state!
         let mut expired_ivf_ids: HashSet<[u8; 24]> = HashSet::new();
+        // Prompt and message payloads of the expired spans, for the next VACUUM to check against
+        // the rows that are left. Only VACUUM empties the queue, and never while packs are in a
+        // bucket, so nothing is queued for such a store.
+        let queue_payloads = !merkle_purge::packs_are_never_reclaimed(&db);
+        let mut expired_refs: HashSet<Hash256> = HashSet::new();
         let mut full_expire_drop_ids: HashMap<(u64, PathBuf), Vec<[u8; 24]>> = HashMap::new();
         let ret_kr = db.config.resolved_key_ring();
         let mut prev_ivf_journal_snap: Option<IvfExclusionSnapshot> = None;
@@ -26339,9 +26476,19 @@ impl TrajectDb {
                     continue;
                 }
                 let mut seg_full_ids = Vec::new();
+                let mut seg_refs: Vec<Hash256> = Vec::new();
+                let mut undecodable_rows = 0usize;
                 let visit_res = seg.visit_live_span_bytes(|_, row| {
+                    #[cfg(test)]
+                    retention_test_fault::check_segment(&seg.path)?;
                     let row_key = *span_row_id(row)?;
                     if is_full || mixed_set.is_some_and(|set| set.contains(&row_key)) {
+                        if queue_payloads {
+                            match expired_row_refs(row) {
+                                Some(refs) => seg_refs.extend(refs),
+                                None => undecodable_rows += 1,
+                            }
+                        }
                         expire_plan.add_row(row_key, row);
                         if is_full {
                             seg_full_ids.push(row_key);
@@ -26363,21 +26510,50 @@ impl TrajectDb {
                         .as_deref()
                         .map(str::to_string)
                         .unwrap_or_else(|| seg.path.display().to_string());
-                    eprintln!(
-                        "[trajectdb] warning: skipping unreadable expired segment '{loc}' while collecting expired span IDs; keeping existing secondary index entries: {err}"
-                    );
+                    warn_retention(&format!(
+                        "skipping unreadable expired segment '{loc}' while collecting expired span IDs; keeping existing secondary index entries, and prompt and message payloads of this segment stay on disk: {err}"
+                    ));
                     continue;
                 }
+                if undecodable_rows > 0 {
+                    warn_retention(&format!(
+                        "{undecodable_rows} expired spans of segment '{}' could not be decoded; their prompt and message payloads stay on disk",
+                        seg.path.display()
+                    ));
+                }
+                expired_refs.extend(seg_refs);
                 if is_full && !seg_full_ids.is_empty() {
                     full_expire_drop_ids.insert(seg_key, seg_full_ids);
                 }
             }
             expired_spans_count = expire_plan.ids.len();
+            // Queue before the rows are logged as deleted: after a crash in between, VACUUM finds
+            // the payloads still in use and keeps them, while the other order would lose them.
+            if !expired_refs.is_empty() {
+                match db.merkle.queue_expired_hashes(expired_refs) {
+                    Ok(0) => {}
+                    Ok(left_out) => {
+                        db.retention_payloads_not_queued_total
+                            .fetch_add(left_out as u64, Ordering::Relaxed);
+                        warn_retention(&format!(
+                            "the reclaim queue is full; {left_out} prompt and message payloads of expired spans stay on disk. Run VACUUM to empty the queue"
+                        ));
+                    }
+                    Err(e) if in_replicated => {
+                        eprintln!("[trajectdb] non-fatal retention reclaim queue error: {e}");
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            #[cfg(test)]
+            retention_test_fault::check(retention_test_fault::Point::AfterQueue)?;
             if !expire_plan.ids.is_empty() {
                 let db_ref = &mut *db;
                 expire_plan.persist(&mut db_ref.wal, &db_ref.config)?;
                 prev_ivf_journal_snap = expire_plan.prev_journal_snap.take();
             }
+            #[cfg(test)]
+            retention_test_fault::check(retention_test_fault::Point::AfterWalRecord)?;
         }
 
         // Commit manifest-backed remote segment rewrites and removals through one manifest-aware
@@ -26796,6 +26972,7 @@ impl TrajectDb {
                     self.mv_catalog.invalidate_span_coverage();
                 }
             }
+            self.forget_expired_training_spans(&db, &committed_expired_ivf_ids);
             drop(db);
             drop(_publish_guard);
             if let Some(ref dead_ids) = off_lock_dead_ids
@@ -27070,6 +27247,7 @@ impl TrajectDb {
             if expired > 0 {
                 self.mv_catalog.invalidate_span_coverage();
             }
+            self.forget_expired_training_spans(&db, &committed_expired_ivf_ids);
             drop(db);
             drop(_publish_guard);
             if let Some(ref dead_ids) = off_lock_dead_ids
@@ -27245,6 +27423,7 @@ impl TrajectDb {
             // Retention expires raw rows, not the longer-lived aggregates.
             self.mv_catalog.invalidate_span_coverage();
         }
+        self.forget_expired_training_spans(&db, &committed_expired_ivf_ids);
         drop(db);
         drop(_publish_guard);
 
@@ -27388,12 +27567,14 @@ impl TrajectDb {
             }
         }
         let body_scope = crate::query::executor::UnlabelledScope::enter();
+        let _mv_create_scope = crate::query::executor::NonDirectReadGuard::enter();
         let res = if is_ch {
             let (clean_sql, _) = crate::query::executor::strip_view_dialect_prefix(query_sql);
             self.query_as_role_clickhouse_dialect(clean_sql, role)?
         } else {
             self.query_as_role(query_sql, role)?
         };
+        drop(_mv_create_scope);
         drop(body_scope);
         let now = now_unix_nanos();
         // Level-2+ semantics: only superusers (or unauthenticated admin calls) omit `owner_role`;
@@ -27570,6 +27751,7 @@ impl TrajectDb {
         let _clear_any_policy = run_as_non_owner
             .then(|| crate::cluster::multi_raft::ScopedRaftApplyAnyPolicy::enter(None));
         let body_scope = crate::query::executor::UnlabelledScope::enter();
+        let _mv_refresh_scope = crate::query::executor::NonDirectReadGuard::enter();
         let res = if is_ch {
             let (clean_sql, _) =
                 crate::query::executor::strip_view_dialect_prefix(&existing.query_sql);
@@ -27577,6 +27759,7 @@ impl TrajectDb {
         } else {
             self.query_as_role(&existing.query_sql, existing.owner_role.as_deref())?
         };
+        drop(_mv_refresh_scope);
         drop(body_scope);
         drop(_clear_any_policy);
         let mv = MaterializedView {
@@ -27637,6 +27820,32 @@ impl TrajectDb {
             .append(WalRecordType::MaterializedViewDrop, &payload)?;
         db.eval_lsm.delete_materialized_view(name, ver)?;
         db.data_generation.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// The refusal that a drop or refresh (`action`) of the stored view `name` would give `role`.
+    pub(crate) fn check_stored_view_owner(
+        &self,
+        name: &str,
+        role: Option<&str>,
+        action: &str,
+    ) -> Result<()> {
+        let owner = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            db.eval_lsm.materialized_view_header_if_exists(name, true)?
+        };
+        let Some(owner) = owner else {
+            return Ok(());
+        };
+        let (caller_is_admin, caller_low) = self.role_admin_info(role)?;
+        if !caller_is_admin && owner != caller_low {
+            return Err(DbError::InvalidArgument(format!(
+                "permission denied: only the owner or an admin may {action} materialized view '{name}'"
+            )));
+        }
         Ok(())
     }
 
@@ -28958,6 +29167,11 @@ impl TrajectDb {
             "lsm_records_purged".into(),
             JsonValue::Int(lsm_deleted as i64),
         );
+        if self.is_stateless_s3() {
+            self.mark_training_spans_unchecked();
+        } else {
+            self.forget_training_spans(&db, &ivf_excluded_ids, &HashSet::new());
+        }
         drop(db);
         // Retract the erased scores from score MVs, as `purge_trace_scores_batch`
         // does. Always attempt it; a failure is recorded in the audit event and returned with
@@ -29115,6 +29329,7 @@ impl TrajectDb {
                 let keys = wan_targets.iter().map(|t| t.lww_key.clone()).collect();
                 self.stage_wan_erasure(WanOutboundScrubFilter::SpanKeys { keys }, wan_targets);
             }
+            self.mark_training_spans_unchecked();
             let erase_res = self.complete_span_erasure(&db, removed, retry);
             drop(db);
             drop(_flush_write_guard);
@@ -29729,6 +29944,7 @@ impl TrajectDb {
         }
         self.bump_erase_seq();
         self.clear_rebalance_export_snapshots();
+        self.forget_training_spans(&db, &ivf_excluded_ids, &ivf_excluded_traces);
         let erase_res = self.complete_span_erasure(&db, removed, retry);
         drop(db);
         drop(_flush_write_guard);
@@ -29843,6 +30059,12 @@ impl TrajectDb {
         db.data_generation.fetch_add(1, Ordering::Relaxed);
         self.clear_rebalance_export_snapshots();
         let removed = mem_removed + seg_removed + remote_removed;
+        self.forget_training_spans(&db, &HashSet::new(), &target_set);
+        if snapshot_refill {
+            // The rows come back with the next chunks of the snapshot.
+            let mut refill = self.training_refill();
+            target_set.iter().for_each(|tid| refill.touch(*tid));
+        }
         let erase_res = self.complete_span_erasure(&db, removed, retry);
         drop(db);
         drop(_flush_write_guard);
@@ -30605,6 +30827,11 @@ impl TrajectDb {
             );
         }
         let seg_removed = seg_removed + remote_removed;
+        self.forget_training_spans(&db, &HashSet::new(), &HashSet::from([*trace_id]));
+        if snapshot_keys.is_some() {
+            // Signals that the snapshot holds stay in the store.
+            self.training_refill().touch(*trace_id);
+        }
         let erase_res = self.complete_span_erasure(&db, mem_removed + seg_removed, retry);
         drop(db);
         // Retract the purged scores from score MVs even when the span-view rebuild failed, and
@@ -35670,13 +35897,6 @@ impl TrajectDb {
 
     // ---- Role-Isolated Prepared Statements (prevents cross-tenant statement poisoning!) ----
 
-    fn prepared_stmt_key(role: Option<&str>, name: &str) -> String {
-        let ns = role
-            .map(|r| r.to_ascii_lowercase())
-            .unwrap_or_else(|| "__admin__".to_string());
-        format!("{ns}\0{}", name.to_ascii_lowercase())
-    }
-
     pub fn prepare_statement(&self, name: &str, sql_template: &str) -> Result<()> {
         self.prepare_statement_as_role(name, sql_template, None)
     }
@@ -35708,17 +35928,11 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let key = Self::prepared_stmt_key(role, name);
-        db.prepared_stmts.insert(
-            key,
-            PreparedStatementEntry {
-                sql_template: sql_template.to_string(),
-                sql_dialect,
-                pg_dialect,
-                stale_after_snapshot: false,
-            },
-        );
-        Ok(())
+        let key = self.prepared_stmt_key(role, name);
+        // Only a Multi-Raft entry has an apply level here. A migration on a single server also
+        // runs in replicated-apply mode, but nothing checked its templates before.
+        let limited = !crate::cluster::apply_level::in_scoped_apply_level();
+        db.prepared_stmts.store(key, sql_template, sql_dialect, pg_dialect, limited)
     }
 
     pub(crate) fn get_prepared_statement(
@@ -35740,8 +35954,8 @@ impl TrajectDb {
             .inner
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let key = Self::prepared_stmt_key(role, name);
-        Ok(db.prepared_stmts.get(&key).cloned())
+        let key = self.prepared_stmt_key(role, name);
+        Ok(db.prepared_stmts.entries.get(&key).cloned())
     }
 
     pub(crate) fn get_prepared_statement_with_dialect(
@@ -35753,9 +35967,9 @@ impl TrajectDb {
             .inner
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let key = Self::prepared_stmt_key(role, name);
+        let key = self.prepared_stmt_key(role, name);
         Ok(db
-            .prepared_stmts
+            .prepared_stmts.entries
             .get(&key)
             .map(|e| (e.sql_template.clone(), e.sql_dialect)))
     }
@@ -35859,8 +36073,8 @@ impl TrajectDb {
 
     pub(crate) fn prepared_stmt_sql(&self, name: &str, role: Option<&str>) -> Option<String> {
         let db = self.inner.read().ok()?;
-        let key = Self::prepared_stmt_key(role, name);
-        db.prepared_stmts.get(&key).map(|e| e.sql_template.clone())
+        let key = self.prepared_stmt_key(role, name);
+        db.prepared_stmts.entries.get(&key).map(|e| e.sql_template.clone())
     }
 
     pub(crate) fn execute_prepared_in_database(
@@ -35892,8 +36106,8 @@ impl TrajectDb {
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let key = Self::prepared_stmt_key(role, name);
-            db.prepared_stmts
+            let key = self.prepared_stmt_key(role, name);
+            db.prepared_stmts.entries
                 .get(&key)
                 .cloned()
                 .ok_or_else(|| DbError::NotFound(format!("prepared statement '{name}' not found")))?
@@ -35931,8 +36145,17 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let key = Self::prepared_stmt_key(role, name);
-        db.prepared_stmts.remove(&key);
+        let key = self.prepared_stmt_key(role, name);
+        // `DEALLOCATE ALL` clears the caller's templates. A log entry or migration drops only a
+        // statement with that name, as on every build that applies it.
+        if name.eq_ignore_ascii_case("all")
+            && !crate::cluster::apply_level::in_scoped_apply_level()
+            && !in_replicated_apply()
+        {
+            db.prepared_stmts.remove_scope(&key);
+        } else {
+            db.prepared_stmts.remove(&key);
+        }
         Ok(())
     }
 
@@ -35947,9 +36170,7 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        for entry in db.prepared_stmts.values_mut() {
-            entry.stale_after_snapshot = true;
-        }
+        db.prepared_stmts.mark_stale_after_snapshot();
         Ok(())
     }
 
@@ -36546,6 +36767,9 @@ impl TrajectDb {
                             db.reference_span(&sp);
                         }
                         db.span_memtable.insert_one(sp, lsn, wal_bin.len());
+                        if !applied_spans {
+                            self.training_refill().look_again = true;
+                        }
                         applied_spans = true;
                         applied += 1;
                     }
@@ -36804,6 +37028,8 @@ impl TrajectDb {
                 }
                 WalRecordType::RlSignal => {
                     if let Ok(s) = RlSignal::decode_bin(&entry.payload) {
+                        // Before the row is stored, so a batch that fails later is covered too.
+                        self.training_refill().touch(s.trace_id);
                         db.wal.append(WalRecordType::RlSignal, &entry.payload)?;
                         db.eval_lsm.put_rl_signal(&s)?;
                         applied += 1;
@@ -37077,6 +37303,15 @@ impl TrajectDb {
                         if had_ext {
                             db.eval_lsm.flush()?;
                         }
+                        if self.is_stateless_s3() {
+                            self.mark_training_spans_unchecked();
+                        } else {
+                            self.forget_training_spans(
+                                &db,
+                                &replicated_ivf_excluded_ids,
+                                &HashSet::new(),
+                            );
+                        }
                         applied += 1;
                     }
                 }
@@ -37208,7 +37443,13 @@ impl TrajectDb {
                             if had_ext {
                                 db.eval_lsm.apply_purge(ext_tombstones)?;
                             }
+                            let snapshot_refill = purge.floor == Some(0);
                             purge.replay(&mut db.eval_lsm, &target, None, false)?;
+                            self.forget_training_spans(&db, &HashSet::new(), &tset);
+                            if snapshot_refill {
+                                // Signals that a snapshot refill keeps stay in the store.
+                                self.training_refill().touch(tid);
+                            }
                             if had_ext {
                                 db.eval_lsm.flush()?;
                             }
@@ -37342,6 +37583,7 @@ impl TrajectDb {
                                 self.branches.is_segment_pinned(sid)
                             })?;
                         }
+                        self.forget_training_spans(&db, &HashSet::new(), &tset);
                         applied += 1;
                     }
                 }
@@ -37395,6 +37637,17 @@ impl TrajectDb {
                         &data_dir,
                         kr.as_ref(),
                     )?;
+                    if self.is_stateless_s3() {
+                        self.mark_training_spans_unchecked();
+                    } else if is_retention {
+                        self.forget_expired_training_spans(&db, &replicated_ivf_excluded_ids);
+                    } else {
+                        self.forget_training_spans(
+                            &db,
+                            &replicated_ivf_excluded_ids,
+                            &HashSet::new(),
+                        );
+                    }
                     rebuild_after_purge = true;
                     applied += 1;
                 }
@@ -37997,29 +38250,50 @@ impl TrajectDb {
     /// of [`Self::get_trace_spans`]: the read-time winners, without tombstones or the rows they
     /// hide.
     pub(crate) fn trace_row_lww_keys(&self, trace_id: &TraceId) -> Result<Vec<SpanLwwKey>> {
+        Ok(self
+            .trace_row_versions(trace_id)?
+            .into_iter()
+            .map(|(key, _, _)| key)
+            .collect())
+    }
+
+    /// Like [`Self::trace_row_lww_keys`], with the version and delete flag of each row. Long
+    /// values are not loaded, so a damaged one cannot fail this read.
+    pub(crate) fn trace_row_versions(
+        &self,
+        trace_id: &TraceId,
+    ) -> Result<Vec<(SpanLwwKey, u64, bool)>> {
+        self.map_trace_rows(trace_id, |sp| {
+            (sp.lww_key(), span_lww_version(sp), span_is_deleted(sp))
+        })
+    }
+
+    /// Hashes of the long values that the stored rows of `trace_id` refer to.
+    pub(crate) fn trace_row_value_refs(&self, trace_id: &TraceId) -> Result<Vec<Hash256>> {
+        let refs = self.map_trace_rows(trace_id, crate::storage::merkle_dag::span_merkle_refs)?;
+        Ok(refs.into_iter().flatten().collect())
+    }
+
+    fn map_trace_rows<T>(&self, trace_id: &TraceId, describe: fn(&Span) -> T) -> Result<Vec<T>> {
         if self.is_stateless_s3() {
-            return Ok(self
-                .get_trace_spans(trace_id)?
-                .iter()
-                .map(Span::lww_key)
-                .collect());
+            return Ok(self.get_trace_spans(trace_id)?.iter().map(describe).collect());
         }
         self.maybe_inject_test_fault()?;
         let db = self
             .inner
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let mut keys = Vec::new();
+        let mut rows = Vec::new();
         for seg in &db.columnar.segments {
-            keys.extend(seg.read_trace_spans(trace_id)?.iter().map(Span::lww_key));
+            rows.extend(seg.read_trace_spans(trace_id)?.iter().map(describe));
         }
-        keys.extend(
+        rows.extend(
             db.span_memtable
                 .spans_for_trace(trace_id)
-                .into_iter()
-                .map(|sp| sp.lww_key()),
+                .iter()
+                .map(|sp| describe(sp)),
         );
-        Ok(keys)
+        Ok(rows)
     }
 
     /// Whether this node has cold segments whose cold object store is not attached yet. A trace
@@ -43006,6 +43280,7 @@ impl TrajectDb {
                 // nested statements (`EXECUTE`, view creation/refresh, `COPY TO`) never inherit it.
                 let taken_width_report = crate::query::executor::take_width_report();
                 let is_cacheable_select = use_query_cache
+                    && crate::query::executor::is_direct_read_context()
                     && eff_branch.is_none()
                     && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
                     && !in_replicated_apply()
@@ -45424,6 +45699,18 @@ impl TrajectDb {
             crate::cluster::multi_raft::raft_snapshot_install_refused_total(),
             crate::cluster::multi_raft::raft_snapshot_span_export_conflicts_total(),
         );
+        out.push_str(&format!(
+            "# HELP trajectdb_merkle_reclaim_queue_hashes Payload hashes of expired and superseded spans that wait for VACUUM\n\
+             # TYPE trajectdb_merkle_reclaim_queue_hashes gauge\n\
+             trajectdb_merkle_reclaim_queue_hashes {}\n\
+             # TYPE trajectdb_merkle_reclaim_queue_retention_limit gauge\n\
+             trajectdb_merkle_reclaim_queue_retention_limit {}\n\
+             # TYPE trajectdb_retention_payloads_not_queued_total counter\n\
+             trajectdb_retention_payloads_not_queued_total {}\n",
+            db.merkle.reclaim_queue_len(),
+            crate::storage::merkle_dag::MAX_EXPIRED_RECLAIM_QUEUE,
+            db.retention_payloads_not_queued_total.load(Ordering::Relaxed),
+        ));
         out.push_str(&self.rollup_durability_metrics());
         out.push_str(&self.stateless_rollup_checkpoint_metrics());
         out.push_str(&build_info_prometheus());
@@ -46053,6 +46340,7 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.mark_training_refill_full();
         // Keyed snapshot entries include roles and RLS policies. Send auth readers to the store
         // until the cache is rebuilt, so a failed import never leaves stale grants.
         self.auth_cache
@@ -47086,7 +47374,11 @@ impl TrajectDb {
     ///
     /// Returns keys whose traces should be refilled (along with local Merkle hashes of differing
     /// rows to queue for routine VACUUM reclaim) and keys whose local rows must be kept (local
-    /// row extends the copy at equal version, or a local long value is unreadable).
+    /// row extends the copy at equal version).
+    ///
+    /// A local row whose long value cannot be read is refilled too. Long values are stored by
+    /// content, so those of the copy are stored here first, again where the stored one cannot be
+    /// read: the refilled row would otherwise reuse it.
     pub(crate) fn snapshot_rows_to_refill(
         &self,
         copy_rows: &[&Span],
@@ -47204,6 +47496,15 @@ impl TrajectDb {
 
         let import_would_redact = self.ingest_flags.enable_pii_redaction
             && snap_apply_level < crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
+        let redacted_as_imported = |c: &Span| -> Span {
+            let mut cr = c.clone();
+            let _snap_l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1,
+            );
+            let _ = redact_span_pii(&mut cr);
+            cr
+        };
+        let mut unreadable: Vec<(SpanLwwKey, Vec<Hash256>, std::borrow::Cow<'_, Span>)> = Vec::new();
 
         for (key, c) in candidate_order {
             let Some(rows) = local_rows.remove(&key) else {
@@ -47227,6 +47528,28 @@ impl TrajectDb {
                 continue;
             }
             let c_ver = span_lww_version(c);
+            // Load local long values outside ApplyLevelScope so JSON uint64 values > i64::MAX
+            // hydrate losslessly even for level-1 snapshots.
+            // Read twice before the row counts as unreadable: one failed open or read can have a
+            // passing cause, and the second attempt goes on where the first one stopped.
+            if span_has_unhydrated_refs(&l_span)
+                && hydrate_span_with_handle(&mut l_span, &merkle_handle).is_err()
+                && let Err(err) = hydrate_span_with_handle(&mut l_span, &merkle_handle)
+            {
+                eprintln!(
+                    "[trajectdb] snapshot compare replacing local span {}/{} (unreadable local long value: {err})",
+                    c.trace_id.to_hex(),
+                    c.span_id.to_hex(),
+                );
+                let copy = if import_would_redact {
+                    std::borrow::Cow::Owned(redacted_as_imported(c))
+                } else {
+                    std::borrow::Cow::Borrowed(c)
+                };
+                let refs = local_refs.remove(&key).unwrap_or_default();
+                unreadable.push((key, refs, copy));
+                continue;
+            }
             match c_ver.cmp(&l_ver) {
                 std::cmp::Ordering::Greater => {
                     if !c.covers_older_part(&l_span) {
@@ -47245,19 +47568,6 @@ impl TrajectDb {
                     ));
                 }
                 std::cmp::Ordering::Equal => {
-                    // Load local long values outside ApplyLevelScope so JSON uint64 values > i64::MAX
-                    // hydrate losslessly even for level-1 snapshots.
-                    if span_has_unhydrated_refs(&l_span)
-                        && let Err(err) = hydrate_span_with_handle(&mut l_span, &merkle_handle)
-                    {
-                        eprintln!(
-                            "[trajectdb] snapshot compare keeping local span {}/{} (unreadable local long value: {err})",
-                            c.trace_id.to_hex(),
-                            c.span_id.to_hex(),
-                        );
-                        outcome.kept.push((key, c.trace_id));
-                        continue;
-                    }
                     // Clear hydrated local ref pointers so loaded equality inspects inline values.
                     l_span.context_dag_head = None;
                     if l_span.input_messages.is_empty() {
@@ -47284,13 +47594,7 @@ impl TrajectDb {
                     }
 
                     let c_redacted = if import_would_redact {
-                        let mut cr = c.clone();
-                        {
-                            let _snap_l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
-                                crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1,
-                            );
-                            let _ = redact_span_pii(&mut cr);
-                        }
+                        let cr = redacted_as_imported(c);
                         if is_equal(&cr)? {
                             continue;
                         }
@@ -47346,12 +47650,76 @@ impl TrajectDb {
                 }
             }
         }
+        let copies: Vec<&Span> = unreadable.iter().map(|(_, _, copy)| &**copy).collect();
+        let stored = self.replace_unreadable_long_values(&copies)?;
+        for ((key, refs, _), stored) in unreadable.into_iter().zip(stored) {
+            let tid = key.trace_id;
+            if stored {
+                outcome.refill.push((key, tid, refs));
+            } else {
+                outcome.kept.push((key, tid));
+            }
+        }
 
         Ok(outcome)
     }
 
-    /// Queue superseded Merkle text/long-value hashes for routine VACUUM reclamation.
-    /// VACUUM checks live references before reclaiming any queued hash.
+    /// Store the long values of `rows` durably without storing the rows, again where the stored
+    /// value cannot be read. The caller drops local spans only afterwards, so an install that
+    /// stops in between finds the values intact. Returns for each row whether its values are
+    /// stored, which a damaged index of stored values prevents.
+    fn replace_unreadable_long_values(&self, rows: &[&Span]) -> Result<Vec<bool>> {
+        /// Bytes stored before the database lock is released for other shard groups.
+        const LOCKED_BYTES: usize = 8 * 1024 * 1024;
+
+        let mut stored: Vec<bool> = Vec::with_capacity(rows.len());
+        if rows.is_empty() {
+            return Ok(stored);
+        }
+        while stored.len() < rows.len() {
+            let mut db = self
+                .inner
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            db.merkle.replacing_unreadable(|merkle| {
+                let mut bytes = 0usize;
+                for sp in &rows[stored.len()..] {
+                    match store_span_long_values(merkle, sp) {
+                        Ok(()) => stored.push(true),
+                        Err(DbError::Corruption(err)) => {
+                            eprintln!(
+                                "[trajectdb] snapshot compare keeping local span {}/{} (its values cannot be stored again: {err})",
+                                sp.trace_id.to_hex(),
+                                sp.span_id.to_hex(),
+                            );
+                            stored.push(false);
+                        }
+                        Err(err) => return Err(err),
+                    }
+                    bytes = bytes.saturating_add(crate::storage::relations::estimate_span_bytes(sp));
+                    if bytes >= LOCKED_BYTES {
+                        break;
+                    }
+                }
+                Ok(())
+            })?;
+            drop(db);
+            #[cfg(test)]
+            self.pause_maintenance("replace_long_values");
+        }
+        self.inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+            .merkle
+            .flush_local_batch(true)?;
+        Ok(stored)
+    }
+
+    /// Queue superseded Merkle text/long-value hashes of a snapshot install for routine VACUUM
+    /// reclamation. VACUUM checks live references before reclaiming any queued hash.
+    ///
+    /// Nothing is queued while a stored record is known to be damaged. The sweep fails at such a
+    /// record, and an install must not be the reason that a later VACUUM starts one.
     pub(crate) fn queue_merkle_reclaim_hashes(&self, hashes: Vec<Hash256>) -> Result<()> {
         if hashes.is_empty() {
             return Ok(());
@@ -47360,6 +47728,9 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if db.merkle.has_damaged_records() {
+            return Ok(());
+        }
         db.merkle.queue_reclaim_hashes(hashes)?;
         db.merkle.flush_pins()?;
         Ok(())
@@ -50231,6 +50602,8 @@ impl TrajectDb {
 
         // Phase 5b: Apply tombstones and prune superseded older copies under a single write lock.
         if need_cleanup {
+            // The CDC sink catalog can stay locked during a file sync: read it before `inner`.
+            let cdc_targets = self.cdc_outbox_targets();
             // Hold the spans source gate across the storage deletes and the tombstone feed
             // to views. Take it before the flush gate and `inner`: a POPULATE cut takes
             // `inner.read` while it holds the gate. A POPULATE cut or publish then sees these
@@ -50582,6 +50955,11 @@ impl TrajectDb {
                 if wan_feed_on {
                     self.stage_wan_lww_feed(tomb_spans.clone());
                 }
+                // Outbound CDC sinks get the same committed deletes, here so that no later error
+                // return can skip them: Phase 5a queued this batch's live rows before, and other
+                // writers cannot commit while the exclusive flush gate is held, so every sink
+                // sees changes in commit order. Queueing only takes the in-memory outbox.
+                self.enqueue_cdc_spans_to(&cdc_targets, &tomb_spans);
                 logged_tombstones = tomb_spans
                     .into_iter()
                     .zip(encoded_tombs)
@@ -50834,7 +51212,9 @@ impl TrajectDb {
                     }
                 }
             }
+            // As in `queue_merkle_reclaim_hashes`, an install queues nothing beside a damaged record.
             if !superseded_merkle_refs.is_empty()
+                && !(in_snapshot_install() && db.merkle.has_damaged_records())
                 && let Err(e) = db.merkle.queue_reclaim_hashes(superseded_merkle_refs)
             {
                 eprintln!("[trajectdb] non-fatal LWW reclaim queue error: {e}");
@@ -51072,6 +51452,17 @@ impl TrajectDb {
         let removed = self.iceberg_scheduler.remove(schedule_id)?;
         self.wake_iceberg_refresh_worker();
         Ok(removed)
+    }
+
+    /// Whether [`Self::remove_iceberg_refresh_schedule`] or [`Self::run_iceberg_refresh_schedule_now`]
+    /// would find `schedule_id`.
+    pub(crate) fn has_iceberg_refresh_schedule(&self, schedule_id: &str) -> bool {
+        self.iceberg_scheduler.get(schedule_id).is_some()
+    }
+
+    /// The query that [`Self::run_iceberg_refresh_schedule_now`] would run for `schedule_id`.
+    pub(crate) fn iceberg_refresh_schedule_query(&self, schedule_id: &str) -> Option<String> {
+        self.iceberg_scheduler.get(schedule_id).map(|s| s.query)
     }
 
     pub fn run_iceberg_refresh_schedule_now(
@@ -55457,6 +55848,82 @@ fn check_json_row_scope_against_policies(
     Ok(())
 }
 
+/// Stops retention at a chosen point, as a crash there would.
+#[cfg(test)]
+mod retention_test_fault {
+    use super::{DbError, Path, PathBuf, Result};
+    use std::cell::{Cell, RefCell};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Point {
+        AfterQueue,
+        AfterWalRecord,
+    }
+
+    thread_local! {
+        static STOP_AT: Cell<Option<Point>> = const { Cell::new(None) };
+        static DAMAGED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+        static REFUSE_ROWS: Cell<bool> = const { Cell::new(false) };
+        static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn stop_at(point: Option<Point>) {
+        STOP_AT.with(|c| c.set(point));
+    }
+
+    pub(super) fn check(point: Point) -> Result<()> {
+        if STOP_AT.with(Cell::get) == Some(point) {
+            return Err(DbError::Storage("retention stopped by the test".into()));
+        }
+        Ok(())
+    }
+
+    /// Fail the read of one segment.
+    pub(super) fn damage_segment(path: Option<PathBuf>) {
+        DAMAGED.with(|c| *c.borrow_mut() = path);
+    }
+
+    pub(super) fn check_segment(path: &Path) -> Result<()> {
+        if DAMAGED.with(|c| c.borrow().as_deref() == Some(path)) {
+            return Err(DbError::Corruption("segment damaged by the test".into()));
+        }
+        Ok(())
+    }
+
+    /// Treat every expired row as one that does not decode.
+    pub(super) fn refuse_rows(refuse: bool) {
+        REFUSE_ROWS.with(|c| c.set(refuse));
+    }
+
+    pub(super) fn rows_refused() -> bool {
+        REFUSE_ROWS.with(Cell::get)
+    }
+
+    pub(super) fn note_warning(text: &str) {
+        WARNINGS.with(|c| c.borrow_mut().push(text.to_string()));
+    }
+
+    pub(super) fn take_warnings() -> Vec<String> {
+        WARNINGS.with(|c| std::mem::take(&mut *c.borrow_mut()))
+    }
+}
+
+fn warn_retention(text: &str) {
+    #[cfg(test)]
+    retention_test_fault::note_warning(text);
+    eprintln!("[trajectdb] warning: {text}");
+}
+
+/// Payload references of an expired row, or `None` when the row does not decode.
+fn expired_row_refs(row: &[u8]) -> Option<Vec<Hash256>> {
+    #[cfg(test)]
+    if retention_test_fault::rows_refused() {
+        return None;
+    }
+    let span = Span::decode_bin(row).ok()?;
+    Some(crate::storage::merkle_dag::span_merkle_refs(&span))
+}
+
 fn purge_trace_aux_in_eval_lsm(
     eval_lsm: &mut EvalLsmStore,
     tids: &HashSet<TraceId>,
@@ -55472,66 +55939,41 @@ fn purge_trace_aux_in_eval_lsm(
             }
         }
     }
-    for m in eval_lsm.all_memories()? {
-        if m.source_trace_id.is_some_and(|tid| tids.contains(&tid)) {
-            eval_lsm.delete_memory(&m.memory_id, ver)?;
+    type DeleteRecord = fn(&mut EvalLsmStore, &str, u64) -> Result<()>;
+    let mut delete_linked = |eval_lsm: &mut EvalLsmStore,
+                             ns: LsmNamespace,
+                             delete: DeleteRecord|
+     -> Result<()> {
+        for key in eval_lsm.trace_linked_keys(ns, tids)? {
+            delete(eval_lsm, &key, ver)?;
             deleted += 1;
         }
-    }
-    for s in eval_lsm.all_rl_signals()? {
-        if tids.contains(&s.trace_id) {
-            eval_lsm.delete_rl_signal(&s.lsm_key(), ver)?;
-            deleted += 1;
-        }
-    }
-    for f in eval_lsm.all_sensor_frames()? {
-        if tids.contains(&f.trace_id) {
-            eval_lsm.delete_sensor_frame(&f.lsm_key(), ver)?;
-            deleted += 1;
-        }
-    }
+        Ok(())
+    };
+    delete_linked(eval_lsm, LsmNamespace::Memory, EvalLsmStore::delete_memory)?;
+    delete_linked(eval_lsm, LsmNamespace::RlSignal, EvalLsmStore::delete_rl_signal)?;
+    delete_linked(eval_lsm, LsmNamespace::SensorFrame, EvalLsmStore::delete_sensor_frame)?;
+    let mut checkpoints = 0usize;
     for tid in tids {
         for cp in eval_lsm.checkpoints_for_trace(tid)? {
             eval_lsm.delete_checkpoint(&cp.lsm_key(), ver)?;
-            deleted += 1;
+            checkpoints += 1;
         }
     }
-    for p in eval_lsm.all_plans()? {
-        if tids.contains(&p.trace_id) {
-            eval_lsm.delete_plan(&p.lsm_key(), ver)?;
-            deleted += 1;
-        }
+    for (ns, delete) in [
+        (LsmNamespace::PlanGraph, EvalLsmStore::delete_plan as DeleteRecord),
+        (LsmNamespace::MediaAsset, EvalLsmStore::delete_media_asset),
+        (LsmNamespace::ComputerAction, EvalLsmStore::delete_computer_action),
+        (LsmNamespace::VoiceSession, EvalLsmStore::delete_voice_session),
+        (LsmNamespace::VoiceTurn, EvalLsmStore::delete_voice_turn),
+    ] {
+        delete_linked(eval_lsm, ns, delete)?;
     }
-    for a in eval_lsm.all_media_assets()? {
-        if tids.contains(&a.trace_id) {
-            eval_lsm.delete_media_asset(&a.lsm_key(), ver)?;
-            deleted += 1;
-        }
+    let tracks = eval_lsm.trace_linked_track_ids(tids)?;
+    for track_id in &tracks {
+        eval_lsm.delete_media_track(track_id, ver)?;
     }
-    for c in eval_lsm.all_computer_actions()? {
-        if tids.contains(&c.trace_id) {
-            eval_lsm.delete_computer_action(&c.lsm_key(), ver)?;
-            deleted += 1;
-        }
-    }
-    for vs in eval_lsm.all_voice_sessions()? {
-        if tids.contains(&vs.trace_id) {
-            eval_lsm.delete_voice_session(&vs.lsm_key(), ver)?;
-            deleted += 1;
-        }
-    }
-    for vt in eval_lsm.all_voice_turns()? {
-        if tids.contains(&vt.trace_id) {
-            eval_lsm.delete_voice_turn(&vt.lsm_key(), ver)?;
-            deleted += 1;
-        }
-    }
-    for mt in eval_lsm.all_media_tracks()? {
-        if tids.contains(&mt.trace_id) {
-            eval_lsm.delete_media_track(&mt.lsm_key(), ver)?;
-            deleted += 1;
-        }
-    }
+    deleted += checkpoints + tracks.len();
     Ok(deleted)
 }
 
@@ -62899,8 +63341,16 @@ const MAX_PER_BATCH_SIZE: usize = 65_536;
 const DEFAULT_SPATIAL_4D_QUERY_LIMIT: usize = 10_000;
 const MAX_SPATIAL_4D_QUERY_LIMIT: usize = 100_000;
 const DEFAULT_PER_SUMTREE_CAPACITY: usize = 65_536;
-const MAX_LIVE_GRPO_HOT_BUFFER: usize = 4_096;
+/// Live runs and rewarded spans kept per tenant.
 const MAX_LIVE_GRPO_ROLLOUTS_PER_TENANT: usize = 65_536;
+/// Signal keys kept per tenant, because one run can have any number of steps.
+const MAX_LIVE_SIGNAL_KEYS_PER_TENANT: usize = 262_144;
+/// Tokens of one live rollout.
+const MAX_LIVE_RLVR_SEQ_LEN: usize = 32_768;
+/// Up to this many traces are read one by one, more in pages over all signals.
+const MAX_TRAINING_POINT_READS: usize = 64;
+/// Traces remembered for the next stream call, for each reason to look at them again.
+const MAX_TRAINING_REFILL_TRACES: usize = 4_096;
 const MAX_TRACE_TENANT_CACHE_ENTRIES: usize = 65_536;
 const MAX_PERSISTED_RL_SIGNAL_TENANTS: usize = 262_144;
 
@@ -63053,6 +63503,56 @@ fn ids_with_live_segment_rows(
         }
     }
     found
+}
+
+/// Those of `traces` that still have a living span in memory or in a segment. A segment that is
+/// only in the bucket, or that cannot be read, counts as holding one: an erasure must not download
+/// it, and a run is better kept than lost.
+fn traces_with_living_spans(db: &DbInner, traces: &HashSet<TraceId>) -> HashSet<TraceId> {
+    let mut mask = crate::storage::columnar_seg::ColMask::default();
+    mask.add(crate::storage::columnar_seg::ColMask::TRACE_ID);
+    let mut living: HashSet<TraceId> = traces
+        .iter()
+        .copied()
+        .filter(|tid| db.span_memtable.spans_for_trace(tid).iter().any(|sp| !span_is_deleted(sp)))
+        .collect();
+    for seg in &db.columnar.segments {
+        if living.len() == traces.len() {
+            break;
+        }
+        if seg.zonemap.row_count == 0 || seg.live_row_count() == 0 {
+            continue;
+        }
+        let maybe: HashSet<TraceId> = traces
+            .iter()
+            .copied()
+            .filter(|tid| !living.contains(tid) && seg.zonemap.may_match_trace(tid))
+            .collect();
+        if maybe.is_empty() {
+            continue;
+        }
+        let column = if seg.is_cold_remote() {
+            None
+        } else {
+            seg.read_projected_columns(mask).ok().and_then(|p| p.trace_ids)
+        };
+        match column {
+            Some(ids) => living.extend(
+                ids.iter()
+                    .enumerate()
+                    .filter(|(row, tid)| maybe.contains(tid) && !seg.is_row_deleted(*row))
+                    .map(|(_, tid)| *tid),
+            ),
+            None => living.extend(maybe),
+        }
+    }
+    living
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread has built a rollout list from the store.
+    static LIVE_ROLLOUT_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn resolve_trace_tenants_in_segments(
@@ -63242,13 +63742,59 @@ struct TenantVideoStore {
     rig_cameras: BTreeMap<String, BTreeMap<String, String>>,
 }
 
+/// A rewarded span that is a live rollout of its own as long as its trace has no signal.
+#[derive(Debug, Clone)]
+struct LiveSpanRollout {
+    span_id: SpanId,
+    step_index: u32,
+    start_ns: u64,
+    rollout_id: u64,
+    rollout_group_id: u64,
+    generation_id: String,
+    policy_version: u64,
+    token_ids: Vec<i64>,
+    attention_mask: Vec<u8>,
+    reward: f32,
+}
+
+/// What memory knows of a live run. Signal rows stay in the store and are read when a trainer
+/// asks for a batch.
+#[derive(Debug, Clone, Default)]
+struct LiveTrace {
+    /// The trace had a signal of this tenant at some time, so its spans are never sent alone.
+    has_signal: bool,
+    /// Stored key of each signal this tenant wrote, with [`live_signal_hash`] of its row.
+    signal_keys: BTreeMap<String, u64>,
+    spans: BTreeMap<SpanId, Arc<LiveSpanRollout>>,
+    /// Orders traces for eviction.
+    last_write_seq: u64,
+}
+
+impl LiveTrace {
+    fn entry_count(&self) -> usize {
+        usize::from(self.has_signal) + self.spans.len()
+    }
+}
+
 #[derive(Debug, Clone)]
 struct TenantTrainingState {
     per_tree: PerSumTree,
     str_to_num: HashMap<String, u64>,
     num_to_str: HashMap<u64, String>,
     next_sample_num: u64,
-    sampler: GrpoStreamSampler,
+    traces: BTreeMap<TraceId, LiveTrace>,
+    lru_order: BTreeSet<(u64, TraceId)>,
+    live_entry_count: usize,
+    live_key_count: usize,
+    max_live_entries: usize,
+    max_live_keys: usize,
+    next_write_seq: u64,
+    /// Moves with every change of `traces`, so a finished rollout list knows when it is old.
+    change_counter: u64,
+    /// Runs left out at the last stream call because a step was not clearly this tenant's.
+    incomplete: u64,
+    /// Erasures in the bucket since the rewarded spans were last compared with it.
+    spans_unchecked: u64,
     total_ingested_rollouts: u64,
     total_priority_updates: u64,
     total_per_batches_sampled: u64,
@@ -63259,14 +63805,34 @@ impl TenantTrainingState {
     fn new_default() -> Self {
         let per_tree = PerSumTree::with_config(PerSumTreeConfig::new(DEFAULT_PER_SUMTREE_CAPACITY))
             .expect("default PER SumTree config is valid");
+        Self::with_priorities(per_tree, HashMap::new(), HashMap::new(), 1, 0)
+    }
+
+    /// A state with stored priorities and an empty live memory.
+    fn with_priorities(
+        per_tree: PerSumTree,
+        str_to_num: HashMap<String, u64>,
+        num_to_str: HashMap<u64, String>,
+        next_sample_num: u64,
+        total_priority_updates: u64,
+    ) -> Self {
         Self {
             per_tree,
-            str_to_num: HashMap::new(),
-            num_to_str: HashMap::new(),
-            next_sample_num: 1,
-            sampler: GrpoStreamSampler::new(),
+            str_to_num,
+            num_to_str,
+            next_sample_num,
+            traces: BTreeMap::new(),
+            lru_order: BTreeSet::new(),
+            live_entry_count: 0,
+            live_key_count: 0,
+            max_live_entries: MAX_LIVE_GRPO_ROLLOUTS_PER_TENANT,
+            max_live_keys: MAX_LIVE_SIGNAL_KEYS_PER_TENANT,
+            next_write_seq: 1,
+            change_counter: 0,
+            incomplete: 0,
+            spans_unchecked: 0,
             total_ingested_rollouts: 0,
-            total_priority_updates: 0,
+            total_priority_updates,
             total_per_batches_sampled: 0,
             total_grpo_batches_streamed: 0,
         }
@@ -63304,23 +63870,187 @@ impl TenantTrainingState {
         Ok(())
     }
 
-    fn ingest_rollout_bounded(&mut self, rollout: GrpoRolloutRecord) -> Result<()> {
-        if self.sampler.total_rollouts() >= MAX_LIVE_GRPO_ROLLOUTS_PER_TENANT {
-            // Bound RAM strictly: rotate sampler keeping only the active hot tail.
-            self.sampler = GrpoStreamSampler::new();
-        }
-        self.sampler.ingest_rollout(rollout)?;
-        self.total_ingested_rollouts = self.total_ingested_rollouts.saturating_add(1);
-        if self.sampler.hot_len() >= MAX_LIVE_GRPO_HOT_BUFFER {
-            let _ = self.sampler.flush_hot_to_cold();
-        }
-        Ok(())
+    /// Mark `trace_id` as the newest trace and return it.
+    fn touch_trace(&mut self, trace_id: TraceId) -> &mut LiveTrace {
+        self.change_counter += 1;
+        let seq = self.next_write_seq;
+        self.next_write_seq += 1;
+        let trace = self.traces.entry(trace_id).or_default();
+        self.lru_order.remove(&(trace.last_write_seq, trace_id));
+        trace.last_write_seq = seq;
+        self.lru_order.insert((seq, trace_id));
+        trace
     }
+
+    fn remove_trace(&mut self, trace_id: TraceId) -> bool {
+        let Some(gone) = self.traces.remove(&trace_id) else {
+            return false;
+        };
+        self.lru_order.remove(&(gone.last_write_seq, trace_id));
+        self.live_entry_count -= gone.entry_count();
+        self.live_key_count -= gone.signal_keys.len();
+        self.change_counter += 1;
+        true
+    }
+
+    /// Drop the oldest traces as a whole while a limit is passed, never single steps of one.
+    fn evict_whole_traces_if_needed(&mut self) {
+        while self.live_entry_count > self.max_live_entries
+            || self.live_key_count > self.max_live_keys
+        {
+            let Some(&(_, oldest)) = self.lru_order.first() else {
+                break;
+            };
+            self.remove_trace(oldest);
+        }
+    }
+
+    /// Note that the trace has a signal, and the stored row when it is known to be this tenant's.
+    fn insert_signal(&mut self, trace_id: TraceId, row: Option<(String, u64)>) {
+        let trace = self.touch_trace(trace_id);
+        let first = !std::mem::replace(&mut trace.has_signal, true);
+        let new_key =
+            row.is_some_and(|(key, hash)| trace.signal_keys.insert(key, hash).is_none());
+        self.live_entry_count += usize::from(first);
+        self.live_key_count += usize::from(new_key);
+        self.evict_whole_traces_if_needed();
+    }
+
+    fn insert_span_rollout(&mut self, trace_id: TraceId, rollout: LiveSpanRollout) {
+        let trace = self.touch_trace(trace_id);
+        let new_span = trace.spans.insert(rollout.span_id, Arc::new(rollout)).is_none();
+        self.live_entry_count += usize::from(new_span);
+        self.total_ingested_rollouts = self.total_ingested_rollouts.saturating_add(1);
+        self.evict_whole_traces_if_needed();
+    }
+
+    fn remove_span_rollout(&mut self, trace_id: TraceId, span_id: SpanId) {
+        if let Some(trace) = self.traces.get_mut(&trace_id)
+            && trace.spans.remove(&span_id).is_some()
+        {
+            self.live_entry_count -= 1;
+            self.change_counter += 1;
+            if !trace.has_signal && trace.spans.is_empty() {
+                self.remove_trace(trace_id);
+            }
+        }
+    }
+
+    /// Another tenant wrote the signal row `key` of this trace.
+    fn lose_signal_key(&mut self, trace_id: TraceId, key: &str) {
+        if let Some(trace) = self.traces.get_mut(&trace_id) {
+            // Also when the key was not ours: the run now holds a step of another tenant.
+            self.change_counter += 1;
+            if trace.signal_keys.remove(key).is_some() {
+                self.live_key_count -= 1;
+                if trace.signal_keys.is_empty() && trace.spans.is_empty() {
+                    self.remove_trace(trace_id);
+                }
+            }
+        }
+    }
+
+    /// Live runs in memory: one for a trace with signals, else one for each rewarded span.
+    fn grpo_tracked_rollout_count(&self) -> usize {
+        self.traces
+            .values()
+            .map(|t| if t.has_signal { 1 } else { t.spans.len() })
+            .sum()
+    }
+}
+
+/// First 8 bytes of BLAKE3 over a signal as the store keeps it.
+fn live_signal_hash(encoded: &[u8]) -> u64 {
+    let digest = crate::crypto::blake3::hash(encoded);
+    u64::from_le_bytes(digest[..8].try_into().unwrap_or_default())
+}
+
+/// Work that waits for the next stream call because memory missed a change of the store.
+#[derive(Debug, Default)]
+struct TrainingRefill {
+    /// The store was replaced or extended in ways that memory did not see.
+    full: bool,
+    /// Traces whose signals arrived in a batch from the leader.
+    touched: HashSet<TraceId>,
+    /// Traces with a signal but no owner yet, oldest first. Their span may still come.
+    ownerless: VecDeque<TraceId>,
+    /// Spans arrived in a batch from the leader, so an ownerless trace may have an owner now.
+    look_again: bool,
+}
+
+impl TrainingRefill {
+    fn waits(&self) -> bool {
+        self.full || self.look_again || !self.touched.is_empty()
+    }
+
+    fn touch(&mut self, trace_id: TraceId) {
+        if self.full {
+            return;
+        }
+        if self.touched.len() >= MAX_TRAINING_REFILL_TRACES && !self.touched.contains(&trace_id) {
+            self.touched.clear();
+            self.full = true;
+            return;
+        }
+        self.touched.insert(trace_id);
+    }
+
+    fn remember_ownerless(&mut self, trace_id: TraceId) {
+        if self.ownerless.contains(&trace_id) {
+            return;
+        }
+        if self.ownerless.len() >= MAX_TRAINING_REFILL_TRACES {
+            self.ownerless.pop_front();
+        }
+        self.ownerless.push_back(trace_id);
+    }
+
+    fn merge(&mut self, other: TrainingRefill) {
+        self.full |= other.full;
+        self.look_again |= other.look_again;
+        for tid in other.touched {
+            self.touch(tid);
+        }
+        for tid in other.ownerless {
+            self.remember_ownerless(tid);
+        }
+    }
+}
+
+/// The rollout list of the last stream call, kept for the next pages.
+#[derive(Debug)]
+struct FinishedRollouts {
+    tenant: String,
+    change_counter: u64,
+    signal_generation: u64,
+    sampler: Arc<GrpoStreamSampler>,
+}
+
+/// Copy of a live run that is taken before the store is read.
+struct TraceSnapshot {
+    trace_id: TraceId,
+    has_signal: bool,
+    signal_keys: BTreeMap<String, u64>,
+    spans: Vec<Arc<LiveSpanRollout>>,
+}
+
+/// A stored signal of a wanted trace: its key, [`live_signal_hash`] and content.
+struct StoredSignal {
+    key: String,
+    hash: u64,
+    signal: RlSignal,
+}
+
+struct SpanRolloutHint {
+    tenant_id: String,
+    trace_id: TraceId,
+    sample_key: String,
+    rollout: LiveSpanRollout,
 }
 
 struct SpanTrainingHints {
     trace_tenants: HashMap<TraceId, Option<String>>,
-    rollouts: Vec<(String, String, GrpoRolloutRecord)>,
+    rollouts: Vec<SpanRolloutHint>,
 }
 
 fn hash_per_sample_id(s: &str) -> u64 {
@@ -63379,41 +64109,52 @@ fn collect_span_training_hints(spans: &[Span]) -> SpanTrainingHints {
             .and_then(|v| v.as_f64())
             .filter(|f| f.is_finite());
         if let (Some(grp), Some(rew)) = (group_str, reward_opt) {
-            let token_ids: Vec<i64> = sp
+            let tokens: Option<Vec<i64>> = sp
                 .attributes
                 .get("token_ids")
                 .and_then(|v| v.as_array())
                 .map(|arr| {
                     arr.iter()
-                        .take(32_768)
+                        .take(MAX_LIVE_RLVR_SEQ_LEN)
                         .filter_map(|x| x.as_i64())
                         .collect::<Vec<_>>()
                 })
                 .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| {
-                    if !sp.output_text.is_empty() {
-                        sp.output_text.bytes().take(512).map(i64::from).collect()
-                    } else {
-                        vec![1, 2, 3, 4]
-                    }
+                .or_else(|| {
+                    (!sp.output_text.is_empty())
+                        .then(|| sp.output_text.bytes().take(512).map(i64::from).collect())
                 });
+            let (token_ids, attention_mask) = match tokens {
+                Some(tokens) => {
+                    let mask = vec![1u8; tokens.len()];
+                    (tokens, mask)
+                }
+                // No tokens are known. One masked token keeps the reward in its group.
+                None => (vec![0i64], vec![0u8]),
+            };
             let policy_version = sp
                 .attributes
                 .get("policy_version")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
             let sample_key = format!("{}:{}", sp.trace_id.to_hex(), sp.span_id.to_hex());
-            let rollout = GrpoRolloutRecord {
-                rollout_id: hash_per_sample_id(&sample_key),
-                rollout_group_id: hash_str_u64(grp),
-                tenant_id: tenant.clone(),
-                generation_id: sp.generation_id.clone(),
-                policy_version,
-                attention_mask: vec![1u8; token_ids.len()],
-                token_ids,
-                reward: rew as f32,
-            };
-            rollouts.push((tenant, sample_key, rollout));
+            rollouts.push(SpanRolloutHint {
+                tenant_id: tenant,
+                trace_id: sp.trace_id,
+                rollout: LiveSpanRollout {
+                    span_id: sp.span_id,
+                    step_index: sp.step_index,
+                    start_ns: sp.start_ns,
+                    rollout_id: hash_per_sample_id(&sample_key),
+                    rollout_group_id: hash_str_u64(grp),
+                    generation_id: sp.generation_id.clone(),
+                    policy_version,
+                    token_ids,
+                    attention_mask,
+                    reward: rew as f32,
+                },
+                sample_key,
+            });
         }
     }
     SpanTrainingHints {
@@ -63424,7 +64165,6 @@ fn collect_span_training_hints(spans: &[Span]) -> SpanTrainingHints {
 
 fn index_rl_signal_into_state(
     state: &mut TenantTrainingState,
-    tenant_id: &str,
     sig: &RlSignal,
     push_per: bool,
 ) {
@@ -63434,45 +64174,161 @@ fn index_rl_signal_into_state(
         .or_else(|| sig.verifier_passed.map(|b| if b { 1.0 } else { 0.0 }))
         .filter(|v| v.is_finite())
         .unwrap_or(0.0);
-    let group_id = if !sig.rollout_group_id.is_empty() {
-        hash_str_u64(&sig.rollout_group_id)
-    } else {
-        hash_str_u64(&sig.trace_id.to_hex())
-    };
     let sample_id = if !sig.signal_id.is_empty() {
         sig.signal_id.clone()
     } else {
         sig.trace_id.to_hex()
     };
-    let token_ids: Vec<i64> = if !sig.token_ids.is_empty() {
-        sig.token_ids
-            .iter()
-            .take(32_768)
-            .map(|&t| i64::from(t))
-            .collect()
-    } else {
-        vec![1, 2, 3, 4]
-    };
-    let attention_mask = if sig.loss_mask.len() >= token_ids.len() {
-        sig.loss_mask[..token_ids.len()].to_vec()
-    } else {
-        vec![1u8; token_ids.len()]
-    };
-    let rollout = GrpoRolloutRecord {
-        rollout_id: hash_per_sample_id(&sample_id),
-        rollout_group_id: group_id,
-        tenant_id: tenant_id.to_string(),
-        generation_id: sig.generation_id.clone(),
-        policy_version: sig.policy_version,
-        token_ids,
-        attention_mask,
-        reward: reward_f64 as f32,
-    };
-    let _ = state.ingest_rollout_bounded(rollout);
+    let row = (sig.lsm_key(), live_signal_hash(&sig.encode_bin()));
+    state.insert_signal(sig.trace_id, Some(row));
+    state.total_ingested_rollouts = state.total_ingested_rollouts.saturating_add(1);
     if push_per {
         let init_prio = reward_f64.abs().max(0.01);
         let _ = state.push_priority(&sample_id, init_prio);
     }
+}
+
+/// Put a signal that `tenant` wrote into its live memory and take the row away from every other
+/// tenant. A list that another tenant built between the store write and this call is old then.
+fn index_rl_signal_for_tenant(
+    stores: &mut BTreeMap<String, TenantTrainingState>,
+    tenant: &str,
+    sig: &RlSignal,
+    push_per: bool,
+) {
+    let key = sig.lsm_key();
+    for (other, state) in stores.iter_mut() {
+        if other != tenant {
+            state.lose_signal_key(sig.trace_id, &key);
+        }
+    }
+    let state = stores
+        .entry(tenant.to_string())
+        .or_insert_with(TenantTrainingState::new_default);
+    index_rl_signal_into_state(state, sig, push_per);
+}
+
+/// Bring a stored signal into the shape a rollout is built from: at most
+/// [`MAX_LIVE_RLVR_SEQ_LEN`] tokens, a mask of the same length, and no rewards that are not finite.
+fn sanitize_live_rl_signal(sig: RlSignal) -> RlSignal {
+    let RlSignal {
+        mut token_ids,
+        mut loss_mask,
+        ..
+    } = sig;
+    token_ids.truncate(MAX_LIVE_RLVR_SEQ_LEN);
+    if loss_mask.len() >= token_ids.len() {
+        loss_mask.truncate(token_ids.len());
+    } else {
+        loss_mask = vec![1u8; token_ids.len()];
+    }
+    RlSignal {
+        signal_id: sig.signal_id,
+        trace_id: sig.trace_id,
+        span_id: sig.span_id,
+        rollout_group_id: sig.rollout_group_id,
+        generation_id: sig.generation_id,
+        policy_version: sig.policy_version,
+        step_index: sig.step_index,
+        prm_reward: sig.prm_reward.filter(|v| v.is_finite()),
+        outcome_reward: sig.outcome_reward.filter(|v| v.is_finite()),
+        verifier_passed: sig.verifier_passed,
+        token_ids,
+        loss_mask,
+        created_ns: sig.created_ns,
+        ..RlSignal::default()
+    }
+}
+
+/// Build the rollouts of one trace: one for the whole trace when it has signals, else one for
+/// each rewarded span. A trace without a reward or with several policy versions gives none.
+fn build_trace_rollouts(
+    tenant_id: &str,
+    trace_id: TraceId,
+    signals: &[RlSignal],
+    spans: &[Arc<LiveSpanRollout>],
+) -> Vec<GrpoRolloutRecord> {
+    if signals.is_empty() {
+        return spans
+            .iter()
+            .map(|sp| GrpoRolloutRecord {
+                rollout_id: sp.rollout_id,
+                rollout_group_id: sp.rollout_group_id,
+                tenant_id: tenant_id.to_string(),
+                generation_id: sp.generation_id.clone(),
+                policy_version: sp.policy_version,
+                token_ids: sp.token_ids.clone(),
+                attention_mask: sp.attention_mask.clone(),
+                reward: sp.reward,
+            })
+            .collect();
+    }
+    let by_trace = crate::rl::order_signals_by_trace(signals);
+    let Some(ordered) = by_trace.get(&trace_id) else {
+        return Vec::new();
+    };
+    let summary = crate::rl::summarize_trace_signals(ordered);
+    if summary.mixed_policy {
+        return Vec::new();
+    }
+    let last_span = spans
+        .iter()
+        .max_by_key(|sp| (sp.step_index, sp.start_ns, sp.span_id));
+    let reward = summary
+        .reward
+        .map(|(r, _)| r)
+        .or_else(|| summary.verifier_passed.map(|passed| if passed { 1.0 } else { 0.0 }))
+        .or_else(|| last_span.map(|sp| f64::from(sp.reward)))
+        .filter(|v| v.is_finite());
+    let Some(reward) = reward else {
+        return Vec::new();
+    };
+
+    let trace_hex = trace_id.to_hex();
+    let rollout_group_id = if !summary.group_id.is_empty() {
+        hash_str_u64(&summary.group_id)
+    } else {
+        last_span.map_or_else(|| hash_str_u64(&trace_hex), |sp| sp.rollout_group_id)
+    };
+    let generation_id = if !summary.generation_id.is_empty() {
+        summary.generation_id
+    } else {
+        last_span.map(|sp| sp.generation_id.clone()).unwrap_or_default()
+    };
+    let policy_version = if summary.policy_version > 0 {
+        summary.policy_version
+    } else {
+        last_span.map_or(0, |sp| sp.policy_version)
+    };
+    let tokens = summary.tokens;
+    let (token_ids, attention_mask) = if tokens.payload_valid && !tokens.token_ids.is_empty() {
+        let token_ids: Vec<i64> = tokens
+            .token_ids
+            .iter()
+            .take(MAX_LIVE_RLVR_SEQ_LEN)
+            .map(|&t| i64::from(t))
+            .collect();
+        let mask = match tokens.loss_mask.get(..token_ids.len()) {
+            Some(mask) => mask.to_vec(),
+            None => vec![1u8; token_ids.len()],
+        };
+        (token_ids, mask)
+    } else if let Some(sp) = last_span {
+        (sp.token_ids.clone(), sp.attention_mask.clone())
+    } else {
+        // No tokens are known. One masked token keeps the reward in its group.
+        (vec![0i64], vec![0u8])
+    };
+    vec![GrpoRolloutRecord {
+        rollout_id: hash_per_sample_id(&trace_hex),
+        rollout_group_id,
+        tenant_id: tenant_id.to_string(),
+        generation_id,
+        policy_version,
+        token_ids,
+        attention_mask,
+        reward: reward as f32,
+    }]
 }
 
 #[derive(Debug, Clone)]
@@ -65322,17 +66178,13 @@ fn load_training_per_stores(
         }
         stores.insert(
             tenant_id,
-            TenantTrainingState {
+            TenantTrainingState::with_priorities(
                 per_tree,
                 str_to_num,
                 num_to_str,
                 next_sample_num,
-                sampler: GrpoStreamSampler::new(),
-                total_ingested_rollouts: 0,
                 total_priority_updates,
-                total_per_batches_sampled: 0,
-                total_grpo_batches_streamed: 0,
-            },
+            ),
         );
     }
     Ok(stores)
@@ -65347,6 +66199,32 @@ fn reencrypt_training_per_stores(
         persist_training_per_files(storage_root, key_ring, true, tenant_id, state)?;
     }
     Ok(())
+}
+
+/// Tenant rule of a stream source or CDC sink drop, where `owner` is the tenant of the stored
+/// object. `Ok(false)` when there is no such object.
+fn check_stream_object_drop(
+    kind: &str,
+    id: &str,
+    owner: Option<&str>,
+    tenant_id: &str,
+    is_superuser: bool,
+) -> Result<bool> {
+    let Some(owner) = owner else {
+        return Ok(false);
+    };
+    let clean_tenant = tenant_id.trim();
+    let authorized = if clean_tenant.is_empty() {
+        is_superuser
+    } else {
+        owner == clean_tenant
+    };
+    if !authorized {
+        return Err(DbError::PermissionDenied(format!(
+            "tenant '{clean_tenant}' is not authorized to drop {kind} '{id}'"
+        )));
+    }
+    Ok(true)
 }
 
 fn iceberg_status_to_result(status: u16, body: JsonValue) -> Result<JsonValue> {
@@ -65857,23 +66735,602 @@ impl TrajectDb {
         if !hints.trace_tenants.is_empty()
             && let Ok(mut cache) = self.trace_tenant_cache.write()
         {
-            for (tid, t_opt) in hints.trace_tenants {
+            for (&tid, t_opt) in &hints.trace_tenants {
                 match t_opt {
-                    Some(tenant) => cache.record(tid, tenant),
+                    Some(tenant) => cache.record(tid, tenant.clone()),
                     None => cache.mark_contested(tid),
                 }
             }
         }
-        if !hints.rollouts.is_empty()
+        // Signals of these traces may have come before the spans. The next stream call finds them
+        // in the store.
+        let waiting: Vec<TraceId> = {
+            let refill = self.training_refill();
+            refill
+                .ownerless
+                .iter()
+                .copied()
+                .filter(|tid| hints.trace_tenants.contains_key(tid))
+                .collect()
+        };
+        let mut found_owner: Vec<(TraceId, String)> = Vec::new();
+        if !waiting.is_empty()
+            && let Ok(cache) = self.trace_tenant_cache.read()
+        {
+            found_owner.extend(waiting.iter().filter_map(|tid| {
+                let owner = cache.get(tid).or_else(|| hints.trace_tenants.get(tid))?;
+                Some((*tid, owner.clone()?))
+            }));
+        }
+        if !waiting.is_empty() {
+            // A trace that several tenants claim now can never be assigned, so it goes as well.
+            self.training_refill()
+                .ownerless
+                .retain(|tid| !waiting.contains(tid));
+        }
+        if (!hints.rollouts.is_empty() || !found_owner.is_empty())
             && let Ok(mut stores) = self.training_stores.write()
         {
-            for (tenant, sample_id, rollout) in hints.rollouts {
-                let init_prio = (rollout.reward as f64).abs().max(0.01);
-                let st = stores
+            for (trace_id, tenant) in found_owner {
+                stores
                     .entry(tenant)
+                    .or_insert_with(TenantTrainingState::new_default)
+                    .insert_signal(trace_id, None);
+            }
+            for hint in hints.rollouts {
+                let init_prio = (hint.rollout.reward as f64).abs().max(0.01);
+                let st = stores
+                    .entry(hint.tenant_id)
                     .or_insert_with(TenantTrainingState::new_default);
-                let _ = st.ingest_rollout_bounded(rollout);
-                let _ = st.push_priority(&sample_id, init_prio);
+                st.insert_span_rollout(hint.trace_id, hint.rollout);
+                let _ = st.push_priority(&hint.sample_key, init_prio);
+            }
+        }
+    }
+
+    // ── Live training stream: reading runs from the store ──────────────────────────────────────
+    //
+    // Lock order: `inner`, then `rl_signal_tenants`, then `training_stores`, then
+    // `training_refill` or `training_finished`. No other lock is taken under the last two.
+
+    fn training_refill(&self) -> std::sync::MutexGuard<'_, TrainingRefill> {
+        self.training_refill.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn drop_finished_rollouts(&self) {
+        *self.training_finished.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// The whole signal store may have changed. The next stream call reads it again.
+    fn mark_training_refill_full(&self) {
+        {
+            let mut refill = self.training_refill();
+            refill.full = true;
+            refill.touched.clear();
+        }
+        self.drop_finished_rollouts();
+    }
+
+    /// Owner of each trace by its stored spans. A read error is returned, never taken for "none".
+    fn live_trace_owners(
+        &self,
+        traces: &HashSet<TraceId>,
+    ) -> Result<BTreeMap<TraceId, crate::cluster::multi_raft::StampedTraceTenant>> {
+        self.resolve_trace_tenants_authoritative_with_spans(traces, &[])
+    }
+
+    fn posted_signal_owner(&self, signal_id: &str) -> Result<Option<String>> {
+        if signal_id.is_empty() {
+            return Ok(None);
+        }
+        Ok(self
+            .rl_signal_tenants
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+            .get(signal_id)
+            .cloned())
+    }
+
+    /// Hand the stored signals of `wanted` (all traces when `None`) to `visit`, one whole trace at
+    /// a time. No more than one page is read under one lock, and `visit` runs without a lock.
+    fn visit_stored_signals(
+        &self,
+        wanted: Option<&HashSet<TraceId>>,
+        mut visit: impl FnMut(TraceId, Vec<StoredSignal>) -> Result<()>,
+    ) -> Result<()> {
+        type Row = (String, Vec<u8>);
+        let read_db = || self.inner.read().map_err(|e| DbError::LockPoisoned(e.to_string()));
+        let read_trace = |hex: &str| -> Result<Vec<Row>> {
+            read_db()?
+                .eval_lsm
+                .scan_prefix(LsmNamespace::RlSignal, &format!("{hex}:"))
+        };
+        let mut hand_over = |hex: &str, rows: Vec<Row>| -> Result<()> {
+            // The trace of a row stands at the start of its key.
+            let Ok(trace_id) = TraceId::from_hex(hex) else {
+                return Ok(());
+            };
+            if rows.is_empty() || wanted.is_some_and(|w| !w.contains(&trace_id)) {
+                return Ok(());
+            }
+            let rows = rows
+                .into_iter()
+                .map(|(key, bytes)| {
+                    Ok(StoredSignal {
+                        key,
+                        hash: live_signal_hash(&bytes),
+                        signal: RlSignal::decode_bin(&bytes)?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            visit(trace_id, rows)
+        };
+        if let Some(wanted) = wanted.filter(|w| w.len() <= MAX_TRAINING_POINT_READS) {
+            for trace_id in wanted {
+                let hex = trace_id.to_hex();
+                hand_over(&hex, read_trace(&hex)?)?;
+            }
+            return Ok(());
+        }
+        let mut start_after: Option<String> = None;
+        let mut done_hex = String::new();
+        loop {
+            let (rows, next) = read_db()?.eval_lsm.rl_signals_page(start_after.as_deref())?;
+            let mut traces: Vec<(String, Vec<Row>)> = Vec::new();
+            for (key, bytes) in rows {
+                let hex = key.split(':').next().unwrap_or_default();
+                if hex == done_hex {
+                    continue;
+                }
+                match traces.last_mut() {
+                    Some((last, rows)) if last.as_str() == hex => rows.push((key, bytes)),
+                    _ => traces.push((hex.to_string(), vec![(key, bytes)])),
+                }
+            }
+            // The page may end inside a trace. Read that one again, so all its rows come from the
+            // same state of the store.
+            if next.is_some()
+                && let Some((hex, rows)) = traces.last_mut()
+            {
+                *rows = read_trace(hex)?;
+                done_hex = hex.clone();
+            }
+            for (hex, rows) in traces {
+                hand_over(&hex, rows)?;
+            }
+            match next {
+                Some(next) => start_after = Some(next),
+                None => return Ok(()),
+            }
+        }
+    }
+
+    /// Bring memory up to date with signals that did not pass through this server's own writes:
+    /// after a snapshot, a mounted store or a batch from the leader.
+    fn work_off_training_refill(&self) -> Result<()> {
+        // A second call waits here, so it never sees memory that is filled in part.
+        let _one_at_a_time = self
+            .training_refill_run
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let work = {
+            let mut refill = self.training_refill();
+            if !refill.waits() {
+                return Ok(());
+            }
+            let mut work = TrainingRefill {
+                full: std::mem::take(&mut refill.full),
+                look_again: std::mem::take(&mut refill.look_again),
+                touched: std::mem::take(&mut refill.touched),
+                ownerless: VecDeque::new(),
+            };
+            // Only new spans can give an ownerless trace an owner.
+            if work.full || work.look_again {
+                work.ownerless = std::mem::take(&mut refill.ownerless);
+            }
+            work
+        };
+        self.drop_finished_rollouts();
+        let result = self.fill_training_memory(&work);
+        if result.is_err() {
+            self.training_refill().merge(work);
+        }
+        result
+    }
+
+    fn fill_training_memory(&self, work: &TrainingRefill) -> Result<()> {
+        use crate::cluster::multi_raft::StampedTraceTenant;
+        struct NewRow {
+            created_ns: u64,
+            trace_id: TraceId,
+            key: String,
+            hash: u64,
+            posted_owner: Option<String>,
+        }
+        let wanted: Option<HashSet<TraceId>> = (!work.full).then(|| {
+            let mut traces = work.touched.clone();
+            traces.extend(work.ownerless.iter().copied());
+            traces
+        });
+        let mut new_rows: Vec<NewRow> = Vec::new();
+        self.visit_stored_signals(wanted.as_ref(), |trace_id, rows| {
+            let known: HashMap<String, u64> = {
+                let stores = self
+                    .training_stores
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                stores
+                    .values()
+                    .filter_map(|st| st.traces.get(&trace_id))
+                    .flat_map(|t| t.signal_keys.iter().map(|(k, h)| (k.clone(), *h)))
+                    .collect()
+            };
+            for row in rows {
+                if known.get(&row.key) != Some(&row.hash) {
+                    new_rows.push(NewRow {
+                        created_ns: row.signal.created_ns,
+                        trace_id,
+                        key: row.key,
+                        hash: row.hash,
+                        posted_owner: self.posted_signal_owner(&row.signal.signal_id)?,
+                    });
+                }
+            }
+            Ok(())
+        })?;
+        let ask: HashSet<TraceId> = new_rows
+            .iter()
+            .filter(|r| r.posted_owner.is_none())
+            .map(|r| r.trace_id)
+            .collect();
+        let owners = self.live_trace_owners(&ask)?;
+        // Oldest first, so the limits drop the oldest runs.
+        new_rows.sort_by(|a, b| (a.created_ns, &a.key).cmp(&(b.created_ns, &b.key)));
+
+        let mut stores = self
+            .training_stores
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut ownerless: Vec<TraceId> = Vec::new();
+        for row in new_rows {
+            let tenant = match (row.posted_owner, owners.get(&row.trace_id)) {
+                (Some(tenant), _) => tenant,
+                (None, Some(StampedTraceTenant::Resolved(tenant))) => tenant.clone(),
+                (None, Some(StampedTraceTenant::Contested)) => continue,
+                (None, _) => {
+                    ownerless.push(row.trace_id);
+                    continue;
+                }
+            };
+            for (other, state) in stores.iter_mut() {
+                if *other != tenant {
+                    state.lose_signal_key(row.trace_id, &row.key);
+                }
+            }
+            let state = stores
+                .entry(tenant)
+                .or_insert_with(TenantTrainingState::new_default);
+            state.insert_signal(row.trace_id, Some((row.key, row.hash)));
+            state.total_ingested_rollouts = state.total_ingested_rollouts.saturating_add(1);
+        }
+        drop(stores);
+        let mut refill = self.training_refill();
+        for trace_id in ownerless {
+            refill.remember_ownerless(trace_id);
+        }
+        Ok(())
+    }
+
+    /// Compare the rewarded spans of `tenant` with the bucket after an erasure there, which does
+    /// not tell which spans it took.
+    fn check_rewarded_spans_in_bucket(&self, tenant: &str) -> Result<()> {
+        let Some(s3) = self.stateless_s3() else {
+            return Ok(());
+        };
+        let (marks, traces) = {
+            let stores = self
+                .training_stores
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let Some(state) = stores.get(tenant).filter(|st| st.spans_unchecked > 0) else {
+                return Ok(());
+            };
+            let traces: Vec<(TraceId, Vec<SpanId>)> = state
+                .traces
+                .iter()
+                .filter(|(_, t)| !t.spans.is_empty())
+                .map(|(tid, t)| (*tid, t.spans.keys().copied().collect()))
+                .collect();
+            (state.spans_unchecked, traces)
+        };
+        let mut gone_spans: Vec<(TraceId, SpanId)> = Vec::new();
+        let mut gone_traces: Vec<TraceId> = Vec::new();
+        for (trace_id, span_ids) in traces {
+            let living: HashSet<SpanId> = s3
+                .read_trace_spans(trace_id)?
+                .iter()
+                .filter(|sp| !span_is_deleted(sp))
+                .map(|sp| sp.span_id)
+                .collect();
+            if living.is_empty() {
+                gone_traces.push(trace_id);
+            } else {
+                gone_spans.extend(
+                    span_ids
+                        .into_iter()
+                        .filter(|id| !living.contains(id))
+                        .map(|id| (trace_id, id)),
+                );
+            }
+        }
+        let mut stores = self
+            .training_stores
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if let Some(state) = stores.get_mut(tenant) {
+            for trace_id in gone_traces {
+                state.remove_trace(trace_id);
+            }
+            for (trace_id, span_id) in gone_spans {
+                state.remove_span_rollout(trace_id, span_id);
+            }
+            // An erasure during the reads above has left its own mark.
+            state.spans_unchecked = state.spans_unchecked.saturating_sub(marks);
+        }
+        Ok(())
+    }
+
+    fn signal_store_generation(&self) -> Result<u64> {
+        Ok(self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+            .eval_lsm
+            .rl_signal_generation())
+    }
+
+    /// The complete live runs of `tenant`, built from the store or taken from the last page.
+    fn live_rollouts(&self, tenant: &str) -> Result<Arc<GrpoStreamSampler>> {
+        self.work_off_training_refill()?;
+        self.check_rewarded_spans_in_bucket(tenant)?;
+        let signal_generation = self.signal_store_generation()?;
+        let (change_counter, snapshots) = {
+            let stores = self
+                .training_stores
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let Some(state) = stores.get(tenant) else {
+                return Ok(Arc::new(GrpoStreamSampler::new()));
+            };
+            let finished = self
+                .training_finished
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .filter(|f| {
+                    f.tenant == tenant
+                        && f.change_counter == state.change_counter
+                        && f.signal_generation == signal_generation
+                })
+                .map(|f| f.sampler.clone());
+            if let Some(sampler) = finished
+                && !self.training_refill().waits()
+            {
+                return Ok(sampler);
+            }
+            let snapshots: Vec<TraceSnapshot> = state
+                .traces
+                .iter()
+                .map(|(trace_id, t)| TraceSnapshot {
+                    trace_id: *trace_id,
+                    has_signal: t.has_signal,
+                    signal_keys: t.signal_keys.clone(),
+                    spans: t.spans.values().cloned().collect(),
+                })
+                .collect();
+            (state.change_counter, snapshots)
+        };
+        #[cfg(test)]
+        LIVE_ROLLOUT_BUILDS.with(|c| c.set(c.get() + 1));
+        let (sampler, incomplete) = self.build_live_rollouts(tenant, snapshots)?;
+        let sampler = Arc::new(sampler);
+
+        let still_new = self.signal_store_generation()? == signal_generation;
+        let mut stores = self
+            .training_stores
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if let Some(state) = stores.get_mut(tenant) {
+            state.incomplete = incomplete;
+            // If anything moved meanwhile, this answer is right for its time but not for later.
+            if still_new && state.change_counter == change_counter {
+                *self
+                    .training_finished
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(FinishedRollouts {
+                    tenant: tenant.to_string(),
+                    change_counter,
+                    signal_generation,
+                    sampler: sampler.clone(),
+                });
+            }
+        }
+        Ok(sampler)
+    }
+
+    /// Read the signals of `snapshots` and build the runs. A run with one step that is not clearly
+    /// `tenant`'s is left out as a whole and counted, because its tokens and reward, and with them
+    /// the advantages of its group, would be wrong.
+    fn build_live_rollouts(
+        &self,
+        tenant: &str,
+        snapshots: Vec<TraceSnapshot>,
+    ) -> Result<(GrpoStreamSampler, u64)> {
+        use crate::cluster::multi_raft::StampedTraceTenant;
+        #[derive(Default)]
+        struct Rows {
+            signals: Vec<(String, RlSignal)>,
+            /// Rows that only the spans of the trace can assign.
+            unassigned: usize,
+            foreign: usize,
+        }
+        let by_trace: HashMap<TraceId, usize> = snapshots
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.trace_id, i))
+            .collect();
+        let wanted: HashSet<TraceId> = by_trace.keys().copied().collect();
+        let mut rows: Vec<Rows> = Vec::new();
+        rows.resize_with(snapshots.len(), Rows::default);
+        self.visit_stored_signals(Some(&wanted), |trace_id, stored| {
+            let Some(&i) = by_trace.get(&trace_id) else {
+                return Ok(());
+            };
+            let of_trace = &mut rows[i];
+            for row in stored {
+                if snapshots[i].signal_keys.get(&row.key) != Some(&row.hash) {
+                    match self.posted_signal_owner(&row.signal.signal_id)? {
+                        Some(owner) if owner == tenant => {}
+                        Some(_) => {
+                            of_trace.foreign += 1;
+                            continue;
+                        }
+                        None => of_trace.unassigned += 1,
+                    }
+                }
+                of_trace.signals.push((row.key, sanitize_live_rl_signal(row.signal)));
+            }
+            Ok(())
+        })?;
+        let ask: HashSet<TraceId> = snapshots
+            .iter()
+            .zip(&rows)
+            .filter(|(_, r)| r.unassigned > 0)
+            .map(|(s, _)| s.trace_id)
+            .collect();
+        let owners = self.live_trace_owners(&ask)?;
+
+        let mut sampler = GrpoStreamSampler::new();
+        let mut incomplete = 0u64;
+        for (snapshot, mut of_trace) in snapshots.into_iter().zip(rows) {
+            let mut complete = of_trace.foreign == 0;
+            if of_trace.unassigned > 0 {
+                match owners.get(&snapshot.trace_id) {
+                    Some(StampedTraceTenant::Resolved(owner)) => complete &= owner == tenant,
+                    Some(StampedTraceTenant::Contested) => complete = false,
+                    Some(StampedTraceTenant::Unresolved) | None => {
+                        complete = false;
+                        self.training_refill().remember_ownerless(snapshot.trace_id);
+                    }
+                }
+            }
+            if !complete {
+                // Signals of others alone do not touch a run that has only rewarded spans.
+                let only_foreign = of_trace.signals.is_empty() && of_trace.unassigned == 0;
+                if snapshot.has_signal || !only_foreign {
+                    incomplete += 1;
+                    continue;
+                }
+            }
+            if of_trace.signals.is_empty() && snapshot.has_signal {
+                // The signals were erased. The spans were never a run of their own.
+                continue;
+            }
+            of_trace.signals.sort_by(|a, b| a.0.cmp(&b.0));
+            let signals: Vec<RlSignal> = of_trace.signals.into_iter().map(|(_, s)| s).collect();
+            for rollout in
+                build_trace_rollouts(tenant, snapshot.trace_id, &signals, &snapshot.spans)
+            {
+                // For example a reward that is too large for the 32 bits of a batch.
+                if sampler.ingest_rollout(rollout).is_err() {
+                    incomplete += 1;
+                }
+            }
+        }
+        Ok((sampler, incomplete))
+    }
+
+    /// Take erased spans out of the live training stream. Called under the `inner` write lock at
+    /// the end of an erasure, so a stream call after the erasure never sends them.
+    ///
+    /// `traces` are erased as a whole. For single spans `ids`, a run leaves the stream when no
+    /// living span of its trace is left; otherwise only the span's own reward goes.
+    fn forget_training_spans(
+        &self,
+        db: &DbInner,
+        ids: &HashSet<[u8; 24]>,
+        traces: &HashSet<TraceId>,
+    ) {
+        if ids.is_empty() && traces.is_empty() {
+            return;
+        }
+        let (whole, spans): (HashSet<TraceId>, HashMap<TraceId, Vec<SpanId>>) = {
+            let stores = self.training_stores.read().unwrap_or_else(|e| e.into_inner());
+            let in_memory = |tid: &TraceId| stores.values().any(|st| st.traces.contains_key(tid));
+            let whole = traces.iter().copied().filter(|tid| in_memory(tid)).collect();
+            let mut spans: HashMap<TraceId, Vec<SpanId>> = HashMap::new();
+            for id in ids {
+                let (tid, sid) = unpack_ivf_id(id);
+                if !traces.contains(&tid) && in_memory(&tid) {
+                    spans.entry(tid).or_default().push(sid);
+                }
+            }
+            (whole, spans)
+        };
+        if !traces.is_empty() {
+            let mut refill = self.training_refill();
+            refill.ownerless.retain(|tid| !traces.contains(tid));
+        }
+        if whole.is_empty() && spans.is_empty() {
+            return;
+        }
+        let lost: HashSet<TraceId> = {
+            let asked: HashSet<TraceId> = spans.keys().copied().collect();
+            let living = traces_with_living_spans(db, &asked);
+            asked.difference(&living).copied().collect()
+        };
+        {
+            let mut stores = self.training_stores.write().unwrap_or_else(|e| e.into_inner());
+            for state in stores.values_mut() {
+                for &tid in whole.iter().chain(&lost) {
+                    state.remove_trace(tid);
+                }
+                for (&tid, span_ids) in &spans {
+                    for &sid in span_ids {
+                        state.remove_span_rollout(tid, sid);
+                    }
+                }
+            }
+        }
+        self.drop_finished_rollouts();
+    }
+
+    /// [`Self::forget_training_spans`] for expired rows. An expired old copy of a span can have a
+    /// living newer one, which keeps its place in the stream.
+    fn forget_expired_training_spans(&self, db: &DbInner, expired: &HashSet<[u8; 24]>) {
+        let in_memory: HashSet<[u8; 24]> = {
+            let stores = self.training_stores.read().unwrap_or_else(|e| e.into_inner());
+            expired
+                .iter()
+                .copied()
+                .filter(|id| {
+                    let (tid, _) = unpack_ivf_id(id);
+                    stores.values().any(|st| st.traces.contains_key(&tid))
+                })
+                .collect()
+        };
+        let gone = filter_non_living_span_ids(db, in_memory);
+        self.forget_training_spans(db, &gone, &HashSet::new());
+    }
+
+    /// An erasure in the bucket does not tell which spans it took. The next stream call of each
+    /// tenant with rewarded spans compares them with the bucket.
+    fn mark_training_spans_unchecked(&self) {
+        let mut stores = self.training_stores.write().unwrap_or_else(|e| e.into_inner());
+        for state in stores.values_mut() {
+            if state.traces.values().any(|t| !t.spans.is_empty()) {
+                state.spans_unchecked += 1;
+                state.change_counter += 1;
             }
         }
     }
@@ -66057,7 +67514,7 @@ impl TrajectDb {
         &self,
         stmt: &crate::query::ast::Statement,
         role: Option<&str>,
-        sim_prepared: &mut HashMap<String, Option<String>>,
+        sim_prepared: &mut HashMap<prepared::PreparedKey, Option<String>>,
         out: &mut Vec<crate::storage::branching::BranchPreviewOp>,
         depth: usize,
     ) -> Result<()> {
@@ -66124,11 +67581,11 @@ impl TrajectDb {
                 }
             }
             Statement::PrepareStmt { name, sql_template } => {
-                let key = Self::prepared_stmt_key(role, name);
+                let key = self.prepared_stmt_key(role, name);
                 sim_prepared.insert(key, Some(sql_template.clone()));
             }
             Statement::DeallocatePrepared { name } => {
-                let key = Self::prepared_stmt_key(role, name);
+                let key = self.prepared_stmt_key(role, name);
                 sim_prepared.insert(key, None);
             }
             Statement::ExecutePrepared { name, params } => {
@@ -66138,14 +67595,14 @@ impl TrajectDb {
                         Self::MAX_PREPARED_EXECUTE_PREVIEW_DEPTH
                     )));
                 }
-                let key = Self::prepared_stmt_key(role, name);
+                let key = self.prepared_stmt_key(role, name);
                 let template_opt = match sim_prepared.get(&key) {
                     Some(opt) => opt.clone(),
                     None => self
                         .inner
                         .read()
                         .ok()
-                        .and_then(|g| g.prepared_stmts.get(&key).map(|e| e.sql_template.clone())),
+                        .and_then(|g| g.prepared_stmts.entries.get(&key).map(|e| e.sql_template.clone())),
                 };
                 if let Some(template) = template_opt
                     && let Ok(bound_sql) = bind_prepared_params(&template, params)
@@ -66359,10 +67816,7 @@ impl TrajectDb {
             && let Some(tenant) = map.get(&sig.signal_id).cloned()
         {
             if let Ok(mut stores) = self.training_stores.write() {
-                let st = stores
-                    .entry(tenant.clone())
-                    .or_insert_with(TenantTrainingState::new_default);
-                index_rl_signal_into_state(st, &tenant, sig, true);
+                index_rl_signal_for_tenant(&mut stores, &tenant, sig, true);
             }
             return;
         }
@@ -66389,17 +67843,30 @@ impl TrajectDb {
                     }
                     return;
                 }
-                None => return, // Unattributed trace -> never leak into `"default"`!
+                None => {
+                    // Nobody owns the trace yet, and `"default"` must not get it. Its span may still
+                    // come, or may have come since the lookup above.
+                    self.training_refill().remember_ownerless(sig.trace_id);
+                    let owner = self
+                        .trace_tenant_cache
+                        .read()
+                        .ok()
+                        .and_then(|c| c.get(&sig.trace_id).cloned())
+                        .flatten();
+                    if let Some(tenant) = owner
+                        && let Ok(mut stores) = self.training_stores.write()
+                    {
+                        index_rl_signal_for_tenant(&mut stores, &tenant, sig, false);
+                    }
+                    return;
+                }
             },
         };
         let Some(tenant) = resolved_tenant else {
             return;
         };
         if let Ok(mut stores) = self.training_stores.write() {
-            let st = stores
-                .entry(tenant.clone())
-                .or_insert_with(TenantTrainingState::new_default);
-            index_rl_signal_into_state(st, &tenant, sig, true);
+            index_rl_signal_for_tenant(&mut stores, &tenant, sig, true);
         }
     }
 
@@ -67203,6 +68670,53 @@ impl TrajectDb {
         Ok(spans)
     }
 
+    /// Tenant to read `trace_id` under for a caller that named no tenant and is bound to none:
+    /// the one its compaction history was recorded for, else the one that owns the trace's spans,
+    /// else the default tenant. Fails when the spans belong to several tenants, because no single
+    /// tenant may read them all.
+    ///
+    /// A role with row policies on `spans` keeps the default tenant. Its policies are not checked
+    /// against the content of the trace, so it must not reach the trace of another tenant here.
+    pub(crate) fn trace_tenant_for_unscoped_caller(
+        &self,
+        trace_id: &str,
+        active_role: Option<&str>,
+    ) -> Result<String> {
+        let default_tenant = || crate::storage::branching::DEFAULT_TENANT_ID.to_string();
+        let (policies, merkle) = self.resolve_span_rbac_and_rls(active_role)?;
+        // An admin role that is not a superuser is exempt from the policies above, not here.
+        let role_has_policy = match active_role {
+            Some(role) => {
+                let guard = self
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                !guard.get_role_effective(role)?.is_some_and(|r| r.is_superuser)
+                    && !guard.policies_for_role_effective(role)?.is_empty()
+            }
+            None => false,
+        };
+        if !policies.is_empty() || role_has_policy {
+            return Ok(default_tenant());
+        }
+        if let Some(owner) = merkle.compaction_trace_owner(trace_id)? {
+            return Ok(owner);
+        }
+        let owners: std::collections::BTreeSet<String> = self
+            .get_trace_spans_by_str(trace_id)?
+            .iter()
+            .map(|sp| span_tenant_id(sp).into_owned())
+            .collect();
+        if owners.len() > 1 {
+            let list: Vec<String> = owners.into_iter().collect();
+            return Err(DbError::InvalidArgument(format!(
+                "trace '{trace_id}' has spans of several tenants ({}); a TENANT clause reads a trace whose spans all belong to that tenant",
+                list.join(", ")
+            )));
+        }
+        Ok(owners.into_iter().next().unwrap_or_else(default_tenant))
+    }
+
     fn record_dag_chain_owners(
         &self,
         merkle: &crate::storage::merkle_dag::MerkleReadHandle,
@@ -67431,7 +68945,52 @@ impl TrajectDb {
     /// `ExactLlmView`, `FullLossless`, or `AtTurn(N)` mode with fail-closed tenant verification.
     /// Clones a lock-free `MerkleReadHandle` and drops `self.inner.read()` BEFORE hydration so
     /// concurrent writers are NEVER starved (RT4-P0-4).
+    ///
+    /// Shows the newest conversation of the trace, with records found under every spelling of the
+    /// trace ID. A replicated entry keeps the answer that the leader recorded for it.
     pub fn rehydrate_trajectory(
+        &self,
+        trace_id: &str,
+        tenant_id: &str,
+        mode: RehydrateMode,
+    ) -> Result<RehydratedTrajectory> {
+        if crate::cluster::apply_level::is_in_replicated_apply_scope() {
+            return self.rehydrate_trajectory_in_entry(trace_id, tenant_id, mode);
+        }
+        let mut handle = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            db.merkle.read_handle()
+        };
+        let records = compaction_records_any_spelling(&handle, trace_id, tenant_id)?;
+        let mut spans = if records.is_empty() {
+            self.resolve_trace_spans_for_tenant(trace_id, tenant_id)?
+        } else {
+            // The records prove that this tenant has a conversation under the trace ID, so spans
+            // of another tenant under the same ID are left out instead of refusing the read.
+            let mut spans = self.get_trace_spans_by_str(trace_id)?;
+            spans.retain(|sp| span_tenant_id(sp) == tenant_id);
+            spans.sort_by_key(|s| (s.step_index, s.start_ns, s.context_depth));
+            spans
+        };
+        if self.is_stateless_s3() {
+            handle.index_inline_prompts(&mut spans, true);
+        }
+        let prompts: Vec<PromptHead> = spans
+            .iter()
+            .filter_map(|sp| sp.context_dag_head)
+            .map(|head| PromptHead {
+                head,
+                on_branch: false,
+            })
+            .collect();
+        rehydrate_trajectory_from_prompts(&handle, trace_id, tenant_id, &records, &prompts, mode)
+    }
+
+    /// [`Self::rehydrate_trajectory`] inside a replicated entry, at every apply level.
+    fn rehydrate_trajectory_in_entry(
         &self,
         trace_id: &str,
         tenant_id: &str,
@@ -67464,7 +69023,43 @@ impl TrajectDb {
     /// Analyze context-compaction compression ratios, cumulative tokens saved, dropped-entity recall,
     /// and KV-cache cliff attribution for `trace_id` under strict fail-closed tenant isolation.
     /// Drops `self.inner.read()` BEFORE running forensics over a lock-free `MerkleReadHandle`.
+    ///
+    /// Records are found under every spelling of the trace ID, and an unknown trace is not found.
+    /// A replicated entry keeps the answer that the leader recorded for it.
     pub fn analyze_compaction(
+        &self,
+        trace_id: &str,
+        tenant_id: &str,
+    ) -> Result<CompactionAnalysis> {
+        if crate::cluster::apply_level::is_in_replicated_apply_scope() {
+            return self.analyze_compaction_in_entry(trace_id, tenant_id);
+        }
+        let mut handle = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            db.merkle.read_handle()
+        };
+        let mut spans = self.resolve_trace_spans_for_tenant(trace_id, tenant_id)?;
+        if self.is_stateless_s3() {
+            handle.index_inline_prompts(&mut spans, true);
+        }
+        let turn_heads: Vec<Hash256> = spans
+            .iter()
+            .filter_map(|sp| sp.context_dag_head)
+            .collect();
+        analyze_compaction_any_spelling(
+            &handle,
+            trace_id,
+            tenant_id,
+            &turn_heads,
+            !spans.is_empty(),
+        )
+    }
+
+    /// [`Self::analyze_compaction`] inside a replicated entry, at every apply level.
+    fn analyze_compaction_in_entry(
         &self,
         trace_id: &str,
         tenant_id: &str,
@@ -68657,8 +70252,96 @@ impl TrajectDb {
         )
     }
 
+    /// Prompts written on the branch win over prompts and heads of `main`. A replicated entry
+    /// keeps the answer that the leader recorded for it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn rehydrate_trajectory_on_branch_for_role_with_merkle_tenant(
+        &self,
+        trace_id: &str,
+        branch: &str,
+        branch_tenant_id: &str,
+        merkle_tenant_id: &str,
+        mode: RehydrateMode,
+        role: Option<&str>,
+        extra_rls: &[RlsPolicy],
+    ) -> Result<RehydratedTrajectory> {
+        if crate::cluster::apply_level::is_in_replicated_apply_scope() {
+            return self.rehydrate_trajectory_on_branch_in_entry(
+                trace_id,
+                branch,
+                branch_tenant_id,
+                merkle_tenant_id,
+                mode,
+                role,
+                extra_rls,
+            );
+        }
+        let tid = TraceId::parse_flexible(trace_id)?;
+        let mut spans = self.get_trace_spans_hydrated_on_branch_for_role(
+            &tid,
+            branch,
+            branch_tenant_id,
+            role,
+            extra_rls,
+        )?;
+        if spans.is_empty() {
+            return Err(DbError::NotFound(format!(
+                "trace {trace_id} not found on branch {branch}"
+            )));
+        }
+        let mut written_on_branch: HashSet<SpanId> = HashSet::new();
+        if branch.trim() != MAIN_BRANCH {
+            let meta = self.branches.get_branch(branch, branch_tenant_id)?;
+            written_on_branch.extend(
+                meta.overlay_spans
+                    .values()
+                    .filter(|sp| sp.trace_id == tid)
+                    .map(|sp| sp.span_id),
+            );
+        }
+        // A branch copy of a span that kept its prompt was not prompted on the branch.
+        let main_heads: HashMap<SpanId, Option<Hash256>> = if written_on_branch.is_empty() {
+            HashMap::new()
+        } else {
+            self.get_trace_spans(&tid)?
+                .into_iter()
+                .map(|sp| (sp.span_id, sp.context_dag_head))
+                .collect()
+        };
+        let mut handle = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            db.merkle.read_handle()
+        };
+        let records = compaction_records_any_spelling(&handle, trace_id, merkle_tenant_id)?;
+        handle.index_inline_prompts(&mut spans, true);
+        spans.sort_by_key(|s| (s.step_index, s.start_ns, s.context_depth));
+        let prompts: Vec<PromptHead> = spans
+            .iter()
+            .filter_map(|sp| {
+                Some(PromptHead {
+                    head: sp.context_dag_head?,
+                    on_branch: written_on_branch.contains(&sp.span_id)
+                        && main_heads.get(&sp.span_id) != Some(&sp.context_dag_head),
+                })
+            })
+            .collect();
+        rehydrate_trajectory_from_prompts(
+            &handle,
+            trace_id,
+            merkle_tenant_id,
+            &records,
+            &prompts,
+            mode,
+        )
+    }
+
+    /// [`Self::rehydrate_trajectory_on_branch_for_role_with_merkle_tenant`] inside a replicated
+    /// entry, at every apply level.
+    #[allow(clippy::too_many_arguments)]
+    fn rehydrate_trajectory_on_branch_in_entry(
         &self,
         trace_id: &str,
         branch: &str,
@@ -68736,6 +70419,33 @@ impl TrajectDb {
         db.reference_checkpoint(&plan.checkpoint);
         db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(plan)
+    }
+
+    /// The refusal that a replay plan gives for a missing branch or a trace without spans, where
+    /// `branch` is a branch and its tenant. Reads the trace without the limits of a query, like
+    /// the replicated replay.
+    pub(crate) fn check_replay_source(
+        &self,
+        trace_id: &TraceId,
+        branch: Option<(&str, &str)>,
+        role: Option<&str>,
+        extra_rls: &[RlsPolicy],
+    ) -> Result<()> {
+        let spans = match branch {
+            Some((branch, tenant_id)) => {
+                self.branches.check_branch_exists(branch, tenant_id)?;
+                self.get_trace_spans_hydrated_on_branch_for_role(
+                    trace_id, branch, tenant_id, role, extra_rls,
+                )?
+            }
+            None => {
+                self.get_trace_spans_with_ctx(trace_id, &QueryExecutionContext::new(None, 0, None))?
+            }
+        };
+        if spans.is_empty() {
+            return Err(DbError::NotFound(format!("trace {}", trace_id.to_hex())));
+        }
+        Ok(())
     }
 
     /// Compute the exact structural + eval metric diff between `base` and `target` within `tenant_id`
@@ -69111,13 +70821,19 @@ impl TrajectDb {
         is_superuser: bool,
     ) -> Result<bool> {
         self.ensure_writable()?;
+        Self::check_alert_drop_scope(tenant_id, is_superuser)?;
+        self.streaming_alerts.drop_rule(tenant_id, name)
+    }
+
+    /// Tenant rule of a continuous alert drop.
+    pub(crate) fn check_alert_drop_scope(tenant_id: &str, is_superuser: bool) -> Result<()> {
         if tenant_id == GLOBAL_TENANT_SCOPE && !is_superuser {
             return Err(DbError::PermissionDenied(
                 "dropping wildcard tenant '*' continuous alert requires SUPERUSER privileges"
                     .into(),
             ));
         }
-        self.streaming_alerts.drop_rule(tenant_id, name)
+        Ok(())
     }
 
     /// List registered continuous alert rules, filtered by `tenant_filter` when `Some`.
@@ -70065,7 +71781,7 @@ impl TrajectDb {
         min_snapshots_to_keep: Option<i32>,
         max_ref_age_ms: Option<i64>,
     ) -> Result<JsonValue> {
-        let (status, body) = self.iceberg_catalog.set_snapshot_ref(
+        self.finish_iceberg_ref_change(self.iceberg_catalog.set_snapshot_ref(
             namespace,
             table,
             ref_name,
@@ -70073,7 +71789,14 @@ impl TrajectDb {
             snapshot_id,
             min_snapshots_to_keep,
             max_ref_age_ms,
-        );
+        ))
+    }
+
+    /// Result of a snapshot ref change from the catalog's `(status, body)`.
+    pub(crate) fn finish_iceberg_ref_change(
+        &self,
+        (status, body): (u16, JsonValue),
+    ) -> Result<JsonValue> {
         let res = iceberg_status_to_result(status, body)?;
         self.data_generation.fetch_add(1, Ordering::SeqCst);
         Ok(res)
@@ -70086,12 +71809,10 @@ impl TrajectDb {
         table: &str,
         ref_name: &str,
     ) -> Result<JsonValue> {
-        let (status, body) = self
-            .iceberg_catalog
-            .remove_snapshot_ref(namespace, table, ref_name);
-        let res = iceberg_status_to_result(status, body)?;
-        self.data_generation.fetch_add(1, Ordering::SeqCst);
-        Ok(res)
+        self.finish_iceberg_ref_change(
+            self.iceberg_catalog
+                .remove_snapshot_ref(namespace, table, ref_name),
+        )
     }
 
     /// Zero-copy read of a registered external Apache Iceberg v2 table at any [`IcebergReadTarget`]
@@ -70979,20 +72700,9 @@ impl TrajectDb {
             .with_skip_zero_variance_groups(skip_zero_variance)
             .with_cursor_signing_key(cursor_key);
 
-        let (batches, _stats, has_more) = {
-            let stores = self
-                .training_stores
-                .read()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let empty_sampler;
-            let sampler = match stores.get(&tenant) {
-                Some(st) => &st.sampler,
-                None => {
-                    empty_sampler = GrpoStreamSampler::new();
-                    &empty_sampler
-                }
-            };
-            if let Some(tok) = cursor_token {
+        // Check the cursor before the runs are read, so a bad one costs nothing.
+        let resume_at = match cursor_token {
+            Some(tok) => {
                 let trimmed_tok = tok.trim();
                 if trimmed_tok.is_empty() {
                     return Err(DbError::InvalidArgument(
@@ -71018,18 +72728,24 @@ impl TrajectDb {
                         seed
                     )));
                 }
-                sampler.resume_rank_batches_paged(&cfg, &decoded, max_batches, max_wire_bytes)?
-            } else {
-                sampler.sample_rank_batches_paged(
-                    &cfg,
-                    rank_u32,
-                    world_u32,
-                    epoch,
-                    seed,
-                    max_batches,
-                    max_wire_bytes,
-                )?
+                Some(decoded)
             }
+            None => None,
+        };
+        let sampler = self.live_rollouts(&tenant)?;
+        let (batches, _stats, has_more) = match resume_at {
+            Some(cursor) => {
+                sampler.resume_rank_batches_paged(&cfg, &cursor, max_batches, max_wire_bytes)?
+            }
+            None => sampler.sample_rank_batches_paged(
+                &cfg,
+                rank_u32,
+                world_u32,
+                epoch,
+                seed,
+                max_batches,
+                max_wire_bytes,
+            )?,
         };
 
         let next_cursor = batches.last().map(|b| b.cursor_token.clone());
@@ -71076,20 +72792,15 @@ impl TrajectDb {
             );
             out.insert(
                 "grpo_hot_rollouts".into(),
-                JsonValue::Int(st.sampler.hot_len() as i64),
+                JsonValue::Int(st.grpo_tracked_rollout_count() as i64),
             );
-            out.insert(
-                "grpo_cold_batches".into(),
-                JsonValue::Int(st.sampler.cold_batch_count() as i64),
-            );
-            out.insert(
-                "grpo_cold_rollouts".into(),
-                JsonValue::Int(st.sampler.cold_len() as i64),
-            );
+            out.insert("grpo_cold_batches".into(), JsonValue::Int(0));
+            out.insert("grpo_cold_rollouts".into(), JsonValue::Int(0));
             out.insert(
                 "grpo_total_rollouts".into(),
-                JsonValue::Int(st.sampler.total_rollouts() as i64),
+                JsonValue::Int(st.grpo_tracked_rollout_count() as i64),
             );
+            out.insert("incomplete".into(), JsonValue::Int(st.incomplete as i64));
             out.insert(
                 "total_ingested_rollouts".into(),
                 JsonValue::Int(st.total_ingested_rollouts as i64),
@@ -71119,6 +72830,7 @@ impl TrajectDb {
             out.insert("grpo_cold_batches".into(), JsonValue::Int(0));
             out.insert("grpo_cold_rollouts".into(), JsonValue::Int(0));
             out.insert("grpo_total_rollouts".into(), JsonValue::Int(0));
+            out.insert("incomplete".into(), JsonValue::Int(0));
             out.insert("total_ingested_rollouts".into(), JsonValue::Int(0));
             out.insert("total_priority_updates".into(), JsonValue::Int(0));
             out.insert("total_per_batches_sampled".into(), JsonValue::Int(0));
@@ -71969,7 +73681,8 @@ fn f32_opt_slice_bit_equal(a: Option<&[f32]>, b: Option<&[f32]>) -> bool {
 pub(crate) struct SnapshotPieceRefillOutcome {
     /// Differing keys whose traces must be refilled: `(key, trace_id, local_merkle_refs)`.
     pub(crate) refill: Vec<(SpanLwwKey, TraceId, Vec<Hash256>)>,
-    /// Keys whose local row must be kept (`L` extends `C` at equal version, or unreadable local text).
+    /// Keys whose local row must be kept (`L` extends `C` at equal version, or a damaged index of
+    /// long values that the copy could not be stored in either).
     pub(crate) kept: Vec<(SpanLwwKey, TraceId)>,
 }
 
@@ -72023,6 +73736,30 @@ fn json_values_bit_equal_with_uint(a: &JsonValue, b: &JsonValue) -> bool {
         }
         _ => false,
     }
+}
+
+/// Store the long values of `sp` the way an ingest of the row would, without storing the row.
+fn store_span_long_values(merkle: &mut MerkleDagStore, sp: &Span) -> Result<()> {
+    merkle.intern_messages(&sp.input_messages)?;
+    for text in [&sp.output_text, &sp.tool_args, &sp.tool_result] {
+        if !text.is_empty() {
+            merkle.intern_blob(text.as_bytes())?;
+        }
+    }
+    for (name, value) in &sp.attributes {
+        if inline_identity_attr(name) {
+            continue;
+        }
+        let raw = match value {
+            JsonValue::String(s) => std::borrow::Cow::Borrowed(s.as_str()),
+            JsonValue::Object(_) | JsonValue::Array(_) => value.to_canonical_string().into(),
+            _ => continue,
+        };
+        if raw.len() >= ATTR_INTERN_MIN_BYTES {
+            merkle.put_blob_fastcdc_large(raw.as_bytes())?;
+        }
+    }
+    Ok(())
 }
 
 fn span_has_unhydrated_refs(sp: &Span) -> bool {
@@ -75861,11 +77598,45 @@ impl TrajectDb {
             .stream_sources
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let source_id = def.source_id.clone();
+        let mut clear_brokers: Vec<String> = Vec::new();
+        if let Some(existing) = cat.get_source(&def.source_id)
+            && let crate::streaming::kafka_nats::StreamSourceKind::Kafka { brokers, .. } =
+                &existing.kind
+        {
+            clear_brokers.extend(brokers.iter().cloned());
+        }
+        if let crate::streaming::kafka_nats::StreamSourceKind::Kafka { brokers, .. } = &def.kind {
+            clear_brokers.extend(brokers.iter().cloned());
+        }
         let mut next = cat.clone();
         next.register_source_with_runtime_policy(def, allow_private)?;
         next.save_to_path(&path, kr.as_ref())?;
         *cat = next;
+        self.sync_kafka_session_pool(&cat, &source_id, &clear_brokers);
         Ok(())
+    }
+
+    /// Bring the Kafka connection pool in line with `cat` after `source_id`, which used
+    /// `brokers`, was registered or dropped. A backoff mark that another live source needs stays.
+    fn sync_kafka_session_pool(
+        &self,
+        cat: &StreamSourceCatalog,
+        source_id: &str,
+        brokers: &[String],
+    ) {
+        let live: Vec<Vec<String>> = cat
+            .enabled_kafka_sources()
+            .filter(|(id, _)| *id != source_id)
+            .map(|(_, brokers)| brokers.to_vec())
+            .collect();
+        let active_ids: HashSet<String> = cat
+            .enabled_kafka_sources()
+            .map(|(id, _)| format!("trajectdb-{id}"))
+            .collect();
+        self.kafka_session_pool
+            .clear_source_state(&format!("trajectdb-{source_id}"), brokers, &live);
+        self.kafka_session_pool.sync_active_kafka_sources(&active_ids);
     }
 
     /// List registered stream sources (strictly credential-redacted; optionally scoped to `tenant_id`).
@@ -75904,26 +77675,66 @@ impl TrajectDb {
             .stream_sources
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let clean_tenant = tenant_id.trim();
-        if let Some(existing) = cat.get_source(id) {
-            let authorized = if is_superuser {
-                clean_tenant.is_empty() || existing.tenant_id == clean_tenant
-            } else {
-                !clean_tenant.is_empty() && existing.tenant_id == clean_tenant
-            };
-            if !authorized {
-                return Err(DbError::PermissionDenied(format!(
-                    "tenant '{clean_tenant}' is not authorized to drop stream source '{id}'"
-                )));
-            }
-        }
+        let owner = cat.get_source(id).map(|s| s.tenant_id.as_str());
+        check_stream_object_drop("stream source", id, owner, tenant_id, is_superuser)?;
         let mut next = cat.clone();
+        let drop_brokers: Vec<String> = cat
+            .get_source(id)
+            .and_then(|s| match &s.kind {
+                crate::streaming::kafka_nats::StreamSourceKind::Kafka { brokers, .. } => {
+                    Some(brokers.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
         let removed = next.remove_source(id);
         if removed {
             next.save_to_path(&path, kr.as_ref())?;
             *cat = next;
+            self.sync_kafka_session_pool(&cat, id, &drop_brokers);
         }
         Ok(removed)
+    }
+
+    /// The outcome [`Self::drop_stream_source_with_role`] would have, without the drop.
+    pub(crate) fn check_stream_source_drop(
+        &self,
+        id: &str,
+        tenant_id: &str,
+        is_superuser: bool,
+    ) -> Result<bool> {
+        let cat = self
+            .stream_sources
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let owner = cat.get_source(id).map(|s| s.tenant_id.as_str());
+        check_stream_object_drop("stream source", id, owner, tenant_id, is_superuser)
+    }
+
+    /// Number of distinct broker pool key buckets currently held in the Kafka session pool.
+    #[doc(hidden)]
+    pub fn kafka_pool_idle_bucket_count(&self) -> usize {
+        self.kafka_session_pool.idle_bucket_count()
+    }
+
+    /// Inspect `(consecutive_failures, remaining_ms)` for a Kafka broker in the backoff table.
+    #[doc(hidden)]
+    pub fn kafka_broker_backoff_state(&self, broker: &str) -> Option<(u32, u64)> {
+        self.kafka_session_pool.broker_backoff_state(broker)
+    }
+
+    /// Expire a Kafka broker's backoff timer while keeping its failure count (for tests).
+    #[doc(hidden)]
+    pub fn expire_kafka_broker_backoff_for_test(&self, broker: &str) {
+        self.kafka_session_pool
+            .expire_broker_backoff_for_test(broker);
+    }
+
+    /// Configure an artificial post-fetch ingest delay in milliseconds (default 0; tests only).
+    #[doc(hidden)]
+    pub fn set_stream_ingest_delay_for_test(&self, delay_ms: u64) {
+        self.stream_ingest_delay_ms
+            .store(delay_ms, Ordering::Release);
     }
 
     /// Enable or disable dialing loopback/RFC1918 Kafka & NATS brokers from background stream
@@ -75949,6 +77760,10 @@ impl TrajectDb {
 
     fn ingest_stream_batch(&self, spans: &[Span]) -> Result<()> {
         if !spans.is_empty() {
+            let delay_ms = self.stream_ingest_delay_ms.load(Ordering::Relaxed);
+            if delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
             // The broker can discard the entire batch after acknowledgement.
             // Even with asynchronous HTTP ingest, wait for S3 segment + manifest CAS.
             self.ingest_spans_lww_inner(spans.to_vec(), &[], SpanWriteSource::Stream, None)?;
@@ -75963,43 +77778,67 @@ impl TrajectDb {
         &self,
         snapshot: &StreamSourceCatalog,
         id: &str,
+        partition: Option<i32>,
         staged: &crate::streaming::kafka_nats::OffsetCheckpointStore,
         acknowledge: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
-        let _tde_guard = self.tde_transition_lock.read()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let kr = self.require_unlocked_tde_keyring()?;
-        let _edit = self.stream_source_edits.lock()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let mut next = self.stream_sources.read()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?.clone();
-        if !next.same_registration(snapshot, id) {
-            return Err(DbError::InvalidArgument("stream source changed while polling".into()));
-        }
-        next.merge_source_checkpoints(id, staged);
-        // Serialize the whole current catalog, including registrations made
-        // since polling began. A failed snapshot write or fsync must not ACK.
-        next.save_to_path_with_checkpoints(
-            &self.stream_sources_path(), kr.as_ref(), next.checkpoints(), acknowledge,
-        )?;
-        *self.stream_sources.write()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))? = next;
-        Ok(())
+        // Protects no state of its own, so a panic of an earlier holder does not matter.
+        let _turn = self.stream_commit_turn.lock().unwrap_or_else(|e| e.into_inner());
+        // Merge the checkpoint into the current catalog, which includes registrations made since
+        // polling began, and write it under the current key.
+        let save = |publish: bool| -> Result<()> {
+            let _tde_guard = self.tde_transition_lock.read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let kr = self.require_unlocked_tde_keyring()?;
+            let _edit = self.stream_source_edits.lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let mut next = self.stream_sources.read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?.clone();
+            if !next.same_registration(snapshot, id) {
+                return Err(DbError::InvalidArgument("stream source changed while polling".into()));
+            }
+            match partition {
+                Some(part) => next.merge_partition_checkpoint(id, part, staged),
+                None => next.merge_source_checkpoints(id, staged),
+            }
+            let path = self.stream_sources_path();
+            if !publish {
+                return next.check_save_to_path(&path, kr.as_ref(), next.checkpoints());
+            }
+            next.save_to_path(&path, kr.as_ref())?;
+            *self.stream_sources.write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))? = next;
+            Ok(())
+        };
+        // A failed snapshot write or fsync must not ACK. The broker is asked without the key and
+        // catalog locks, so that a slow one never blocks registration, drop or key rotation. What
+        // these change meanwhile is why the catalog is merged and written again after the ACK.
+        save(false)?;
+        acknowledge()?;
+        save(true)
     }
 
     /// Poll all enabled registrations once. Snapshot the catalog before broker
     /// I/O, then report outcomes only if the same registration is still live.
     pub fn poll_stream_sources_once(&self) -> Result<StreamPollSummary> {
-        use crate::streaming::kafka_nats::StreamSourceKind;
+        use crate::streaming::kafka_nats::{KafkaClientConfig, KafkaPollParams, StreamSourceKind};
 
         if self.read_only || self.is_multi_raft_replica_guard() {
             return Ok(StreamPollSummary::default());
         }
-        let _poll = self.stream_poll_lock.lock()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        // `stream_poll_lock` serializes poll rounds and protects no inner state; recover cleanly
+        // if a prior caller panicked so subsequent rounds keep running.
+        let _poll = self
+            .stream_poll_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let round_id = self.kafka_session_pool.next_poll_round_id();
         let allow_private = self.allow_private_stream_brokers();
-        let snapshot = self.stream_sources.read()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?.clone();
+        let snapshot = self
+            .stream_sources
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+            .clone();
         let mut summary = StreamPollSummary::default();
         for original in snapshot.list_sources(None).into_iter().filter(|d| d.enabled) {
             summary.sources_polled += 1;
@@ -76007,61 +77846,381 @@ impl TrajectDb {
             let id = &original.source_id;
             if allow_private {
                 match &mut def.kind {
-                    StreamSourceKind::Kafka { allow_private_endpoints_for_test, .. }
-                    | StreamSourceKind::NatsJetStream { allow_private_endpoints_for_test, .. } => {
+                    StreamSourceKind::Kafka {
+                        allow_private_endpoints_for_test,
+                        ..
+                    }
+                    | StreamSourceKind::NatsJetStream {
+                        allow_private_endpoints_for_test,
+                        ..
+                    } => {
                         *allow_private_endpoints_for_test = true;
                     }
                 }
             }
-            let parts: &[i32] = match &original.kind {
-                StreamSourceKind::Kafka { partitions, .. } if !partitions.is_empty() => partitions,
-                _ => &[0],
-            };
-            let mut worker_res = snapshot.spawn_poll_worker(id, def);
-            for &part in parts {
-                let result = match (&mut worker_res, &original.kind) {
-                    (Err(e), _) => Err(DbError::InvalidArgument(e.to_string())),
-                    (Ok(worker), StreamSourceKind::Kafka { .. }) => {
-                        worker.poll_kafka_staged(
-                            crate::streaming::kafka_nats::KafkaPollParams {
-                                source_id: id,
-                                partition: part,
-                                max_bytes: 1024 * 1024,
-                                tls_cfg: None,
-                                commit_immediately: true,
-                            },
-                            |spans| self.ingest_stream_batch(spans),
-                            |_, staged, ack| self.commit_stream_checkpoint(&snapshot, id, staged, ack),
-                        ).map(|batch| {
-                            if batch.raw_records_fetched > 0 {
-                                summary.kafka_batches += 1;
-                                summary.spans_ingested += batch.spans.len();
-                            }
-                        })
-                    }
-                    (Ok(worker), StreamSourceKind::NatsJetStream { .. }) => {
-                        worker.poll_nats_staged(
-                            id, 256, 200_000_000, None,
-                            |spans| self.ingest_stream_batch(spans),
-                            |_, staged, ack| self.commit_stream_checkpoint(&snapshot, id, staged, ack),
-                        ).map(|batch| {
-                            if batch.messages_pulled > 0 {
-                                summary.nats_batches += 1;
-                                summary.spans_ingested += batch.spans.len();
-                            }
-                        })
-                    }
-                };
-                let mut cat = self.stream_sources.write()
+            // Fails once the source was dropped or registered again since the round started.
+            let check_registered = || -> Result<()> {
+                let cat = self
+                    .stream_sources
+                    .read()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                if !cat.same_registration(&snapshot, id) {
-                    break;
+                if cat.same_registration(&snapshot, id) {
+                    Ok(())
+                } else {
+                    Err(DbError::InvalidArgument("stream source changed while polling".into()))
                 }
-                let error = result.err().map(|e| e.to_string());
-                if let Some(msg) = &error {
-                    summary.errors.push((format!("{id}[{part}]"), msg.clone()));
+            };
+            // Catch panics per source, so that a panic while one source is read does not end the
+            // round for the others.
+            let per_source_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+                match &def.kind {
+                    StreamSourceKind::Kafka {
+                        brokers,
+                        topic,
+                        partitions,
+                        sasl_plain,
+                        use_tls,
+                        tls_server_name,
+                        timeout_ms,
+                        allow_private_endpoints_for_test,
+                        ..
+                    } => {
+                        let client_id = format!("trajectdb-{id}");
+                        // `timeout_ms` only decides whether the round starts the NEXT partition.
+                        // A partition that was started has its own limits for each broker call.
+                        let round_end = Instant::now()
+                            + std::time::Duration::from_millis((*timeout_ms).clamp(200, 10_000));
+                        let source_paused = || {
+                            self.kafka_session_pool
+                                .check_source_backoff(&client_id)
+                                .map(|err| {
+                                    format!(
+                                        "Kafka source '{id}' backed off after broker failure: {err}"
+                                    )
+                                })
+                        };
+                        let meta_cfg = KafkaClientConfig {
+                            broker: brokers.first().cloned().unwrap_or_default(),
+                            client_id: client_id.clone(),
+                            use_tls: *use_tls,
+                            tls_server_name: tls_server_name.clone(),
+                            sasl_plain: sasl_plain.clone(),
+                            timeout_ms: *timeout_ms,
+                            allow_private_endpoints_for_test: *allow_private_endpoints_for_test,
+                        };
+                        let route_res = match source_paused() {
+                            Some(msg) => Err(msg),
+                            None => self
+                                .kafka_session_pool
+                                .resolve_topic_route(
+                                    brokers, &meta_cfg, topic, None, false, round_id,
+                                )
+                                .map_err(|e| e.to_string()),
+                        };
+                        let route = match route_res {
+                            Ok(route) => route,
+                            Err(msg) => {
+                                let err_parts = snapshot.known_partitions_for_source(id);
+                                let mut cat = self
+                                    .stream_sources
+                                    .write()
+                                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                                if cat.same_registration(&snapshot, id) {
+                                    for &err_part in &err_parts {
+                                        summary
+                                            .errors
+                                            .push((format!("{id}[{err_part}]"), msg.clone()));
+                                        cat.set_poll_error(id, err_part, Some(msg.clone()));
+                                        cat.note_partition_polled(id, err_part, false);
+                                    }
+                                }
+                                return Ok(());
+                            }
+                        };
+                        let supports_parallel = route.supports_metadata;
+                        let parts: Vec<i32> = if !partitions.is_empty() {
+                            partitions.clone()
+                        } else if !route.partitions.is_empty() {
+                            let mut cat = self
+                                .stream_sources
+                                .write()
+                                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                            if cat.same_registration(&snapshot, id) {
+                                cat.set_discovered_partitions(id, route.partitions.clone());
+                            }
+                            route.partitions.clone()
+                        } else if let Some(prev) = snapshot.discovered_partitions_for_source(id) {
+                            // Preserve the last known discovered partition list if Metadata is
+                            // temporarily unavailable (e.g. during a broker restart) instead of
+                            // collapsing to partition 0.
+                            prev.to_vec()
+                        } else {
+                            vec![0]
+                        };
+
+                        // Round-robin fairness cursor: start this round with the first partition
+                        // that had no turn in the previous round, so later partitions (>16) always
+                        // get their turn even under backlog, a slow partition or an unreachable
+                        // leader.
+                        let start_idx = if parts.is_empty() {
+                            0
+                        } else {
+                            snapshot.partition_cursor(id) % parts.len()
+                        };
+                        let mut rotated_parts = parts.clone();
+                        if start_idx > 0 {
+                            rotated_parts.rotate_left(start_idx);
+                        }
+
+                        type KafkaPartitionPollOutcome = (i32, Result<(usize, usize, i64, i64)>);
+                        let max_wait_ms = if rotated_parts.len() > 1 { 50 } else { 150 };
+                        let mut outcomes: Vec<KafkaPartitionPollOutcome> =
+                            Vec::with_capacity(rotated_parts.len());
+                        let mut attempted_count = 0usize;
+
+                        let poll_one_partition = |part: i32| -> KafkaPartitionPollOutcome {
+                            if let Err(e) = check_registered() {
+                                return (part, Err(e));
+                            }
+                            if let Some(msg) = source_paused() {
+                                return (part, Err(DbError::Http(msg)));
+                            }
+                            let def_c = def.clone();
+                            let snap_ref = &snapshot;
+                            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                let mut worker_res =
+                                    snap_ref.spawn_partition_poll_worker(id, part, def_c);
+                                match &mut worker_res {
+                                    Err(e) => Err(DbError::InvalidArgument(e.to_string())),
+                                    Ok(worker) => worker
+                                        .poll_kafka_staged(
+                                            KafkaPollParams {
+                                                source_id: id,
+                                                partition: part,
+                                                max_bytes: 1024 * 1024,
+                                                max_wait_ms,
+                                                tls_cfg: None,
+                                                commit_immediately: true,
+                                                pool: Some(self.kafka_session_pool.as_ref()),
+                                                round_id,
+                                            },
+                                            |spans| {
+                                                // A changed source cannot commit, so its rows
+                                                // would be stored without moving the offset.
+                                                check_registered()?;
+                                                self.ingest_stream_batch(spans)
+                                            },
+                                            |_, staged, ack| {
+                                                self.commit_stream_checkpoint(
+                                                    snap_ref,
+                                                    id,
+                                                    Some(part),
+                                                    staged,
+                                                    ack,
+                                                )
+                                            },
+                                        )
+                                        .map(|batch| {
+                                            if let Ok(mut cat) = self.stream_sources.write()
+                                                && cat.same_registration(snap_ref, id)
+                                            {
+                                                cat.set_partition_hwm_and_base(
+                                                    id,
+                                                    part,
+                                                    batch.high_watermark,
+                                                    batch.resolved_fetch_offset,
+                                                );
+                                                cat.set_poll_error(id, part, None);
+                                            }
+                                            (
+                                                batch.raw_records_fetched,
+                                                batch.spans.len(),
+                                                batch.high_watermark,
+                                                batch.resolved_fetch_offset,
+                                            )
+                                        }),
+                                }
+                            }));
+                            match run {
+                                Ok(res) => (part, res),
+                                Err(_) => (
+                                    part,
+                                    Err(DbError::Http(
+                                        "Kafka partition poll worker panicked".into(),
+                                    )),
+                                ),
+                            }
+                        };
+
+                        // Every round starts at least one partition (or one chunk), however long
+                        // the lookup of the leaders took, unless the source has changed.
+                        let round_over = |attempted: usize| {
+                            check_registered().is_err()
+                                || (attempted > 0
+                                    && (Instant::now() >= round_end || source_paused().is_some()))
+                        };
+                        if rotated_parts.len() <= 1 || !supports_parallel {
+                            for &part in &rotated_parts {
+                                if round_over(attempted_count) {
+                                    break;
+                                }
+                                outcomes.push(poll_one_partition(part));
+                                attempted_count += 1;
+                            }
+                        } else {
+                            // Poll multiple partitions concurrently in bounded chunks using
+                            // non-panicking `Builder::spawn_scoped`; if the OS refuses a thread,
+                            // fall back to running that partition synchronously on the caller thread.
+                            const MAX_CONCURRENT_PARTITIONS: usize = 16;
+                            for chunk in rotated_parts.chunks(MAX_CONCURRENT_PARTITIONS) {
+                                if round_over(attempted_count) {
+                                    break;
+                                }
+                                let chunk_outcomes: Vec<KafkaPartitionPollOutcome> =
+                                    std::thread::scope(|scope| {
+                                        let mut handles = Vec::with_capacity(chunk.len());
+                                        let mut inline_outcomes = Vec::new();
+                                        let poll_ref = &poll_one_partition;
+                                        for &part in chunk {
+                                            let spawn_res = std::thread::Builder::new()
+                                                .name(format!("tdb-kafka-p{part}"))
+                                                .spawn_scoped(scope, move || poll_ref(part));
+                                            match spawn_res {
+                                                Ok(h) => handles.push(h),
+                                                Err(_) => {
+                                                    inline_outcomes.push(poll_one_partition(part))
+                                                }
+                                            }
+                                        }
+                                        let mut out = Vec::with_capacity(chunk.len());
+                                        out.extend(inline_outcomes);
+                                        for h in handles {
+                                            out.push(h.join().unwrap_or_else(|_| {
+                                                (
+                                                    -1,
+                                                    Err(DbError::Http(
+                                                        "Kafka partition poll worker panicked"
+                                                            .into(),
+                                                    )),
+                                                )
+                                            }));
+                                        }
+                                        out
+                                    });
+                                attempted_count += chunk.len();
+                                outcomes.extend(chunk_outcomes);
+                            }
+                        }
+
+                        let mut cat = self
+                            .stream_sources
+                            .write()
+                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                        if !cat.same_registration(&snapshot, id) {
+                            return Ok(());
+                        }
+                        // A partition without a turn is deferred when the round was over, and has
+                        // failed like the others when the source was paused.
+                        let paused = source_paused();
+                        for &part in &rotated_parts[attempted_count..] {
+                            match &paused {
+                                Some(msg) => outcomes.push((part, Err(DbError::Http(msg.clone())))),
+                                None => cat.note_partition_deferred(id, part),
+                            }
+                        }
+                        for (part, result) in outcomes {
+                            if part < 0 {
+                                if let Err(e) = result {
+                                    summary.errors.push((id.clone(), e.to_string()));
+                                }
+                                continue;
+                            }
+                            match result {
+                                Ok((raw, count, hwm, base_off)) => {
+                                    if raw > 0 {
+                                        summary.kafka_batches += 1;
+                                        summary.spans_ingested += count;
+                                    }
+                                    cat.set_partition_hwm_and_base(id, part, hwm, base_off);
+                                    cat.set_poll_error(id, part, None);
+                                    cat.note_partition_polled(id, part, true);
+                                }
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    summary
+                                        .errors
+                                        .push((format!("{id}[{part}]"), msg.clone()));
+                                    cat.set_poll_error(id, part, Some(msg));
+                                    cat.note_partition_polled(id, part, false);
+                                }
+                            }
+                        }
+                        // The next round starts with the first partition that had no turn.
+                        if !rotated_parts.is_empty() {
+                            cat.set_partition_cursor(
+                                id,
+                                (start_idx + attempted_count) % rotated_parts.len(),
+                            );
+                        }
+                    }
+                    StreamSourceKind::NatsJetStream { .. } => {
+                        let mut worker_res = snapshot.spawn_poll_worker(id, def);
+                        let result = match &mut worker_res {
+                            Err(e) => Err(DbError::InvalidArgument(e.to_string())),
+                            Ok(worker) => worker
+                                .poll_nats_staged(
+                                    id,
+                                    256,
+                                    200_000_000,
+                                    None,
+                                    |spans| self.ingest_stream_batch(spans),
+                                    |_, staged, ack| {
+                                        self.commit_stream_checkpoint(
+                                            &snapshot, id, None, staged, ack,
+                                        )
+                                    },
+                                )
+                                .map(|batch| {
+                                    if batch.messages_pulled > 0 {
+                                        summary.nats_batches += 1;
+                                        summary.spans_ingested += batch.spans.len();
+                                    }
+                                }),
+                        };
+                        let mut cat = self
+                            .stream_sources
+                            .write()
+                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                        if !cat.same_registration(&snapshot, id) {
+                            return Ok(());
+                        }
+                        let error = result.err().map(|e| e.to_string());
+                        if let Some(msg) = &error {
+                            summary.errors.push((format!("{id}[0]"), msg.clone()));
+                        }
+                        cat.set_poll_error(id, 0, error);
+                    }
                 }
-                cat.set_poll_error(id, part, error);
+                Ok(())
+            }));
+            if check_registered().is_err() {
+                // What this poll noted about the old registration, such as a pause, must not apply
+                // to a new one with the same id.
+                self.kafka_session_pool
+                    .clear_source_state(&format!("trajectdb-{id}"), &[], &[]);
+            }
+            match per_source_res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    let msg = format!("stream source '{id}' poll panicked");
+                    summary.errors.push((id.clone(), msg.clone()));
+                    if let Ok(mut cat) = self.stream_sources.write()
+                        && cat.same_registration(&snapshot, id)
+                    {
+                        cat.set_poll_error(id, 0, Some(msg));
+                    }
+                }
             }
         }
         Ok(summary)
@@ -76082,7 +78241,15 @@ impl TrajectDb {
                 let mut last_err_log = Instant::now() - std::time::Duration::from_secs(60);
                 let mut backoff = 150u64;
                 while !shutdown.load(Ordering::Acquire) {
-                    let sleep_ms = match db.poll_stream_sources_once() {
+                    let poll_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        db.poll_stream_sources_once()
+                    }))
+                    .unwrap_or_else(|_| {
+                        Err(DbError::Http(
+                            "stream consumer poll round recovered from panic".into(),
+                        ))
+                    });
+                    let sleep_ms = match poll_res {
                         Ok(summary) => {
                             if !summary.errors.is_empty()
                                 && last_err_log.elapsed() >= std::time::Duration::from_secs(10)
@@ -76194,19 +78361,8 @@ impl TrajectDb {
                 .cdc_sinks
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let clean_tenant = tenant_id.trim();
-            if let Some(existing) = mgr.get_sink(id) {
-                let authorized = if is_superuser {
-                    clean_tenant.is_empty() || existing.def.tenant_id == clean_tenant
-                } else {
-                    !clean_tenant.is_empty() && existing.def.tenant_id == clean_tenant
-                };
-                if !authorized {
-                    return Err(DbError::PermissionDenied(format!(
-                        "tenant '{clean_tenant}' is not authorized to drop CDC sink '{id}'"
-                    )));
-                }
-            }
+            let owner = mgr.get_sink(id).map(|s| s.def.tenant_id.as_str());
+            check_stream_object_drop("CDC sink", id, owner, tenant_id, is_superuser)?;
             let mut next = mgr.clone();
             let removed = next.remove_sink(id);
             if removed {
@@ -76231,6 +78387,21 @@ impl TrajectDb {
             self.notify_cdc_sink_worker();
         }
         Ok(removed)
+    }
+
+    /// The outcome [`Self::drop_cdc_sink_with_role`] would have, without the drop.
+    pub(crate) fn check_cdc_sink_drop(
+        &self,
+        id: &str,
+        tenant_id: &str,
+        is_superuser: bool,
+    ) -> Result<bool> {
+        let mgr = self
+            .cdc_sinks
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let owner = mgr.get_sink(id).map(|s| s.def.tenant_id.as_str());
+        check_stream_object_drop("CDC sink", id, owner, tenant_id, is_superuser)
     }
 
     #[inline]
@@ -76281,19 +78452,27 @@ impl TrajectDb {
     /// Sequence numbers are assigned inside the outbox registry lock immediately before
     /// pushing so every sink's queue stays strictly monotonically ordered under concurrency.
     fn enqueue_cdc_spans(&self, spans: &[Span]) {
-        if spans.is_empty() || !self.cdc_outbox_enabled() {
-            return;
+        if !spans.is_empty() {
+            self.enqueue_cdc_spans_to(&self.cdc_outbox_targets(), spans);
         }
-        let targets: Vec<(String, String)> = {
-            let Ok(mgr) = self.cdc_sinks.read() else {
-                return;
-            };
-            mgr.enabled_sink_snapshots()
-                .into_iter()
-                .map(|s| (s.sink_id, s.tenant_id))
-                .collect()
+    }
+
+    /// `(sink_id, tenant_id)` of every enabled outbound sink; empty when this write is not queued.
+    fn cdc_outbox_targets(&self) -> Vec<(String, String)> {
+        if !self.cdc_outbox_enabled() {
+            return Vec::new();
+        }
+        let Ok(mgr) = self.cdc_sinks.read() else {
+            return Vec::new();
         };
-        if targets.is_empty() {
+        mgr.enabled_sink_snapshots()
+            .into_iter()
+            .map(|s| (s.sink_id, s.tenant_id))
+            .collect()
+    }
+
+    fn enqueue_cdc_spans_to(&self, targets: &[(String, String)], spans: &[Span]) {
+        if spans.is_empty() || targets.is_empty() {
             return;
         }
         let mut records: Vec<CdcRecord> = spans
@@ -76313,7 +78492,7 @@ impl TrajectDb {
             for rec in &mut records {
                 rec.seq = self.cdc_sink_seq.fetch_add(1, Ordering::Relaxed) + 1;
             }
-            for (sink_id, tenant_id) in &targets {
+            for (sink_id, tenant_id) in targets {
                 let sink_q = registry.entry(sink_id.clone()).or_default().clone();
                 if let Ok(mut q) = sink_q.queue.lock() {
                     let mut dropped_here = 0u64;
@@ -77723,6 +79902,35 @@ impl TrajectDb {
         Ok(removed)
     }
 
+    /// Whether [`Self::delete_geo_residency_policy`] would find a policy of `tenant_id`.
+    pub(crate) fn has_geo_residency_policy(&self, tenant_id: &str) -> Result<bool> {
+        let path = self.geo_residency_path();
+        // The delete reads a stored registry that this process has not opened yet, so read it here too.
+        if !self.geo_residency_disk_backed.load(Ordering::Acquire) && path.exists() {
+            let kr = self.require_unlocked_tde_keyring()?;
+            return Ok(GeoResidencyRegistry::open(&path, kr)?
+                .get_policy(tenant_id)?
+                .is_some());
+        }
+        let reg = self
+            .geo_residency
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(reg.get_policy(tenant_id)?.is_some())
+    }
+
+    /// Audit record of [`Self::delete_geo_residency_policy`] for a missing policy, for a Multi-Raft
+    /// leader that answers the request without the delete.
+    pub(crate) fn record_missing_geo_residency_policy(&self, tenant_id: &str, actor: Option<&str>) {
+        audit::AuditLabels::current(actor, None).record(
+            self,
+            "geo.residency.delete",
+            tenant_id,
+            "not_found",
+            false,
+        );
+    }
+
     /// List all registered tenant geo-residency policies sorted by `tenant_id`.
     pub fn list_geo_residency_policies(&self) -> Result<Vec<JsonValue>> {
         let reg = self
@@ -78267,6 +80475,16 @@ impl TrajectDb {
             )));
         }
         Ok(dropped)
+    }
+
+    /// Whether SQL `DROP EXTERNAL TABLE` would find `name`, in the lake catalog or in the
+    /// `ENGINE =` registry.
+    pub(crate) fn has_external_table(&self, name: &str) -> Result<bool> {
+        match self.external_lake_catalog()?.resolve_table("default", true, name) {
+            Ok(_) => Ok(true),
+            Err(DbError::NotFound(_)) => Ok(self.external_tables.get(name)?.is_some()),
+            Err(e) => Err(e),
+        }
     }
 
     /// List external tables visible to `(tenant_id, is_superuser)` with fail-closed isolation:
@@ -101900,5 +104118,1088 @@ mod tests {
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn purge_trace_erases_records_of_an_imported_snapshot() {
+        let open = |name: &str| {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_purge_after_import_{name}_{}",
+                TraceId::new_random().to_hex()
+            ));
+            (TrajectDb::open(DbConfig::new(&dir)).unwrap(), dir)
+        };
+        let memory = |id: &str, tid: TraceId| {
+            let text = format!(r#"{{"memory_id":"{id}","user_id":"u","content":"c"}}"#);
+            let json = crate::codec::json::parse(&text).unwrap();
+            let mut memory = MemoryRecord::from_json(&json).unwrap();
+            memory.source_trace_id = Some(tid);
+            memory
+        };
+        let (leader, leader_dir) = open("leader");
+        let (follower, follower_dir) = open("follower");
+        let (known, imported) = (TraceId::new_random(), TraceId::new_random());
+        follower.put_memory(memory("known", known)).unwrap();
+        // The first erasure reads every memory. The snapshot arrives after it.
+        follower.purge_trace(&TraceId::new_random()).unwrap();
+        leader.put_memory(memory("imported", imported)).unwrap();
+        let mut chunks: Vec<String> = Vec::new();
+        leader
+            .stream_keyed_tables_chunks(64 * 1024, |chunk| {
+                chunks.push(chunk);
+                Ok(())
+            })
+            .unwrap();
+        for chunk in &chunks {
+            follower.import_snapshot_keys(chunk, None).unwrap();
+        }
+        let ids = || -> Vec<String> {
+            let inner = follower.inner.read().unwrap();
+            let all = inner.eval_lsm.all_memories().unwrap();
+            all.into_iter().map(|m| m.memory_id).collect()
+        };
+        assert_eq!(ids(), ["imported", "known"]);
+        follower.purge_trace(&imported).unwrap();
+        assert_eq!(ids(), ["known"]);
+        drop((leader, follower));
+        let _ = fs::remove_dir_all(&leader_dir);
+        let _ = fs::remove_dir_all(&follower_dir);
+    }
+
+    mod retention_payload_queue {
+        use super::*;
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
+        use crate::storage::tiering::RetentionPolicy;
+
+        const BASE_NS: u64 = 1_700_000_000_000_000_000;
+        const LATER_NS: u64 = BASE_NS + 21 * 86_400 * 1_000_000_000;
+
+        fn config(dir: &Path) -> DbConfig {
+            let mut cfg = DbConfig::new(dir);
+            cfg.block_cache_bytes = 0;
+            cfg.disable_inmem_secondary_indexes = true;
+            cfg
+        }
+
+        fn open(name: &str) -> (PathBuf, TrajectDb) {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_retention_queue_{name}_{}",
+                TraceId::new_random().to_hex()
+            ));
+            let db = TrajectDb::open(config(&dir)).unwrap();
+            db.set_retention_policy(RetentionPolicy {
+                expire_after_secs: Some(7 * 86_400),
+                ..RetentionPolicy::default()
+            })
+            .unwrap();
+            (dir, db)
+        }
+
+        /// Flush one old span into its own segment and return its stored output payload.
+        fn old_span(db: &TrajectDb, text: &str) -> (TraceId, Hash256) {
+            let tid = TraceId::new_random();
+            db.ingest_span(Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                name: "old".into(),
+                input_messages: vec![ChatMessage::new("user", format!("prompt {text}"))],
+                output_text: text.repeat(200),
+                start_ns: BASE_NS,
+                end_ns: BASE_NS + 1,
+                ..Span::default()
+            })
+            .unwrap();
+            db.flush().unwrap();
+            let payload = db.get_trace_spans(&tid).unwrap()[0].output_blob_ref.unwrap();
+            (tid, payload)
+        }
+
+        /// VACUUM once the kept WAL does not name the old payloads any more. Before that VACUUM
+        /// waits, because a restore to an earlier point may need them.
+        fn vacuum_without_history(dir: &Path, db: &TrajectDb) {
+            db.ingest_span(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "later".into(),
+                start_ns: LATER_NS,
+                end_ns: LATER_NS + 1,
+                ..Span::default()
+            })
+            .unwrap();
+            db.flush().unwrap();
+            let mut logs: Vec<PathBuf> = fs::read_dir(dir.join("wal_archive"))
+                .map(|entries| entries.filter_map(|e| Some(e.ok()?.path())).collect())
+                .unwrap_or_default();
+            logs.sort();
+            logs.pop();
+            for log in logs {
+                fs::remove_file(log).unwrap();
+            }
+            let _ = fs::remove_dir_all(dir.join("pitr_base"));
+            db.vacuum().unwrap();
+        }
+
+        fn pending(db: &TrajectDb) -> u64 {
+            fs::metadata(db.storage_root.join("lww_reclaim.pending")).map_or(0, |m| m.len())
+        }
+
+        fn gauge(db: &TrajectDb, name: &str) -> u64 {
+            let text = db.prometheus_metrics().unwrap();
+            let line = text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' '));
+            line.unwrap_or_else(|| panic!("{name} is missing")).parse().unwrap()
+        }
+
+        #[test]
+        fn repeated_retention_cycles_keep_the_local_queue_bounded() {
+            const RECORD: u64 = 36;
+            const QUEUED: &str = "trajectdb_merkle_reclaim_queue_hashes";
+            const LEFT_OUT: &str = "trajectdb_retention_payloads_not_queued_total";
+            let (dir, db) = open("cycles");
+            let expire = |text: &str| {
+                let (tid, payload) = old_span(&db, text);
+                let out = db.apply_retention(None, None, Some(LATER_NS)).unwrap();
+                assert_eq!(out.get("expired_spans").and_then(JsonValue::as_i64), Some(1));
+                assert!(db.get_trace_spans(&tid).unwrap().is_empty(), "a full queue expires too");
+                payload
+            };
+            // Each span has two payloads: its prompt and its output.
+            let limit = 7;
+            db.inner.write().unwrap().merkle.set_expired_queue_limit(limit as usize);
+            let mut payloads = Vec::new();
+            for cycle in 1..=6u64 {
+                payloads.push(expire(&format!("cycle {cycle}")));
+                assert_eq!(gauge(&db, QUEUED), (2 * cycle).min(limit), "cycle {cycle}");
+                assert_eq!(pending(&db), RECORD * (2 * cycle).min(limit), "cycle {cycle}");
+                assert_eq!(gauge(&db, LEFT_OUT), (2 * cycle).saturating_sub(limit));
+                let warnings = retention_test_fault::take_warnings();
+                assert_eq!(warnings.len(), usize::from(2 * cycle > limit), "{warnings:?}");
+                assert!(warnings.iter().all(|w| w.contains("Run VACUUM")), "{warnings:?}");
+            }
+            // A run without expired spans, and payloads that are queued already, add nothing.
+            db.apply_retention(None, None, Some(LATER_NS)).unwrap();
+            assert_eq!(expire("cycle 1"), payloads[0]);
+            assert_eq!(gauge(&db, QUEUED), limit);
+            assert_eq!(gauge(&db, LEFT_OUT), 12 - limit);
+
+            // VACUUM is what empties the queue. It frees the queued payloads only.
+            vacuum_without_history(&dir, &db);
+            assert_eq!((gauge(&db, QUEUED), pending(&db)), (0, 0));
+            let stored = |payload: Hash256| {
+                db.inner.read().unwrap().merkle.read_handle().read_blob(payload).is_ok()
+            };
+            assert_eq!(payloads[..3].iter().filter(|p| stored(**p)).count(), 0);
+            assert!(stored(payloads[4]) && stored(payloads[5]), "never queued, so never freed");
+            let next = expire("after VACUUM");
+            assert_eq!(gauge(&db, QUEUED), 2, "the queue takes payloads again");
+            vacuum_without_history(&dir, &db);
+            assert!(!stored(next));
+            assert_eq!(gauge(&db, QUEUED), 0);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        struct StopAt;
+        impl StopAt {
+            fn new(point: retention_test_fault::Point) -> Self {
+                retention_test_fault::stop_at(Some(point));
+                Self
+            }
+        }
+        impl Drop for StopAt {
+            fn drop(&mut self) {
+                retention_test_fault::stop_at(None);
+            }
+        }
+
+        #[test]
+        fn retention_queues_payload_hashes_before_wal_record() {
+            use retention_test_fault::Point;
+            for point in [Point::AfterQueue, Point::AfterWalRecord] {
+                let (dir, db) = open("crash");
+                let (tid, payload) = old_span(&db, "secret");
+                {
+                    let _stop = StopAt::new(point);
+                    db.apply_retention(None, None, Some(LATER_NS)).unwrap_err();
+                }
+                assert!(pending(&db) > 0, "the payloads are queued before the rows are logged");
+                drop(db);
+
+                let db = TrajectDb::open(config(&dir)).unwrap();
+                vacuum_without_history(&dir, &db);
+                let stored = db.inner.read().unwrap().merkle.read_handle().read_blob(payload);
+                let rows = db.get_trace_spans(&tid).unwrap().len();
+                if point == Point::AfterWalRecord {
+                    assert_eq!(rows, 0);
+                    assert!(stored.is_err(), "VACUUM frees the payload of the expired span");
+                } else {
+                    assert_eq!(rows, 1, "nothing was logged, so the span is still there");
+                    assert!(stored.is_ok(), "VACUUM keeps a payload that a row still uses");
+                }
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+
+        #[test]
+        fn retention_skips_damaged_file_without_rules_or_index_and_goes_on() {
+            let (dir, db) = open("damaged");
+            let (_, damaged_payload) = old_span(&db, "damaged");
+            let (good, good_payload) = old_span(&db, "readable");
+            let damaged = db.inner.read().unwrap().columnar.segments[0].path.clone();
+            retention_test_fault::damage_segment(Some(damaged.clone()));
+            let out = db.apply_retention(None, None, Some(LATER_NS));
+            retention_test_fault::damage_segment(None);
+            out.unwrap();
+
+            let warnings = retention_test_fault::take_warnings();
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].contains(damaged.to_str().unwrap()), "{warnings:?}");
+            assert!(warnings[0].contains("payloads of this segment stay on disk"), "{warnings:?}");
+            assert!(db.get_trace_spans(&good).unwrap().is_empty());
+            vacuum_without_history(&dir, &db);
+            let handle = db.inner.read().unwrap().merkle.read_handle();
+            assert!(handle.read_blob(good_payload).is_err(), "the other file is cleaned up");
+            assert!(handle.read_blob(damaged_payload).is_ok());
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn retention_entry_with_undecodable_row_same_result_levels_1_to_3() {
+            for level in [1, 2, 3] {
+                let mut results = Vec::new();
+                for undecodable in [false, true] {
+                    let (dir, db) = open("undecodable_row");
+                    let (tid, _) = old_span(&db, "old");
+                    db.flush().unwrap();
+                    retention_test_fault::refuse_rows(undecodable);
+                    let out = with_raft_apply_entry_for_test(0, 7, || {
+                        let _level = ApplyLevelScope::enter(level);
+                        db.apply_retention(None, None, Some(LATER_NS))
+                    });
+                    retention_test_fault::refuse_rows(false);
+                    let out = out.unwrap_or_else(|e| panic!("level {level}: {e}"));
+                    let warnings = retention_test_fault::take_warnings();
+                    assert_eq!(warnings.len(), usize::from(undecodable), "{warnings:?}");
+                    assert_eq!(pending(&db) == 0, undecodable, "level {level}");
+                    assert!(db.get_trace_spans(&tid).unwrap().is_empty());
+                    results.push(out.get("expired_spans").and_then(JsonValue::as_i64));
+                    drop(db);
+                    let _ = fs::remove_dir_all(&dir);
+                }
+                assert_eq!(results, [Some(1), Some(1)], "level {level}");
+            }
+        }
+    }
+
+    mod live_training_stream {
+        use super::*;
+
+        const NOW: u64 = 1_700_000_000_000_000_000;
+
+        struct Live {
+            dir: PathBuf,
+            db: TrajectDb,
+        }
+
+        impl std::ops::Deref for Live {
+            type Target = TrajectDb;
+            fn deref(&self) -> &TrajectDb {
+                &self.db
+            }
+        }
+
+        impl Live {
+            fn open(name: &str) -> Self {
+                let dir = std::env::temp_dir().join(format!(
+                    "tdb_live_grpo_{name}_{}",
+                    TraceId::new_random().to_hex()
+                ));
+                Self {
+                    db: TrajectDb::open(DbConfig::new(&dir)).unwrap(),
+                    dir,
+                }
+            }
+
+            fn reopen(self) -> Self {
+                let Self { dir, db } = self;
+                drop(db);
+                Self {
+                    db: TrajectDb::open(DbConfig::new(&dir)).unwrap(),
+                    dir,
+                }
+            }
+
+            fn close(self) {
+                let Self { dir, db } = self;
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+
+            fn post(&self, tenant: &str, sig: RlSignal) {
+                self.db.put_rl_signal_for_tenant(tenant, sig).unwrap();
+            }
+
+            /// A complete run of one step in group `p`.
+            fn run(&self, tenant: &str, tid: TraceId, token: u32, reward: f64) {
+                self.post(tenant, signal(&format!("{}_{token}", tid.to_hex()), tid, 1, token, Some(reward)));
+            }
+
+            /// Tokens of the streamed runs of `tenant`, lowest reward first.
+            fn rows(&self, tenant: &str) -> Vec<Vec<i64>> {
+                let (batches, _) = self
+                    .db
+                    .stream_grpo_batches(tenant, 0, 1, 1, 0, 42, 2, 0, true, None)
+                    .unwrap();
+                let mut rows: Vec<(f32, Vec<i64>)> = Vec::new();
+                for b in &batches {
+                    let (n, len) = (b.packed.batch_size, b.packed.seq_len);
+                    let tokens = b.packed.token_ids.as_i64_slice().unwrap();
+                    let mask = b.packed.attention_mask.as_slice();
+                    let rewards = b.packed.rewards.as_f32_slice().unwrap();
+                    for (i, reward) in rewards.iter().enumerate().take(n) {
+                        let row = (i * len..(i + 1) * len)
+                            .filter(|&at| mask[at] != 0)
+                            .map(|at| tokens[at])
+                            .collect();
+                        rows.push((*reward, row));
+                    }
+                }
+                rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+                rows.into_iter().map(|(_, tokens)| tokens).collect()
+            }
+
+            fn incomplete(&self, tenant: &str) -> i64 {
+                let stats = self.db.training_stream_stats(tenant).unwrap();
+                stats.get("incomplete").and_then(JsonValue::as_i64).unwrap()
+            }
+
+            fn in_memory(&self, tenant: &str, tid: TraceId) -> bool {
+                let stores = self.db.training_stores.read().unwrap();
+                stores.get(tenant).is_some_and(|st| st.traces.contains_key(&tid))
+            }
+        }
+
+        fn signal(id: &str, tid: TraceId, step: u32, token: u32, reward: Option<f64>) -> RlSignal {
+            RlSignal {
+                signal_id: id.into(),
+                trace_id: tid,
+                rollout_group_id: "p".into(),
+                step_index: step,
+                token_ids: vec![token],
+                loss_mask: vec![1],
+                outcome_reward: reward,
+                created_ns: NOW + u64::from(step),
+                ..RlSignal::default()
+            }
+        }
+
+        /// A span of `tenant`, or one without a tenant label.
+        fn span(tid: TraceId, tenant: &str) -> Span {
+            let mut attributes = BTreeMap::new();
+            if !tenant.is_empty() {
+                attributes.insert("tenant_id".into(), JsonValue::String(tenant.into()));
+            }
+            Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                name: "step".into(),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns: NOW,
+                end_ns: NOW + 1_000,
+                attributes,
+                ..Span::default()
+            }
+        }
+
+        /// A span that is a run of its own: its reward and its output text as tokens.
+        fn rewarded(tid: TraceId, tenant: &str, text: &str, reward: f64) -> Span {
+            let mut sp = span(tid, tenant);
+            sp.rollout_group_id = "p".into();
+            sp.output_text = text.into();
+            sp.attributes.insert("outcome_reward".into(), JsonValue::Float(reward));
+            sp
+        }
+
+        fn tokens(text: &str) -> Vec<i64> {
+            text.bytes().map(i64::from).collect()
+        }
+
+        fn traces<const N: usize>() -> [TraceId; N] {
+            std::array::from_fn(|_| TraceId::new_random())
+        }
+
+        #[test]
+        fn live_grpo_small_cap_evicts_whole_traces_and_reloads_on_later_step() {
+            let db = Live::open("evict");
+            db.training_stores
+                .write()
+                .unwrap()
+                .entry("lab".into())
+                .or_insert_with(TenantTrainingState::new_default)
+                .max_live_entries = 2;
+            let [first, second, third] = traces();
+            for (n, tid) in [first, second, third].into_iter().enumerate() {
+                db.ingest_spans(vec![span(tid, "lab")]).unwrap();
+                let base = 100 * (n as u32 + 1);
+                let reward = [None, Some(0.5), Some(1.0)][n];
+                for step in 1..=2 {
+                    let reward = reward.filter(|_| step == 2);
+                    db.post("lab", signal(&format!("t{n}_s{step}"), tid, step, base + step, reward));
+                }
+            }
+            assert!(!db.in_memory("lab", first), "the oldest trace goes as a whole");
+            assert!(db.in_memory("lab", second) && db.in_memory("lab", third));
+            // The evicted trace comes back with all steps that are stored.
+            db.post("lab", signal("t0_s3", first, 3, 103, Some(0.0)));
+            assert!(!db.in_memory("lab", second));
+            assert_eq!(db.rows("lab"), [vec![101, 102, 103], vec![301, 302]]);
+            db.close();
+        }
+
+        #[test]
+        fn live_grpo_key_bound_evicts_whole_traces() {
+            let db = Live::open("key_bound");
+            db.training_stores
+                .write()
+                .unwrap()
+                .entry("lab".into())
+                .or_insert_with(TenantTrainingState::new_default)
+                .max_live_keys = 5;
+            let [first, second] = traces();
+            for step in 1..=3 {
+                db.post("lab", signal(&format!("a{step}"), first, step, step, Some(0.0)));
+            }
+            for step in 1..=3 {
+                db.post("lab", signal(&format!("b{step}"), second, step, step, Some(1.0)));
+            }
+            {
+                let stores = db.training_stores.read().unwrap();
+                let state = &stores["lab"];
+                assert_eq!(state.live_key_count, 3);
+                assert_eq!(state.live_entry_count, 1);
+            }
+            assert!(!db.in_memory("lab", first) && db.in_memory("lab", second));
+            db.close();
+        }
+
+        #[test]
+        fn live_grpo_unowned_signal_across_restart_then_span_and_reward_stitches() {
+            let db = Live::open("unowned_restart");
+            let [early, other] = traces();
+            db.put_rl_signal(signal("s1", early, 1, 1, None)).unwrap();
+            let db = db.reopen();
+            db.ingest_spans(vec![span(early, "lab"), span(other, "lab")]).unwrap();
+            db.put_rl_signal(signal("s2", early, 2, 2, Some(1.0))).unwrap();
+            db.put_rl_signal(signal("t2", other, 1, 9, Some(0.0))).unwrap();
+            assert_eq!(db.rows("lab"), [vec![9], vec![1, 2]]);
+            assert_eq!(db.incomplete("lab"), 0);
+            db.close();
+        }
+
+        #[test]
+        fn live_grpo_signal_before_span_streams_without_another_signal() {
+            let db = Live::open("signal_before_span");
+            let [a, b] = traces();
+            db.put_rl_signal(signal("a", a, 1, 1, Some(0.0))).unwrap();
+            db.put_rl_signal(signal("b", b, 1, 2, Some(1.0))).unwrap();
+            assert!(db.rows("lab").is_empty());
+            // Ordinary spans without a reward name the owner.
+            db.ingest_spans(vec![span(a, "lab"), span(b, "lab")]).unwrap();
+            assert_eq!(db.rows("lab"), [vec![1], vec![2]]);
+            assert!(db.training_refill().ownerless.is_empty());
+            db.close();
+        }
+
+        #[test]
+        fn live_grpo_reused_signal_id_keeps_posted_tenant_over_different_span_label() {
+            let mut db = Live::open("posted_tenant");
+            let [a, b] = traces();
+            // Unlabelled spans count as `default`. The tenant that posted the signals still wins.
+            db.ingest_spans(vec![span(a, ""), span(b, "")]).unwrap();
+            db.post("lab", signal("dup_step", a, 1, 111, Some(0.0)));
+            db.post("lab", signal("dup_step", b, 1, 222, Some(1.0)));
+            for stage in ["before restart", "after restart"] {
+                assert_eq!(db.rows("lab"), [vec![111], vec![222]], "{stage}");
+                assert!(db.rows("default").is_empty(), "{stage}");
+                let file = fs::read(db.dir.join("training_per").join(RL_SIGNAL_TENANTS_FILE)).unwrap();
+                assert_eq!(
+                    String::from_utf8(file).unwrap(),
+                    r#"{"signals":{"dup_step":"lab"},"version":1}"#,
+                    "{stage}: the owner file keeps its format"
+                );
+                db = db.reopen();
+            }
+            db.close();
+        }
+
+        #[test]
+        fn live_grpo_v1_upgrade_same_tenant_unlabeled_spans_keeps_posted_tenant() {
+            let db = Live::open("v1_upgrade");
+            let [a, b] = traces();
+            db.ingest_spans(vec![span(a, "")]).unwrap();
+            db.post("lab", signal("dup_step", a, 1, 111, Some(0.0)));
+            db.flush().unwrap();
+            let db = db.reopen();
+            db.ingest_spans(vec![span(b, "")]).unwrap();
+            db.post("lab", signal("dup_step", b, 1, 222, Some(1.0)));
+            let db = db.reopen();
+            assert_eq!(db.rows("lab"), [vec![111], vec![222]]);
+            assert!(db.rows("default").is_empty());
+            assert!(!db.in_memory("default", a) && !db.in_memory("default", b));
+            db.close();
+        }
+
+        #[test]
+        fn live_grpo_reused_signal_id_preserves_level1_geo_cache_parity() {
+            use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP};
+            use crate::cluster::geo_replication::{GeoResidencyPolicy, RegionId};
+
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_live_grpo_geo_{}",
+                TraceId::new_random().to_hex()
+            ));
+            let open = || {
+                let mut cfg = DbConfig::new(&dir).with_geo_default_deny_unregistered(true);
+                cfg.region_id = Some("eu-west-1".into());
+                TrajectDb::open(cfg).unwrap()
+            };
+            let [a, b] = traces();
+            {
+                let db = open();
+                let eu = RegionId::new("eu-west-1").unwrap();
+                db.set_geo_residency_policy(
+                    GeoResidencyPolicy::strict_pinned("eu-corp", eu.clone(), vec![eu]).unwrap(),
+                )
+                .unwrap();
+                db.ingest_spans(vec![span(a, "eu-corp"), span(b, "eu-corp")]).unwrap();
+                db.flush().unwrap();
+                for (tid, token) in [(a, 10), (b, 20)] {
+                    db.put_rl_signal_for_tenant("eu-corp", signal("reused_id", tid, 1, token, Some(1.0)))
+                        .unwrap();
+                }
+            }
+            // A trace whose signals have a posted owner does not enter the cache at open, and a
+            // stream call does not add it. A level 1 entry reads that cache.
+            let db = open();
+            db.stream_grpo_batches("eu-corp", 0, 1, 1, 0, 7, 2, 0, true, None).unwrap();
+            {
+                let cache = db.trace_tenant_cache.read().unwrap();
+                assert!(cache.get(&a).is_none() && cache.get(&b).is_none());
+            }
+            let _level = ApplyLevelScope::enter(LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP - 1);
+            let score = EvalScore::from_json(
+                &crate::codec::json::parse(&format!(
+                    r#"{{"trace_id":"{}","name":"acc","value_num":0.9}}"#,
+                    a.to_hex()
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            assert!(db.put_score(score).is_err(), "the level 1 entry is refused as before");
+            drop(_level);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn live_grpo_foreign_step_leaves_whole_run_out() {
+            let db = Live::open("foreign_step");
+            let [shared, other, filler] = traces();
+            db.ingest_spans(vec![span(shared, "tenant_a")]).unwrap();
+            db.training_stores
+                .write()
+                .unwrap()
+                .entry("tenant_b".into())
+                .or_insert_with(TenantTrainingState::new_default)
+                .max_live_entries = 1;
+            for step in 1..=3 {
+                let reward = (step == 3).then_some(1.0);
+                db.post("tenant_a", signal(&format!("a{step}"), shared, step, 100 + step, reward));
+            }
+            db.run("tenant_a", other, 301, 0.0);
+            assert_eq!(db.rows("tenant_a").len(), 2);
+            db.post("tenant_b", signal("b_sig", shared, 99, 999, Some(-1.0)));
+            // Also when the other tenant's memory has lost the trace.
+            db.run("tenant_b", filler, 800, 0.5);
+            assert!(!db.in_memory("tenant_b", shared));
+
+            assert!(db.rows("tenant_a").is_empty(), "one run alone is no group");
+            assert_eq!(db.incomplete("tenant_a"), 1);
+            db.close();
+        }
+
+        #[test]
+        fn live_grpo_foreign_signal_does_not_hide_a_rewarded_span() {
+            let db = Live::open("foreign_signal_on_span");
+            let [a, b] = traces();
+            db.ingest_spans(vec![rewarded(a, "lab", "ab", 0.0), rewarded(b, "lab", "cd", 1.0)])
+                .unwrap();
+            db.post("other", signal("x", a, 1, 999, Some(1.0)));
+            assert_eq!(db.rows("lab"), [tokens("ab"), tokens("cd")]);
+            assert_eq!(db.incomplete("lab"), 0);
+            db.close();
+        }
+
+        #[test]
+        fn live_grpo_follower_snapshot_middle_steps_yields_complete_rollout() {
+            for labelled in [true, false] {
+                let label = if labelled { "lab" } else { "" };
+                let (leader, follower) = (Live::open("snap_leader"), Live::open("snap_follower"));
+                let [a, b] = traces();
+                leader.ingest_spans(vec![span(a, label), span(b, label)]).unwrap();
+                for step in 1..=3 {
+                    leader.post("lab", signal(&format!("s{step}"), a, step, step * 10, None));
+                }
+                leader.post("lab", signal("t2", b, 1, 90, Some(0.0)));
+                let mut chunks: Vec<String> = Vec::new();
+                leader
+                    .stream_keyed_tables_chunks(64 * 1024, |chunk| {
+                        chunks.push(chunk);
+                        Ok(())
+                    })
+                    .unwrap();
+
+                // The follower has the first step itself, gets steps 2 and 3 in the snapshot, and
+                // the last one on its own again.
+                follower.ingest_spans(vec![span(a, label), span(b, label)]).unwrap();
+                follower.post("lab", signal("s1", a, 1, 10, None));
+                follower.post("lab", signal("t2", b, 1, 90, Some(0.0)));
+                for chunk in &chunks {
+                    follower.import_snapshot_keys(chunk, None).unwrap();
+                }
+                follower.post("lab", signal("s4", a, 4, 40, Some(1.0)));
+                if labelled {
+                    assert_eq!(follower.rows("lab"), [vec![90], vec![10, 20, 30, 40]]);
+                    assert_eq!(follower.incomplete("lab"), 0);
+                } else {
+                    // The snapshot does not carry who posted a signal, and the spans say
+                    // `default`. A run that is mixed in this way is sent to nobody.
+                    assert!(follower.rows("lab").is_empty());
+                    assert_eq!(follower.incomplete("lab"), 1);
+                    assert!(follower.rows("default").is_empty());
+                }
+                leader.close();
+                follower.close();
+            }
+        }
+
+        #[test]
+        fn live_grpo_purge_trace_removes_run_from_stream_immediately() {
+            let db = Live::open("purge_trace");
+            let [a, b, c, text] = traces();
+            for (tid, token, reward) in [(a, 101, 0.2), (b, 202, 0.6), (c, 303, 1.0)] {
+                db.run("lab", tid, token, reward);
+            }
+            // This run has a signal and a rewarded span with text. The text was never sent, and
+            // the erasure of the signal must not bring it out.
+            db.ingest_spans(vec![rewarded(text, "lab", "secret", 0.4)]).unwrap();
+            db.run("lab", text, 404, 0.4);
+            assert_eq!(db.rows("lab"), [vec![101], vec![404], vec![202], vec![303]]);
+            db.purge_trace(&b).unwrap();
+            db.purge_trace(&text).unwrap();
+            assert_eq!(db.rows("lab"), [vec![101], vec![303]]);
+            let stats = db.training_stream_stats("lab").unwrap();
+            assert_eq!(stats.get("grpo_total_rollouts").and_then(JsonValue::as_i64), Some(2));
+
+            // A run that is only a rewarded span goes as well.
+            let [span_only] = traces();
+            db.ingest_spans(vec![rewarded(span_only, "lab", "secret", 0.5)]).unwrap();
+            assert_eq!(db.rows("lab").len(), 3);
+            db.purge_trace(&span_only).unwrap();
+            assert_eq!(db.rows("lab"), [vec![101], vec![303]]);
+            db.close();
+        }
+
+        #[test]
+        fn live_grpo_stream_call_between_store_and_memory_write() {
+            let db = Live::open("between_writes");
+            let [a, b] = traces();
+            db.post("lab", signal("a1", a, 1, 1, None));
+            db.run("lab", b, 9, 0.0);
+            // The second step is in the store, but neither its owner nor memory is written yet.
+            let late = signal("a2", a, 2, 2, Some(1.0));
+            db.inner.write().unwrap().eval_lsm.put_rl_signal(&late).unwrap();
+            assert!(db.rows("lab").is_empty());
+            assert_eq!(db.incomplete("lab"), 1);
+
+            db.rl_signal_tenants.write().unwrap().insert("a2".into(), "lab".into());
+            index_rl_signal_for_tenant(&mut db.training_stores.write().unwrap(), "lab", &late, true);
+            assert_eq!(db.rows("lab"), [vec![9], vec![1, 2]]);
+            assert_eq!(db.incomplete("lab"), 0);
+            db.close();
+        }
+
+        #[test]
+        fn live_grpo_finished_list_is_reused_and_dropped() {
+            let builds = || LIVE_ROLLOUT_BUILDS.with(std::cell::Cell::get);
+            let db = Live::open("finished_list");
+            let ids: [TraceId; 4] = traces();
+            for (n, tid) in ids.into_iter().enumerate() {
+                let mut sig = signal(&format!("s{n}"), tid, 1, n as u32 + 1, Some((n % 2) as f64));
+                sig.rollout_group_id = format!("g{}", n / 2);
+                db.post("lab", sig);
+            }
+            let page = |cursor: Option<&str>| {
+                db.stream_grpo_batches_paged(
+                    "lab", 0, 1, 1, 0, 42, 2, 0, true, cursor, Some(1), None,
+                )
+                .unwrap()
+            };
+            let start = builds();
+            let (_, cursor, more) = page(None);
+            assert!(more);
+            let (second, _, _) = page(cursor.as_deref());
+            assert_eq!(second.len(), 1);
+            assert_eq!(builds() - start, 1, "both pages come from one list");
+
+            let score = EvalScore::from_json(
+                &crate::codec::json::parse(&format!(
+                    r#"{{"trace_id":"{}","name":"acc","value_num":0.9}}"#,
+                    ids[0].to_hex()
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            db.put_score(score).unwrap();
+            db.rows("lab");
+            assert_eq!(builds() - start, 1, "a score does not touch the list");
+
+            let expect_new_list = |what: &str| {
+                let before = builds();
+                db.rows("lab");
+                assert_eq!(builds() - before, 1, "{what} makes a new list");
+                db.rows("lab");
+                assert_eq!(builds() - before, 1, "{what}: the new list is kept");
+            };
+            db.run("lab", TraceId::new_random(), 7, 0.5);
+            expect_new_list("a signal");
+            db.post("other", signal("foreign", ids[1], 5, 5, None));
+            expect_new_list("a signal of another tenant in the same trace");
+            db.purge_trace(&ids[2]).unwrap();
+            expect_new_list("an erasure");
+            {
+                // A new store starts to count from 0 again.
+                let mut inner = db.inner.write().unwrap();
+                db.mark_training_refill_full();
+                inner.eval_lsm.invalidate_inventory_cache();
+            }
+            expect_new_list("a swapped store");
+            // A bad cursor is refused before anything is built.
+            let before = builds();
+            db.run("lab", TraceId::new_random(), 8, 0.5);
+            assert!(db
+                .stream_grpo_batches("lab", 0, 1, 1, 0, 42, 2, 0, true, Some("not a cursor"))
+                .is_err());
+            assert_eq!(builds(), before);
+            db.close();
+        }
+
+        fn wal(records: Vec<(WalRecordType, Vec<u8>)>, first_lsn: u64) -> Vec<WalEntry> {
+            records
+                .into_iter()
+                .enumerate()
+                .map(|(i, (record_type, payload))| WalEntry {
+                    lsn: first_lsn + i as u64,
+                    record_type,
+                    payload,
+                })
+                .collect()
+        }
+
+        #[test]
+        fn live_grpo_follower_wal_batch_fills_again_and_erases() {
+            let db = Live::open("wal_batch");
+            let [a, b] = traces();
+            let signals = [
+                signal("a1", a, 1, 1, None),
+                signal("a2", a, 2, 2, Some(1.0)),
+                signal("b1", b, 1, 9, Some(0.0)),
+            ];
+            db.apply_replicated_wal_entries(wal(
+                signals.iter().map(|s| (WalRecordType::RlSignal, s.encode_bin())).collect(),
+                1_000,
+            ))
+            .unwrap();
+            assert!(db.rows("lab").is_empty(), "nobody owns the signals yet");
+            // A later batch brings the spans, and with them the owner.
+            db.apply_replicated_wal_entries(wal(
+                [span(a, "lab"), span(b, "lab")]
+                    .iter()
+                    .map(|sp| (WalRecordType::Span, sp.encode_bin()))
+                    .collect(),
+                2_000,
+            ))
+            .unwrap();
+            assert_eq!(db.rows("lab"), [vec![9], vec![1, 2]]);
+
+            // An erasure in a batch counts even when a later record of the batch fails. The last
+            // record here is refused, because its marker belongs to the other kind of purge.
+            let purge = |tid: TraceId| {
+                encode_gdpr_wal_payload(NOW + 1_000, &tid.to_hex(), &[], &[], false).unwrap()
+            };
+            let refused = encode_gdpr_wal_payload(NOW, &b.to_hex(), &[], &[], true).unwrap();
+            let failed = db.apply_replicated_wal_entries(wal(
+                vec![
+                    (WalRecordType::GdprPurgeTrace, purge(a)),
+                    (WalRecordType::GdprPurgeTrace, refused),
+                ],
+                3_000,
+            ));
+            assert!(failed.is_err());
+            assert!(!db.in_memory("lab", a), "erased before the batch failed");
+            assert!(db.in_memory("lab", b));
+            db.close();
+        }
+
+        #[test]
+        fn live_grpo_follower_erasures_remove_span_only_runs() {
+            let db = Live::open("follower_erasures");
+            let ids: [TraceId; 6] = traces();
+            let spans: Vec<Span> = ids
+                .iter()
+                .enumerate()
+                .map(|(n, tid)| {
+                    let mut sp = rewarded(*tid, "lab", &format!("t{n}"), n as f64 / 8.0);
+                    sp.user_id = format!("user{n}");
+                    sp
+                })
+                .collect();
+            db.ingest_spans(spans.clone()).unwrap();
+            let shown = |db: &Live| {
+                let left: Vec<usize> = (0..6).filter(|&n| db.in_memory("lab", ids[n])).collect();
+                let rows: Vec<Vec<i64>> = left.iter().map(|n| tokens(&format!("t{n}"))).collect();
+                assert_eq!(db.rows("lab"), rows);
+                left
+            };
+            assert_eq!(shown(&db), [0, 1, 2, 3, 4, 5]);
+            let gdpr = |target: &str| {
+                encode_gdpr_wal_payload(now_unix_nanos(), target, &[], &[], false).unwrap()
+            };
+            let steps = [
+                (WalRecordType::GdprPurgeUser, gdpr("user0"), vec![1, 2, 3, 4, 5]),
+                (WalRecordType::GdprPurgeTrace, gdpr(&ids[1].to_hex()), vec![2, 3, 4, 5]),
+                (WalRecordType::RebalancePruneSpans, ids[2].0.to_vec(), vec![3, 4, 5]),
+                (
+                    WalRecordType::SpanDelete,
+                    pack_ivf_id(ids[3], spans[3].span_id).to_vec(),
+                    vec![4, 5],
+                ),
+            ];
+            for (i, (kind, payload, left)) in steps.into_iter().enumerate() {
+                db.apply_replicated_wal_entries(wal(vec![(kind, payload)], 1_000 * (i as u64 + 1)))
+                    .unwrap();
+                assert_eq!(shown(&db), left, "after {kind:?}");
+            }
+            db.close();
+        }
+
+        #[test]
+        fn live_grpo_delete_user_removes_only_erased_runs() {
+            let db = Live::open("delete_user");
+            let [flushed, span_only, mixed, unflushed, spanless] = traces();
+            let of_user = |mut sp: Span, user: &str| {
+                sp.user_id = user.into();
+                sp
+            };
+            db.ingest_spans(vec![of_user(span(flushed, "lab"), "alice")]).unwrap();
+            db.flush().unwrap();
+            db.ingest_spans(vec![
+                of_user(rewarded(span_only, "lab", "alice text", 0.1), "alice"),
+                of_user(rewarded(mixed, "lab", "alice text", 0.2), "alice"),
+                of_user(span(mixed, "lab"), "bob"),
+                of_user(span(unflushed, "other"), "bob"),
+            ])
+            .unwrap();
+            db.run("lab", flushed, 1, 0.3);
+            db.run("lab", mixed, 2, 0.4);
+            db.run("other", unflushed, 3, 0.0);
+            db.run("other", spanless, 4, 1.0);
+            assert_eq!(db.rows("other"), [vec![3], vec![4]]);
+
+            db.delete_user_data("alice").unwrap();
+            assert!(!db.in_memory("lab", flushed) && !db.in_memory("lab", span_only));
+            assert!(db.in_memory("lab", mixed), "bob still has a span in this trace");
+            assert!(db.training_stores.read().unwrap()["lab"].traces[&mixed].spans.is_empty());
+            assert_eq!(db.rows("other"), [vec![3], vec![4]], "other runs stay");
+            db.close();
+        }
+
+        #[test]
+        fn live_grpo_delete_from_spans_and_retention_remove_span_only_runs() {
+            use crate::storage::tiering::RetentionPolicy;
+            let db = Live::open("delete_and_retention");
+            let [by_trace, by_name, kept, expired, renewed] = traces();
+            let mut named = rewarded(by_name, "lab", "bb", 0.2);
+            named.name = "erase me".into();
+            let recent = |mut sp: Span| {
+                sp.start_ns += 400 * 86_400 * 1_000_000_000;
+                sp.end_ns = sp.start_ns + 1;
+                sp
+            };
+            db.ingest_spans(vec![rewarded(by_trace, "lab", "aa", 0.1), named]).unwrap();
+            db.ingest_spans(vec![recent(rewarded(kept, "lab", "cc", 0.3))]).unwrap();
+            assert_eq!(db.rows("lab").len(), 3);
+            db.query(&format!("DELETE FROM spans WHERE trace_id = '{}'", by_trace.to_hex())).unwrap();
+            assert_eq!(db.rows("lab"), [tokens("bb"), tokens("cc")]);
+            db.query("DELETE FROM spans WHERE name = 'erase me'").unwrap();
+            assert!(!db.in_memory("lab", by_name) && db.in_memory("lab", kept));
+
+            let old_copy = rewarded(renewed, "lab", "dd", 0.5);
+            let mut new_copy = recent(old_copy.clone());
+            new_copy.attributes.insert("_version".into(), JsonValue::Int(2));
+            db.ingest_spans(vec![rewarded(expired, "lab", "ee", 0.4), old_copy]).unwrap();
+            db.flush().unwrap();
+            db.ingest_spans(vec![new_copy]).unwrap();
+            db.flush().unwrap();
+            db.set_retention_policy(RetentionPolicy {
+                expire_after_secs: Some(30 * 86_400),
+                ..RetentionPolicy::default()
+            })
+            .unwrap();
+            db.apply_retention(None, None, Some(NOW + 401 * 86_400 * 1_000_000_000)).unwrap();
+            assert!(!db.in_memory("lab", expired));
+            assert!(db.in_memory("lab", kept));
+            assert!(db.in_memory("lab", renewed), "a newer copy of this span is alive");
+            assert_eq!(db.rows("lab"), [tokens("cc"), tokens("dd")]);
+            db.close();
+        }
+
+        #[test]
+        fn live_grpo_batch_prune_removes_run() {
+            let db = Live::open("batch_prune");
+            let [a, b, c] = traces();
+            db.ingest_spans(vec![span(a, "lab"), rewarded(c, "lab", "cc", 1.0)]).unwrap();
+            db.run("lab", a, 1, 0.0);
+            db.run("lab", b, 2, 0.5);
+            assert_eq!(db.rows("lab"), [vec![1], vec![2], tokens("cc")]);
+            db.purge_trace_spans_batch(&[a, c]).unwrap();
+            assert!(!db.in_memory("lab", a) && !db.in_memory("lab", c));
+            assert!(db.in_memory("lab", b));
+            assert!(db.rows("lab").is_empty(), "one run is no group");
+            db.close();
+        }
+
+        #[test]
+        fn live_grpo_stateless_delete_user_drops_span_only_run() {
+            use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+            use crate::storage::stateless_ingest::StatelessS3Config;
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_live_grpo_stateless_{}",
+                TraceId::new_random().to_hex()
+            ));
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+            let cfg = DbConfig::new(&dir).with_stateless_s3(store, StatelessS3Config::default());
+            let live = Live { db: TrajectDb::open(cfg).unwrap(), dir };
+            let [erased, a, b] = traces();
+            let mut of_alice = rewarded(erased, "lab", "alice text", 0.5);
+            of_alice.user_id = "alice".into();
+            live.ingest_spans(vec![
+                of_alice,
+                rewarded(a, "lab", "aa", 0.0),
+                rewarded(b, "lab", "bb", 1.0),
+            ])
+            .unwrap();
+            live.flush().unwrap();
+            assert_eq!(live.rows("lab").len(), 3);
+            live.delete_user_data("alice").unwrap();
+            assert_eq!(live.rows("lab"), [tokens("aa"), tokens("bb")]);
+            assert!(!live.in_memory("lab", erased));
+            assert_eq!(live.training_stores.read().unwrap()["lab"].spans_unchecked, 0);
+            live.close();
+        }
+
+        #[test]
+        fn live_grpo_mounted_store_fills_memory_again() {
+            use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+            let open = |name: &str| {
+                let dir = std::env::temp_dir().join(format!(
+                    "tdb_live_grpo_{name}_{}",
+                    TraceId::new_random().to_hex()
+                ));
+                let mut cfg = DbConfig::new(&dir);
+                cfg.object_store_primary = true;
+                Live { db: TrajectDb::open(cfg).unwrap(), dir }
+            };
+            let publish = |db: &Live, tid: TraceId, token: u32, reward: f64| {
+                db.ingest_spans(vec![span(tid, "lab")]).unwrap();
+                db.run("lab", tid, token, reward);
+                db.flush().unwrap();
+            };
+            let writer = open("mount_writer");
+            writer.attach_cold_object_store(store.clone()).unwrap();
+            let [a, b, c, late] = traces();
+            publish(&writer, a, 1, 0.0);
+            publish(&writer, b, 2, 1.0);
+
+            // This server has the spans itself and gets the signals with the store.
+            let other = open("mount_other");
+            other.ingest_spans(vec![span(a, "lab"), span(b, "lab")]).unwrap();
+            assert!(other.rows("lab").is_empty());
+            other.attach_cold_object_store(store.clone()).unwrap();
+            assert_eq!(other.rows("lab"), [vec![1], vec![2]], "after the store is attached");
+            publish(&writer, c, 3, 2.0);
+            other.refresh_object_store_manifest().unwrap();
+            assert_eq!(other.rows("lab"), [vec![1], vec![2], vec![3]], "after a refresh");
+
+            // The signal comes first, and a later refresh brings only the span that owns it.
+            writer.run("lab", late, 4, 3.0);
+            writer.flush().unwrap();
+            other.refresh_object_store_manifest().unwrap();
+            assert_eq!(other.rows("lab").len(), 3, "nobody owns the new signal yet");
+            writer.ingest_spans(vec![span(late, "lab")]).unwrap();
+            writer.flush().unwrap();
+            other.refresh_object_store_manifest().unwrap();
+            assert_eq!(other.rows("lab"), [vec![1], vec![2], vec![3], vec![4]]);
+            writer.close();
+            other.close();
+        }
+
+        #[test]
+        fn live_grpo_many_runs_are_read_in_pages() {
+            let db = Live::open("pages");
+            // More traces than are read one by one, and more keys than one page holds.
+            let runs = MAX_TRAINING_POINT_READS + 6;
+            let steps = crate::storage::eval_lsm::KEYED_SNAPSHOT_PAGE_KEYS / runs + 20;
+            let ids: Vec<TraceId> = (0..runs).map(|_| TraceId::new_random()).collect();
+            {
+                let mut inner = db.inner.write().unwrap();
+                let mut stores = db.training_stores.write().unwrap();
+                for (n, tid) in ids.iter().enumerate() {
+                    for step in 1..=steps as u32 {
+                        let reward = (step == 1).then_some((n % 2) as f64);
+                        let sig = signal(&format!("{n}_{step}"), *tid, step, step, reward);
+                        inner.eval_lsm.put_rl_signal(&sig).unwrap();
+                        index_rl_signal_for_tenant(&mut stores, "lab", &sig, false);
+                    }
+                }
+                inner.eval_lsm.flush().unwrap();
+            }
+            let rows = db.rows("lab");
+            assert_eq!(rows.len(), runs);
+            let whole: Vec<i64> = (1..=steps as i64).collect();
+            assert!(rows.iter().all(|r| *r == whole), "no run is cut at the end of a page");
+            assert_eq!(db.incomplete("lab"), 0);
+            db.close();
+        }
+
+        #[test]
+        fn live_grpo_undecodable_signal_is_an_error() {
+            let db = Live::open("undecodable");
+            let [a, b] = traces();
+            db.run("lab", a, 1, 0.0);
+            db.run("lab", b, 2, 1.0);
+            let key = format!("{}:9:outcome:bad", a.to_hex());
+            db.inner
+                .write()
+                .unwrap()
+                .eval_lsm
+                .put_raw_for_test(LsmNamespace::RlSignal, &key, vec![0xff; 3]);
+            assert!(db.stream_grpo_batches("lab", 0, 1, 1, 0, 42, 2, 0, true, None).is_err());
+            db.close();
+        }
     }
 }

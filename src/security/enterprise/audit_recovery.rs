@@ -159,6 +159,7 @@ pub(super) fn verify_committed_prefix(
                     ));
                 }
             }
+            Err(DbError::Io(err)) => return Err(DbError::Io(err)),
             Err(_) => {
                 return Err(DbError::Corruption(
                     "audit checkpoint unreadable or invalid during recovery".into(),
@@ -215,7 +216,14 @@ pub(super) fn verify_committed_prefix(
             return Err(invalid());
         }
         if count == 0 && event.action == audit_upgrade::MARKER {
-            audit_upgrade::check_marker(path, &event, None).map_err(|_| invalid())?;
+            // A missing or damaged archive is permanent, like a changed ledger entry.
+            match audit_upgrade::check_marker(path, &event, None) {
+                Ok(_) => {}
+                Err(DbError::Io(err)) if !audit_io_error_is_permanent(&err) => {
+                    return Err(DbError::Io(err));
+                }
+                Err(_) => return Err(invalid()),
+            }
         }
         count += 1;
         head = event.entry_hash;

@@ -168,6 +168,7 @@ const RL_FLIGHT_GROUP_SCORING_REASON: &str = "GRPO advantages and DPO pairs comp
      node that holds every trace; mode SFT is scored per trace and is still served";
 const SCENARIO_MINING_REASON: &str = "scenario mining ranks matches across every episode, so \
      per-shard results cannot be combined into the single-node answer";
+const PER_SAMPLE_REASON: &str = "each shard's priority tree holds the rollouts that shard ingested plus the priorities posted to every shard, so one shard's sample is not a sample of the whole buffer; sample on each shard node's own listener";
 const NODE_STREAM_REASON: &str = "this stream and its cursor belong to one node; connect to each \
      shard node's own listener";
 const BRANCH_DIFF_REASON: &str = "each shard keeps a branch over the rows it holds, so one \
@@ -374,9 +375,9 @@ pub fn classify(method: &str, path: &str, body: &[u8]) -> Option<RouteRule> {
         "training" => match (method, tail_ref.as_slice()) {
             // Exports a shared-memory ring on each node's own host.
             ("POST", ["dlpack", "export"]) => rule(NodeLocalAdmin, Write),
-            // Priorities are kept on every shard, so one shard samples the whole buffer.
+            // Priorities are posted to every shard, but each shard samples only its local ingested rollouts.
             ("POST", ["per", "priorities"]) => rule(Reference, Write),
-            ("POST", ["per", "sample"]) => rule(Reference, Read),
+            ("POST", ["per", "sample"]) => refused(PER_SAMPLE_REASON),
             ("GET" | "POST", ["grpo", "stream"]) => refused(NODE_STREAM_REASON),
             ("GET", ["stream", "stats"]) => rule(NodeLocalAdmin, Read),
             _ => None,
@@ -627,6 +628,58 @@ pub fn merge_edge_sync_manifest(request: &JsonValue, results: &[JsonValue]) -> J
     JsonValue::Object(out)
 }
 
+/// Merge the LeRobot bundles of one episode, given in shard order, into the bundle a single node
+/// exports: the steps in `(step_index, timestamp_ns)` order, with `length`, `is_first` and
+/// `is_last` set again. `embodiment_id` and `task` come from the bundle of the first step, `fps`
+/// from the first bundle in step order that has one. Equal steps are all kept, in shard order.
+pub fn merge_lerobot_bundles(results: &[JsonValue]) -> JsonValue {
+    let mut steps: Vec<(JsonValue, usize)> = Vec::new();
+    for (bundle_idx, bundle) in results.iter().enumerate() {
+        if let Some(arr) = bundle.get("steps").and_then(JsonValue::as_array) {
+            steps.extend(arr.iter().map(|step| (step.clone(), bundle_idx)));
+        }
+    }
+    let int_field = |step: &JsonValue, key: &str| step.get(key).and_then(JsonValue::as_i64).unwrap_or(0);
+    steps.sort_by_key(|(step, bundle_idx)| {
+        (
+            int_field(step, "step_index"),
+            int_field(step, "timestamp_ns"),
+            *bundle_idx,
+        )
+    });
+    let mut out = results
+        .first()
+        .and_then(JsonValue::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if let Some((_, first)) = steps.first() {
+        for key in ["embodiment_id", "task"] {
+            if let Some(value) = results[*first].get(key) {
+                out.insert(key.to_string(), value.clone());
+            }
+        }
+    }
+    match steps.iter().find_map(|(_, idx)| results[*idx].get("fps")) {
+        Some(fps) => out.insert("fps".into(), fps.clone()),
+        None => out.remove("fps"),
+    };
+    let total = steps.len();
+    let merged_steps = steps
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (mut step, _))| {
+            if let JsonValue::Object(ref mut fields) = step {
+                fields.insert("is_first".into(), JsonValue::Bool(idx == 0));
+                fields.insert("is_last".into(), JsonValue::Bool(idx + 1 == total));
+            }
+            step
+        })
+        .collect();
+    out.insert("length".into(), JsonValue::Int(total as i64));
+    out.insert("steps".into(), JsonValue::Array(merged_steps));
+    JsonValue::Object(out)
+}
+
 /// One shard's answer to a node-local request. A transport failure is reported as status `502`
 /// with the error text as the body.
 #[derive(Debug, Clone)]
@@ -760,7 +813,7 @@ mod tests {
             ("GET", "/api/v1/training/grpo/stream", "refused", Read),
             ("POST", "/api/v1/training/grpo/stream", "refused", Read),
             ("POST", "/api/v1/training/per/priorities", "reference", Write),
-            ("POST", "/api/v1/training/per/sample", "reference", Read),
+            ("POST", "/api/v1/training/per/sample", "refused", Read),
             ("GET", "/api/v1/training/stream/stats", "node_local_admin", Read),
             ("POST", "/api/v1/admin/backup", "node_local_admin", Write),
             ("POST", "/api/v1/admin/migrations/rollback", "reference", Write),
@@ -1229,5 +1282,57 @@ mod tests {
             assert_eq!(r.class.name(), "per_shard_catalog", "{method} {path}");
             assert_eq!(r.access, expected_access, "{method} {path}");
         }
+    }
+}
+
+#[cfg(test)]
+mod lerobot_merge_tests {
+    use super::*;
+
+    fn bundle(embodiment: &str, fps: Option<i64>, steps: &[(i64, i64)]) -> JsonValue {
+        let steps: Vec<String> = steps
+            .iter()
+            .map(|(index, ts)| {
+                format!(
+                    r#"{{"step_index":{index},"timestamp_ns":{ts},"is_first":true,"is_last":true,"from":"{embodiment}"}}"#
+                )
+            })
+            .collect();
+        let fps = fps.map(|f| format!(r#","fps":{f}"#)).unwrap_or_default();
+        crate::codec::json::parse(&format!(
+            r#"{{"episode_id":"e","embodiment_id":"{embodiment}","task":"task {embodiment}","length":{}{fps},"steps":[{}]}}"#,
+            steps.len(),
+            steps.join(",")
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn merged_bundle_takes_its_fields_from_the_steps_in_order() {
+        let merged = merge_lerobot_bundles(&[
+            bundle("late", Some(30), &[(5, 50), (1, 10)]),
+            bundle("early", None, &[(0, 0), (1, 10)]),
+        ]);
+        assert_eq!(merged.get("embodiment_id").and_then(|v| v.as_str()), Some("early"));
+        assert_eq!(merged.get("task").and_then(|v| v.as_str()), Some("task early"));
+        assert_eq!(merged.get("fps").and_then(|v| v.as_i64()), Some(30));
+        assert_eq!(merged.get("length").and_then(|v| v.as_i64()), Some(4));
+        let steps = merged.get("steps").and_then(|s| s.as_array()).unwrap();
+        let order: Vec<(i64, &str)> = steps
+            .iter()
+            .map(|s| {
+                (
+                    s.get("step_index").and_then(|v| v.as_i64()).unwrap(),
+                    s.get("from").and_then(|v| v.as_str()).unwrap(),
+                )
+            })
+            .collect();
+        // Equal steps are both kept, in shard order.
+        assert_eq!(order, [(0, "early"), (1, "late"), (1, "early"), (5, "late")]);
+        let flags = |key: &str| -> Vec<bool> {
+            steps.iter().map(|s| s.get(key).and_then(|v| v.as_bool()).unwrap()).collect()
+        };
+        assert_eq!(flags("is_first"), [true, false, false, false]);
+        assert_eq!(flags("is_last"), [false, false, false, true]);
     }
 }

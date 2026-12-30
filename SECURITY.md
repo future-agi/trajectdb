@@ -5,7 +5,7 @@
 | Version | Security Support |
 | --- | --- |
 | `1.14.x` | Supported |
-| `< 1.14.2` | End of life — upgrade to `1.14.x` |
+| `< 1.14.4` | End of life — upgrade to `1.14.x` |
 
 Security fixes target the current release line in [Cargo.toml](https://github.com/future-agi/trajectdb/blob/main/Cargo.toml) (1.14.x at this revision). Use the latest patch in that line. There is no published backport commitment for older lines.
 

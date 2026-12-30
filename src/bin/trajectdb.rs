@@ -294,7 +294,7 @@ fn usage_text() -> String {
            trajectdb audit-upgrade --legacy FILE --output FILE --expected-count N --expected-head HASH\n\
            trajectdb verify-compliance (--bundle FILE [--url URL] | --url URL) [--public-key FILE|JSON]\n\
                                  [--api-key KEY] [--fetch-attestation-key] [--json]\n\
-           trajectdb doctor      [--url URL | --data-dir DIR] [--api-key KEY] [--json]\n\
+           trajectdb doctor      [--url URL | --data-dir DIR] [--api-key KEY] [--json] [--downgrade-check]\n\
            trajectdb shell       [--url URL | --data-dir DIR] [--api-key KEY]\n\
                                  Interactive SQL + ATQL REPL (supports \\dt, \\d <table>, \\q)\n\
            trajectdb query       [--url URL | --data-dir DIR] [--api-key KEY] [--format table|json|tsv|csv]\n\
@@ -1651,6 +1651,7 @@ fn print_serve_usage() {
            --multi-raft-sni NAME                TLS SNI override for IP-addressed Multi-Raft peers\n\
            --raft-peer-token TOKEN              Shared secret for Multi-Raft peer RPC auth (env: TRAJECTDB_RAFT_PEER_TOKEN)\n\
            --multi-raft-allowed-peers CSV       Explicit allowed mTLS peer identities (CSV of <id>=<san_or_cn> or <san_or_cn>; env: TRAJECTDB_RAFT_ALLOWED_PEERS)\n\
+           --multi-raft-max-connections-per-address N  Open Multi-Raft connections from one IPv4 address or IPv6 /64 network before 503; at most 256 wait over all addresses; default 192 (env: TRAJECTDB_MULTI_RAFT_MAX_CONNECTIONS_PER_ADDRESS)\n\
            --tls-cert PEM --tls-key PEM         Server TLS 1.3 certificate & private key\n\
            --tls-client-ca PEM                  Optional client CA for mutual TLS (mTLS)\n\
            --api-keys-file PATH                 RBAC API keys file (env: TRAJECTDB_API_KEYS_FILE)\n\
@@ -2278,6 +2279,7 @@ fn simple_health_response(
         if let Some(ref mf) = h.extra_metrics_fn {
             prom.push_str(&mf());
         }
+        prom.push_str(&trajectdb::cluster::raft_net::admission_prometheus_metrics());
         (200, "OK", "text/plain; version=0.0.4", prom)
     } else {
         (
@@ -2837,45 +2839,276 @@ impl ClickHouseTcpHandler for OidcAwareClickHouseHandler {
 /// Default global concurrent PGwire frame allocation budget (64 MiB) across all coordinator sessions.
 const COORD_PGWIRE_MAX_CONCURRENT_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
-/// RAII reservation guard for coordinator PGwire frame allocations.
+/// Largest single read of a frame body, and the size up to which a refused frame is kept so its
+/// text can be checked for a role change.
+const PG_BODY_CHUNK_BYTES: usize = 16 * 1024;
+
+/// Memory that the frame bodies of all coordinator PGwire sessions may hold together. One tenant
+/// (or one actor without a tenant) may hold at most half of it.
+struct PgFrameMemoryBudget {
+    max_bytes: usize,
+    state: std::sync::Mutex<PgFrameMemoryState>,
+}
+
+#[derive(Default)]
+struct PgFrameMemoryState {
+    total: usize,
+    per_key: HashMap<String, usize>,
+}
+
+impl PgFrameMemoryBudget {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            state: std::sync::Mutex::new(PgFrameMemoryState::default()),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, PgFrameMemoryState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// RAII reservation guard for coordinator PGwire frame allocations. It starts at 0 bytes and grows
+/// with the bytes that arrive, so a declared length alone reserves nothing.
 struct PgFrameMemoryGuard {
-    budget: Arc<AtomicUsize>,
+    budget: Arc<PgFrameMemoryBudget>,
+    key: Option<String>,
     reserved: usize,
 }
 
 impl PgFrameMemoryGuard {
-    fn try_acquire(budget: &Arc<AtomicUsize>, bytes: usize, max_bytes: usize) -> Option<Self> {
-        if bytes > max_bytes {
-            return None;
+    /// `key` names who the bytes count against; `None` counts only against the total.
+    fn new(budget: &Arc<PgFrameMemoryBudget>, key: Option<String>) -> Self {
+        Self {
+            budget: Arc::clone(budget),
+            key,
+            reserved: 0,
         }
-        let mut cur = budget.load(Ordering::Acquire);
-        loop {
-            let next = cur.checked_add(bytes)?;
-            if next > max_bytes {
-                return None;
+    }
+
+    fn try_grow(&mut self, bytes: usize) -> bool {
+        let mut state = self.budget.state();
+        let total = state.total.saturating_add(bytes);
+        if total > self.budget.max_bytes {
+            return false;
+        }
+        if let Some(key) = &self.key {
+            let held = state.per_key.get(key).copied().unwrap_or(0);
+            let share = held.saturating_add(bytes);
+            if share > self.budget.max_bytes / 2 {
+                return false;
             }
-            match budget.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Some(Self {
-                        budget: Arc::clone(budget),
-                        reserved: bytes,
-                    });
-                }
-                Err(actual) => cur = actual,
+            state.per_key.insert(key.clone(), share);
+        }
+        state.total = total;
+        self.reserved += bytes;
+        true
+    }
+
+    fn release_all(&mut self) {
+        if self.reserved == 0 {
+            return;
+        }
+        let mut state = self.budget.state();
+        state.total = state.total.saturating_sub(self.reserved);
+        if let Some(key) = &self.key
+            && let Some(held) = state.per_key.get_mut(key)
+        {
+            *held = held.saturating_sub(self.reserved);
+            if *held == 0 {
+                state.per_key.remove(key);
             }
         }
+        self.reserved = 0;
     }
 }
 
 impl Drop for PgFrameMemoryGuard {
     fn drop(&mut self) {
-        self.budget.fetch_sub(self.reserved, Ordering::Release);
+        self.release_all();
     }
+}
+
+/// Whose share of the frame budget a session's frames count against. Every admin has the tenant
+/// label `*`, so an admin counts by actor; anonymous sessions all have the same actor, so they
+/// count only against the total.
+fn pg_frame_budget_key(principal: &AuthenticatedPrincipal) -> Option<String> {
+    if principal.auth_method == "anonymous" {
+        return None;
+    }
+    let has_tenant = !principal.tenant_scopes.is_empty() || principal.resolved_role.is_some();
+    Some(if !principal.is_admin && has_tenant {
+        format!("tenant:{}", principal.tenant_label())
+    } else {
+        format!("actor:{}", principal.actor)
+    })
+}
+
+/// Looks for the words ROLE and AUTHORIZATION, in any case, in text that arrives in pieces.
+#[derive(Default)]
+struct PgRoleWordScan {
+    word: Vec<u8>,
+    found: bool,
+}
+
+impl PgRoleWordScan {
+    const LONGEST: usize = "AUTHORIZATION".len();
+
+    fn feed(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            if b.is_ascii_alphabetic() {
+                // One byte past the longest word is enough to tell a longer word apart.
+                if self.word.len() <= Self::LONGEST {
+                    self.word.push(b.to_ascii_uppercase());
+                }
+            } else {
+                self.end_word();
+            }
+        }
+    }
+
+    fn end_word(&mut self) {
+        self.found |= self.word == b"ROLE" || self.word == b"AUTHORIZATION";
+        self.word.clear();
+    }
+
+    fn finish(mut self) -> bool {
+        self.end_word();
+        self.found
+    }
+}
+
+/// A frame body that did not fit the memory budget. It was read to its end and dropped.
+enum PgRefusedFrame {
+    /// At most [`PG_BODY_CHUNK_BYTES`] long: the whole text.
+    Small(Vec<u8>),
+    /// Longer: only whether it contained the word ROLE or AUTHORIZATION.
+    Large { names_role: bool },
+}
+
+enum PgReadBodyResult {
+    Complete(Vec<u8>),
+    OverBudget(PgRefusedFrame),
+    /// The peer closed, the deadline passed or the server stops: the rest of the frame is unread,
+    /// so the session must close.
+    Io,
+}
+
+/// Read a frame body of `len` bytes. Memory is reserved from `guard` only for bytes that arrived,
+/// before the buffer grows. When a reservation fails, the buffer and the whole reservation are
+/// released at once and the rest of the frame is read and discarded. The deadline and the stop
+/// flags are checked before every read, also while discarding.
+fn pg_read_body_reserved(
+    stream: &mut MaybeTlsStream,
+    len: usize,
+    guard: &mut PgFrameMemoryGuard,
+    stop_a: &AtomicBool,
+    stop_b: Option<&AtomicBool>,
+    deadline: Instant,
+) -> PgReadBodyResult {
+    let small = len <= PG_BODY_CHUNK_BYTES;
+    let mut body: Vec<u8> = Vec::new();
+    let mut chunk_buf = [0u8; PG_BODY_CHUNK_BYTES];
+    let mut discarding = false;
+    let mut role_words = PgRoleWordScan::default();
+    let mut received = 0usize;
+    while received < len {
+        if stop_a.load(Ordering::Acquire)
+            || stop_b.is_some_and(|b| b.load(Ordering::Acquire))
+            || Instant::now() >= deadline
+        {
+            return PgReadBodyResult::Io;
+        }
+        // A small frame is collected in the stack buffer, so its text survives a refusal without
+        // holding any memory outside the budget.
+        let at = if small { received } else { 0 };
+        let end = chunk_buf.len().min(at + (len - received));
+        let n = match stream.read(&mut chunk_buf[at..end]) {
+            Ok(0) => return PgReadBodyResult::Io,
+            Ok(n) => n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return PgReadBodyResult::Io,
+        };
+        received += n;
+        let chunk = &chunk_buf[at..at + n];
+        if !discarding && received > body.capacity() {
+            let target = body
+                .capacity()
+                .saturating_mul(2)
+                .max(PG_BODY_CHUNK_BYTES)
+                .max(received)
+                .min(len);
+            if guard.try_grow(target - body.capacity()) {
+                body.reserve_exact(target - body.len());
+            } else {
+                role_words.feed(&body);
+                body = Vec::new();
+                guard.release_all();
+                discarding = true;
+            }
+        }
+        if !discarding {
+            body.extend_from_slice(chunk);
+        } else if !small {
+            role_words.feed(chunk);
+        }
+    }
+    if !discarding {
+        PgReadBodyResult::Complete(body)
+    } else if small {
+        PgReadBodyResult::OverBudget(PgRefusedFrame::Small(chunk_buf[..len].to_vec()))
+    } else {
+        PgReadBodyResult::OverBudget(PgRefusedFrame::Large {
+            names_role: role_words.finish(),
+        })
+    }
+}
+
+/// Read a startup or password body. `None` closes the connection: with `53200` when the frame
+/// budget is full, otherwise without a message, because the client left or the server stops.
+fn pg_read_login_body(
+    stream: &mut MaybeTlsStream,
+    len: usize,
+    guard: &mut PgFrameMemoryGuard,
+    shutdown: &AtomicBool,
+    draining: &AtomicBool,
+    deadline: Instant,
+) -> Option<Vec<u8>> {
+    match pg_read_body_reserved(stream, len, guard, shutdown, Some(draining), deadline) {
+        PgReadBodyResult::Complete(body) => Some(body),
+        PgReadBodyResult::OverBudget(_) => {
+            pg_write_error_and_close(stream, "53200", PG_FRAME_BUDGET_MSG);
+            None
+        }
+        PgReadBodyResult::Io => None,
+    }
+}
+
+const PG_FRAME_BUDGET_MSG: &str = "coordinator PGwire frame memory budget exceeded";
+
+/// Whether a refused Simple Query is one that locks the session, as it would have if it had run.
+fn pg_refused_query_locks_session(text: &[u8]) -> bool {
+    use trajectdb::server::pgwire::{
+        classify_coordinator_driver_setting, CoordinatorDriverSettingOutcome,
+    };
+    let text = String::from_utf8_lossy(text);
+    matches!(
+        classify_coordinator_driver_setting(text.trim_end_matches('\0').trim()),
+        Some(CoordinatorDriverSettingOutcome::Refuse {
+            lock_session: true,
+            ..
+        })
+    )
 }
 
 fn pg_read_exact_poll(
@@ -3030,8 +3263,7 @@ fn handle_coordinator_pg_session(
     require_password: bool,
     draining: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
-    frame_mem_bytes: Arc<AtomicUsize>,
-    max_frame_mem_bytes: usize,
+    frame_mem_budget: Arc<PgFrameMemoryBudget>,
 ) {
     let _ = raw_stream.set_nonblocking(false);
     // Use short read timeout so startup and idle loops promptly observe `shutdown`/`draining`.
@@ -3112,28 +3344,17 @@ fn handle_coordinator_pg_session(
             return;
         }
         let body_len = len - 8;
-        let Some(_startup_guard) =
-            PgFrameMemoryGuard::try_acquire(&frame_mem_bytes, body_len, max_frame_mem_bytes)
-        else {
-            pg_write_error_and_close(
-                &mut stream,
-                "53200",
-                "coordinator PGwire frame memory budget exceeded",
-            );
+        let mut startup_guard = PgFrameMemoryGuard::new(&frame_mem_budget, None);
+        let Some(body) = pg_read_login_body(
+            &mut stream,
+            body_len,
+            &mut startup_guard,
+            &shutdown,
+            &draining,
+            startup_deadline,
+        ) else {
             return;
         };
-        let mut body = vec![0u8; body_len];
-        if pg_read_exact_poll(
-            &mut stream,
-            &mut body,
-            &shutdown,
-            Some(&draining),
-            startup_deadline,
-        )
-        .is_err()
-        {
-            return;
-        }
         let parts: Vec<&[u8]> = body.split(|&b| b == 0).collect();
         let mut idx = 0usize;
         while idx + 1 < parts.len() && !parts[idx].is_empty() {
@@ -3190,28 +3411,17 @@ fn handle_coordinator_pg_session(
                 return;
             }
             let pw_len = plen - 4;
-            let Some(_pw_guard) =
-                PgFrameMemoryGuard::try_acquire(&frame_mem_bytes, pw_len, max_frame_mem_bytes)
-            else {
-                pg_write_error_and_close(
-                    &mut stream,
-                    "53200",
-                    "coordinator PGwire frame memory budget exceeded",
-                );
+            let mut pw_guard = PgFrameMemoryGuard::new(&frame_mem_budget, None);
+            let Some(pbuf) = pg_read_login_body(
+                &mut stream,
+                pw_len,
+                &mut pw_guard,
+                &shutdown,
+                &draining,
+                auth_deadline,
+            ) else {
                 return;
             };
-            let mut pbuf = vec![0u8; pw_len];
-            if pg_read_exact_poll(
-                &mut stream,
-                &mut pbuf,
-                &shutdown,
-                Some(&draining),
-                auth_deadline,
-            )
-            .is_err()
-            {
-                return;
-            }
             let pw = String::from_utf8_lossy(&pbuf)
                 .trim_end_matches('\0')
                 .to_string();
@@ -3314,28 +3524,40 @@ fn handle_coordinator_pg_session(
             break;
         }
         let payload_len = mlen - 4;
-        let Some(_frame_guard) =
-            PgFrameMemoryGuard::try_acquire(&frame_mem_bytes, payload_len, max_frame_mem_bytes)
-        else {
-            pg_write_error_and_close(
-                &mut stream,
-                "53200",
-                "coordinator PGwire frame memory budget exceeded",
-            );
-            break;
-        };
-        let mut payload = vec![0u8; payload_len];
-        if pg_read_exact_poll(
+        let mut frame_guard =
+            PgFrameMemoryGuard::new(&frame_mem_budget, pg_frame_budget_key(&principal));
+        let payload = match pg_read_body_reserved(
             &mut stream,
-            &mut payload,
+            payload_len,
+            &mut frame_guard,
             &shutdown,
             Some(&draining),
             frame_deadline,
-        )
-        .is_err()
-        {
-            break;
-        }
+        ) {
+            PgReadBodyResult::Complete(body) => body,
+            PgReadBodyResult::Io => break,
+            // The text of a long frame is gone. If it may have changed the role, the session must
+            // not go on under the login role.
+            PgReadBodyResult::OverBudget(PgRefusedFrame::Large { names_role: true }) => {
+                pg_write_error_and_close(&mut stream, "53200", PG_FRAME_BUDGET_MSG);
+                break;
+            }
+            PgReadBodyResult::OverBudget(refused) => {
+                if let PgRefusedFrame::Small(text) = &refused
+                    && tag[0] == b'Q'
+                    && pg_refused_query_locks_session(text)
+                {
+                    session_role_locked = true;
+                }
+                if pg_write_error(&mut stream, "53200", PG_FRAME_BUDGET_MSG).is_err()
+                    || pg_write_msg(&mut stream, b'Z', b"I").is_err()
+                    || stream.flush().is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+        };
         match tag[0] {
             b'X' => break,
             b'Q' => {
@@ -3526,12 +3748,12 @@ fn spawn_coordinator_pgwire_server_with_fd_budget(
     let shutdown = Arc::new(AtomicBool::new(false));
     let accept_stopped = Arc::new(AtomicBool::new(false));
     let active_conns = Arc::new(AtomicUsize::new(0));
-    let frame_mem_bytes = Arc::new(AtomicUsize::new(0));
+    let frame_mem_budget = Arc::new(PgFrameMemoryBudget::new(max_frame_mem_bytes));
     let d_bg = draining.clone();
     let s_bg = shutdown.clone();
     let a_bg = accept_stopped.clone();
     let c_bg = active_conns.clone();
-    let m_bg = frame_mem_bytes.clone();
+    let m_bg = frame_mem_budget.clone();
     let cap = max_conns.max(1);
     let join = thread::Builder::new()
         .name("trajectdb-coord-pgwire".into())
@@ -3600,7 +3822,6 @@ fn spawn_coordinator_pgwire_server_with_fd_budget(
                                     dr_w,
                                     sh_w,
                                     mem_w,
-                                    max_frame_mem_bytes,
                                 );
                                 cc.fetch_sub(1, Ordering::AcqRel);
                             });
@@ -3798,6 +4019,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             "--multi-raft-sni",
             "--multi-raft-heartbeat-ms",
             "--multi-raft-election-timeout-ms",
+            "--multi-raft-max-connections-per-address",
             "--raft-peer-token",
             "--multi-raft-allowed-peers",
             "--cors-allowed-origins",
@@ -4675,6 +4897,17 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         }
         if let Some(et) = mr_et_ms {
             mcfg.election_timeout_ms = et;
+        }
+        if let Some(raw) = parsed.val_or_env(
+            "--multi-raft-max-connections-per-address",
+            "TRAJECTDB_MULTI_RAFT_MAX_CONNECTIONS_PER_ADDRESS",
+        ) {
+            mcfg.max_connections_per_address =
+                raw.trim().parse::<usize>().ok().filter(|&n| n > 0).ok_or_else(|| {
+                    DbError::InvalidArgument(format!(
+                        "invalid --multi-raft-max-connections-per-address '{raw}' (expected a positive integer)"
+                    ))
+                })?;
         }
         // Printed before the listener starts, so the warning is on stderr by the time the
         // listener answers.
@@ -9276,12 +9509,14 @@ fn cmd_doctor(args: &[String]) -> Result<()> {
             "--client-key",
             "--timeout-secs",
         ],
-        &["--json", "--help", "-h"],
+        &["--json", "--downgrade-check", "--help", "-h"],
     )?;
     if parsed.bools.contains("--help") || parsed.bools.contains("-h") {
         println!(
             "USAGE:\n\
-               trajectdb doctor [--url <URL> | --data-dir <DIR>] [--api-key <KEY>] [--json]"
+               trajectdb doctor [--url <URL> | --data-dir <DIR>] [--api-key <KEY>] [--json] [--downgrade-check]\n\n\
+             --downgrade-check exits with an error while this node has a materialized view that must be\n\
+             rebuilt before a return to an earlier release. Run it against every replica."
         );
         return Ok(());
     }
@@ -9358,6 +9593,7 @@ fn cmd_doctor(args: &[String]) -> Result<()> {
         println!("Applied migrations: {migs}");
         println!("Integrity checks:   {}", if all_checks { "ALL PASSED" } else { "FAILED" });
         println!("Disk usage:         {disk} bytes");
+        println!("{}", doctor_damaged_views_line(&report));
         for line in doctor_legacy_restore_lines(&report) {
             println!("{line}");
         }
@@ -9368,7 +9604,47 @@ fn cmd_doctor(args: &[String]) -> Result<()> {
             "doctor reported unhealthy storage integrity checks".into(),
         ));
     }
+    if parsed.bools.contains("--downgrade-check") {
+        doctor_downgrade_check(&report)?;
+    }
     Ok(())
+}
+
+/// Refuse a return to an earlier release while the node that wrote `report` has a view that such
+/// a release would leave behind or read differently from the other replicas.
+fn doctor_downgrade_check(report: &JsonValue) -> Result<()> {
+    if report.get("shards_checked").is_some() {
+        return Err(DbError::InvalidArgument(
+            "--downgrade-check needs the report of one node, and this one comes from a coordinator; run it with --url of every replica of every shard".into(),
+        ));
+    }
+    let names: Option<Vec<String>> = report
+        .get("damaged_materialized_views")
+        .and_then(JsonValue::as_array)
+        .and_then(|names| names.iter().map(|n| n.as_str().map(str::to_string)).collect());
+    match names {
+        None => Err(DbError::InvalidArgument(
+            "--downgrade-check: this server does not report damaged materialized views".into(),
+        )),
+        Some(names) if !names.is_empty() => Err(DbError::InvalidArgument(format!(
+            "--downgrade-check failed: {}",
+            trajectdb::storage::materialized_views::damaged_views_message(&names)
+        ))),
+        Some(_) => Ok(()),
+    }
+}
+
+/// The `doctor` text line for damaged views.
+fn doctor_damaged_views_line(report: &JsonValue) -> String {
+    let names = report.get("damaged_materialized_views").and_then(JsonValue::as_array);
+    match names {
+        None => "Damaged views:      not reported by this server".to_string(),
+        Some(names) => {
+            let names: Vec<&str> = names.iter().filter_map(JsonValue::as_str).collect();
+            let list = if names.is_empty() { "none".to_string() } else { names.join(", ") };
+            format!("Damaged views:      {list}")
+        }
+    }
 }
 
 /// The `doctor` text lines for legacy restore directories. A server from an earlier release
@@ -13388,6 +13664,32 @@ mod tests {
         assert_eq!((cfg.max_queue_depth, cfg.max_connections), (Some(512), Some(2048)));
     }
 
+    #[test]
+    fn doctor_downgrade_check_passes_only_a_node_without_damaged_views() {
+        let check = |report: &str| {
+            let report = json::parse(report).unwrap();
+            (doctor_downgrade_check(&report), doctor_damaged_views_line(&report))
+        };
+        let (clean, line) = check(r#"{"damaged_materialized_views":[]}"#);
+        clean.unwrap();
+        assert_eq!(line, "Damaged views:      none");
+        let (damaged, line) = check(r#"{"damaged_materialized_views":["a","b"]}"#);
+        let err = damaged.unwrap_err().to_string();
+        for name in ["a", "b"] {
+            let rebuild = format!("CREATE OR REPLACE MATERIALIZED VIEW {name} ... POPULATE");
+            assert!(err.contains(&rebuild), "{err}");
+        }
+        assert_eq!(line, "Damaged views:      a, b");
+        // Neither an unknown state nor the first shard behind a coordinator is a clean result.
+        for report in [
+            "{}",
+            r#"{"damaged_materialized_views":null}"#,
+            r#"{"damaged_materialized_views":[],"shards_checked":3}"#,
+        ] {
+            assert!(check(report).0.is_err(), "{report}");
+        }
+    }
+
     /// `doctor --url` against a server from an earlier release, whose report has no
     /// `legacy_restore_siblings` field, prints no count instead of a definite zero.
     #[test]
@@ -14544,6 +14846,334 @@ mod tests {
         let mut payload = vec![0u8; len.saturating_sub(4)];
         stream.read_exact(&mut payload)?;
         Ok((hdr[0], payload))
+    }
+
+    /// Two keys without admin rights that belong to different tenants, or two admins with
+    /// different actors.
+    struct TwoTenantPgHandler {
+        admins: bool,
+    }
+
+    impl ClickHouseTcpHandler for TwoTenantPgHandler {
+        fn authenticate(
+            &self,
+            credential: Option<&str>,
+        ) -> std::result::Result<AuthenticatedPrincipal, HttpAuthFailure> {
+            let name = match credential {
+                Some("key-a") => "a",
+                Some("key-b") => "b",
+                _ => return Err(HttpAuthFailure::Unauthorized("bad credentials".into())),
+            };
+            Ok(AuthenticatedPrincipal {
+                actor: format!("api_key:{name}"),
+                resolved_role: (!self.admins).then(|| format!("tenant_{name}")),
+                is_admin: self.admins,
+                is_superuser: false,
+                can_write: false,
+                unscoped_single_tenant: false,
+                tenant_scopes: Vec::new(),
+                auth_method: "api_key",
+                forwarding_credential: None,
+            })
+        }
+
+        fn execute_query(
+            &self,
+            _sql: &str,
+            _principal: &AuthenticatedPrincipal,
+        ) -> Result<QueryResult> {
+            Ok(QueryResult {
+                columns: vec!["ok".into()],
+                rows: vec![vec![JsonValue::Int(1)]],
+                elapsed_ms: 0.0,
+                segments_scanned: 0,
+                segments_pruned: 0,
+                text_output: None,
+                extra_json: None,
+            })
+        }
+
+        fn describe_insert_target(
+            &self,
+            _table: &str,
+            _requested_cols: &[String],
+            _principal: &AuthenticatedPrincipal,
+        ) -> Result<Vec<(String, ChType)>> {
+            Ok(Vec::new())
+        }
+
+        fn execute_insert(
+            &self,
+            _table: &str,
+            _rows: Vec<JsonValue>,
+            _principal: &AuthenticatedPrincipal,
+        ) -> Result<usize> {
+            Ok(0)
+        }
+    }
+
+    fn mock_pg_server(
+        key: Option<&str>,
+        budget: usize,
+    ) -> (CoordinatorPgWireHandle, Arc<AtomicUsize>) {
+        let queries_run = Arc::new(AtomicUsize::new(0));
+        let handler = Arc::new(MockPgHandler {
+            expected_key: key.map(str::to_string),
+            query_delay: Duration::ZERO,
+            queries_run: Arc::clone(&queries_run),
+        });
+        let handle = spawn_coordinator_pgwire_server_with_budget(
+            "127.0.0.1:0",
+            handler,
+            None,
+            16,
+            false,
+            budget,
+        )
+        .unwrap();
+        (handle, queries_run)
+    }
+
+    fn pg_login(addr: &str, user: &str, password: Option<&str>) -> TcpStream {
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        pg_send_startup(&mut c, user);
+        loop {
+            let (tag, payload) = pg_read_frame(&mut c).unwrap();
+            assert_ne!(tag, b'E', "{}", String::from_utf8_lossy(&payload));
+            if tag == b'R' && payload == 3u32.to_be_bytes() {
+                let pw = format!("{}\0", password.expect("a password"));
+                c.write_all(b"p").unwrap();
+                c.write_all(&((pw.len() + 4) as u32).to_be_bytes()).unwrap();
+                c.write_all(pw.as_bytes()).unwrap();
+            }
+            if tag == b'Z' {
+                return c;
+            }
+        }
+    }
+
+    /// The tags of the answer to `sql`, and the text of its error, if any.
+    fn pg_answer(c: &mut TcpStream, sql: &str) -> (String, String) {
+        let frames = pg_simple_query(c, sql);
+        let tags = frames.iter().map(|(t, _)| *t as char).collect();
+        let error = frames
+            .iter()
+            .find(|(t, _)| *t == b'E')
+            .map(|(_, p)| String::from_utf8_lossy(p).into_owned())
+            .unwrap_or_default();
+        (tags, error)
+    }
+
+    #[test]
+    fn coordinator_pgwire_declared_length_reserves_nothing_until_bytes_arrive() {
+        let (handle, _) = mock_pg_server(None, 64 * 1024 * 1024);
+        let mut fifth = pg_login(&handle.addr, "fifth", None);
+        let _idle: Vec<TcpStream> = (0..4)
+            .map(|i| {
+                let mut c = pg_login(&handle.addr, &format!("idle_{i}"), None);
+                c.write_all(&[b'Q', 0x01, 0, 0, 0]).unwrap();
+                c
+            })
+            .collect();
+        thread::sleep(Duration::from_millis(300));
+        let sql = "SELECT count(*) FROM spans";
+        assert_eq!(pg_answer(&mut fifth, sql).0, "TDCZ");
+        let mut sixth = pg_login(&handle.addr, "tenant_b_reader", None);
+        assert_eq!(pg_answer(&mut sixth, sql).0, "TDCZ");
+        handle.stop();
+    }
+
+    #[test]
+    fn coordinator_pgwire_over_budget_frame_keeps_the_session() {
+        let (handle, queries_run) = mock_pg_server(Some("secret-pg-key"), 256);
+        let mut c = pg_login(&handle.addr, "u", Some("secret-pg-key"));
+        let (tags, error) = pg_answer(&mut c, &format!("SELECT '{}'", "x".repeat(500)));
+        assert_eq!(tags, "EZ");
+        assert!(error.contains("C53200"), "{error}");
+        assert_eq!(pg_answer(&mut c, "SELECT 1").0, "TDCZ");
+
+        let mut c = pg_login(&handle.addr, "u", Some("secret-pg-key"));
+        let before = queries_run.load(Ordering::Acquire);
+        let (tags, error) = pg_answer(&mut c, &format!("{:<509}", "SET ROLE analyst"));
+        assert_eq!(tags, "EZ");
+        assert!(error.contains("C53200"), "{error}");
+        let (tags, error) = pg_answer(&mut c, "SELECT 1");
+        assert_eq!(tags, "EZ");
+        assert!(error.contains("C42501"), "the refused role change must lock: {error}");
+        assert_eq!(queries_run.load(Ordering::Acquire), before);
+
+        // A long frame is not kept: one that names a role closes the session, another does not.
+        let mut c = pg_login(&handle.addr, "u", Some("secret-pg-key"));
+        let (tags, _) = pg_answer(&mut c, &format!("SELECT '{} enrolement roles'", "x".repeat(40_000)));
+        assert_eq!(tags, "EZ");
+        assert_eq!(pg_answer(&mut c, "SELECT 1").0, "TDCZ");
+        let sql = format!("/* {} */ SET rOlE analyst\0", "x".repeat(40_000));
+        c.write_all(b"Q").unwrap();
+        c.write_all(&((sql.len() + 4) as u32).to_be_bytes()).unwrap();
+        c.write_all(sql.as_bytes()).unwrap();
+        let (tag, payload) = pg_read_frame(&mut c).unwrap();
+        assert_eq!(tag, b'E');
+        assert!(String::from_utf8_lossy(&payload).contains("C53200"));
+        assert!(pg_read_frame(&mut c).is_err(), "the session must close");
+        handle.stop();
+    }
+
+    #[test]
+    fn coordinator_pgwire_one_tenant_cannot_fill_the_frame_budget() {
+        for admins in [false, true] {
+            let handle = spawn_coordinator_pgwire_server_with_budget(
+                "127.0.0.1:0",
+                Arc::new(TwoTenantPgHandler { admins }),
+                None,
+                16,
+                true,
+                1 << 20,
+            )
+            .unwrap();
+            let _busy: Vec<TcpStream> = (0..2)
+                .map(|_| {
+                    let mut c = pg_login(&handle.addr, "a", Some("key-a"));
+                    c.write_all(b"Q").unwrap();
+                    c.write_all(&520_000u32.to_be_bytes()).unwrap();
+                    c.write_all(&vec![b' '; 500_000]).unwrap();
+                    c
+                })
+                .collect();
+            thread::sleep(Duration::from_millis(300));
+            let mut b = pg_login(&handle.addr, "b", Some("key-b"));
+            let (tags, error) = pg_answer(&mut b, &format!("SELECT 1{}", " ".repeat(199_987)));
+            assert_eq!(tags, "TDCZ", "admins={admins}: {error}");
+            handle.stop();
+        }
+    }
+
+    /// Send `parts` to a body reader with a `len`-byte frame; returns what it read and the bytes
+    /// the budget holds afterwards, while the guard is still alive.
+    fn read_parts(
+        budget: &Arc<PgFrameMemoryBudget>,
+        len: usize,
+        parts: Vec<Vec<u8>>,
+        pause: Duration,
+        deadline: Duration,
+    ) -> (PgReadBodyResult, usize, Duration) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sender = thread::spawn(move || {
+            let mut c = TcpStream::connect(addr).unwrap();
+            for part in parts {
+                if c.write_all(&part).is_err() {
+                    break;
+                }
+                thread::sleep(pause);
+            }
+            c
+        });
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let mut stream = MaybeTlsStream::Plain(tcp);
+        let mut guard = PgFrameMemoryGuard::new(budget, Some("tenant:t".into()));
+        let begun = Instant::now();
+        let stop = AtomicBool::new(false);
+        let result =
+            pg_read_body_reserved(&mut stream, len, &mut guard, &stop, None, begun + deadline);
+        let took = begun.elapsed();
+        let held = budget.state().total;
+        drop(guard);
+        let state = budget.state();
+        assert_eq!((state.total, state.per_key.len()), (0, 0));
+        drop(state);
+        drop(stream);
+        let _ = sender.join();
+        (result, held, took)
+    }
+
+    /// The buffer never grows past what was reserved, however the bytes arrive.
+    #[test]
+    fn pg_frame_reservation_covers_the_buffer_exactly() {
+        let budget = Arc::new(PgFrameMemoryBudget::new(1 << 20));
+        for split in [1usize, 100, 3_616, 16_383, 16_384, 19_999] {
+            let frame: Vec<u8> = (0..20_000).map(|i| (i % 251) as u8).collect();
+            let parts = vec![frame[..split].to_vec(), frame[split..].to_vec()];
+            let (result, held, _) =
+                read_parts(&budget, 20_000, parts, Duration::from_millis(60), Duration::from_secs(10));
+            let PgReadBodyResult::Complete(body) = result else {
+                panic!("split {split}: not complete");
+            };
+            assert_eq!(body, frame, "split {split}");
+            assert_eq!(body.capacity(), held, "split {split}");
+            assert_eq!(held, 20_000, "split {split}");
+        }
+    }
+
+    /// A long frame that no longer fits gives back its memory at once, not after the rest of it
+    /// has arrived, and a client that keeps sending single bytes cannot outlive the deadline.
+    #[test]
+    fn pg_refused_frame_releases_memory_at_once_and_keeps_its_deadline() {
+        let budget = Arc::new(PgFrameMemoryBudget::new(100_000));
+        let mut parts = vec![vec![b'x'; 60_000]];
+        parts.extend(std::iter::repeat_n(vec![b'x'], 400));
+        let watched = Arc::clone(&budget);
+        let peak_then_free = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut seen_reserved = false;
+            while Instant::now() < deadline {
+                let total = watched.state().total;
+                seen_reserved |= total > 0;
+                if seen_reserved && total == 0 {
+                    return Some(Instant::now());
+                }
+                thread::yield_now();
+            }
+            None
+        });
+        let begun = Instant::now();
+        let (result, _, took) = read_parts(
+            &budget,
+            1_000_000,
+            parts,
+            Duration::from_millis(10),
+            Duration::from_millis(1_500),
+        );
+        assert!(matches!(result, PgReadBodyResult::Io));
+        assert!(took >= Duration::from_millis(1_500) && took < Duration::from_secs(3), "{took:?}");
+        let freed_at = peak_then_free.join().unwrap().expect("the memory was never released");
+        assert!(freed_at - begun < Duration::from_millis(1_000), "{:?}", freed_at - begun);
+    }
+
+    #[test]
+    fn pg_role_words_are_found_across_reads() {
+        let scan = |parts: &[&str]| {
+            let mut s = PgRoleWordScan::default();
+            for part in parts {
+                s.feed(part.as_bytes());
+            }
+            s.finish()
+        };
+        assert!(scan(&["SET ro", "LE x"]));
+        assert!(scan(&["set session author", "ization", " x"]));
+        assert!(scan(&["reset role"]));
+        assert!(!scan(&["SELECT roles, enrole, authorizations"]));
+        assert!(!scan(&["xauthorization"]));
+    }
+
+    /// Everything a session may be charged for: tenant, admin actor, or nobody.
+    #[test]
+    fn pg_frame_budget_key_separates_tenants_admins_and_anonymous_sessions() {
+        let tenant = |key: &str, admins: bool| {
+            TwoTenantPgHandler { admins }.authenticate(Some(key)).ok().unwrap()
+        };
+        assert_ne!(
+            pg_frame_budget_key(&tenant("key-a", false)),
+            pg_frame_budget_key(&tenant("key-b", false))
+        );
+        assert_eq!(
+            pg_frame_budget_key(&tenant("key-a", true)).as_deref(),
+            Some("actor:api_key:a")
+        );
+        let mut anonymous = tenant("key-a", true);
+        anonymous.auth_method = "anonymous";
+        assert_eq!(pg_frame_budget_key(&anonymous), None);
     }
 
     mod oidc_sessions {

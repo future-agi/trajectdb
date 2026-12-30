@@ -470,17 +470,19 @@ impl DecodedU64Col {
     }
 
     /// Direct RLE / BP128 / SIMD unmasked `SUM` (`O(runs)` multiply-accumulate on RLE!).
-    pub fn sum_unmasked(&self) -> u64 {
+    ///
+    /// The sum is exact: a column of large values passes `u64::MAX` after a few rows.
+    pub fn sum_unmasked(&self) -> u128 {
         match self {
             DecodedU64Col::Dense(v) => crate::query::simd::simd_sum_u64(v),
-            DecodedU64Col::Bp128(c) => c.agg_masked(None).1 as u64,
+            DecodedU64Col::Bp128(c) => c.agg_masked(None).1,
             DecodedU64Col::Rle { vals, run_ends, .. } => {
-                let mut total = 0u64;
+                let mut total = 0u128;
                 let mut start = 0usize;
                 for (&val, &end_u32) in vals.iter().zip(run_ends.iter()) {
                     let end = end_u32 as usize;
                     let rlen = (end - start) as u64;
-                    total = total.wrapping_add(val.wrapping_mul(rlen));
+                    total += u128::from(val) * u128::from(rlen);
                     start = end;
                 }
                 total
@@ -489,17 +491,17 @@ impl DecodedU64Col {
     }
 
     /// Direct RLE / BP128 / SIMD unmasked `(sum, min, max, count)` in `O(runs)`!
-    pub fn agg_unmasked(&self) -> (u64, u64, u64, u64) {
+    pub fn agg_unmasked(&self) -> (u128, u64, u64, u64) {
         match self {
             DecodedU64Col::Dense(v) => {
                 if v.is_empty() {
                     return (0, u64::MAX, 0, 0);
                 }
-                let mut sum = 0u64;
+                let mut sum = 0u128;
                 let mut mn = u64::MAX;
                 let mut mx = 0u64;
                 for &x in v {
-                    sum = sum.wrapping_add(x);
+                    sum += u128::from(x);
                     if x < mn {
                         mn = x;
                     }
@@ -511,13 +513,13 @@ impl DecodedU64Col {
             }
             DecodedU64Col::Bp128(c) => {
                 let (cnt, sum, mn, mx) = c.agg_masked(None);
-                (sum as u64, mn, mx, cnt)
+                (sum, mn, mx, cnt)
             }
             DecodedU64Col::Rle { vals, run_ends, len } => {
                 if *len == 0 {
                     return (0, u64::MAX, 0, 0);
                 }
-                let mut sum = 0u64;
+                let mut sum = 0u128;
                 let mut mn = u64::MAX;
                 let mut mx = 0u64;
                 let mut start = 0usize;
@@ -525,7 +527,7 @@ impl DecodedU64Col {
                     let end = end_u32 as usize;
                     let rlen = (end - start) as u64;
                     if rlen > 0 {
-                        sum = sum.wrapping_add(val.wrapping_mul(rlen));
+                        sum += u128::from(val) * u128::from(rlen);
                         if val < mn {
                             mn = val;
                         }
@@ -542,15 +544,15 @@ impl DecodedU64Col {
 
     /// Direct RLE / BP128 / SIMD masked `(sum, min, max, count)` — evaluates `popcnt_bitmask_range` ONCE
     /// per run on RLE columns instead of touching individual rows!
-    pub fn agg_masked(&self, mask: &[u64]) -> (u64, u64, u64, u64) {
+    pub fn agg_masked(&self, mask: &[u64]) -> (u128, u64, u64, u64) {
         match self {
             DecodedU64Col::Dense(v) => crate::query::simd::simd_agg_u64_masked(v, mask),
             DecodedU64Col::Bp128(c) => {
                 let (cnt, sum, mn, mx) = c.agg_masked(Some(mask));
-                (sum as u64, mn, mx, cnt)
+                (sum, mn, mx, cnt)
             }
             DecodedU64Col::Rle { vals, run_ends, .. } => {
-                let mut sum = 0u64;
+                let mut sum = 0u128;
                 let mut mn = u64::MAX;
                 let mut mx = 0u64;
                 let mut cnt = 0u64;
@@ -559,7 +561,7 @@ impl DecodedU64Col {
                     let end = end_u32 as usize;
                     let hits = popcnt_bitmask_range(mask, start, end);
                     if hits > 0 {
-                        sum = sum.wrapping_add(val.wrapping_mul(hits));
+                        sum += u128::from(val) * u128::from(hits);
                         if val < mn {
                             mn = val;
                         }
@@ -7032,7 +7034,7 @@ mod tests {
         assert_eq!(cnt, 151);
         assert_eq!(mn, ts[200]);
         assert_eq!(mx, ts[350]);
-        assert_eq!(sum, ts[200..=350].iter().fold(0u64, |a, &b| a.wrapping_add(b)));
+        assert_eq!(sum, ts[200..=350].iter().map(|&b| u128::from(b)).sum::<u128>());
         // Lazy Index<usize> compatibility
         assert_eq!(dec[200], ts[200]);
 

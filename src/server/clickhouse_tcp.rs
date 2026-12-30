@@ -460,6 +460,7 @@ impl ClickHouseTcpHandler for LocalDbClickHouseHandler {
             ));
         }
         let _audit = crate::engine::audit::AuditRequest::enter(principal);
+        let _prepared_session = self.db.prepared_session(session_id);
         self.db.query_in_clickhouse_database_with_mode(
             sql,
             principal.resolved_role.as_deref(),
@@ -502,6 +503,7 @@ impl ClickHouseTcpHandler for LocalDbClickHouseHandler {
             ));
         }
         let _audit = crate::engine::audit::AuditRequest::enter(principal);
+        let _prepared_session = self.db.prepared_session(session_id);
         self.db.query_in_clickhouse_database_cancellable_with_mode(
             sql,
             principal.resolved_role.as_deref(),
@@ -576,6 +578,7 @@ impl ClickHouseTcpHandler for LocalDbClickHouseHandler {
     }
 
     fn on_session_close(&self, session_id: &str) {
+        self.db.close_prepared_session(session_id);
         if self.db.in_transaction_in(session_id) {
             let _ = self.db.rollback_tx_in(session_id);
         }
@@ -4154,6 +4157,15 @@ fn overlay_builtin_extension_type_hints(
         return;
     }
     for (idx, col_name) in columns.iter().enumerate() {
+        if let Some((prefix, rest)) = col_name.split_once('.')
+            && (rest.contains('.')
+                || matches!(
+                    prefix.to_ascii_lowercase().as_str(),
+                    "attributes" | "attrs_string" | "attrs_number" | "attrs_bool" | "metadata" | "payload"
+                ))
+        {
+            continue;
+        }
         let bare = col_name.rsplit('.').next().unwrap_or(col_name);
         if let Some(ext) = exts.iter().find(|e| e.name.eq_ignore_ascii_case(bare))
             && let Some(slot) = types.get_mut(idx)

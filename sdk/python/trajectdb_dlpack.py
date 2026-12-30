@@ -2593,30 +2593,36 @@ def _drain_shm_ring_snapshot(
     verify_crc: bool,
     max_drain_bytes: Optional[int] = DEFAULT_MAX_RING_DRAIN_BYTES,
     allow_oversized_single: bool = False,
-) -> List[bytes]:
+) -> Tuple[List[bytes], str]:
     """Drain a shared-memory ring into aligned `TDBDL1` frame chunks with a strict byte cap.
 
     Projected frame sizes are checked before popping each slot so an unread batch that
     would exceed `max_drain_bytes` remains unretired in the ring. If waiting times out
     after at least one batch has already been drained, returns the drained batches.
+
+    Returns the chunks and why the drain stopped: `"eof"`, `"timeout"` or `"cap"`.
     """
     if max_drain_bytes is not None and max_drain_bytes <= 0:
         raise ValueError(f"max_drain_bytes must be > 0 or None, got {max_drain_bytes}")
     chunks: List[bytes] = []
     total_bytes = 0
+    stopped_by = "eof"
     with ShmRingReader(ring_path, verify_crc=verify_crc) as reader:
+        initial_read_seq = reader.stats().read_seq
         while True:
             if max_drain_bytes is not None:
                 try:
                     projected = reader.peek_next_encoded_size(timeout_s=timeout_s)
                 except TimeoutError:
                     if chunks:
+                        stopped_by = "timeout"
                         break
                     raise
                 if projected is None:
                     break
                 if total_bytes + projected > max_drain_bytes:
                     if chunks:
+                        stopped_by = "cap"
                         break
                     if not allow_oversized_single:
                         raise ValueError(
@@ -2626,6 +2632,7 @@ def _drain_shm_ring_snapshot(
                 batch = reader.pop_batch(timeout_s=timeout_s)
             except TimeoutError:
                 if chunks:
+                    stopped_by = "timeout"
                     break
                 raise
             if batch is None:
@@ -2634,7 +2641,18 @@ def _drain_shm_ring_snapshot(
                 frame = _snapshot_shm_batch_to_tdbdl1(batch)
             chunks.append(frame)
             total_bytes += len(frame)
-    return chunks
+        if not chunks and initial_read_seq > 0:
+            raise ValueError(
+                f"ring {ring_path} was already read and must be exported again"
+            )
+    if stopped_by == "timeout":
+        logger.warning(
+            "TrajectDB shared-memory ring drain timed out for %s after %d batches (timeout_s=%s)",
+            ring_path,
+            len(chunks),
+            timeout_s,
+        )
+    return chunks, stopped_by
 
 
 def _snapshot_shm_batch_to_tdbdl1(batch: ShmTensorBatch) -> bytes:
@@ -3086,6 +3104,17 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
     Supports fault-tolerant `state_dict()` / `load_state_dict()` resumable checkpointing (with
     `TDBCUR01` cursor tokens) and live PER priority updates via `update_priorities(ids, priorities)`.
 
+    With ``world_size > 1`` the dataset cannot tell whether a source is shared by all ranks or
+    belongs to one of them, so it asks instead of guessing:
+
+    - A stream file or ``stream_bytes`` written for rank 0 of 1 needs ``shard_by_rank=True`` when
+      all ranks read this same stream, or ``False`` when it belongs to this rank only.
+    - A list of several rings needs ``ring_scope="global"`` when all ranks share the list, or
+      ``"rank"`` when it belongs to this rank only.
+
+    Leaving the choice at ``None`` raises ``ValueError`` for these sources. HTTP endpoints, dicts,
+    ``{rank}`` templates, single rings and streams stamped with a rank need no choice.
+
     With ``ring_scope="global"`` or ``shard_by_rank=True``, ranks can end after different numbers
     of batches when the ring or frame count is not divisible by ``world_size``; wrap training in
     PyTorch DDP's ``join()`` context manager when ranks may finish unevenly.
@@ -3109,8 +3138,8 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
         priority_callback: Optional[Callable[[Sequence[int], Sequence[float]], Any]] = None,
         headers: Optional[Dict[str, str]] = None,
         cursor_signing_key: Optional[bytes] = None,
-        ring_scope: str = "rank",
-        shard_by_rank: bool = False,
+        ring_scope: Optional[str] = None,
+        shard_by_rank: Optional[bool] = None,
         client: Optional[Any] = None,
         ca_cert: Optional[str] = None,
         client_cert: Optional[str] = None,
@@ -3134,15 +3163,26 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
             raise ValueError(
                 f"unsupported framework {framework!r}; expected None, 'torch', 'jax', or 'numpy'"
             )
-        if ring_scope not in ("rank", "global"):
+        if ring_scope is not None and ring_scope not in ("rank", "global"):
             raise ValueError(
-                f"unsupported ring_scope {ring_scope!r}; expected 'rank' or 'global'"
+                f"unsupported ring_scope {ring_scope!r}; expected 'rank', 'global', or None"
             )
         if world_size < 1 or rank < 0 or rank >= world_size:
             raise ValueError(f"invalid rank={rank} for world_size={world_size}")
         sources = sum(x is not None for x in (ring_path, endpoint, stream_bytes))
         if sources != 1:
             raise ValueError("specify exactly one of ring_path, endpoint, or stream_bytes")
+        if (
+            isinstance(ring_path, (list, tuple))
+            and len(ring_path) > 1
+            and int(world_size) > 1
+            and ring_scope is None
+        ):
+            raise ValueError(
+                "ring_path contains multiple entries for world_size > 1; "
+                "pass ring_scope='global' when all ranks share the rings or "
+                "ring_scope='rank' when each rank owns its ring list"
+            )
 
         rank_i = int(rank)
         world_i = int(world_size)
@@ -3208,7 +3248,7 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
             bytes(cursor_signing_key) if cursor_signing_key is not None else None
         )
         self.ring_scope = ring_scope
-        self.shard_by_rank = bool(shard_by_rank)
+        self.shard_by_rank = shard_by_rank if shard_by_rank is None else bool(shard_by_rank)
         self._worker_info_override = _worker_info_override
 
         parsed_cur = None
@@ -3714,6 +3754,13 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
                     )
                 keep = (nworkers <= 1) or ((idx % nworkers) == wid)
             elif hdr_world == 1 and hdr_rank == 0:
+                if self.shard_by_rank is None and self.world_size > 1:
+                    batch.release()
+                    raise ValueError(
+                        "shared TDBDL1 stream with world_size > 1 requires an explicit "
+                        "shard_by_rank choice: pass True for one shared stream or False "
+                        "for a per-rank stream"
+                    )
                 if self.shard_by_rank:
                     keep = (eff_world <= 1) or ((idx % eff_world) == eff_rank)
                 else:
@@ -4056,7 +4103,7 @@ class TrajectDbGrainSource:
             self._source_desc = f"tdbdl1_file({stream_path}, {len(self._tdbdl_index)} frames)"
         elif ring_path is not None:
             # Drain ring cleanly into per-frame chunks without doubling memory via b"".join().
-            chunks = _drain_shm_ring_snapshot(
+            chunks, _stopped_by = _drain_shm_ring_snapshot(
                 ring_path,
                 timeout_s=self.timeout_s,
                 verify_crc=self.verify_crc,
@@ -4436,23 +4483,27 @@ class TrajectDbRayDatasource:
             # Single-ring fan-out across parallelism > 1: snapshot once into aligned TDBDL1 frames
             # so independent Ray tasks do not race on the SPSC shared-memory read_seq cursor.
             single_ring: Optional[str] = None
-            if isinstance(rp, str) and "{rank}" not in rp and parallelism > 1:
+            if isinstance(rp, str) and "{rank}" not in rp:
                 single_ring = rp
-            elif isinstance(rp, (list, tuple)) and len(rp) == 1 and parallelism > 1:
+            elif isinstance(rp, (list, tuple)) and len(rp) == 1:
                 single_ring = rp[0]
 
-            if single_ring is not None:
+            chunks: Optional[List[bytes]] = None
+            if single_ring:
                 ring_key = os.path.abspath(single_ring)
                 with self._ring_snapshot_lock:
+                    # A plan with parallelism=1 reads the ring lazily unless an earlier plan
+                    # already moved its batches into the snapshot.
                     chunks = self._single_ring_snapshots.get(ring_key)
-                    if chunks is None:
-                        chunks = _drain_shm_ring_snapshot(
+                    if chunks is None and parallelism > 1:
+                        chunks, _stopped_by = _drain_shm_ring_snapshot(
                             single_ring,
                             timeout_s=self.timeout_s,
                             verify_crc=self.verify_crc,
                             max_drain_bytes=self.max_drain_bytes,
                         )
                         self._single_ring_snapshots[ring_key] = chunks
+            if chunks is not None:
                 n = len(chunks)
                 base = n // parallelism
                 rem = n % parallelism
@@ -4520,8 +4571,15 @@ class TrajectDbRayDatasource:
                                 verify_crc=self.verify_crc,
                                 framework=None,
                             ) as loader:
+                                initial_read_seq = loader.stats().read_seq
+                                yielded = False
                                 for batch in loader:
+                                    yielded = True
                                     yield _convert_batch_framework(batch, self.framework)
+                                if not yielded and initial_read_seq > 0:
+                                    raise ValueError(
+                                        f"ring {p} was already read and must be exported again"
+                                    )
 
                     return _read
 
@@ -4594,5 +4652,6 @@ class _RayHttpReadFn:
             _client_origin=p["_client_origin"],
             _client_api_key=p["_client_api_key"],
             _client_tls_scalars=p["_client_tls_scalars"],
+            shard_by_rank=True,
         )
         yield from ds

@@ -26,7 +26,7 @@ Option B is the universal installer (Linux amd64/arm64 & macOS arm64, SHA-256 ve
   set -euo pipefail
   stage="$(mktemp -d)"
   trap 'rm -rf "$stage"' EXIT
-  curl -fsSL https://raw.githubusercontent.com/future-agi/trajectdb/v1.14.2/scripts/install.sh -o "$stage/install.sh"
+  curl -fsSL https://raw.githubusercontent.com/future-agi/trajectdb/v1.14.4/scripts/install.sh -o "$stage/install.sh"
   less "$stage/install.sh" || cat "$stage/install.sh"
   bash "$stage/install.sh"
 )

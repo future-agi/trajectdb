@@ -899,7 +899,7 @@ fn cbo_preserves_left_join_boundary_and_never_drops_predicates() {
             join_type: CboJoinType::Inner,
         },
     ];
-    let plan = CostBasedJoinOptimizer::optimize(&tables, &edges);
+    let plan = CostBasedJoinOptimizer::optimize(&tables, &edges).expect("flat join list");
 
     // Root MUST be the outer `Inner` join with `C` on one side and `(A LEFT JOIN B)` on the other!
     match &plan {
@@ -972,7 +972,8 @@ fn cbo_preserves_left_join_boundary_and_never_drops_predicates() {
             join_type: CboJoinType::Anti,
         },
     ];
-    let mixed_plan = CostBasedJoinOptimizer::optimize(&tables4, &mixed_edges);
+    let mixed_plan =
+        CostBasedJoinOptimizer::optimize(&tables4, &mixed_edges).expect("flat join list");
     assert!(
         !mixed_plan.format_explain().contains("CROSS"),
         "connected mixed-join plan must NEVER drop predicates into CROSS:\n{}",

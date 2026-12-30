@@ -211,8 +211,22 @@ pub struct EvalScoreGroupAgg {
     pub value_num_sum_sq: f64,
     pub value_num_min: Option<f64>,
     pub value_num_max: Option<f64>,
+    /// Sum of squared deviations from the mean, when the caller asked for exact variance.
+    pub value_num_m2: Option<f64>,
     pub pass_count: u64,
     pub fail_count: u64,
+}
+
+impl EvalScoreGroupAgg {
+    /// Whether `sum(x*x) / n - mean^2` keeps at least about eleven digits: the variance is not
+    /// tiny against the mean square it is the small difference of.
+    fn sums_give_variance(&self) -> bool {
+        let n = self.value_num_count as f64;
+        let mean_square = self.value_num_sum_sq / n;
+        let mean = self.value_num_sum / n;
+        self.value_num_count == 0
+            || (mean_square.is_finite() && mean_square - mean * mean > mean_square * 1e-4)
+    }
 }
 
 #[derive(Clone)]
@@ -465,7 +479,8 @@ fn check_score_deadline(deadline: Option<std::time::Instant>) -> Result<()> {
     Ok(())
 }
 
-/// Bounded result set of [`EvalLsmStore::query_scores_top_by_created_desc_until`]: the best `limit`
+/// Bounded result set of [`EvalLsmStore::query_scores_top_by_created_desc_until`] and
+/// [`EvalScoreSnapshot::visit_scores_filtered`]: the best `limit`
 /// winners by `created_ns DESC, score_id ASC`, then score key ascending so that ties resolve
 /// the same way whatever order the sources are read in, plus the score keys already resolved.
 struct TopByCreatedDesc {
@@ -933,6 +948,9 @@ pub(crate) const KEYED_SNAPSHOT_PAGE_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 /// One page of a keyed snapshot namespace and the cursor of the next page, if any.
 pub(crate) type KeyedSnapshotPage = (Vec<KeyedSnapshotRow>, Option<String>);
 
+/// One page of stored RL signals as key and payload, and the cursor of the next page, if any.
+pub(crate) type RlSignalPage = (Vec<(String, Vec<u8>)>, Option<String>);
+
 /// Shard-scoped snapshot page carrying both included rows and live overlay composite keys omitted
 /// because they belong exclusively to other shard groups.
 pub(crate) struct KeyedSnapshotShardPage {
@@ -1234,6 +1252,9 @@ struct SstMeta {
     scol_granules: Vec<ScolGranuleMeta>,
     /// True when `scol_granules` are strictly non-decreasing in `min_tid`/`max_tid` (enables O(log G) seek).
     scol_tid_sorted: bool,
+    /// Optional open file handle captured under the store read lock so off-lock snapshot reads
+    /// remain consistent even if compaction unlinks the path while the snapshot is active.
+    open_file: Option<Arc<File>>,
 }
 
 /// Exact live entity inventory counts across all `EvalLsmStore` namespaces.
@@ -1708,6 +1729,8 @@ pub(crate) struct LinkedTextSnapshot {
     mem: BTreeMap<String, LsmEntry>,
     ssts: Vec<SstMeta>,
     keys: Option<KeyRing>,
+    /// What the snapshot reserved in the query's memory budget.
+    charged: usize,
 }
 
 impl EvalLsmStore {
@@ -1724,35 +1747,49 @@ impl EvalLsmStore {
         ]
         .map(|ns| Self::composite_key(ns, ""));
         let mut mem = BTreeMap::new();
-        for prefix in &prefixes {
-            for (k, v) in self
-                .memtable
-                .range(prefix.clone()..)
-                .take_while(|(k, _)| k.starts_with(prefix))
-            {
-                qctx.reserve_memory(128 + k.len() + v.payload.len())?;
-                mem.insert(k.clone(), v.clone());
-            }
-        }
         let mut ssts = Vec::new();
-        for sst in &self.ssts {
-            if !prefixes
-                .iter()
-                .any(|prefix| sst_key_range_overlaps_prefix(sst, prefix))
-            {
-                continue;
+        let mut charged = 0usize;
+        let result = (|| -> Result<()> {
+            let mut reserve = |bytes: usize| -> Result<()> {
+                qctx.reserve_memory(bytes)?;
+                charged += bytes;
+                Ok(())
+            };
+            for prefix in &prefixes {
+                for (k, v) in self
+                    .memtable
+                    .range(prefix.clone()..)
+                    .take_while(|(k, _)| k.starts_with(prefix))
+                {
+                    reserve(128 + k.len() + v.payload.len())?;
+                    mem.insert(k.clone(), v.clone());
+                }
             }
-            qctx.reserve_memory(
-                std::mem::size_of::<SstMeta>()
-                    + sst.blocks.len() * std::mem::size_of::<SstBlockMeta>()
-                    + sst.scol_granules.len() * std::mem::size_of::<ScolGranuleMeta>(),
-            )?;
-            ssts.push(sst.clone());
+            for sst in &self.ssts {
+                if !prefixes
+                    .iter()
+                    .any(|prefix| sst_key_range_overlaps_prefix(sst, prefix))
+                {
+                    continue;
+                }
+                reserve(
+                    std::mem::size_of::<SstMeta>()
+                        + sst.blocks.len() * std::mem::size_of::<SstBlockMeta>()
+                        + sst.scol_granules.len() * std::mem::size_of::<ScolGranuleMeta>(),
+                )?;
+                ssts.push(sst.clone());
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            qctx.release_memory(charged);
+            return Err(error);
         }
         Ok(LinkedTextSnapshot {
             mem,
             ssts,
             keys: self.key_ring.clone(),
+            charged,
         })
     }
 }
@@ -1873,6 +1910,7 @@ impl EvalLsmStore {
             memtable: snap.mem,
             ssts: snap.ssts,
             key_ring: snap.keys,
+            charged: snap.charged,
         })
     }
 }
@@ -1888,9 +1926,53 @@ pub struct EvalLsmLinkedSnapshot {
     memtable: BTreeMap<String, LsmEntry>,
     ssts: Vec<SstMeta>,
     key_ring: Option<KeyRing>,
+    /// What the snapshot reserved in the query's memory budget. Nothing while a replicated log
+    /// entry is applied.
+    charged: usize,
 }
 
 impl EvalLsmLinkedSnapshot {
+    /// What the caller has to give back to the query's memory budget if the read fails.
+    pub(crate) fn charged(&self) -> usize {
+        self.charged
+    }
+
+    /// Whether a media asset, computer action or voice turn may be stored. A deletion mark or a
+    /// file that cannot be read counts as one.
+    pub(crate) fn may_hold_linked_span_text(&self) -> bool {
+        [
+            LsmNamespace::MediaAsset,
+            LsmNamespace::ComputerAction,
+            LsmNamespace::VoiceTurn,
+        ]
+        .into_iter()
+        .any(|ns| {
+            let prefix = EvalLsmStore::composite_key(ns, "");
+            let in_memtable = self
+                .memtable
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|(k, _)| k.starts_with(&prefix));
+            in_memtable
+                || self.ssts.iter().any(|sst| {
+                    if !sst_key_range_overlaps_prefix(sst, &prefix) {
+                        return false;
+                    }
+                    let mut found = false;
+                    let read = visit_sst_prefix_streaming(
+                        sst,
+                        &prefix,
+                        self.key_ring.as_ref(),
+                        |k, _| {
+                            found = k.starts_with(&prefix);
+                            Ok(!found)
+                        },
+                    );
+                    read.is_err() || found
+                })
+        })
+    }
+
     /// Approximate heap bytes of the memtable entries cloned into this snapshot (key, payload
     /// and a fixed per-entry overhead), so a query can charge the clone to its memory budget.
     pub fn memtable_bytes(&self) -> usize {
@@ -2352,12 +2434,819 @@ impl MediaTrackTraceIndex {
     }
 }
 
+/// Most keys [`TraceLinks`] holds for one record type. A larger type is scanned instead.
+const MAX_TRACE_LINK_KEYS: usize = 262_144;
+
+/// How to find the records of one type that belong to a trace. It exists only while every stored
+/// record of the type is known to decode, so an erasure that uses it reports the same records and
+/// the same errors as a scan of the whole type.
+enum TraceLinks {
+    /// The stored key starts with the trace ID.
+    ByKeyPrefix,
+    /// The trace ID is only in the record. The table may list a key too much (an older version,
+    /// or a deleted record), never one too few, so the winning record is read before it is used.
+    ByTrace {
+        keys: HashMap<TraceId, BTreeSet<String>>,
+        count: usize,
+    },
+}
+
+impl TraceLinks {
+    fn new(ns: LsmNamespace) -> Self {
+        match ns {
+            LsmNamespace::Memory | LsmNamespace::SensorFrame | LsmNamespace::MediaTrack => {
+                Self::ByTrace {
+                    keys: HashMap::new(),
+                    count: 0,
+                }
+            }
+            _ => Self::ByKeyPrefix,
+        }
+    }
+
+    /// Note one stored record. `false` when the record does not fit the table any more.
+    fn note(&mut self, key: &str, trace_id: Option<TraceId>, limit: usize) -> bool {
+        match self {
+            Self::ByKeyPrefix => trace_id.is_none_or(|tid| {
+                key.strip_prefix(tid.to_hex().as_str())
+                    .is_some_and(|rest| rest.starts_with(':'))
+            }),
+            Self::ByTrace { keys, count } => {
+                if let Some(tid) = trace_id
+                    && keys.entry(tid).or_default().insert(key.to_string())
+                {
+                    *count += 1;
+                }
+                *count <= limit
+            }
+        }
+    }
+}
+
+/// Decode a trace-linked record and return the trace it names. `None` for a type that is not
+/// linked to a trace, or for a record without one.
+fn linked_trace_id(ns: LsmNamespace, bytes: &[u8]) -> Result<Option<TraceId>> {
+    #[cfg(test)]
+    note_linked_record_decode();
+    Ok(match ns {
+        LsmNamespace::Memory => MemoryRecord::decode_bin(bytes)?.source_trace_id,
+        LsmNamespace::MediaAsset => Some(MediaAsset::decode_bin(bytes)?.trace_id),
+        LsmNamespace::ComputerAction => Some(ComputerAction::decode_bin(bytes)?.trace_id),
+        LsmNamespace::VoiceSession => Some(VoiceSession::decode_bin(bytes)?.trace_id),
+        LsmNamespace::VoiceTurn => Some(VoiceTurn::decode_bin(bytes)?.trace_id),
+        LsmNamespace::PlanGraph => Some(PlanGraph::decode_bin(bytes)?.trace_id),
+        LsmNamespace::SensorFrame => Some(SensorFrame::decode_bin(bytes)?.trace_id),
+        LsmNamespace::RlSignal => Some(RlSignal::decode_bin(bytes)?.trace_id),
+        LsmNamespace::MediaTrack => Some(MediaTrack::decode_bin(bytes)?.trace_id),
+        LsmNamespace::MediaChunk => {
+            MediaChunkRef::decode_bin(bytes)?;
+            None
+        }
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static LINKED_RECORD_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Trace-linked records, media tracks and sensor frames that this thread has decoded.
+#[cfg(test)]
+pub(crate) fn linked_record_decodes() -> usize {
+    LINKED_RECORD_DECODES.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn note_linked_record_decode() {
+    LINKED_RECORD_DECODES.with(|c| c.set(c.get() + 1));
+}
+
+/// Estimated owned heap + struct memory footprint of an [`EvalScore`] for query memory accounting.
+pub fn eval_score_mem_bytes(sc: &EvalScore) -> usize {
+    std::mem::size_of::<EvalScore>()
+        .saturating_add(sc.score_id.len())
+        .saturating_add(sc.name.len())
+        .saturating_add(sc.value_cat.as_ref().map_or(0, String::len))
+        .saturating_add(sc.evaluator_version.len())
+        .saturating_add(sc.experiment_id.len())
+        .saturating_add(sc.dataset_item_id.len())
+        .saturating_add(sc.rationale.len())
+}
+
+/// Consistent, owned read-only snapshot of live score storage captured briefly under the store
+/// read lock so all SST decoding, LWW merging, filtering, and row conversion execute off-lock.
+///
+/// When the bounded `ScoreHotIndex` is already warm, capture is an O(1) `Arc::clone`. Otherwise
+/// the whole memtable is shared copy-on-write (it also holds other namespaces, so reads must stay
+/// within the score key range) and only score-overlapping SST descriptors (with pinned local file
+/// handles surviving concurrent compaction unlinks) are cloned.
+pub struct EvalScoreSnapshot {
+    hot: Option<Arc<ScoreHotIndex>>,
+    memtable: Arc<BTreeMap<String, LsmEntry>>,
+    ssts: Vec<SstMeta>,
+    key_ring: Option<KeyRing>,
+}
+
+/// Cursor streaming one score-overlapping SST in sorted composite-key order, one 64-entry block
+/// at a time, for O(num_ssts) bounded K-way LWW merging without buffering all keys in memory.
+struct SstScoreCursor<'a> {
+    sst: &'a SstMeta,
+    key_ring: Option<&'a KeyRing>,
+    prefix: String,
+    next_block: usize,
+    end_block: usize,
+    legacy_done: bool,
+    buf: std::collections::VecDeque<(String, LsmEntry)>,
+}
+
+impl<'a> SstScoreCursor<'a> {
+    fn new(sst: &'a SstMeta, key_ring: Option<&'a KeyRing>, prefix: &str) -> Self {
+        let (next_block, end_block) = if sst.blocks.is_empty() {
+            (0, 0)
+        } else {
+            let start_idx = sst.blocks.partition_point(|b| b.max_key.as_str() < prefix);
+            let mut end_idx = start_idx;
+            while end_idx < sst.blocks.len() {
+                let b = &sst.blocks[end_idx];
+                if !b.min_key.starts_with(prefix) && b.min_key.as_str() > prefix {
+                    break;
+                }
+                end_idx += 1;
+            }
+            (start_idx, end_idx)
+        };
+        Self {
+            sst,
+            key_ring,
+            prefix: prefix.to_string(),
+            next_block,
+            end_block,
+            legacy_done: false,
+            buf: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn next_entry(&mut self) -> Result<Option<(String, LsmEntry)>> {
+        loop {
+            while let Some((k, e)) = self.buf.pop_front() {
+                if k.starts_with(&self.prefix) {
+                    return Ok(Some((k, e)));
+                }
+                if k.as_str() > self.prefix.as_str() {
+                    self.next_block = self.end_block;
+                    self.legacy_done = true;
+                    self.buf.clear();
+                    return Ok(None);
+                }
+            }
+            if self.sst.blocks.is_empty() {
+                if self.legacy_done {
+                    return Ok(None);
+                }
+                self.legacy_done = true;
+                for (k, e) in read_sst_all(self.sst, self.key_ring)? {
+                    if k.starts_with(&self.prefix) {
+                        self.buf.push_back((k, e));
+                    }
+                }
+                continue;
+            }
+            if self.next_block >= self.end_block {
+                return Ok(None);
+            }
+            let bi = self.next_block;
+            self.next_block += 1;
+            let entries = read_sst_block(self.sst, bi, self.key_ring)?;
+            self.buf.extend(entries);
+        }
+    }
+}
+
+fn parse_score_key_trace_id(composite_key: &str) -> Option<TraceId> {
+    let rest = composite_key.strip_prefix(SCORE_NS_PREFIX)?;
+    let (tid_hex, _) = rest.split_once(':')?;
+    TraceId::from_hex(tid_hex).ok()
+}
+
+impl EvalScoreSnapshot {
+    /// Memtable entries whose key starts with `prefix`, in key order.
+    fn memtable_prefix<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> impl Iterator<Item = (&'a String, &'a LsmEntry)> {
+        self.memtable
+            .range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
+            .take_while(move |(k, _)| k.starts_with(prefix))
+    }
+
+    fn is_disjoint_compacted(&self) -> bool {
+        if self.memtable_prefix(SCORE_NS_PREFIX).next().is_some() {
+            return false;
+        }
+        let mut ranges: Vec<(&str, &str)> = Vec::new();
+        for sst in &self.ssts {
+            if sst.level == 0 || !sst_key_range_overlaps_scores(sst, None) {
+                return false;
+            }
+            ranges.push((sst.min_key.as_str(), sst.max_key.as_str()));
+        }
+        ranges.sort_unstable_by_key(|r| r.0);
+        ranges.windows(2).all(|w| w[0].1 < w[1].0)
+    }
+
+    fn all_sources_pruned_by_zonemap(&self, filter: &EvalScoreFilter) -> bool {
+        let prefix = match filter.trace_id {
+            Some(tid) => format!("{SCORE_NS_PREFIX}{}:", tid.to_hex()),
+            None => SCORE_NS_PREFIX.to_string(),
+        };
+        if self.memtable_prefix(&prefix).any(|(_, entry)| {
+            !entry.deleted && raw_score_payload_may_match_filter(&entry.payload, filter)
+        }) {
+            return false;
+        }
+        for sst in &self.ssts {
+            if !sst_key_range_overlaps_prefix(sst, &prefix) {
+                continue;
+            }
+            match &sst.score_zm {
+                Some(zm) => {
+                    if zm.may_match(filter, true) {
+                        return false;
+                    }
+                }
+                None => return false,
+            }
+        }
+        true
+    }
+
+    fn get_exact_score_entry(&self, composite_key: &str) -> Result<Option<LsmEntry>> {
+        let mut best: Option<LsmEntry> = self.memtable.get(composite_key).cloned();
+        for sst in self.ssts.iter().rev() {
+            if composite_key < sst.min_key.as_str()
+                || composite_key > sst.max_key.as_str()
+                || !sst.bloom.may_contain(composite_key.as_bytes())
+            {
+                continue;
+            }
+            if let Some(entry) = read_sst_point(sst, composite_key, self.key_ring.as_ref())? {
+                match &best {
+                    Some(b) if b.version_ns >= entry.version_ns => {}
+                    _ => best = Some(entry),
+                }
+            }
+        }
+        Ok(best.filter(|e| !e.deleted))
+    }
+
+    /// Stream LWW-resolved live score entries under `prefix` in sorted key order using O(num_ssts)
+    /// memory (never materializing a full-store `BTreeMap`). Calls `on_entry(key, entry)` and
+    /// stops immediately when `on_entry` returns `Ok(false)` or `check_cancel` returns `Err`.
+    fn stream_merged_prefix_checked<C, F>(
+        &self,
+        prefix: &str,
+        score_filter: Option<&EvalScoreFilter>,
+        check_cancel: &mut C,
+        mut on_entry: F,
+    ) -> Result<()>
+    where
+        C: FnMut() -> Result<()>,
+        F: FnMut(&str, LsmEntry) -> Result<bool>,
+    {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+
+        check_cancel()?;
+
+        enum CursorSrc<'a> {
+            Mem(std::collections::btree_map::Range<'a, String, LsmEntry>),
+            Sst(SstScoreCursor<'a>),
+        }
+        impl<'a> CursorSrc<'a> {
+            fn next_item(&mut self, prefix: &str) -> Result<Option<(String, LsmEntry)>> {
+                match self {
+                    Self::Mem(it) => match it.next() {
+                        Some((k, v)) if k.starts_with(prefix) => Ok(Some((k.clone(), v.clone()))),
+                        _ => Ok(None),
+                    },
+                    Self::Sst(c) => c.next_entry(),
+                }
+            }
+        }
+
+        let mut sources: Vec<CursorSrc<'_>> = Vec::with_capacity(self.ssts.len() + 1);
+        if !self.memtable.is_empty() {
+            sources.push(CursorSrc::Mem(self.memtable.range(prefix.to_string()..)));
+        }
+        for sst in &self.ssts {
+            if !sst_key_range_overlaps_prefix(sst, prefix) {
+                continue;
+            }
+            if let (Some(filter), Some(zm)) = (score_filter, &sst.score_zm)
+                && !zm.may_match(filter, false)
+            {
+                continue;
+            }
+            sources.push(CursorSrc::Sst(SstScoreCursor::new(
+                sst,
+                self.key_ring.as_ref(),
+                prefix,
+            )));
+        }
+
+        let mut current: Vec<Option<(String, LsmEntry)>> = vec![None; sources.len()];
+        let mut heap: BinaryHeap<Reverse<(String, usize)>> = BinaryHeap::with_capacity(sources.len());
+        for (si, src) in sources.iter_mut().enumerate() {
+            check_cancel()?;
+            if let Some((k, e)) = src.next_item(prefix)? {
+                heap.push(Reverse((k.clone(), si)));
+                current[si] = Some((k, e));
+            }
+        }
+
+        let mut visited = 0usize;
+        while let Some(Reverse((min_key, first_si))) = heap.pop() {
+            visited += 1;
+            if (visited & 255) == 0 {
+                check_cancel()?;
+            }
+            let (_, mut winner) = current[first_si]
+                .take()
+                .expect("heap source always has buffered item");
+            if let Some((nk, ne)) = sources[first_si].next_item(prefix)? {
+                heap.push(Reverse((nk.clone(), first_si)));
+                current[first_si] = Some((nk, ne));
+            }
+            // Coalesce all other sources that hold the same composite key via LWW (`version_ns`).
+            while let Some(Reverse((peek_key, _))) = heap.peek() {
+                if *peek_key != min_key {
+                    break;
+                }
+                let Reverse((_, si)) = heap.pop().unwrap();
+                let (_, cand) = current[si]
+                    .take()
+                    .expect("heap source always has buffered item");
+                if cand.version_ns >= winner.version_ns {
+                    winner = cand;
+                }
+                if let Some((nk, ne)) = sources[si].next_item(prefix)? {
+                    heap.push(Reverse((nk.clone(), si)));
+                    current[si] = Some((nk, ne));
+                }
+            }
+            if winner.deleted {
+                continue;
+            }
+            if !on_entry(&min_key, winner)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Bounded, fallible, cancellation-checked score visitor operating completely off-lock on
+    /// this consistent snapshot. Supports warm hot-index, cold `trace_id` seeks, static zone-map
+    /// pruning, disjoint compacted L1 streaming, sparse candidate lookups, and O(num_ssts) K-way
+    /// streaming merges over overlapping SSTs and memtable entries.
+    pub fn visit_scores_filtered<C, F>(
+        &self,
+        filter: &EvalScoreFilter,
+        mut check_cancel: C,
+        mut on_score: F,
+    ) -> Result<()>
+    where
+        C: FnMut() -> Result<()>,
+        F: FnMut(EvalScore) -> Result<bool>,
+    {
+        check_cancel()?;
+        if filter.limit == Some(0) || filter.is_statically_empty() {
+            return Ok(());
+        }
+
+        if let Some(ref hot) = self.hot {
+            let (cands, target_pid, target_name, target_cfg) = hot.resolve_filter(filter);
+            if !filter.desc_created_at {
+                let mut emitted = 0usize;
+                let mut checked = 0usize;
+                match cands {
+                    HotCandidateIter::Empty => {}
+                    HotCandidateIter::Slice(slice) => {
+                        for &idx_u32 in slice {
+                            checked += 1;
+                            if (checked & 255) == 0 {
+                                check_cancel()?;
+                            }
+                            let idx = idx_u32 as usize;
+                            if hot.matches_idx(idx, filter, target_pid, target_name, target_cfg) {
+                                note_score_rows_decoded_or_cloned(1);
+                                emitted += 1;
+                                if !on_score(hot.scores[idx].clone())? {
+                                    break;
+                                }
+                                if filter.limit == Some(emitted) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    HotCandidateIter::All(n) => {
+                        for idx in 0..n {
+                            checked += 1;
+                            if (checked & 255) == 0 {
+                                check_cancel()?;
+                            }
+                            if hot.matches_idx(idx, filter, target_pid, target_name, target_cfg) {
+                                note_score_rows_decoded_or_cloned(1);
+                                emitted += 1;
+                                if !on_score(hot.scores[idx].clone())? {
+                                    break;
+                                }
+                                if filter.limit == Some(emitted) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            let mut matched_idx: Vec<u32> = Vec::new();
+            let mut checked = 0usize;
+            match cands {
+                HotCandidateIter::Empty => {}
+                HotCandidateIter::Slice(slice) => {
+                    for &idx_u32 in slice {
+                        checked += 1;
+                        if (checked & 255) == 0 {
+                            check_cancel()?;
+                        }
+                        let idx = idx_u32 as usize;
+                        if hot.matches_idx(idx, filter, target_pid, target_name, target_cfg) {
+                            matched_idx.push(idx_u32);
+                        }
+                    }
+                }
+                HotCandidateIter::All(n) => {
+                    for idx in 0..n {
+                        checked += 1;
+                        if (checked & 255) == 0 {
+                            check_cancel()?;
+                        }
+                        if hot.matches_idx(idx, filter, target_pid, target_name, target_cfg) {
+                            matched_idx.push(idx as u32);
+                        }
+                    }
+                }
+            }
+            let cmp_idx = |&a: &u32, &b: &u32| {
+                hot.created_ns[b as usize]
+                    .cmp(&hot.created_ns[a as usize])
+                    .then_with(|| hot.scores[a as usize].score_id.cmp(&hot.scores[b as usize].score_id))
+            };
+            if let Some(lim) = filter.limit
+                && matched_idx.len() > lim
+            {
+                matched_idx.select_nth_unstable_by(lim, cmp_idx);
+                matched_idx.truncate(lim);
+            }
+            matched_idx.sort_unstable_by(cmp_idx);
+            for (pos, idx_u32) in matched_idx.into_iter().enumerate() {
+                if (pos & 255) == 0 {
+                    check_cancel()?;
+                }
+                note_score_rows_decoded_or_cloned(1);
+                if !on_score(hot.scores[idx_u32 as usize].clone())? {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+
+        if self.all_sources_pruned_by_zonemap(filter) {
+            return Ok(());
+        }
+
+        let full_prefix = match filter.trace_id {
+            Some(tid) => format!("{SCORE_NS_PREFIX}{}:", tid.to_hex()),
+            None => SCORE_NS_PREFIX.to_string(),
+        };
+
+        // Descending `created_ns` ordering with optional `LIMIT`: keep the best `limit` winners
+        // when it is set, or collect and sort when unbounded, polling cancellation throughout.
+        // Entries stream in composite-key order, which says nothing about `score_id` order.
+        if filter.desc_created_at {
+            let mut top = filter.limit.map(TopByCreatedDesc::new);
+            let mut unbounded: Vec<EvalScore> = Vec::new();
+            self.stream_merged_prefix_checked(
+                &full_prefix,
+                Some(filter),
+                &mut check_cancel,
+                |k, entry| {
+                    if !raw_score_payload_may_match_filter(&entry.payload, filter) {
+                        return Ok(true);
+                    }
+                    if let Some(ref top) = top
+                        && let Some(meta) = extract_score_meta_from_bin(&entry.payload)
+                        && top.below_floor(meta.created_ns)
+                    {
+                        return Ok(true);
+                    }
+                    note_score_rows_decoded_or_cloned(1);
+                    let sc = EvalScore::decode_bin(&entry.payload)?;
+                    if !score_matches_filter(&sc, filter) {
+                        return Ok(true);
+                    }
+                    match top.as_mut() {
+                        Some(top) => top.offer(k.to_string(), sc),
+                        None => unbounded.push(sc),
+                    }
+                    Ok(true)
+                },
+            )?;
+            let winners = match top {
+                Some(top) => top.into_sorted(),
+                None => {
+                    // Stable, so full ties stay in composite-key order as in `into_sorted`.
+                    unbounded.sort_by(|a, b| {
+                        b.created_ns
+                            .cmp(&a.created_ns)
+                            .then_with(|| a.score_id.cmp(&b.score_id))
+                    });
+                    unbounded
+                }
+            };
+            for (pos, sc) in winners.into_iter().enumerate() {
+                if (pos & 255) == 0 {
+                    check_cancel()?;
+                }
+                if !on_score(sc)? {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+
+        // Disjoint compacted L1 fast streaming (zero merge overhead).
+        if self.is_disjoint_compacted() {
+            let mut sst_order: Vec<usize> = (0..self.ssts.len()).collect();
+            sst_order.sort_by(|&a, &b| self.ssts[a].min_key.cmp(&self.ssts[b].min_key));
+            let mut emitted = 0usize;
+            let mut visited = 0usize;
+            let mut stop = false;
+            for idx in sst_order {
+                check_cancel()?;
+                let sst = &self.ssts[idx];
+                if !sst_key_range_overlaps_prefix(sst, &full_prefix) {
+                    continue;
+                }
+                if let Some(ref zm) = sst.score_zm
+                    && !zm.may_match(filter, true)
+                {
+                    continue;
+                }
+                visit_sst_prefix_streaming(
+                    sst,
+                    &full_prefix,
+                    self.key_ring.as_ref(),
+                    |k, entry| {
+                        if stop {
+                            return Ok(false);
+                        }
+                        visited += 1;
+                        if (visited & 255) == 0 {
+                            check_cancel()?;
+                        }
+                        if entry.deleted || !k.starts_with(&full_prefix) {
+                            return Ok(true);
+                        }
+                        if !raw_score_payload_may_match_filter(&entry.payload, filter) {
+                            return Ok(true);
+                        }
+                        note_score_rows_decoded_or_cloned(1);
+                        let sc = EvalScore::decode_bin(&entry.payload)?;
+                        if score_matches_filter(&sc, filter) {
+                            emitted += 1;
+                            if !on_score(sc)? {
+                                stop = true;
+                                return Ok(false);
+                            }
+                            if let Some(lim) = filter.limit
+                                && emitted >= lim
+                            {
+                                stop = true;
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    },
+                )?;
+                if stop {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+
+        // Sparse filter (`experiment_id` or human annotations without `trace_id`): gather candidate
+        // keys from zone-map-eligible SSTs + memtable, then verify exact LWW winners.
+        if filter.trace_id.is_none() && is_sparse_score_filter(filter) {
+            let mut candidate_keys: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            let mut visited = 0usize;
+            for sst in &self.ssts {
+                check_cancel()?;
+                if !sst_key_range_overlaps_prefix(sst, &full_prefix) {
+                    continue;
+                }
+                if let Some(ref zm) = sst.score_zm
+                    && !zm.may_match(filter, true)
+                {
+                    continue;
+                }
+                visit_sst_prefix_streaming(
+                    sst,
+                    &full_prefix,
+                    self.key_ring.as_ref(),
+                    |k, entry| {
+                        visited += 1;
+                        if (visited & 255) == 0 {
+                            check_cancel()?;
+                        }
+                        if !entry.deleted
+                            && k.starts_with(&full_prefix)
+                            && raw_score_payload_may_match_filter(&entry.payload, filter)
+                        {
+                            candidate_keys.insert(k);
+                        }
+                        Ok(true)
+                    },
+                )?;
+            }
+            for (k, entry) in self.memtable.range(full_prefix.clone()..) {
+                if !k.starts_with(&full_prefix) {
+                    break;
+                }
+                visited += 1;
+                if (visited & 255) == 0 {
+                    check_cancel()?;
+                }
+                if !entry.deleted && raw_score_payload_may_match_filter(&entry.payload, filter) {
+                    candidate_keys.insert(k.clone());
+                }
+            }
+            let mut emitted = 0usize;
+            for ck in candidate_keys {
+                check_cancel()?;
+                let Some(winner) = self.get_exact_score_entry(&ck)? else {
+                    continue;
+                };
+                if !raw_score_payload_may_match_filter(&winner.payload, filter) {
+                    continue;
+                }
+                note_score_rows_decoded_or_cloned(1);
+                let sc = EvalScore::decode_bin(&winner.payload)?;
+                if score_matches_filter(&sc, filter) {
+                    emitted += 1;
+                    if !on_score(sc)? {
+                        break;
+                    }
+                    if let Some(lim) = filter.limit
+                        && emitted >= lim
+                    {
+                        break;
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        // General overlapping SSTs / active memtable: bounded O(num_ssts) K-way streaming merge!
+        let mut emitted = 0usize;
+        self.stream_merged_prefix_checked(
+            &full_prefix,
+            Some(filter),
+            &mut check_cancel,
+            |_k, entry| {
+                if !raw_score_payload_may_match_filter(&entry.payload, filter) {
+                    return Ok(true);
+                }
+                note_score_rows_decoded_or_cloned(1);
+                let sc = EvalScore::decode_bin(&entry.payload)?;
+                if score_matches_filter(&sc, filter) {
+                    emitted += 1;
+                    if !on_score(sc)? {
+                        return Ok(false);
+                    }
+                    if let Some(lim) = filter.limit
+                        && emitted >= lim
+                    {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            },
+        )
+    }
+
+    /// Bounded score lookup scoped strictly to `trace_ids` (used by entity rollups such as
+    /// `traces`, `conversations`, `users`, and `experiments`). Never decodes unrelated scores:
+    /// uses O(1) `by_trace_id` lookups when warm, direct O(log B) prefix seeks for small sets
+    /// (`<= 256` traces), and key-filtered K-way streaming for larger trace sets.
+    pub fn visit_scores_for_traces<C, F>(
+        &self,
+        trace_ids: &std::collections::BTreeSet<TraceId>,
+        mut check_cancel: C,
+        mut on_score: F,
+    ) -> Result<()>
+    where
+        C: FnMut() -> Result<()>,
+        F: FnMut(EvalScore) -> Result<bool>,
+    {
+        check_cancel()?;
+        if trace_ids.is_empty() {
+            return Ok(());
+        }
+
+        if let Some(ref hot) = self.hot {
+            for (ti, tid) in trace_ids.iter().enumerate() {
+                if (ti & 63) == 0 {
+                    check_cancel()?;
+                }
+                if let Some(idxs) = hot.by_trace_id.get(tid) {
+                    for &idx_u32 in idxs {
+                        note_score_rows_decoded_or_cloned(1);
+                        if !on_score(hot.scores[idx_u32 as usize].clone())? {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        if trace_ids.len() <= 256 {
+            let mut stopped = false;
+            for tid in trace_ids {
+                check_cancel()?;
+                let filter = EvalScoreFilter {
+                    trace_id: Some(*tid),
+                    ..Default::default()
+                };
+                if self.all_sources_pruned_by_zonemap(&filter) {
+                    continue;
+                }
+                let prefix = format!("{SCORE_NS_PREFIX}{}:", tid.to_hex());
+                self.stream_merged_prefix_checked(
+                    &prefix,
+                    Some(&filter),
+                    &mut check_cancel,
+                    |_k, entry| {
+                        note_score_rows_decoded_or_cloned(1);
+                        let sc = EvalScore::decode_bin(&entry.payload)?;
+                        if sc.trace_id == *tid && !on_score(sc)? {
+                            stopped = true;
+                            return Ok(false);
+                        }
+                        Ok(true)
+                    },
+                )?;
+                if stopped {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+
+        self.stream_merged_prefix_checked(
+            SCORE_NS_PREFIX,
+            None,
+            &mut check_cancel,
+            |k, entry| {
+                if let Some(tid) = parse_score_key_trace_id(k)
+                    && !trace_ids.contains(&tid)
+                {
+                    return Ok(true);
+                }
+                note_score_rows_decoded_or_cloned(1);
+                let sc = EvalScore::decode_bin(&entry.payload)?;
+                if trace_ids.contains(&sc.trace_id) {
+                    return on_score(sc);
+                }
+                Ok(true)
+            },
+        )
+    }
+}
+
 pub struct EvalLsmStore {
     dir: PathBuf,
     /// Set on stores that back a Multi-Raft group. A lagging peer can still hold a deleted key
     /// after local SST compaction, so keep delete markers for its next snapshot.
     pub(crate) retain_raft_tombstones: bool,
-    memtable: BTreeMap<String, LsmEntry>,
+    /// Shared with outstanding [`EvalScoreSnapshot`]s and copied on the first write after one is
+    /// taken, so taking a snapshot is O(1).
+    memtable: Arc<BTreeMap<String, LsmEntry>>,
     memtable_bytes: usize,
     flush_threshold_bytes: usize,
     ssts: Vec<SstMeta>,
@@ -2400,6 +3289,10 @@ pub struct EvalLsmStore {
     /// tracks without scanning all tracks on every query. Invalidated on track delete, corrupt
     /// decode, and `mount_remote_ssts` (not on `invalidate_inventory_cache`, which compaction calls).
     media_track_trace_index: RwLock<Option<MediaTrackTraceIndex>>,
+    /// Lazily built per record type by the first trace erasure that reads the type. Dropped for a
+    /// type when a record of it does not decode, and for all types by `mount_remote_ssts`.
+    trace_links: RwLock<BTreeMap<u8, TraceLinks>>,
+    trace_link_limit: usize,
     #[cfg(test)]
     pub(crate) media_track_index_scans: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -2407,6 +3300,9 @@ pub struct EvalLsmStore {
     /// Generation-guarded exact entity inventory counts across all namespaces.
     inventory_cache: Arc<RwLock<Option<(u64, EvalInventoryCounts)>>>,
     inventory_gen: Arc<AtomicU64>,
+    /// Moves with every change of the stored RL signals, and with nothing that is written often
+    /// besides them, so a list built from the signals can be kept while others write.
+    rl_signal_gen: AtomicU64,
     /// Fixed table of 256 per-dataset generation counters hashed by dataset name, incremented on
     /// dataset puts, deletes, and remote SST mounts (never on compaction or unrelated datasets),
     /// enabling O(1) lock-held staleness checks with zero SST reads.
@@ -2526,7 +3422,7 @@ impl EvalLsmStore {
         Ok(Self {
             dir,
             retain_raft_tombstones: false,
-            memtable: BTreeMap::new(),
+            memtable: Arc::default(),
             memtable_bytes: 0,
             flush_threshold_bytes: flush_threshold_bytes.max(32 * 1024),
             ssts,
@@ -2543,12 +3439,15 @@ impl EvalLsmStore {
             policy_index: RwLock::new(None),
             voice_session_index: RwLock::new(None),
             media_track_trace_index: RwLock::new(None),
+            trace_links: RwLock::new(BTreeMap::new()),
+            trace_link_limit: MAX_TRACE_LINK_KEYS,
             #[cfg(test)]
             media_track_index_scans: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             live_record_ids_calls: std::sync::atomic::AtomicUsize::new(0),
             inventory_cache: Arc::new(RwLock::new(initial_inventory)),
             inventory_gen: Arc::new(AtomicU64::new(0)),
+            rl_signal_gen: AtomicU64::new(0),
             dataset_mutation_gens: Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
             shard_ownership: ShardKeyOwnership {
                 configured_shared: shared_raft_store,
@@ -2678,6 +3577,7 @@ impl EvalLsmStore {
     pub(crate) fn invalidate_inventory_cache(&mut self) {
         self.invalidate_role_index();
         self.invalidate_policy_index();
+        self.rl_signal_gen.fetch_add(1, Ordering::AcqRel);
         self.inventory_gen.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut slot) = self.inventory_cache.write() {
             *slot = None;
@@ -2792,6 +3692,9 @@ impl EvalLsmStore {
     }
 
     fn update_inventory_on_write(&mut self, ns: LsmNamespace, ck: &str, new_deleted: bool) {
+        if ns == LsmNamespace::RlSignal {
+            self.rl_signal_gen.fetch_add(1, Ordering::AcqRel);
+        }
         let prev_in_mem = self.memtable.get(ck).map(|e| e.deleted);
         let new_gen = self.inventory_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let may_exist_sst = self.key_may_exist_in_ssts(ck);
@@ -3194,6 +4097,9 @@ impl EvalLsmStore {
         if let Ok(slot) = self.media_track_trace_index.get_mut() {
             *slot = None;
         }
+        if let Ok(links) = self.trace_links.get_mut() {
+            links.clear();
+        }
         Ok(newly_mounted)
     }
 
@@ -3310,6 +4216,13 @@ impl EvalLsmStore {
             None => true,
         };
         if should_insert {
+            if let Ok(links) = self.trace_links.get_mut()
+                && let Some(known) = links.get_mut(&(ns as u8))
+                && !linked_trace_id(ns, &payload)
+                    .is_ok_and(|tid| known.note(key, tid, self.trace_link_limit))
+            {
+                links.remove(&(ns as u8));
+            }
             if ns == LsmNamespace::Score {
                 self.invalidate_score_cache();
             } else if ns == LsmNamespace::VoiceSession {
@@ -3360,7 +4273,7 @@ impl EvalLsmStore {
             }
             self.update_inventory_on_write(ns, &ck, false);
             self.memtable_bytes += ck.len() + payload.len() + 16;
-            self.memtable.insert(
+            Arc::make_mut(&mut self.memtable).insert(
                 ck,
                 LsmEntry {
                     version_ns,
@@ -3373,6 +4286,12 @@ impl EvalLsmStore {
             }
         }
         Ok(())
+    }
+
+    /// Store any bytes under `key`, for tests of records that do not decode.
+    #[cfg(test)]
+    pub(crate) fn put_raw_for_test(&mut self, ns: LsmNamespace, key: &str, payload: Vec<u8>) {
+        self.put_raw(ns, key, u64::MAX, payload).expect("store test bytes");
     }
 
     fn delete_raw(&mut self, ns: LsmNamespace, key: &str, version_ns: u64) -> Result<()> {
@@ -3438,7 +4357,7 @@ impl EvalLsmStore {
                 self.bump_all_dataset_gens();
             }
             self.memtable_bytes += ck.len() + 16;
-            self.memtable.insert(
+            Arc::make_mut(&mut self.memtable).insert(
                 ck,
                 LsmEntry {
                     version_ns,
@@ -3474,7 +4393,8 @@ impl EvalLsmStore {
             self.key_ring.as_ref(),
         )?;
         self.ssts.push(meta);
-        self.memtable.clear();
+        // Replaced rather than cleared, so a snapshot sharing the map keeps it without a copy.
+        self.memtable = Arc::default();
         self.memtable_bytes = 0;
         self.commit_manifest()?;
         drop(sst_guard);
@@ -4396,11 +5316,198 @@ impl EvalLsmStore {
         Ok(false)
     }
 
+    /// Live records of `ns` that name one of `traces`, by stored key with its namespace prefix.
+    ///
+    /// The first call for a type reads every record of it, returns the first record that does not
+    /// decode as an error, and remembers which record belongs to which trace. Later calls read
+    /// only the records of the traces.
+    fn trace_linked_rows(
+        &self,
+        ns: LsmNamespace,
+        traces: &HashSet<TraceId>,
+    ) -> Result<BTreeMap<String, LsmEntry>> {
+        enum Known {
+            Prefix,
+            Keys(BTreeSet<String>),
+        }
+        let known = self.trace_links.read().ok().and_then(|links| {
+            links.get(&(ns as u8)).map(|known| match known {
+                TraceLinks::ByKeyPrefix => Known::Prefix,
+                TraceLinks::ByTrace { keys, .. } => Known::Keys(
+                    traces
+                        .iter()
+                        .filter_map(|tid| keys.get(tid))
+                        .flatten()
+                        .cloned()
+                        .collect(),
+                ),
+            })
+        });
+        let mut out = BTreeMap::new();
+        match known {
+            Some(Known::Prefix) => {
+                for tid in traces {
+                    let prefix = Self::composite_key(ns, &format!("{}:", tid.to_hex()));
+                    let rows = self.merged_prefix(prefix, None, None)?.unwrap_or_default();
+                    out.extend(rows.into_iter().filter(|(_, e)| !e.deleted));
+                }
+            }
+            Some(Known::Keys(keys)) => {
+                let mut stale = Vec::new();
+                for key in keys {
+                    match self.get_exact_entry(ns, &key)? {
+                        Some(entry)
+                            if linked_trace_id(ns, &entry.payload)?
+                                .is_some_and(|tid| traces.contains(&tid)) =>
+                        {
+                            out.insert(Self::composite_key(ns, &key), entry);
+                        }
+                        Some(_) => {}
+                        None => stale.push(key),
+                    }
+                }
+                self.forget_deleted_links(ns, traces, &stale);
+            }
+            None => {
+                let prefix = Self::composite_key(ns, "");
+                let mut links = Some(TraceLinks::new(ns));
+                for (key, entry) in
+                    self.merged_prefix(prefix.clone(), None, None)?.unwrap_or_default()
+                {
+                    if entry.deleted {
+                        continue;
+                    }
+                    let tid = linked_trace_id(ns, &entry.payload)?;
+                    let raw = key.strip_prefix(&prefix).unwrap_or(&key);
+                    if !links
+                        .as_mut()
+                        .is_some_and(|links| links.note(raw, tid, self.trace_link_limit))
+                    {
+                        links = None;
+                    }
+                    if tid.is_some_and(|tid| traces.contains(&tid)) {
+                        out.insert(key, entry);
+                    }
+                }
+                if let Some(links) = links
+                    && let Ok(mut slot) = self.trace_links.write()
+                {
+                    slot.insert(ns as u8, links);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Drop keys whose winning revision is a delete. A later write of the key notes it again.
+    fn forget_deleted_links(
+        &self,
+        ns: LsmNamespace,
+        traces: &HashSet<TraceId>,
+        deleted: &[String],
+    ) {
+        if deleted.is_empty() {
+            return;
+        }
+        if let Ok(mut links) = self.trace_links.write()
+            && let Some(TraceLinks::ByTrace { keys, count }) = links.get_mut(&(ns as u8))
+        {
+            for tid in traces {
+                if let Some(of_trace) = keys.get_mut(tid) {
+                    for key in deleted {
+                        *count -= usize::from(of_trace.remove(key));
+                    }
+                    if of_trace.is_empty() {
+                        keys.remove(tid);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Stored keys of the live records of `ns` that name one of `traces`, in key order.
+    pub(crate) fn trace_linked_keys(
+        &self,
+        ns: LsmNamespace,
+        traces: &HashSet<TraceId>,
+    ) -> Result<Vec<String>> {
+        let prefix = Self::composite_key(ns, "");
+        Ok(self
+            .trace_linked_rows(ns, traces)?
+            .into_keys()
+            .map(|key| key.strip_prefix(&prefix).unwrap_or(&key).to_string())
+            .collect())
+    }
+
+    /// Track IDs of the live media tracks that name one of `traces`, in key order. Fails like
+    /// [`Self::all_media_tracks`] when a chunk of any live track does not decode.
+    pub(crate) fn trace_linked_track_ids(&self, traces: &HashSet<TraceId>) -> Result<Vec<String>> {
+        if self
+            .trace_linked_rows(LsmNamespace::MediaChunk, &HashSet::new())
+            .is_err()
+        {
+            return Ok(self
+                .all_media_tracks()?
+                .into_iter()
+                .filter(|track| traces.contains(&track.trace_id))
+                .map(|track| track.track_id)
+                .collect());
+        }
+        self.trace_linked_keys(LsmNamespace::MediaTrack, traces)
+    }
+
+    /// Live media tracks with their chunks, in key order: those that name one of `traces`, and
+    /// those with a stored key in `also`, whatever trace they name. Fails like
+    /// [`Self::all_media_tracks`] when any live track does not decode.
+    pub(crate) fn trace_linked_tracks<'a>(
+        &self,
+        traces: &HashSet<TraceId>,
+        also: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Vec<MediaTrack>> {
+        let mut ids: BTreeSet<String> = self.trace_linked_track_ids(traces)?.into_iter().collect();
+        ids.extend(also.into_iter().map(str::to_string));
+        let mut tracks = Vec::with_capacity(ids.len());
+        for id in &ids {
+            tracks.extend(self.get_media_track(id)?);
+        }
+        Ok(tracks)
+    }
+
+    /// Live sensor frames that name one of `traces`, in key order. Fails like
+    /// [`Self::all_sensor_frames`] when any live frame does not decode.
+    pub(crate) fn trace_linked_frames(
+        &self,
+        traces: &HashSet<TraceId>,
+    ) -> Result<Vec<SensorFrame>> {
+        self.trace_linked_rows(LsmNamespace::SensorFrame, traces)?
+            .into_values()
+            .map(|entry| SensorFrame::decode_bin(&entry.payload))
+            .collect()
+    }
+
     pub(crate) fn plan_purge_with_scope(
         &self,
         target: &PurgeTarget<'_>,
         version: PurgeVersion<'_>,
         include_trace_linked: bool,
+    ) -> Result<PurgePlan> {
+        // An erasure of one trace needs only the records of that trace.
+        let trace = match &target.0 {
+            PurgeTargetKind::Trace(tid) | PurgeTargetKind::LegacyTrace(tid) => {
+                Some(HashSet::from([*tid]))
+            }
+            PurgeTargetKind::User { .. } | PurgeTargetKind::LegacyUser(_) => None,
+        };
+        self.plan_purge_of(target, version, include_trace_linked, trace.as_ref())
+    }
+
+    /// `trace` limits the records that are read. Without it every record of every type is read.
+    fn plan_purge_of(
+        &self,
+        target: &PurgeTarget<'_>,
+        version: PurgeVersion<'_>,
+        include_trace_linked: bool,
+        trace: Option<&HashSet<TraceId>>,
     ) -> Result<PurgePlan> {
         let mut plan = PurgePlan::default();
         match &target.0 {
@@ -4436,7 +5543,14 @@ impl EvalLsmStore {
             ]
         };
         for &ns in namespaces {
-            for (key, entry) in self.merged_prefix(Self::composite_key(ns, ""), None, None)?.unwrap_or_default() {
+            let rows = match trace {
+                // An experiment names its traces only in its configuration.
+                Some(trace) if ns != LsmNamespace::Experiment => self.trace_linked_rows(ns, trace)?,
+                _ => self
+                    .merged_prefix(Self::composite_key(ns, ""), None, None)?
+                    .unwrap_or_default(),
+            };
+            for (key, entry) in rows {
                 if entry.deleted {
                     continue;
                 }
@@ -4486,7 +5600,7 @@ impl EvalLsmStore {
                 }
             }
         }
-        self.plan_track_purge(target, version, &mut plan.tombstones)?;
+        self.plan_track_purge(target, version, trace, &mut plan.tombstones)?;
         if include_trace_linked {
             self.plan_dataset_purge(target, version, &mut plan.dataset_rewrites)?;
         }
@@ -5145,9 +6259,16 @@ impl EvalLsmStore {
         &self,
         target: &PurgeTarget<'_>,
         version: PurgeVersion<'_>,
+        trace: Option<&HashSet<TraceId>>,
         keys: &mut Vec<(String, u64)>,
     ) -> Result<()> {
-        for (key, entry) in self.merged_prefix(TRACK_NS_PREFIX.to_owned(), None, None)?.unwrap_or_default() {
+        let rows = match trace {
+            Some(trace) => self.trace_linked_rows(LsmNamespace::MediaTrack, trace)?,
+            None => self
+                .merged_prefix(TRACK_NS_PREFIX.to_owned(), None, None)?
+                .unwrap_or_default(),
+        };
+        for (key, entry) in rows {
             if entry.deleted {
                 continue;
             }
@@ -5202,6 +6323,42 @@ impl EvalLsmStore {
         self.query_scores_filtered(&EvalScoreFilter {
             trace_id: Some(*trace_id),
             ..Default::default()
+        })
+    }
+
+    /// Capture a consistent, owned score snapshot under the store read lock so all SST reads,
+    /// LWW merging, filtering, and SQL row conversion execute off-lock. No score is copied here:
+    /// the memtable is shared, and readers clone one entry at a time as they stream it.
+    pub fn snapshot_scores(&self) -> Result<EvalScoreSnapshot> {
+        let cached = self
+            .hot_score_cache
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(hot) = cached {
+            return Ok(EvalScoreSnapshot {
+                hot: Some(hot),
+                memtable: Arc::default(),
+                ssts: Vec::new(),
+                key_ring: None,
+            });
+        }
+        let mut ssts = Vec::with_capacity(self.ssts.len());
+        for sst in &self.ssts {
+            if !sst_key_range_overlaps_scores(sst, None) {
+                continue;
+            }
+            let mut cloned = sst.clone();
+            if cloned.open_file.is_none() && cloned.path.exists() {
+                cloned.open_file = Some(Arc::new(File::open(&cloned.path)?));
+            }
+            ssts.push(cloned);
+        }
+        Ok(EvalScoreSnapshot {
+            hot: None,
+            memtable: Arc::clone(&self.memtable),
+            ssts,
+            key_ring: self.key_ring.clone(),
         })
     }
 
@@ -6134,13 +7291,30 @@ impl EvalLsmStore {
         group_by: EvalScoreGroupBy,
         deadline: Option<std::time::Instant>,
     ) -> Result<Vec<EvalScoreGroupAgg>> {
+        self.aggregate_scores_with_variance_until(filter, group_by, deadline, false)
+    }
+
+    /// [`Self::aggregate_scores_filtered_until`] that also fills
+    /// [`EvalScoreGroupAgg::value_num_m2`] when `exact_variance` is set. `sum(x*x) / n - mean^2`
+    /// loses every digit once the values are large against their spread. The stored rollups hold
+    /// only those sums, so they answer when the spread is large enough, and the scores are read
+    /// otherwise.
+    pub(crate) fn aggregate_scores_with_variance_until(
+        &self,
+        filter: &EvalScoreFilter,
+        group_by: EvalScoreGroupBy,
+        deadline: Option<std::time::Instant>,
+        exact_variance: bool,
+    ) -> Result<Vec<EvalScoreGroupAgg>> {
         check_score_deadline(deadline)?;
         if filter.is_statically_empty() || self.all_sources_pruned_by_zonemap(filter) {
             return Ok(empty_score_agg_result(group_by));
         }
 
         // O(1) zero-I/O metadata rollup fast path (works on BOTH Hot SSD & stateless Cold S3/GCS!).
-        if let Some(rolled) = self.try_aggregate_scores_from_rollups(filter, group_by) {
+        if let Some(rolled) = self.try_aggregate_scores_from_rollups(filter, group_by)
+            && (!exact_variance || rolled.iter().all(EvalScoreGroupAgg::sums_give_variance))
+        {
             return Ok(rolled);
         }
 
@@ -6152,9 +7326,9 @@ impl EvalLsmStore {
                 .ok()
                 .and_then(|g| g.clone());
             if let Some(hot) = cached {
-                return Ok(hot.aggregate(filter, group_by));
+                return Ok(hot.aggregate(filter, group_by, exact_variance));
             }
-            let mut acc = ScoreAggAccumulator::new(group_by);
+            let mut acc = ScoreAggAccumulator::new(group_by, exact_variance);
             let mut scan_filter = filter.clone();
             scan_filter.limit = None;
             scan_filter.desc_created_at = false;
@@ -6170,10 +7344,10 @@ impl EvalLsmStore {
         }
 
         if let Some(hot) = self.get_or_build_hot_score_index_until(deadline)? {
-            return Ok(hot.aggregate(filter, group_by));
+            return Ok(hot.aggregate(filter, group_by, exact_variance));
         }
 
-        let mut acc = ScoreAggAccumulator::new(group_by);
+        let mut acc = ScoreAggAccumulator::new(group_by, exact_variance);
         let mut scan_filter = filter.clone();
         scan_filter.limit = None;
         scan_filter.desc_created_at = false;
@@ -7003,6 +8177,30 @@ impl EvalLsmStore {
             .collect()
     }
 
+    /// Changes when a stored RL signal may have changed. Starts at 0 in every opened store.
+    pub(crate) fn rl_signal_generation(&self) -> u64 {
+        self.rl_signal_gen.load(Ordering::Acquire)
+    }
+
+    /// One page of stored RL signals after `start_after`, as key and payload in key order, and the
+    /// cursor of the next page if there is one. The page can end inside a trace.
+    pub(crate) fn rl_signals_page(
+        &self,
+        start_after: Option<&str>,
+    ) -> Result<RlSignalPage> {
+        let (rows, next) = self.scan_keyed_snapshot_namespace_page(
+            LsmNamespace::RlSignal,
+            start_after,
+            KEYED_SNAPSHOT_PAGE_KEYS,
+            KEYED_SNAPSHOT_PAGE_SOURCE_BYTES,
+        )?;
+        let rows = rows
+            .into_iter()
+            .filter_map(|row| Some((row.key, row.payload?)))
+            .collect();
+        Ok((rows, next))
+    }
+
     pub fn put_memory(&mut self, mem: &MemoryRecord) -> Result<()> {
         self.put_raw(
             LsmNamespace::Memory,
@@ -7051,7 +8249,11 @@ impl EvalLsmStore {
     pub fn all_sensor_frames(&self) -> Result<Vec<SensorFrame>> {
         let rows = self.scan_prefix(LsmNamespace::SensorFrame, "")?;
         rows.into_iter()
-            .map(|(_, b)| SensorFrame::decode_bin(&b))
+            .map(|(_, b)| {
+                #[cfg(test)]
+                note_linked_record_decode();
+                SensorFrame::decode_bin(&b)
+            })
             .collect()
     }
 
@@ -7243,7 +8445,7 @@ impl EvalLsmStore {
                     };
                     if should_insert {
                         self.memtable_bytes += ck.len() + payload.len() + 16;
-                        self.memtable.insert(
+                        Arc::make_mut(&mut self.memtable).insert(
                             ck,
                             LsmEntry {
                                 version_ns,
@@ -7261,7 +8463,7 @@ impl EvalLsmStore {
                     };
                     if should_insert {
                         self.memtable_bytes += ck.len() + 16;
-                        self.memtable.insert(
+                        Arc::make_mut(&mut self.memtable).insert(
                             ck,
                             LsmEntry {
                                 version_ns,
@@ -7924,7 +9126,7 @@ impl EvalLsmStore {
                 }
             }
             self.memtable_bytes += key.len() + payload.len() + 16;
-            self.memtable.insert(
+            Arc::make_mut(&mut self.memtable).insert(
                 key,
                 LsmEntry {
                     version_ns,
@@ -8422,6 +9624,8 @@ impl EvalLsmStore {
         let rows = self.scan_prefix(LsmNamespace::MediaTrack, "")?;
         let mut tracks = Vec::with_capacity(rows.len());
         for (_, b) in rows {
+            #[cfg(test)]
+            note_linked_record_decode();
             let mut t = MediaTrack::decode_bin(&b)?;
             let crows = self.scan_media_chunk_rows(&t.track_id)?;
             let mut chunks = Vec::with_capacity(crows.len());
@@ -9532,6 +10736,7 @@ impl EvalLsmStore {
             memtable,
             ssts: self.ssts.clone(),
             key_ring: self.key_ring.clone(),
+            charged: 0,
         }
     }
 
@@ -10261,6 +11466,7 @@ fn write_sst(
         score_rollup,
         scol_granules,
         scol_tid_sorted,
+        open_file: None,
     })
 }
 
@@ -10479,6 +11685,7 @@ fn parse_sst_meta_slice(
         score_rollup,
         scol_granules,
         scol_tid_sorted,
+        open_file: None,
     })
 }
 
@@ -10643,6 +11850,27 @@ fn read_sst_block_from_file(
     decode_sst_block_buf(sst.id, blk_idx, &buf, key_ring)
 }
 
+fn read_exact_at_file(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(buf, offset)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut cloned = file.try_clone()?;
+        cloned.seek(SeekFrom::Start(offset))?;
+        cloned.read_exact(buf)
+    }
+}
+
+fn read_all_from_pinned_file(file: &File) -> std::io::Result<Vec<u8>> {
+    let len = file.metadata()?.len() as usize;
+    let mut buf = vec![0u8; len];
+    read_exact_at_file(file, 0, &mut buf)?;
+    Ok(buf)
+}
+
 fn read_sst_block(
     sst: &SstMeta,
     blk_idx: usize,
@@ -10659,7 +11887,11 @@ fn read_sst_block(
     if abs_end > sst.file_size_bytes.saturating_sub(4) {
         return Err(DbError::Corruption(".tsst block exceeds file bounds".into()));
     }
-    let buf = if sst.path.exists() {
+    let buf = if let Some(ref pinned) = sst.open_file {
+        let mut buf = vec![0u8; blk.byte_len as usize];
+        read_exact_at_file(pinned, abs_off, &mut buf)?;
+        buf
+    } else if sst.path.exists() {
         let mut f = File::open(&sst.path)?;
         f.seek(SeekFrom::Start(abs_off))?;
         let mut buf = vec![0u8; blk.byte_len as usize];
@@ -11109,6 +12341,20 @@ where
     if end_idx <= start_idx {
         return Ok(());
     }
+    if let Some(ref pinned) = sst.open_file {
+        for bi in start_idx..end_idx {
+            if !on_event(SstScanEvent::BeforeBlock(sst.blocks[bi].min_key.as_str()))? {
+                return Ok(());
+            }
+            for (k, e) in read_sst_block(sst, bi, key_ring)? {
+                if !on_event(SstScanEvent::Entry(k, e))? {
+                    return Ok(());
+                }
+            }
+        }
+        let _ = pinned;
+        return Ok(());
+    }
     if sst.path.exists() {
         let mut file: Option<File> = None;
         for bi in start_idx..end_idx {
@@ -11163,6 +12409,12 @@ fn read_sst_all(
 ) -> Result<Vec<(String, LsmEntry)>> {
     if !sst.blocks.is_empty() {
         let mut out = Vec::new();
+        if sst.open_file.is_some() {
+            for bi in 0..sst.blocks.len() {
+                out.extend(read_sst_block(sst, bi, key_ring)?);
+            }
+            return Ok(out);
+        }
         if sst.path.exists() {
             let mut f = File::open(&sst.path)?;
             for bi in 0..sst.blocks.len() {
@@ -11195,7 +12447,9 @@ fn read_sst_all(
     }
     // Legacy v1 single-block `.tsst` fallback (rejected if at-rest encryption is active!)
     reject_legacy_sst_under_encryption(key_ring)?;
-    let data = if sst.path.exists() {
+    let data = if let Some(ref pinned) = sst.open_file {
+        read_all_from_pinned_file(pinned)?
+    } else if sst.path.exists() {
         fs::read(&sst.path)?
     } else if let (Some(rkey), Some(store)) = (&sst.remote_key, &sst.remote_store) {
         store.get(rkey)?
@@ -11994,6 +13248,7 @@ fn aggregate_sst_from_scol(
     key_ring: Option<&KeyRing>,
     acc: &mut ScoreAggAccumulator,
 ) -> Result<()> {
+    let exact_variance = acc.exact_variance;
     let grans = &sst.scol_granules;
     if grans.is_empty() {
         return Ok(());
@@ -12385,7 +13640,7 @@ fn aggregate_sst_from_scol(
                         return Ok(());
                     }
                     EvalScoreGroupBy::Name => {
-                        let mut slots: Vec<AggSlot> = vec![AggSlot::new(); name_dict.len()];
+                        let mut slots: Vec<AggSlot> = vec![AggSlot::with_variance(exact_variance); name_dict.len()];
                         let mut vc = 0usize;
                         for i in 0..n {
                             let vnum = if all_vals_valid {
@@ -12428,7 +13683,7 @@ fn aggregate_sst_from_scol(
 
             let mut flat_name_slots: Vec<AggSlot> =
                 if matches!(acc.group_by, EvalScoreGroupBy::Name) {
-                    vec![AggSlot::new(); name_dict.len()]
+                    vec![AggSlot::with_variance(exact_variance); name_dict.len()]
                 } else {
                     Vec::new()
                 };
@@ -12531,7 +13786,7 @@ fn aggregate_sst_from_scol(
                                     if let Some(slot) = acc.by_non_null_str.get_mut(p) {
                                         slot.add_dense(vnum, ptag);
                                     } else {
-                                        let mut slot = AggSlot::new();
+                                        let mut slot = AggSlot::with_variance(exact_variance);
                                         slot.add_dense(vnum, ptag);
                                         acc.by_non_null_str.insert(p.to_string(), slot);
                                     }
@@ -12539,7 +13794,7 @@ fn aggregate_sst_from_scol(
                                 None => {
                                     acc.by_str
                                         .entry(None)
-                                        .or_insert_with(AggSlot::new)
+                                        .or_insert_with(|| AggSlot::with_variance(exact_variance))
                                         .add_dense(vnum, ptag);
                                 }
                             }
@@ -12564,7 +13819,7 @@ fn aggregate_sst_from_scol(
                                     if let Some(slot) = acc.by_non_null_str.get_mut(c) {
                                         slot.add_dense(vnum, ptag);
                                     } else {
-                                        let mut slot = AggSlot::new();
+                                        let mut slot = AggSlot::with_variance(exact_variance);
                                         slot.add_dense(vnum, ptag);
                                         acc.by_non_null_str.insert(c.to_string(), slot);
                                     }
@@ -12572,7 +13827,7 @@ fn aggregate_sst_from_scol(
                                 None => {
                                     acc.by_str
                                         .entry(None)
-                                        .or_insert_with(AggSlot::new)
+                                        .or_insert_with(|| AggSlot::with_variance(exact_variance))
                                         .add_dense(vnum, ptag);
                                 }
                             }
@@ -12581,7 +13836,7 @@ fn aggregate_sst_from_scol(
                             let hb = (created_ns_vec[i] / HOUR_NS) * HOUR_NS;
                             acc.by_hour
                                 .entry(hb)
-                                .or_insert_with(AggSlot::new)
+                                .or_insert_with(|| AggSlot::with_variance(exact_variance))
                                 .add_dense(vnum, ptag);
                         }
                     }
@@ -13524,6 +14779,7 @@ fn decode_agg_slot(buf: &[u8], pos: &mut usize) -> Result<AggSlot> {
         value_num_max,
         pass_count,
         fail_count,
+        ..AggSlot::new()
     })
 }
 
@@ -13956,11 +15212,26 @@ struct AggSlot {
     value_num_max: f64,
     pass_count: u64,
     fail_count: u64,
+    /// Welford mean and sum of squared deviations. Kept only when set at creation, and never
+    /// part of a stored rollup.
+    exact_variance: bool,
+    value_num_mean: f64,
+    value_num_m2: f64,
 }
 
 impl AggSlot {
+    fn with_variance(exact_variance: bool) -> Self {
+        Self {
+            exact_variance,
+            ..Self::new()
+        }
+    }
+
     fn new() -> Self {
         Self {
+            exact_variance: false,
+            value_num_mean: 0.0,
+            value_num_m2: 0.0,
             count: 0,
             value_num_count: 0,
             value_num_sum: 0.0,
@@ -13979,6 +15250,11 @@ impl AggSlot {
             self.value_num_count += 1;
             self.value_num_sum += vnum;
             self.value_num_sum_sq += vnum * vnum;
+            if self.exact_variance {
+                let delta = vnum - self.value_num_mean;
+                self.value_num_mean += delta / self.value_num_count as f64;
+                self.value_num_m2 += delta * (vnum - self.value_num_mean);
+            }
             if vnum < self.value_num_min {
                 self.value_num_min = vnum;
             }
@@ -13997,6 +15273,16 @@ impl AggSlot {
     fn merge(&mut self, other: &AggSlot) {
         self.count += other.count;
         if other.value_num_count > 0 {
+            if self.exact_variance && self.value_num_count == 0 {
+                self.value_num_mean = other.value_num_mean;
+                self.value_num_m2 = other.value_num_m2;
+            } else if self.exact_variance {
+                // Chan et al. combination of two (count, mean, m2) triples.
+                let (na, nb) = (self.value_num_count as f64, other.value_num_count as f64);
+                let delta = other.value_num_mean - self.value_num_mean;
+                self.value_num_mean += delta * (nb / (na + nb));
+                self.value_num_m2 += other.value_num_m2 + delta * (delta * (na * (nb / (na + nb))));
+            }
             self.value_num_count += other.value_num_count;
             self.value_num_sum += other.value_num_sum;
             self.value_num_sum_sq += other.value_num_sum_sq;
@@ -14029,6 +15315,7 @@ impl AggSlot {
             } else {
                 None
             },
+            value_num_m2: self.exact_variance.then_some(self.value_num_m2),
             pass_count: self.pass_count,
             fail_count: self.fail_count,
         }
@@ -14044,6 +15331,7 @@ fn empty_score_agg_result(group_by: EvalScoreGroupBy) -> Vec<EvalScoreGroupAgg> 
 
 struct ScoreAggAccumulator {
     group_by: EvalScoreGroupBy,
+    exact_variance: bool,
     global: AggSlot,
     by_str: HashMap<Option<String>, AggSlot>,
     by_non_null_str: HashMap<String, AggSlot>,
@@ -14051,10 +15339,11 @@ struct ScoreAggAccumulator {
 }
 
 impl ScoreAggAccumulator {
-    fn new(group_by: EvalScoreGroupBy) -> Self {
+    fn new(group_by: EvalScoreGroupBy, exact_variance: bool) -> Self {
         Self {
             group_by,
-            global: AggSlot::new(),
+            exact_variance,
+            global: AggSlot::with_variance(exact_variance),
             by_str: HashMap::new(),
             by_non_null_str: HashMap::new(),
             by_hour: HashMap::new(),
@@ -14063,6 +15352,7 @@ impl ScoreAggAccumulator {
 
     #[inline]
     fn add_raw_fields(&mut self, raw: &RawScoreAggFields<'_>) {
+        let exact_variance = self.exact_variance;
         let vnum = raw.value_num.filter(|f| f.is_finite()).unwrap_or(f64::NAN);
         let eff_pass = raw.value_bool.or_else(|| raw.value_num.map(|n| n >= 0.5));
         let pass_tag = match eff_pass {
@@ -14076,7 +15366,7 @@ impl ScoreAggAccumulator {
                 if let Some(slot) = self.by_non_null_str.get_mut(raw.name) {
                     slot.add_dense(vnum, pass_tag);
                 } else {
-                    let mut slot = AggSlot::new();
+                    let mut slot = AggSlot::with_variance(exact_variance);
                     slot.add_dense(vnum, pass_tag);
                     self.by_non_null_str.insert(raw.name.to_string(), slot);
                 }
@@ -14088,7 +15378,7 @@ impl ScoreAggAccumulator {
                         if let Some(slot) = self.by_non_null_str.get_mut(p.as_ref()) {
                             slot.add_dense(vnum, pass_tag);
                         } else {
-                            let mut slot = AggSlot::new();
+                            let mut slot = AggSlot::with_variance(exact_variance);
                             slot.add_dense(vnum, pass_tag);
                             self.by_non_null_str.insert(p.into_owned(), slot);
                         }
@@ -14096,7 +15386,7 @@ impl ScoreAggAccumulator {
                     None => self
                         .by_str
                         .entry(None)
-                        .or_insert_with(AggSlot::new)
+                        .or_insert_with(|| AggSlot::with_variance(exact_variance))
                         .add_dense(vnum, pass_tag),
                 }
             }
@@ -14107,7 +15397,7 @@ impl ScoreAggAccumulator {
                         if let Some(slot) = self.by_non_null_str.get_mut(c.as_ref()) {
                             slot.add_dense(vnum, pass_tag);
                         } else {
-                            let mut slot = AggSlot::new();
+                            let mut slot = AggSlot::with_variance(exact_variance);
                             slot.add_dense(vnum, pass_tag);
                             self.by_non_null_str.insert(c.into_owned(), slot);
                         }
@@ -14115,19 +15405,20 @@ impl ScoreAggAccumulator {
                     None => self
                         .by_str
                         .entry(None)
-                        .or_insert_with(AggSlot::new)
+                        .or_insert_with(|| AggSlot::with_variance(exact_variance))
                         .add_dense(vnum, pass_tag),
                 }
             }
             EvalScoreGroupBy::HourBucket => {
                 let bucket = (raw.created_ns / HOUR_NS) * HOUR_NS;
-                let slot = self.by_hour.entry(bucket).or_insert_with(AggSlot::new);
+                let slot = self.by_hour.entry(bucket).or_insert_with(|| AggSlot::with_variance(exact_variance));
                 slot.add_dense(vnum, pass_tag);
             }
         }
     }
 
     fn add_score(&mut self, sc: &EvalScore) {
+        let exact_variance = self.exact_variance;
         let vnum = sc.value_num.filter(|f| f.is_finite()).unwrap_or(f64::NAN);
         let pass_tag = match sc.effective_pass() {
             Some(true) => 2u8,
@@ -14140,7 +15431,7 @@ impl ScoreAggAccumulator {
                 if let Some(slot) = self.by_non_null_str.get_mut(sc.name.as_str()) {
                     slot.add_dense(vnum, pass_tag);
                 } else {
-                    let mut slot = AggSlot::new();
+                    let mut slot = AggSlot::with_variance(exact_variance);
                     slot.add_dense(vnum, pass_tag);
                     self.by_non_null_str.insert(sc.name.clone(), slot);
                 }
@@ -14149,25 +15440,26 @@ impl ScoreAggAccumulator {
                 let pid = extract_rationale_meta_fast(&sc.rationale)
                     .project_id
                     .map(|c| c.into_owned());
-                let slot = self.by_str.entry(pid).or_insert_with(AggSlot::new);
+                let slot = self.by_str.entry(pid).or_insert_with(|| AggSlot::with_variance(exact_variance));
                 slot.add_dense(vnum, pass_tag);
             }
             EvalScoreGroupBy::CustomEvalConfigId => {
                 let cfg = extract_rationale_meta_fast(&sc.rationale)
                     .custom_eval_config_id
                     .map(|c| c.into_owned());
-                let slot = self.by_str.entry(cfg).or_insert_with(AggSlot::new);
+                let slot = self.by_str.entry(cfg).or_insert_with(|| AggSlot::with_variance(exact_variance));
                 slot.add_dense(vnum, pass_tag);
             }
             EvalScoreGroupBy::HourBucket => {
                 let bucket = (sc.created_ns / HOUR_NS) * HOUR_NS;
-                let slot = self.by_hour.entry(bucket).or_insert_with(AggSlot::new);
+                let slot = self.by_hour.entry(bucket).or_insert_with(|| AggSlot::with_variance(exact_variance));
                 slot.add_dense(vnum, pass_tag);
             }
         }
     }
 
     fn finalize(self) -> Vec<EvalScoreGroupAgg> {
+        let exact_variance = self.exact_variance;
         match self.group_by {
             EvalScoreGroupBy::None => vec![self.global.into_group(None, None)],
             EvalScoreGroupBy::Name
@@ -14177,7 +15469,7 @@ impl ScoreAggAccumulator {
                 for (k, slot) in self.by_non_null_str {
                     merged
                         .entry(Some(k))
-                        .or_insert_with(AggSlot::new)
+                        .or_insert_with(|| AggSlot::with_variance(exact_variance))
                         .merge(&slot);
                 }
                 merged
@@ -14652,6 +15944,7 @@ impl ScoreHotIndex {
         &self,
         filter: &EvalScoreFilter,
         group_by: EvalScoreGroupBy,
+        exact_variance: bool,
     ) -> Vec<EvalScoreGroupAgg> {
         let (cands, target_pid, target_name, target_cfg) = self.resolve_filter(filter);
         if matches!(cands, HotCandidateIter::Empty) {
@@ -14683,14 +15976,14 @@ impl ScoreHotIndex {
 
         match group_by {
             EvalScoreGroupBy::None => {
-                let mut slot = AggSlot::new();
+                let mut slot = AggSlot::with_variance(exact_variance);
                 run_loop!(|idx: usize| {
                     slot.add_dense(self.value_num[idx], self.eff_pass[idx]);
                 });
                 vec![slot.into_group(None, None)]
             }
             EvalScoreGroupBy::Name => {
-                let mut slots = vec![AggSlot::new(); self.name_dict.len()];
+                let mut slots = vec![AggSlot::with_variance(exact_variance); self.name_dict.len()];
                 run_loop!(|idx: usize| {
                     let g = self.name_idx[idx] as usize;
                     slots[g].add_dense(self.value_num[idx], self.eff_pass[idx]);
@@ -14703,8 +15996,8 @@ impl ScoreHotIndex {
                     .collect()
             }
             EvalScoreGroupBy::ProjectId => {
-                let mut slots = vec![AggSlot::new(); self.project_dict.len()];
-                let mut null_slot = AggSlot::new();
+                let mut slots = vec![AggSlot::with_variance(exact_variance); self.project_dict.len()];
+                let mut null_slot = AggSlot::with_variance(exact_variance);
                 run_loop!(|idx: usize| {
                     let g = self.project_id_idx[idx];
                     if g == u32::MAX {
@@ -14725,8 +16018,8 @@ impl ScoreHotIndex {
                 out
             }
             EvalScoreGroupBy::CustomEvalConfigId => {
-                let mut slots = vec![AggSlot::new(); self.config_dict.len()];
-                let mut null_slot = AggSlot::new();
+                let mut slots = vec![AggSlot::with_variance(exact_variance); self.config_dict.len()];
+                let mut null_slot = AggSlot::with_variance(exact_variance);
                 run_loop!(|idx: usize| {
                     let g = self.config_id_idx[idx];
                     if g == u32::MAX {
@@ -14752,7 +16045,7 @@ impl ScoreHotIndex {
                     let h = (self.created_ns[idx] / HOUR_NS) * HOUR_NS;
                     buckets
                         .entry(h)
-                        .or_insert_with(AggSlot::new)
+                        .or_insert_with(|| AggSlot::with_variance(exact_variance))
                         .add_dense(self.value_num[idx], self.eff_pass[idx]);
                 });
                 buckets
@@ -15262,7 +16555,7 @@ mod tests {
 
         // Compare bit-for-bit against row-oriented `query_scores_by_trace_cold`!
         let cold_scores = lsm.query_scores_by_trace_cold(&f_dashed).unwrap();
-        let mut ref_acc = ScoreAggAccumulator::new(EvalScoreGroupBy::Name);
+        let mut ref_acc = ScoreAggAccumulator::new(EvalScoreGroupBy::Name, false);
         for sc in &cold_scores {
             ref_acc.add_score(sc);
         }
@@ -15411,11 +16704,12 @@ mod tests {
                         flags,
                     }],
                     scol_tid_sorted: true,
+                    open_file: None,
                 }
             };
 
         let run_case = |sst: &SstMeta, filter: &EvalScoreFilter, gb: EvalScoreGroupBy| {
-            let mut acc = ScoreAggAccumulator::new(gb);
+            let mut acc = ScoreAggAccumulator::new(gb, false);
             aggregate_sst_from_scol(sst, filter, None, &mut acc)
         };
 
@@ -16178,6 +17472,7 @@ mod tests {
             value_num_max,
             pass_count,
             fail_count,
+            ..AggSlot::new()
         })
     }
 
@@ -17898,6 +19193,190 @@ mod tests {
         drop(reopened2);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn score_snapshot_top_k_ranks_equal_timestamps_by_score_id_not_key_order() {
+        // Traces, and so composite keys, ascend while the score ids do not.
+        let newest = ["2", "3", "0", "5", "1", "4"];
+        let score = |n: usize, id: &str, created_ns: u64, version_ns: u64| {
+            let tid = TraceId([n as u8 + 1; 16]);
+            zm_score(id, tid, ScoreSource::Human, "alice", created_ns, version_ns)
+        };
+        let read = |snap: &EvalScoreSnapshot, limit: Option<usize>| {
+            let filter = EvalScoreFilter {
+                desc_created_at: true,
+                limit,
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            snap.visit_scores_filtered(
+                &filter,
+                || Ok(()),
+                |sc| {
+                    out.push((sc.created_ns, sc.score_id));
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            out
+        };
+        // Whether score `n` is flushed to an SST; the rest stay in the memtable.
+        type Flushed = fn(usize) -> bool;
+        let layouts: [(&str, Flushed); 4] = [
+            ("sst", |_| true),
+            ("memtable", |_| false),
+            ("sst then memtable", |n| n < 3),
+            ("interleaved", |n| n % 2 == 0),
+        ];
+        for (layout, flushed) in layouts {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_eval_lsm_snapshot_top_k_{}_{}",
+                layout.replace(' ', "_"),
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let mut lsm = EvalLsmStore::open(&dir, 64 * 1024 * 1024).unwrap();
+            for on_disk in [true, false] {
+                for (n, id) in newest.iter().enumerate() {
+                    if flushed(n) == on_disk {
+                        lsm.put_score(&score(n, id, 100, 1)).unwrap();
+                        lsm.put_score(&score(n + 10, &format!("9{id}"), 50, 1)).unwrap();
+                    }
+                }
+                if on_disk {
+                    // An older version of a memtable row, and a row deleted below.
+                    lsm.put_score(&score(30, "00", 200, 1)).unwrap();
+                    lsm.put_score(&score(31, "000", 200, 1)).unwrap();
+                    lsm.flush().unwrap();
+                }
+            }
+            lsm.put_score(&score(30, "00", 40, 2)).unwrap();
+            lsm.delete_score(&score(31, "000", 200, 1).lsm_key(), 2).unwrap();
+
+            let cold = lsm.snapshot_scores().unwrap();
+            assert!(cold.hot.is_none(), "{layout}");
+            assert!(!cold.ssts.is_empty() && !cold.memtable.is_empty(), "{layout}");
+            let all = read(&cold, None);
+            let mut want: Vec<(u64, String)> = Vec::new();
+            for (ns, prefix) in [(100, ""), (50, "9")] {
+                want.extend((0..6).map(|id| (ns, format!("{prefix}{id}"))));
+            }
+            want.push((40, "00".into()));
+            assert_eq!(all, want, "{layout}");
+
+            for limit in 1..=want.len() + 1 {
+                let top = &want[..limit.min(want.len())];
+                assert_eq!(read(&cold, Some(limit)), top, "{layout} cold limit {limit}");
+                let store: Vec<(u64, String)> = lsm
+                    .query_scores_filtered(&EvalScoreFilter {
+                        desc_created_at: true,
+                        limit: Some(limit),
+                        ..Default::default()
+                    })
+                    .unwrap()
+                    .into_iter()
+                    .map(|sc| (sc.created_ns, sc.score_id))
+                    .collect();
+                assert_eq!(store, top, "{layout} store limit {limit}");
+            }
+            lsm.get_or_build_hot_score_index().unwrap().unwrap();
+            let hot = lsm.snapshot_scores().unwrap();
+            assert!(hot.hot.is_some(), "{layout}");
+            for limit in 1..=want.len() + 1 {
+                assert_eq!(
+                    read(&hot, Some(limit)),
+                    read(&cold, Some(limit)),
+                    "{layout} hot limit {limit}"
+                );
+            }
+            drop(lsm);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn score_snapshot_shares_the_memtable_and_ignores_later_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_eval_lsm_shared_snapshot_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut lsm = EvalLsmStore::open(&dir, 64 * 1024 * 1024).unwrap();
+        let score = |id: &str, tid: TraceId, version_ns: u64| {
+            zm_score(id, tid, ScoreSource::Human, "alice", version_ns, version_ns)
+        };
+        let ids = |snap: &EvalScoreSnapshot, filter: &EvalScoreFilter| {
+            let mut out = Vec::new();
+            snap.visit_scores_filtered(
+                filter,
+                || Ok(()),
+                |sc| {
+                    out.push((sc.score_id, sc.version_ns));
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            out
+        };
+        let all = EvalScoreFilter::default();
+        let (t1, t2) = (TraceId([1u8; 16]), TraceId([2u8; 16]));
+
+        // Entries of another namespace are in the shared map but never read as scores.
+        lsm.put_raw(LsmNamespace::Experiment, "other", 1, vec![0u8; 8])
+            .unwrap();
+        let no_scores = lsm.snapshot_scores().unwrap();
+        assert!(!no_scores.memtable.is_empty());
+        assert!(no_scores.is_disjoint_compacted());
+        assert!(no_scores.all_sources_pruned_by_zonemap(&all));
+        assert!(ids(&no_scores, &all).is_empty());
+
+        lsm.put_score(&score("a", t1, 10)).unwrap();
+        lsm.put_score(&score("b", t2, 10)).unwrap();
+        let before = lsm.snapshot_scores().unwrap();
+        assert!(
+            Arc::ptr_eq(&before.memtable, &lsm.memtable),
+            "a snapshot must share the memtable instead of copying it"
+        );
+        assert!(!before.is_disjoint_compacted());
+        let want = vec![("a".to_string(), 10), ("b".to_string(), 10)];
+
+        // Writes after the snapshot go to a private copy; an update, a delete and an insert.
+        lsm.put_score(&score("a", t1, 20)).unwrap();
+        lsm.delete_score(&score("b", t2, 10).lsm_key(), 20).unwrap();
+        lsm.put_score(&score("c", t2, 20)).unwrap();
+        assert!(!Arc::ptr_eq(&before.memtable, &lsm.memtable));
+        assert_eq!(ids(&before, &all), want);
+        let after = lsm.snapshot_scores().unwrap();
+        let want_after = vec![("a".to_string(), 20), ("c".to_string(), 20)];
+        assert_eq!(ids(&after, &all), want_after);
+        let one_trace = EvalScoreFilter {
+            trace_id: Some(t2),
+            ..Default::default()
+        };
+        assert_eq!(ids(&after, &one_trace), [("c".to_string(), 20)]);
+
+        // Without an outstanding snapshot, writes keep the same map.
+        drop(before);
+        drop(after);
+        let map = Arc::as_ptr(&lsm.memtable);
+        lsm.put_score(&score("d", t1, 30)).unwrap();
+        assert_eq!(map, Arc::as_ptr(&lsm.memtable));
+
+        // A flush empties the store's memtable but not the snapshot's.
+        let across_flush = lsm.snapshot_scores().unwrap();
+        lsm.flush().unwrap();
+        assert!(lsm.memtable.is_empty());
+        lsm.put_score(&score("e", t1, 40)).unwrap();
+        let seen = ids(&across_flush, &all);
+        assert_eq!(
+            seen,
+            [("a".to_string(), 20), ("d".to_string(), 30), ("c".to_string(), 20)]
+        );
+        assert_eq!(ids(&lsm.snapshot_scores().unwrap(), &all).len(), 4);
+
+        drop(lsm);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -17918,4 +19397,331 @@ fn get_snapshot_scan_bytes_read() -> u64 {
 #[cfg(test)]
 fn add_snapshot_scan_bytes_read(n: usize) {
     SNAPSHOT_SCAN_BYTES_READ.with(|c| c.set(c.get().saturating_add(n as u64)));
+}
+
+// Trace erasure through [`TraceLinks`] against the scan of every record.
+#[cfg(test)]
+mod trace_link_tests {
+    use super::*;
+    use crate::model::ids::Rng64;
+
+    const LINKED: [LsmNamespace; 9] = [
+        LsmNamespace::Memory,
+        LsmNamespace::MediaAsset,
+        LsmNamespace::ComputerAction,
+        LsmNamespace::VoiceSession,
+        LsmNamespace::VoiceTurn,
+        LsmNamespace::PlanGraph,
+        LsmNamespace::SensorFrame,
+        LsmNamespace::RlSignal,
+        LsmNamespace::MediaTrack,
+    ];
+
+    fn open(name: &str) -> (PathBuf, EvalLsmStore) {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_trace_links_{name}_{}",
+            TraceId::new_random().to_hex()
+        ));
+        let lsm = EvalLsmStore::open(&dir, 1 << 20).unwrap();
+        (dir, lsm)
+    }
+
+    fn parse(text: String) -> JsonValue {
+        crate::codec::json::parse(&text).unwrap()
+    }
+
+    /// Stored key and payload of a record of `ns` with ID `n` that names `tid`.
+    fn record(ns: LsmNamespace, n: u64, tid: TraceId) -> (String, Vec<u8>) {
+        let hex = tid.to_hex();
+        match ns {
+            LsmNamespace::Memory => {
+                let mut m = MemoryRecord::from_json(&parse(format!(
+                    r#"{{"memory_id":"mem-{n}","user_id":"u","content":"c"}}"#
+                )))
+                .unwrap();
+                m.source_trace_id = Some(tid);
+                (m.memory_id.clone(), m.encode_bin())
+            }
+            LsmNamespace::SensorFrame => {
+                let f = SensorFrame::from_json(&parse(format!(
+                    r#"{{"frame_id":"f-{n}","embodiment_id":"arm","episode_id":"ep","trace_id":"{hex}","step_index":0,"timestamp_ns":{n}}}"#
+                )))
+                .unwrap();
+                (f.lsm_key(), f.encode_bin())
+            }
+            LsmNamespace::MediaTrack => {
+                let t = MediaTrack::from_json(&parse(format!(
+                    r#"{{"track_id":"trk-{n}","user_id":"u","trace_id":"{hex}","start_ns":{n}}}"#
+                )))
+                .unwrap();
+                (t.lsm_key(), t.encode_bin())
+            }
+            LsmNamespace::RlSignal => {
+                let s = RlSignal {
+                    signal_id: format!("sig-{n}"),
+                    trace_id: tid,
+                    created_ns: n,
+                    ..RlSignal::default()
+                };
+                (s.lsm_key(), s.encode_bin())
+            }
+            LsmNamespace::MediaAsset => {
+                let mut a = MediaAsset::from_json(&parse(format!(
+                    r#"{{"asset_id":"a-{n}","trace_id":"{hex}","step_index":1,"kind":"image","mime_type":"image/png"}}"#
+                )))
+                .unwrap();
+                a.trace_id = tid;
+                (a.lsm_key(), a.encode_bin())
+            }
+            LsmNamespace::ComputerAction => {
+                let mut a = ComputerAction::from_json(&parse(format!(
+                    r#"{{"action_id":"c-{n}","trace_id":"{hex}","step_index":1,"action_type":"click"}}"#
+                )))
+                .unwrap();
+                a.trace_id = tid;
+                (a.lsm_key(), a.encode_bin())
+            }
+            LsmNamespace::VoiceSession => {
+                let mut v = VoiceSession::from_json(&parse(format!(
+                    r#"{{"session_id":"vs-{n}","trace_id":"{hex}"}}"#
+                )))
+                .unwrap();
+                v.trace_id = tid;
+                (v.lsm_key(), v.encode_bin())
+            }
+            LsmNamespace::VoiceTurn => {
+                let mut v = VoiceTurn::from_json(&parse(format!(
+                    r#"{{"turn_id":"vt-{n}","session_id":"vs","trace_id":"{hex}","turn_index":1,"role":"user"}}"#
+                )))
+                .unwrap();
+                v.trace_id = tid;
+                (v.lsm_key(), v.encode_bin())
+            }
+            LsmNamespace::PlanGraph => {
+                let mut p = PlanGraph::from_json(&parse(format!(
+                    r#"{{"plan_id":"p-{n}","trace_id":"{hex}","goal":"g","version":1,"created_ns":{n}}}"#
+                )))
+                .unwrap();
+                p.trace_id = tid;
+                (p.lsm_key(), p.encode_bin())
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn put(lsm: &mut EvalLsmStore, ns: LsmNamespace, n: u64, tid: TraceId, version: u64) {
+        let (key, payload) = record(ns, n, tid);
+        lsm.put_raw(ns, &key, version, payload).unwrap();
+    }
+
+    fn keys(plan: Result<PurgePlan>) -> Vec<(String, u64)> {
+        plan.unwrap().tombstones
+    }
+
+    fn erase(lsm: &EvalLsmStore, target: &PurgeTarget<'_>, linked: bool) -> Result<PurgePlan> {
+        lsm.plan_purge_with_scope(target, PurgeVersion::Erase(1), linked)
+    }
+
+    fn scan(lsm: &EvalLsmStore, target: &PurgeTarget<'_>, linked: bool) -> Result<PurgePlan> {
+        lsm.plan_purge_of(target, PurgeVersion::Erase(1), linked, None)
+    }
+
+    fn decodes(f: impl FnOnce()) -> usize {
+        let before = LINKED_RECORD_DECODES.with(std::cell::Cell::get);
+        f();
+        LINKED_RECORD_DECODES.with(std::cell::Cell::get) - before
+    }
+
+    #[test]
+    fn purge_trace_plan_equals_full_scan_plan() {
+        let (dir, mut lsm) = open("equal_plans");
+        let mut rng = Rng64::from_seed(0x174);
+        let mut traces: Vec<TraceId> = (0..6).map(|_| TraceId::new_random()).collect();
+        traces.push(TraceId::ZERO);
+        for round in 0..600u64 {
+            let ns = LINKED[(rng.next_u64() % 9) as usize];
+            let tid = traces[(rng.next_u64() % 7) as usize];
+            let n = rng.next_u64() % 40;
+            // Versions repeat and go back, so late older writes and deletes are common.
+            let version = 1 + rng.next_u64() % 50;
+            match rng.next_u64() % 10 {
+                0..=6 => put(&mut lsm, ns, n, tid, version),
+                7 | 8 => {
+                    let (key, _) = record(ns, n, tid);
+                    lsm.delete_raw(ns, &key, version).unwrap();
+                }
+                _ => {
+                    lsm.flush().unwrap();
+                }
+            }
+            if round % 7 != 0 {
+                continue;
+            }
+            for &tid in &traces {
+                let mut targets = vec![PurgeTarget::legacy_trace(tid)];
+                if !tid.is_zero() {
+                    targets.push(PurgeTarget::trace(tid).unwrap());
+                }
+                for target in &targets {
+                    for linked in [false, true] {
+                        assert_eq!(
+                            keys(erase(&lsm, target, linked)),
+                            keys(scan(&lsm, target, linked)),
+                            "round {round}, linked={linked}"
+                        );
+                    }
+                }
+                let one = HashSet::from([tid]);
+                for ns in LINKED {
+                    let want: Vec<String> = lsm
+                        .scan_prefix(ns, "")
+                        .unwrap()
+                        .into_iter()
+                        .filter(|(_, b)| linked_trace_id(ns, b).unwrap() == Some(tid))
+                        .map(|(k, _)| k)
+                        .collect();
+                    assert_eq!(lsm.trace_linked_keys(ns, &one).unwrap(), want, "round {round}");
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn purge_trace_decodes_only_records_of_the_trace() {
+        let (dir, mut lsm) = open("decode_count");
+        let (first, second) = (TraceId::new_random(), TraceId::new_random());
+        for n in 0..50 {
+            for ns in LINKED {
+                put(&mut lsm, ns, n, TraceId::new_random(), 10);
+            }
+        }
+        for ns in LINKED {
+            put(&mut lsm, ns, 100, first, 10);
+            put(&mut lsm, ns, 101, second, 10);
+        }
+        lsm.flush().unwrap();
+        let first = PurgeTarget::trace(first).unwrap();
+        let all = decodes(|| {
+            let plan = erase(&lsm, &first, true).unwrap();
+            lsm.apply_purge_plan(plan).unwrap();
+        });
+        assert!(all >= 50 * LINKED.len(), "the first erasure reads every record: {all}");
+
+        // The erasure deleted a memory, a frame and a track. Writes of other types follow.
+        lsm.delete_media_track("trk-7", 20).unwrap();
+        lsm.put_raw(LsmNamespace::Score, "score", 10, vec![1]).unwrap();
+        let written = decodes(|| put(&mut lsm, LsmNamespace::RlSignal, 102, TraceId::new_random(), 10));
+        assert_eq!(written, 1, "a write notes its own record only");
+        let target = PurgeTarget::trace(second).unwrap();
+        let mut found = Vec::new();
+        let few = decodes(|| found = keys(erase(&lsm, &target, true)));
+        assert_eq!(found.len(), LINKED.len());
+        assert_eq!(few, 3, "only the memory, the frame and the track are decoded to be sure");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn purge_trace_undecodable_other_record_same_error_as_scan() {
+        for ns in LINKED {
+            let (dir, mut lsm) = open("undecodable");
+            let tid = TraceId::new_random();
+            put(&mut lsm, ns, 1, tid, 10);
+            let target = PurgeTarget::trace(tid).unwrap();
+            assert_eq!(keys(erase(&lsm, &target, true)).len(), 1);
+            // A damaged record of another trace arrives while the table exists.
+            let (key, _) = record(ns, 2, TraceId::new_random());
+            lsm.put_raw(ns, &key, 11, vec![0xff; 3]).unwrap();
+            for flushed in [false, true] {
+                if flushed {
+                    lsm.flush().unwrap();
+                }
+                let got = erase(&lsm, &target, true).unwrap_err().to_string();
+                let want = scan(&lsm, &target, true).unwrap_err().to_string();
+                assert_eq!(got, want, "namespace {}", ns as u8);
+            }
+            // An erasure at an old level does not read frames, plans and signals at all.
+            let legacy = PurgeTarget::legacy_trace(tid);
+            assert_eq!(
+                erase(&lsm, &legacy, false).map(|p| p.tombstones).map_err(|e| e.to_string()),
+                scan(&lsm, &legacy, false).map(|p| p.tombstones).map_err(|e| e.to_string()),
+                "namespace {}",
+                ns as u8
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn legacy_purge_of_the_zero_trace_finds_its_records() {
+        let (dir, mut lsm) = open("zero_trace");
+        for ns in [LsmNamespace::Memory, LsmNamespace::SensorFrame, LsmNamespace::MediaTrack] {
+            put(&mut lsm, ns, 1, TraceId::ZERO, 10);
+            put(&mut lsm, ns, 2, TraceId::new_random(), 10);
+        }
+        let legacy = PurgeTarget::legacy_trace(TraceId::ZERO);
+        for _ in 0..2 {
+            let found = keys(erase(&lsm, &legacy, false));
+            let want = [(LsmNamespace::Memory, "mem-1"), (LsmNamespace::MediaTrack, "trk-1")]
+                .map(|(ns, key)| (EvalLsmStore::composite_key(ns, key), 11));
+            assert_eq!(found, want);
+            let zero = HashSet::from([TraceId::ZERO]);
+            let frames = lsm.trace_linked_keys(LsmNamespace::SensorFrame, &zero).unwrap();
+            assert_eq!(frames.len(), 1, "a prune also finds the frame");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_type_over_the_limit_is_scanned() {
+        let (dir, mut lsm) = open("limit");
+        lsm.trace_link_limit = 4;
+        let tid = TraceId::new_random();
+        for n in 0..4 {
+            put(&mut lsm, LsmNamespace::SensorFrame, n, tid, 10);
+        }
+        let one = HashSet::from([tid]);
+        assert_eq!(lsm.trace_linked_keys(LsmNamespace::SensorFrame, &one).unwrap().len(), 4);
+        assert!(lsm.trace_links.read().unwrap().contains_key(&(LsmNamespace::SensorFrame as u8)));
+        put(&mut lsm, LsmNamespace::SensorFrame, 4, tid, 10);
+        assert!(!lsm.trace_links.read().unwrap().contains_key(&(LsmNamespace::SensorFrame as u8)));
+        assert_eq!(lsm.trace_linked_keys(LsmNamespace::SensorFrame, &one).unwrap().len(), 5);
+        assert!(!lsm.trace_links.read().unwrap().contains_key(&(LsmNamespace::SensorFrame as u8)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trace_tracks_and_frames_refuse_a_damaged_other_record_like_a_scan() {
+        for ns in [LsmNamespace::MediaTrack, LsmNamespace::SensorFrame] {
+            let (dir, mut lsm) = open("damaged_other");
+            let one = HashSet::from([TraceId::new_random()]);
+            assert!(lsm.trace_linked_tracks(&one, []).unwrap().is_empty());
+            assert!(lsm.trace_linked_frames(&one).unwrap().is_empty());
+            // It arrives after the first read, when the store knows which trace each record names.
+            lsm.put_raw(ns, "damaged", 1, vec![0xff; 3]).unwrap();
+            let (got, want) = if ns == LsmNamespace::MediaTrack {
+                (lsm.trace_linked_tracks(&one, []).err(), lsm.all_media_tracks().err())
+            } else {
+                (lsm.trace_linked_frames(&one).err(), lsm.all_sensor_frames().err())
+            };
+            assert_eq!(got.unwrap().to_string(), want.unwrap().to_string());
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn undecodable_media_chunk_still_refuses_a_prune() {
+        let (dir, mut lsm) = open("damaged_chunk");
+        let tid = TraceId::new_random();
+        put(&mut lsm, LsmNamespace::MediaTrack, 1, tid, 10);
+        put(&mut lsm, LsmNamespace::MediaTrack, 2, TraceId::new_random(), 10);
+        let one = HashSet::from([tid]);
+        assert_eq!(lsm.trace_linked_track_ids(&one).unwrap(), ["trk-1"]);
+        lsm.put_raw(LsmNamespace::MediaChunk, "trk-2:0000000000", 10, vec![0xff; 2]).unwrap();
+        assert_eq!(
+            lsm.trace_linked_track_ids(&one).unwrap_err().to_string(),
+            lsm.all_media_tracks().unwrap_err().to_string()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

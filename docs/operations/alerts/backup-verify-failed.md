@@ -8,7 +8,7 @@ Identify the failed Job and container, its mount and the exact backup path. Chec
 
 ## Respond
 
-Preserve the failed run and latest known good copy. Repair the cause, rerun verification in isolation and check the separate retention process.
+Preserve the log of the failed Job and the latest known good copy. The drill deletes its own copy after a failure too, so to inspect one, take a backup by hand under a name that does not start with `verify-`. Repair the cause, rerun verification in isolation and check the separate retention process.
 
 ## Verify recovery
 

@@ -52,7 +52,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tupl
 try:
     __version__: str = importlib.metadata.version("trajectdb")
 except importlib.metadata.PackageNotFoundError:
-    __version__ = "1.14.2"
+    __version__ = "1.14.4"
 
 logger = logging.getLogger("trajectdb")
 
@@ -522,6 +522,7 @@ def parse_retry_after(
 _FLATTENED_AMBIGUOUS_RE = re.compile(
     r'"(?:ambiguous|outcome_unknown)"\s*:\s*true\b'
 )
+_COMMITTED_TRUE_RE = re.compile(r'"committed"\s*:\s*true\b')
 _CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
 
@@ -566,41 +567,46 @@ def _redact_idempotency_key_for_log(key: Optional[str]) -> str:
     return f"{clean[:4]}...{clean[-4:]}"
 
 
-def _str_indicates_ambiguous_write(text: str) -> bool:
+def _str_indicates_ambiguous_write(text: str, status: Optional[int] = None) -> bool:
+    # An error text below 500 can quote the caller's own SQL or JSON, so "committed" counts only on 5xx.
+    if status is not None and status >= 500 and _COMMITTED_TRUE_RE.search(text):
+        return True
     return "SQLSTATE 40003" in text or bool(_FLATTENED_AMBIGUOUS_RE.search(text))
 
 
-def _json_indicates_ambiguous_write(val: Any, depth: int = 0) -> bool:
+def _json_indicates_ambiguous_write(val: Any, status: Optional[int] = None, depth: int = 0) -> bool:
     if depth > 6:
         return False
     if isinstance(val, dict):
         if val.get("ambiguous") is True or val.get("outcome_unknown") is True:
             return True
+        if status is not None and status >= 500 and val.get("committed") is True:
+            return True
         for k, v in val.items():
-            if isinstance(v, str) and _str_indicates_ambiguous_write(v):
+            if isinstance(v, str) and _str_indicates_ambiguous_write(v, status):
                 return True
-            if isinstance(v, (dict, list)) and _json_indicates_ambiguous_write(v, depth + 1):
+            if isinstance(v, (dict, list)) and _json_indicates_ambiguous_write(v, status, depth + 1):
                 return True
     elif isinstance(val, list):
         for item in val:
-            if isinstance(item, str) and _str_indicates_ambiguous_write(item):
+            if isinstance(item, str) and _str_indicates_ambiguous_write(item, status):
                 return True
-            if isinstance(item, (dict, list)) and _json_indicates_ambiguous_write(item, depth + 1):
+            if isinstance(item, (dict, list)) and _json_indicates_ambiguous_write(item, status, depth + 1):
                 return True
     return False
 
 
-def _response_indicates_ambiguous_write(body: bytes) -> bool:
+def _response_indicates_ambiguous_write(body: bytes, status: Optional[int] = None) -> bool:
     if not body:
         return False
     text = body.decode("utf-8", errors="replace")
-    if _str_indicates_ambiguous_write(text):
+    if _str_indicates_ambiguous_write(text, status):
         return True
     try:
         parsed = json.loads(text)
     except Exception:
         return False
-    return _json_indicates_ambiguous_write(parsed)
+    return _json_indicates_ambiguous_write(parsed, status)
 
 
 class TrajectHttpError(RuntimeError):
@@ -641,7 +647,10 @@ class AmbiguousWriteError(RuntimeError):
         self.body = body
         self.cause = cause
         self._timeout_count = 0
+        # A 409 without Retry-After is a definite conflict; the request layer clears this for it.
         self._last_was_inflight_409 = status == 409
+        # True when a reply itself said that the write may be stored.
+        self._server_reported = False
         super().__init__(message)
 
 
@@ -1312,8 +1321,10 @@ class BatchSpanProcessor:
     @classmethod
     def _is_retryable_outage_error(cls, exc: Exception) -> bool:
         if isinstance(exc, AmbiguousWriteError):
+            if exc.status == 409:
+                return exc._last_was_inflight_409
             if exc.status is not None:
-                return exc.status == 409 or exc.status in _RETRYABLE_STATUSES
+                return exc.status in _RETRYABLE_STATUSES
             if isinstance(exc.cause, Exception):
                 return cls._is_retryable_outage_error(exc.cause)
             return True
@@ -1336,6 +1347,20 @@ class BatchSpanProcessor:
         ):
             return True
         return False
+
+    @staticmethod
+    def _is_splittable_rejection(exc: Exception) -> bool:
+        """Whether the reply refused this batch in a way that a smaller batch may avoid.
+
+        Also true after a lost reply. False when the server itself said that the rows may be
+        stored, because the halves would be sent under new idempotency keys.
+        """
+        if isinstance(exc, AmbiguousWriteError):
+            if exc._server_reported:
+                return False
+        elif not isinstance(exc, TrajectHttpError):
+            return False
+        return exc.status in (400, 403, 413, 422)
 
     @staticmethod
     def _is_closed_while_sending(exc: Exception) -> bool:
@@ -1414,6 +1439,19 @@ class BatchSpanProcessor:
                 err_text = raw_err.lower()
         else:
             err_text = (body or "").lower()
+        # A tenant or region rule may refuse single spans of a batch. Every other 403 refuses the
+        # whole request, so splitting it would only repeat the refusal.
+        if status == 403:
+            per_span_policy = (
+                (
+                    "cross-tenant span write rejected" in err_text
+                    and "unknown role" not in err_text
+                    and "invalid trace_id policy" not in err_text
+                )
+                or ("must specify" in err_text and "on span write" in err_text)
+                or "geo_residency_violation:" in err_text
+            )
+            return ingested, shards_written, not per_span_policy
         request_level_markers = (
             "malformed host",
             "host header",
@@ -1562,7 +1600,7 @@ class BatchSpanProcessor:
             if can_split and self._stop.is_set() and self._shutdown_deadline is not None:
                 can_split = (self._shutdown_deadline - time.monotonic()) > 0.05
 
-            if isinstance(exc, TrajectHttpError) and exc.status in (400, 413, 422):
+            if self._is_splittable_rejection(exc):
                 ingested_cnt, shards_written_cnt, is_request_level = self._classify_batch_4xx(
                     exc.body, exc.status
                 )
@@ -1662,13 +1700,9 @@ class BatchSpanProcessor:
                     log_msg="TrajectDB BatchSpanProcessor rejected payload (%d spans): %s",
                 )
 
-            exc_last_409 = isinstance(exc, AmbiguousWriteError) and (
-                exc.status == 409 or getattr(exc, "_last_was_inflight_409", False)
-            )
+            exc_last_409 = isinstance(exc, AmbiguousWriteError) and exc._last_was_inflight_409
             got_non_409_status = isinstance(exc, TrajectHttpError) or (
-                isinstance(exc, AmbiguousWriteError)
-                and exc.status is not None
-                and exc.status != 409
+                isinstance(exc, AmbiguousWriteError) and exc.status is not None
             )
             if exc_last_409:
                 effective_last_409 = True
@@ -2158,7 +2192,7 @@ class TrajectClient:
                     last_was_inflight_409 = True
                     timeout_count = 0
                     body_bytes = resp.read()
-                    if mutating and _response_indicates_ambiguous_write(body_bytes):
+                    if mutating and _response_indicates_ambiguous_write(body_bytes, status):
                         server_reported_ambiguous = True
                     reusable = not wants_close
                     self._pool.release(conn, reusable)
@@ -2182,7 +2216,7 @@ class TrajectClient:
                         body=body_text,
                     )
                     err._timeout_count = timeout_count
-                    err._last_was_inflight_409 = True
+                    err._server_reported = server_reported_ambiguous
                     raise err
 
                 last_was_inflight_409 = False
@@ -2194,7 +2228,7 @@ class TrajectClient:
                 )
                 if retryable_status_after_send and attempt < eff_max_retries:
                     retry_body = resp.read()
-                    if mutating and _response_indicates_ambiguous_write(retry_body):
+                    if mutating and _response_indicates_ambiguous_write(retry_body, status):
                         outcome_ambiguous = True
                         server_reported_ambiguous = True
                     reusable = not wants_close
@@ -2215,7 +2249,7 @@ class TrajectClient:
                     ):
                         safe_path = _sanitize_url_for_error(path)
                         redacted_key = _redact_idempotency_key_for_log(idempotency_key)
-                        raise AmbiguousWriteError(
+                        err = AmbiguousWriteError(
                             f"TrajectDB write outcome unknown on {safe_path} "
                             f"(HTTP {status}, Idempotency-Key={redacted_key})",
                             idempotency_key=idempotency_key or "",
@@ -2223,6 +2257,8 @@ class TrajectClient:
                             status=status,
                             body=retry_body_text,
                         )
+                        err._server_reported = server_reported_ambiguous
+                        raise err
                     raise TrajectHttpError(status, retry_body_text, path)
 
                 if stream_to_file is not None and 200 <= status < 300:
@@ -2256,7 +2292,7 @@ class TrajectClient:
 
                 if not (200 <= status < 300):
                     body_text = body.decode("utf-8", errors="replace")
-                    if mutating and _response_indicates_ambiguous_write(body):
+                    if mutating and _response_indicates_ambiguous_write(body, status):
                         outcome_ambiguous = True
                         server_reported_ambiguous = True
                     if 300 <= status < 400:
@@ -2281,12 +2317,11 @@ class TrajectClient:
                     if mutating and (
                         server_reported_ambiguous
                         or (
-                            status in _RETRYABLE_STATUSES
-                            and outcome_ambiguous
+                            outcome_ambiguous
                             and (idempotency_key is not None or delete_sent_ambiguous)
                         )
                     ):
-                        raise AmbiguousWriteError(
+                        err = AmbiguousWriteError(
                             f"TrajectDB write outcome unknown after {attempts_made} attempts on {safe_path} "
                             f"(HTTP {status}, Idempotency-Key={redacted_key}): {safe_body}",
                             idempotency_key=idempotency_key or "",
@@ -2294,6 +2329,10 @@ class TrajectClient:
                             status=status,
                             body=body_text,
                         )
+                        # An in-flight 409 is handled above, so a 409 here is a definite conflict.
+                        err._last_was_inflight_409 = False
+                        err._server_reported = server_reported_ambiguous
+                        raise err
                     raise TrajectHttpError(status, body_text, path)
                 return status, resp_headers, body
             except (TrajectHttpError, AmbiguousWriteError):
@@ -2356,6 +2395,7 @@ class TrajectClient:
                     )
                     err._timeout_count = timeout_count
                     err._last_was_inflight_409 = last_was_inflight_409
+                    err._server_reported = server_reported_ambiguous
                     raise err from exc
                 raise
         if mutating and outcome_ambiguous and (
@@ -2374,6 +2414,7 @@ class TrajectClient:
             )
             err._timeout_count = timeout_count
             err._last_was_inflight_409 = last_was_inflight_409
+            err._server_reported = server_reported_ambiguous
             raise err from last_exc
         if last_exc is not None:
             raise last_exc
@@ -2851,7 +2892,22 @@ class TrajectClient:
         user_id: str = "",
         transcript: str = "",
         caption: str = "",
+        timestamp_ns: Optional[int] = None,
+        step_index: Optional[int] = None,
     ) -> Dict[str, Any]:
+        """Upload one media asset for a trace.
+
+        ``timestamp_ns`` is the capture time in Unix nanoseconds and ``step_index`` the step the
+        asset belongs to. Without them the server stores its own receive time and step 0, so a
+        screenshot uploaded late can sort after the action it led to. Take ``time.time_ns()`` at
+        capture and pass it here. A value that is not an integer in range raises ``ValueError``
+        before any request is sent.
+        """
+        for name, value, bits in (("timestamp_ns", timestamp_ns, 64), ("step_index", step_index, 32)):
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < (1 << bits):
+                raise ValueError(f"{name} must be an integer between 0 and 2**{bits}-1")
         body: Dict[str, Any] = {
             "trace_id": trace_id,
             "modality": modality,
@@ -2865,6 +2921,10 @@ class TrajectClient:
             body["asset_id"] = asset_id
         if span_id:
             body["span_id"] = span_id
+        if timestamp_ns is not None:
+            body["timestamp_ns"] = timestamp_ns
+        if step_index is not None:
+            body["step_index"] = step_index
         return self._req("POST", "/api/v1/media", body)
 
     def download_media(self, blob_hash: str) -> bytes:

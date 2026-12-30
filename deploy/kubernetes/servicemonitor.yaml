@@ -14,8 +14,8 @@ spec:
           - trajectdb-raft
           - trajectdb-compactor
   endpoints:
-    # Dedicated internal plaintext metrics/health port (8081), isolated from mTLS client port (4318)
-    # and protected by NetworkPolicy restricting port 8081 to the monitoring namespace.
+    # NetworkPolicy restricts plaintext metrics/health port 8081 to the monitoring namespace.
+    # The cluster network plugin must enforce NetworkPolicy.
     - port: health
       path: /metrics
       interval: 15s
@@ -100,11 +100,3 @@ spec:
             severity: critical
           annotations:
             summary: "TrajectDB {{ $labels.role }} pod {{ $labels.pod }} lost readiness/quorum"
-
-        - alert: TrajectDbMerkleDedupDrop
-          expr: trajectdb_merkle_dedup_ratio < 2.0
-          for: 15m
-          labels:
-            severity: info
-          annotations:
-            summary: "Prompt prefix deduplication ratio dropped below 2x (check for dynamic system-prompt cache busts)"

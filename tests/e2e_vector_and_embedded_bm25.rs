@@ -1850,3 +1850,136 @@ fn vector_stats_hide_other_tenants() {
     srv.stop();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn branch_vector_and_rrf_use_the_selected_snapshot() {
+    use trajectdb::security::{RlsPolicy, RoleDef};
+    use trajectdb::DbError;
+
+    let dir = std::env::temp_dir().join(format!("rank_{}", SpanId::new_random().to_hex()));
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    cfg.vector_dim = 4;
+    let db = TrajectDb::open(cfg).unwrap();
+    db.query("CREATE BRANCH alt").unwrap();
+    let tenant = db.list_branches(None).into_iter().find(|b| b.name == "alt").unwrap().tenant_id;
+    // The overlay replaces the same logical span, leaving a single visible row.
+    let trace_id = TraceId::new_random();
+    let span_id = SpanId::new_random();
+    let span = |name: &str| Span {
+        trace_id,
+        span_id,
+        name: name.to_string(),
+        output_text: "needle".into(),
+        embedding: Some(vec![1., 0., 0., 0.]),
+        start_ns: 1_790_000_000_000_000_000,
+        end_ns: 1_790_000_000_000_000_100,
+        ..Default::default()
+    };
+    db.ingest_spans(vec![span("main_row")]).unwrap();
+    db.write_spans_to_branch("alt", &tenant, vec![span("branch_row")]).unwrap();
+    db.create_role(RoleDef {
+        role_name: "reader_other".into(),
+        is_superuser: false,
+        can_write: false,
+        can_admin: false,
+        allowed_tables: ["spans".into()].into(),
+        api_key: None,
+        created_ns: 1,
+    }).unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "reader_scope".into(),
+        table_name: "spans".into(),
+        role_name: "reader_other".into(),
+        filter_column: "project_id".into(),
+        filter_value: "other".into(),
+        created_ns: 1,
+    }).unwrap();
+    for order in [
+        "COSINE_DISTANCE(embedding,[1,0,0,0])",
+        "RRF(BM25_SCORE('needle'),COSINE_DISTANCE(embedding,[1,0,0,0])) DESC",
+    ] {
+        let query = |branch: &str| format!("SELECT name FROM spans {branch} ORDER BY {order} LIMIT 1");
+        let plain = query("");
+        let explicit = query("BRANCH 'alt'");
+        assert_eq!(db.query(&plain).unwrap().rows[0][0].as_str(), Some("main_row"));
+        let expected = db.query("SELECT name FROM spans BRANCH 'alt'").unwrap().rows;
+        assert_eq!(expected, vec![vec![JsonValue::String("branch_row".into())]]);
+        assert_eq!(db.query(&explicit).unwrap().rows, expected);
+        assert_eq!(db.query_as_role_on_branch(&plain, Some("alt"), None).unwrap().rows, expected);
+        for result in [
+            db.query(&query("BRANCH 'absent'")),
+            db.query_as_role_on_branch(&plain, Some("absent"), None),
+            db.query_as_role(&explicit, Some("reader_other")),
+        ] {
+            assert!(matches!(result, Err(DbError::NotFound(_) | DbError::PermissionDenied(_))), "{result:?}");
+        }
+    }
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A top-k on a branch follows the rules of main: only spans with a score, and an error for a
+/// query vector that fits no stored one. `BRANCH 'main'` is main, so it keeps its fast route.
+#[test]
+fn branch_vector_topk_returns_scored_spans_only() {
+    use trajectdb::DbError;
+
+    let dir = std::env::temp_dir().join(format!("rank_hits_{}", SpanId::new_random().to_hex()));
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    cfg.vector_dim = 4;
+    let db = TrajectDb::open(cfg).unwrap();
+    let span = |name: &str, text: &str, embedding: Option<Vec<f32>>| Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: name.to_string(),
+        output_text: text.into(),
+        embedding,
+        start_ns: 1_790_000_000_000_000_000,
+        end_ns: 1_790_000_000_000_000_100,
+        ..Default::default()
+    };
+    db.ingest_spans(vec![
+        span("near", "needle", Some(vec![1., 0., 0., 0.])),
+        span("far", "other", Some(vec![0.5, 1., 0., 0.])),
+        span("text", "needle needle needle", None),
+        span("neither", "other", None),
+    ]).unwrap();
+    db.query("CREATE BRANCH alt").unwrap();
+    for (order, hits) in [
+        ("COSINE_DISTANCE(embedding,[1,0,0,0])", 2),
+        ("DOT_PRODUCT(embedding,[1,0,0,0]) DESC", 2),
+        ("RRF(BM25_SCORE('needle'),COSINE_DISTANCE(embedding,[1,0,0,0])) DESC", 3),
+    ] {
+        for limit in [1, 2, 10] {
+            let run = |branch: &str| {
+                let sql = format!("SELECT name FROM spans {branch} ORDER BY {order} LIMIT {limit}");
+                db.query(&sql).unwrap().rows
+            };
+            let main = run("");
+            assert_eq!(main.len(), hits.min(limit), "{order}");
+            assert_eq!(run("BRANCH 'main'"), main, "{order}");
+            assert_eq!(run("BRANCH 'alt'"), main, "{order}");
+        }
+        // The same calls behind aliases of the select list.
+        let aliased = |branch: &str| {
+            let calls = "BM25_SCORE('needle') AS b, COSINE_DISTANCE(embedding,[1,0,0,0]) AS d";
+            let sql = format!("SELECT name, {calls} FROM spans {branch} ORDER BY RRF(b, d) DESC LIMIT 10");
+            let rows = db.query(&sql).unwrap().rows;
+            rows.into_iter().map(|row| row[0].clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(aliased("").len(), 3);
+        assert_eq!(aliased("BRANCH 'alt'"), aliased(""));
+        let wide = order.replace("[1,0,0,0]", "[1,0,0]");
+        for branch in ["", "BRANCH 'main'", "BRANCH 'alt'"] {
+            let result = db.query(&format!("SELECT name FROM spans {branch} ORDER BY {wide} LIMIT 10"));
+            assert!(
+                matches!(&result, Err(DbError::InvalidArgument(m)) if m.contains("does not match any")),
+                "{branch} {wide}: {result:?}"
+            );
+        }
+    }
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}

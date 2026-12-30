@@ -1,5 +1,5 @@
-//! Acceptance check 3 at the specified scale. This is its own test binary because it
-//! installs a counting `#[global_allocator]`.
+//! Acceptance check 3 at the specified scale, and the memory of the audit report. This is its own
+//! test binary because it installs a counting `#[global_allocator]`.
 //!
 //! Fixture: 200,000 spans that all contain the term `t`, flushed into 10 segments, then the store
 //! is reopened so the in-memory BM25 index is incomplete and `WHERE MATCHES` takes the exact
@@ -32,6 +32,139 @@ unsafe impl GlobalAlloc for Count {
         LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
         unsafe { System.dealloc(ptr, layout) }
     }
+}
+
+/// A replica of shard 0 that leads and offers `count` deletes, each a different one with a record
+/// of its own that its ledger holds, with a hash of `hash_len` characters. It sends every answer
+/// row by row from one small buffer, so the heap that grows is the heap of the side that asks.
+/// Returns its address.
+fn replica_with_deletes(count: u64, hash_len: usize) -> String {
+    use std::io::{BufWriter, Read, Write};
+    // Every number has ten digits, so the length of an answer is known before it is written.
+    const FIRST: u64 = 1_000_000_000;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut request = Vec::with_capacity(64 << 10);
+            let mut chunk = [0u8; 4096];
+            let body_at = loop {
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0, "the request ended early");
+                request.extend_from_slice(&chunk[..n]);
+                let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = std::str::from_utf8(&request[..end]).unwrap().to_ascii_lowercase();
+                let length = head.lines().find_map(|l| l.strip_prefix("content-length:"));
+                if request.len() >= end + 4 + length.unwrap().trim().parse::<usize>().unwrap() {
+                    break end + 4;
+                }
+            };
+            let body = std::str::from_utf8(&request[body_at..]).unwrap();
+            let numbers = || {
+                body.split(|c: char| !c.is_ascii_digit())
+                    .filter(|n| !n.is_empty())
+                    .map(|n| n.parse::<u64>().unwrap())
+            };
+            let of_deletes = request.windows(12).any(|w| w == b"audit_delete");
+            let (open, rows, first) = if of_deletes {
+                // `{"after":A,"limit":L}`
+                let (after, limit) = (numbers().next().unwrap(), numbers().nth(1).unwrap());
+                let last = FIRST + count - 1;
+                let first = FIRST.max(after + 1);
+                (
+                    format!(
+                        r#"{{"from":1,"through":{last},"committed":{last},"term":1,"leads":true,"deletes":["#
+                    ),
+                    limit.min((last + 1).saturating_sub(first)),
+                    first,
+                )
+            } else {
+                (r#"{"records":["#.to_string(), numbers().count() as u64, 0)
+            };
+            let row = |n: u64| {
+                if of_deletes {
+                    format!(
+                        r#"{{"index":{n},"term":1,"intent":{{"node":1,"actor":"someone","seq":{n},"hash":"{n:0hash_len$}","op":"delete"}}}}"#
+                    )
+                } else {
+                    format!(r#"{{"hash":"{n:0hash_len$}","seq":{n}}}"#)
+                }
+            };
+            let length = open.len() + 2 + row(FIRST).len() * rows as usize
+                + rows.saturating_sub(1) as usize;
+            let mut out = BufWriter::new(&stream);
+            write!(
+                out,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{open}"
+            )
+            .unwrap();
+            let mut seqs = numbers();
+            let sent = (0..rows).try_for_each(|i| {
+                let n = if of_deletes { first + i } else { seqs.next().unwrap() };
+                let comma = if i == 0 { "" } else { "," };
+                write!(out, "{comma}{}", row(n))
+            });
+            // The other side hangs up on an answer that is too large for its budget.
+            let _ = sent.and_then(|()| write!(out, "]}}")).and_then(|()| out.flush());
+            drop(out.into_parts());
+        }
+    });
+    addr
+}
+
+/// The report of unaudited deletes stays within the memory of its budget, 128 MiB by default,
+/// measured by the counting allocator: with 500,000 different deletes, with short or long hashes,
+/// it stops early, says that it is not complete, and has looked up every delete it read.
+#[test]
+fn audit_report_of_500k_different_deletes_stays_within_its_memory() {
+    use std::collections::HashMap;
+    use std::time::Duration;
+    use trajectdb::cluster::multi_raft::{
+        AuditReportBudget, ShardLeaderRouter, ShardReplicaEndpoint,
+    };
+    let report = |count: u64, hash_len: usize, bytes: usize| {
+        let addr = replica_with_deletes(count, hash_len);
+        let replica = ShardReplicaEndpoint::new(1, 0, addr.as_str(), addr.as_str());
+        let router =
+            ShardLeaderRouter::with_replicas(HashMap::from([(0, vec![replica])]), None, "");
+        let base = LIVE.load(Ordering::Relaxed);
+        PEAK.store(base, Ordering::Relaxed);
+        let report = router
+            .reconcile_shard_audit(
+                0,
+                Duration::from_secs(120),
+                &mut AuditReportBudget::new(500_000, bytes),
+            )
+            .unwrap();
+        let peak_growth = PEAK.load(Ordering::Relaxed).saturating_sub(base);
+        assert!(report.unanswered.is_empty(), "{:?}", report.unanswered);
+        assert_eq!((report.unaudited.len(), report.unchecked), (0, 0));
+        println!(
+            "{count} deletes, hashes of {hash_len}, {bytes} B: {} audited, peak heap growth {peak_growth} B",
+            report.audited
+        );
+        assert!(peak_growth <= bytes, "{hash_len}: peak heap grew by {peak_growth} B of {bytes} B");
+        report
+    };
+    const DEFAULT: usize = 128 << 20;
+    for (hash_len, bytes, at_least) in [
+        (64, DEFAULT, 150_000),
+        (64, 1 << 20, 1_000),
+        (2_000, DEFAULT, 30_000),
+        (20_000, DEFAULT, 4_000),
+        (20_000, 8 << 20, 250),
+    ] {
+        let cut = report(500_000, hash_len, bytes);
+        assert!(cut.budget_reached && !cut.complete(), "{hash_len} {bytes}");
+        assert!((at_least..500_000).contains(&cut.audited), "{hash_len}: {}", cut.audited);
+    }
+
+    let whole = report(50_000, 64, DEFAULT);
+    assert!(whole.complete(), "{:?}", whole.uncovered);
+    assert_eq!(whole.audited, 50_000);
 }
 
 const BUDGET: usize = 4 << 20;

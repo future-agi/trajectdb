@@ -181,6 +181,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--multi-raft-client-key` | value | `TRAJECTDB_MULTI_RAFT_CLIENT_KEY` | Unset |
 | `--multi-raft-election-timeout-ms` | value | `TRAJECTDB_MULTI_RAFT_ELECTION_TIMEOUT_MS` | 300 ms |
 | `--multi-raft-heartbeat-ms` | value | `TRAJECTDB_MULTI_RAFT_HEARTBEAT_MS` | 40 ms |
+| `--multi-raft-max-connections-per-address` | value | `TRAJECTDB_MULTI_RAFT_MAX_CONNECTIONS_PER_ADDRESS` | 192 |
 | `--multi-raft-node-id` | value | `TRAJECTDB_MULTI_RAFT_NODE_ID` | Unset |
 | `--multi-raft-peers` | value | `TRAJECTDB_MULTI_RAFT_PEERS` | Unset |
 | `--multi-raft-replicas-per-shard` | value | `TRAJECTDB_MULTI_RAFT_REPLICAS_PER_SHARD` | Unset |
@@ -703,6 +704,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--client-key` | value | — | Unset |
 | `--data` | value | `TRAJECTDB_DATA_DIR` | Unset |
 | `--data-dir` | value | `TRAJECTDB_DATA_DIR` | Unset |
+| `--downgrade-check` | switch | — | Off |
 | `--help` | switch | — | Off |
 | `--json` | switch | — | Off |
 | `--timeout-secs` | value | — | 60 s |

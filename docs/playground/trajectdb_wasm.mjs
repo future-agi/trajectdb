@@ -2164,12 +2164,14 @@ export class TrajectEdgeInstance {
     ).nodes;
   }
 
-  /** Page through the fixed set of Prolly keys and their Merkle ancestors. */
-  buildSyncDeltaForKeys(neededKeys, cursor = 0) {
-    return this._callDirectJsonExport(
-      "traject_edge_build_delta_for_keys_json",
-      { needed_keys: Array.from(neededKeys), cursor }
-    );
+  /**
+   * Page through a fixed set of Prolly keys. A Merkle node is sent only when the list names it, as
+   * the full result of a reconciliation does. A partial list needs `includeAncestors`.
+   */
+  buildSyncDeltaForKeys(neededKeys, cursor = 0, includeAncestors = false) {
+    const request = { needed_keys: Array.from(neededKeys), cursor };
+    if (includeAncestors) request.include_ancestors = true;
+    return this._callDirectJsonExport("traject_edge_build_delta_for_keys_json", request);
   }
 
   /**
@@ -2409,7 +2411,7 @@ export class TrajectEdgeInstance {
     );
   }
 
-  /** Return the `< 1 KiB` Prolly-Tree root summary over the compaction ledger (`cturn:`, `cedge:`). */
+  /** Return the `< 1 KiB` Prolly-Tree root summary over the compaction ledger (turns, edges, trace heads and owners). */
   compactionProllySummary() {
     return this.exec({ op: "compaction_prolly_summary" });
   }

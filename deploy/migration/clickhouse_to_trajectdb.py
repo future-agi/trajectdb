@@ -81,14 +81,14 @@ TABLE_TS_COLUMNS: Dict[str, str] = {
     "tracer_eval_logger_v2": "created_at",
     "model_hub_score": "created_at",
     "annotations": "created_at",
-    "traces": "start_time",
+    "traces": "created_at",
     "trace_sessions": "first_seen",
     "end_users": "first_seen",
-    "end_user_id_remap": "updated_at",
-    "trace_session_id_remap": "updated_at",
+    "end_user_id_remap": "version",
+    "trace_session_id_remap": "version",
     "model_hub_cell": "created_at",
     "usage_apicalllog": "created_at",
-    "trajectory_items": "created_at",
+    "trajectory_items": "persisted_at",
     "derived_metric_spans": "updated_at",
     "derived_metric_traces": "updated_at",
     "derived_metric_sessions": "updated_at",
@@ -244,6 +244,21 @@ def compute_effective_cutoff_ts(cutoff_ts: str, overlap_secs: int = 0) -> str:
         return f"{eff.strftime('%Y-%m-%d %H:%M:%S')}.{frac_ns:09d}"
     eff = eff.replace(microsecond=frac_ns // 1_000)
     return eff.strftime("%Y-%m-%d %H:%M:%S.%f")
+
+
+def check_cutoff_columns(ch: "ClickHouseClient", tables: Sequence[str], cutoff_ts_col: str = "") -> None:
+    """Validate every cutoff column before migration or shadow-diff writes begin."""
+    for table in tables:
+        name = table.strip().lower()
+        column = (cutoff_ts_col or TABLE_TS_COLUMNS.get(name, "")).strip()
+        if not column:
+            continue
+        columns = ch.get_table_columns(table)
+        if columns and column not in columns:
+            raise ValueError(
+                f"Cannot apply --cutoff-ts to table '{table}': ClickHouse has no column '{column}'; "
+                "pass --cutoff-ts-col <column> and run tables with different columns separately"
+            )
 
 
 def cutoff_predicate_for_table(
@@ -3690,6 +3705,8 @@ def run_migration(
             cutoff_predicate_for_table(table, effective_cutoff_ts, cutoff_ts_col)
             if table_kind(table) == "custom":
                 tdb_cutoff_predicate_for_table(table, effective_cutoff_ts, cutoff_ts_col)
+    if effective_cutoff_ts:
+        check_cutoff_columns(ch, tables, cutoff_ts_col)
     journal.bind_or_verify_scope(ch.database, effective_cutoff_ts, resume=resume)
     table_reports: Dict[str, Any] = {}
     total_rows_migrated = 0
@@ -3956,6 +3973,8 @@ def run_shadow_diff(
             cutoff_predicate_for_table(table, effective_cutoff_ts, cutoff_ts_col)
             if table_kind(table) == "custom":
                 tdb_cutoff_predicate_for_table(table, effective_cutoff_ts, cutoff_ts_col)
+    if effective_cutoff_ts:
+        check_cutoff_columns(ch, tables, cutoff_ts_col)
     checks: Dict[str, Any] = {}
     diffs: List[Dict[str, Any]] = []
 

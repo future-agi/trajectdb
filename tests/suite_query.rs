@@ -20,6 +20,8 @@ mod e2e_clickhouse_tuple_function_types;
 mod e2e_dictionaries_lifetime_atomic_cache_and_errors;
 #[path = "e2e_hastoken_and_flush.rs"]
 mod e2e_hastoken_and_flush;
+#[path = "e2e_sql_planner_and_expression_semantics.rs"]
+mod e2e_sql_planner_and_expression_semantics;
 #[path = "e2e_ivf_delta_tenant_isolation.rs"]
 mod e2e_ivf_delta_tenant_isolation;
 #[path = "e2e_join_exact_integer_aggregates.rs"]
@@ -229,3 +231,7 @@ mod e2e_mv_map_missing_key_default_and_coalesce;
 mod e2e_radix_pass2_cancellation_and_deadline;
 #[path = "e2e_sql_edge_cases.rs"]
 mod e2e_sql_edge_cases;
+#[path = "e2e_sql_cbo_and_score_hardening.rs"]
+mod e2e_sql_cbo_and_score_hardening;
+#[path = "e2e_sql_result_and_memory_corrections.rs"]
+mod e2e_sql_result_and_memory_corrections;

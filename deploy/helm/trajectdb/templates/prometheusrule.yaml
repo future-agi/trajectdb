@@ -124,24 +124,26 @@ spec:
 
     - name: trajectdb.sharding.cache.and.queries
       rules:
+        # `and` and `or` return samples of their left side, so the value that $value prints comes first
+        # and the guard against an empty denominator second.
         - alert: TrajectDbShardSkewHigh
           expr: >-
             (
-              avg(trajectdb_spans_total{namespace="{{ $ns }}",pod=~"{{ $full }}-shard-.*"}) > 0
-              and
               (
                 max(trajectdb_spans_total{namespace="{{ $ns }}",pod=~"{{ $full }}-shard-.*"})
                 / avg(trajectdb_spans_total{namespace="{{ $ns }}",pod=~"{{ $full }}-shard-.*"})
               ) > {{ $t.shardSkewRatio }}
+              and
+              avg(trajectdb_spans_total{namespace="{{ $ns }}",pod=~"{{ $full }}-shard-.*"}) > 0
             )
             or
             (
-              avg(trajectdb_columnar_disk_bytes{namespace="{{ $ns }}",pod=~"{{ $full }}-shard-.*"}) > 0
-              and
               (
                 max(trajectdb_columnar_disk_bytes{namespace="{{ $ns }}",pod=~"{{ $full }}-shard-.*"})
                 / avg(trajectdb_columnar_disk_bytes{namespace="{{ $ns }}",pod=~"{{ $full }}-shard-.*"})
               ) > {{ $t.shardSkewRatio }}
+              and
+              avg(trajectdb_columnar_disk_bytes{namespace="{{ $ns }}",pod=~"{{ $full }}-shard-.*"}) > 0
             )
           for: 10m
           labels:
@@ -155,19 +157,17 @@ spec:
         - alert: TrajectDbColumnCacheHitRatioLow
           expr: >-
             (
-              (
-                sum by (pod) (rate(trajectdb_column_cache_hits_total{namespace="{{ $ns }}"}[5m]))
-                + sum by (pod) (rate(trajectdb_column_cache_misses_total{namespace="{{ $ns }}"}[5m]))
-              ) > 0
-            )
-            and
-            (
               sum by (pod) (rate(trajectdb_column_cache_hits_total{namespace="{{ $ns }}"}[5m]))
               / (
                   sum by (pod) (rate(trajectdb_column_cache_hits_total{namespace="{{ $ns }}"}[5m]))
                   + sum by (pod) (rate(trajectdb_column_cache_misses_total{namespace="{{ $ns }}"}[5m]))
                 )
             ) < {{ $t.columnCacheMinHitRatio }}
+            and
+            (
+              sum by (pod) (rate(trajectdb_column_cache_hits_total{namespace="{{ $ns }}"}[5m]))
+              + sum by (pod) (rate(trajectdb_column_cache_misses_total{namespace="{{ $ns }}"}[5m]))
+            ) > 0
           for: 10m
           labels:
             severity: warning
@@ -191,14 +191,14 @@ spec:
 
         - alert: TrajectDbShardEndpointsEjected
           expr: >-
-            sum(trajectdb_coordinator_ejected_endpoints{namespace="{{ $ns }}"}) > 0
+            max(trajectdb_coordinator_ejected_endpoints{namespace="{{ $ns }}"}) > 0
           for: 1m
           labels:
             severity: critical
             component: coordinator
           annotations:
             summary: "Coordinator circuit breaker ejected {{ "{{ $value }}" }} unhealthy shard endpoint(s)"
-            description: "One or more shard endpoints failed health probes and were ejected from active routing."
+            description: "One or more shard endpoints failed health probes and were ejected from active routing. The number is the highest count reported by one coordinator."
             runbook_url: "{{ $runbook }}/shard-endpoint-ejected/"
 
         - alert: TrajectDbRebalancerSplitsAborted

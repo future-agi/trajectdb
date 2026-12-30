@@ -1150,6 +1150,7 @@ fn handle_pg_session(
     }
     impl Drop for PgSessionGuard {
         fn drop(&mut self) {
+            self.db.close_prepared_session(&self.session_id);
             let _ = self.db.rollback_tx_in(&self.session_id);
             if let Ok(mut reg) = self.cancel_registry.lock() {
                 reg.remove(&(self.pid, self.secret));
@@ -1164,6 +1165,7 @@ fn handle_pg_session(
         secret: secret_key,
     };
 
+    let _prepared_session = db.prepared_session(&session_guard.session_id);
     let mut prepared_stmts: HashMap<String, PreparedStmt> = HashMap::new();
     let mut portals: HashMap<String, Portal> = HashMap::new();
     let mut in_error_state = false;
@@ -7894,6 +7896,14 @@ fn exec_pg_sql(
     }
 
     if upper.starts_with("DEALLOCATE") {
+        if upper == "DEALLOCATE ALL" {
+            db.close_prepared_session(ctx.session_id);
+        } else if let Ok(crate::query::ast::Statement::DeallocatePrepared { name }) =
+            crate::query::parser::parse_query(trimmed)
+        {
+            db.deallocate_prepared_as_role(&name, ctx.role)
+                .map_err(|err| ("XX000".into(), err.to_string()))?;
+        }
         return Ok(pg_command_ok("DEALLOCATE"));
     }
 

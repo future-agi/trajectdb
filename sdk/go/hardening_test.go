@@ -1806,6 +1806,409 @@ func TestQueryResponsePreservesAdditionalOutput(t *testing.T) {
 	}
 }
 
+// scriptedServer answers each request with reply(call, rows); status 0 drops the reply.
+func scriptedServer(t *testing.T, reply func(call int, rows int) (int, string)) (string, *atomic.Int32) {
+	t.Helper()
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body struct {
+			Spans []map[string]any
+		}
+		_ = json.Unmarshal(raw, &body)
+		status, text := reply(int(calls.Add(1)), len(body.Spans))
+		if status == 0 {
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Errorf("hijack: %v", err)
+				return
+			}
+			_ = conn.Close()
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, text)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL, &calls
+}
+
+func TestCommittedBodyAndLostReplyThen500AreAmbiguous(t *testing.T) {
+	newClient := func(t *testing.T, url string, batch bool) *Client {
+		t.Helper()
+		cli, err := NewClient(ClientConfig{
+			BaseURL: url, MaxRetries: 1, BackoffBase: time.Millisecond, BackoffMax: 2 * time.Millisecond,
+			BatchExport: batch, BatchSize: 16, BatchFlushInterval: time.Minute,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(cli.Close)
+		return cli
+	}
+	wantAmbiguous := func(t *testing.T, err error, status int) *AmbiguousWriteError {
+		t.Helper()
+		var amb *AmbiguousWriteError
+		if !errors.As(err, &amb) || amb.Status != status {
+			t.Fatalf("expected AmbiguousWriteError(%d), got %T: %v", status, err, err)
+		}
+		return amb
+	}
+	export := func(t *testing.T, url string, spans int) *BatchSpanProcessor {
+		t.Helper()
+		p := newClient(t, url, true).BatchProcessor
+		for i := 0; i < spans; i++ {
+			if !p.Enqueue(map[string]any{"name": fmt.Sprintf("span-%d", i)}) {
+				t.Fatal("unexpected drop")
+			}
+		}
+		if err := p.Flush(context.Background()); err != nil {
+			t.Fatalf("batch stayed pending: %v", err)
+		}
+		return p
+	}
+	ctx := context.Background()
+
+	t.Run("committed_body", func(t *testing.T) {
+		url, calls := scriptedServer(t, func(int, int) (int, string) {
+			return 500, `{"error":"write committed at raft_index=7","committed":true,"retryable":false}`
+		})
+		_, err := newClient(t, url, false).Query(ctx, "UPDATE t SET x = 1")
+		wantAmbiguous(t, err, 500)
+		if calls.Load() != 1 {
+			t.Fatalf("sent %d requests, want 1", calls.Load())
+		}
+	})
+	t.Run("lost_reply_then_500", func(t *testing.T) {
+		url, calls := scriptedServer(t, func(call, _ int) (int, string) {
+			if call == 1 {
+				return 0, ""
+			}
+			return 500, `{"error":"storage error"}`
+		})
+		_, err := newClient(t, url, false).IngestSpan(ctx, map[string]any{"name": "lost"})
+		if amb := wantAmbiguous(t, err, 500); amb.IdempotencyKey == "" {
+			t.Fatal("the error must carry the idempotency key")
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("sent %d requests, want 2", calls.Load())
+		}
+	})
+	t.Run("definite_errors_stay_definite", func(t *testing.T) {
+		for status, text := range map[int]string{
+			400: `{"error":"bad value {\"committed\": true}"}`,
+			500: `{"error":"storage error"}`,
+		} {
+			url, _ := scriptedServer(t, func(int, int) (int, string) { return status, text })
+			_, err := newClient(t, url, false).Query(ctx, "UPDATE t SET x = 1")
+			var he *HTTPError
+			if !errors.As(err, &he) || he.Status != status {
+				t.Fatalf("expected HTTPError(%d), got %T: %v", status, err, err)
+			}
+		}
+	})
+	t.Run("unkeyed_delete_reported_by_the_server", func(t *testing.T) {
+		url, _ := scriptedServer(t, func(int, int) (int, string) {
+			return 500, `{"error":"wal fsync failed","ambiguous":true}`
+		})
+		_, err := newClient(t, url, false).doRaw(ctx, http.MethodDelete, "/api/v1/streaming/sources/s", nil)
+		wantAmbiguous(t, err, 500)
+	})
+	for _, status := range []int{400, 403, 413, 422} {
+		t.Run(fmt.Sprintf("batch_%d_after_lost_reply_is_split", status), func(t *testing.T) {
+			text := `{"error":"batch rejected"}`
+			if status == 403 {
+				text = crossTenantRefusal
+			}
+			url, _ := scriptedServer(t, func(call, rows int) (int, string) {
+				switch {
+				case call == 1:
+					return 0, ""
+				case rows > 2:
+					return status, text
+				}
+				return 200, `{}`
+			})
+			if p := export(t, url, 4); p.ExportedSpans() != 4 || p.FailedSpans() != 0 {
+				t.Fatalf("HTTP %d exported %d, failed %d, want 4 and 0", status, p.ExportedSpans(), p.FailedSpans())
+			}
+		})
+	}
+	t.Run("batch_plain_409_after_lost_reply_fails_at_once", func(t *testing.T) {
+		url, calls := scriptedServer(t, func(call, _ int) (int, string) {
+			if call == 1 {
+				return 0, ""
+			}
+			return 409, `{"error":"conflict"}`
+		})
+		p := export(t, url, 2)
+		if p.FailedSpans() != 2 || calls.Load() != 2 {
+			t.Fatalf("failed %d after %d requests, want 2 and 2", p.FailedSpans(), calls.Load())
+		}
+	})
+	for _, status := range []int{400, 403, 413, 422} {
+		t.Run(fmt.Sprintf("batch_%d_reported_ambiguous_is_not_split", status), func(t *testing.T) {
+			url, calls := scriptedServer(t, func(int, int) (int, string) {
+				return status, `{"error":"unknown","ambiguous":true}`
+			})
+			p := export(t, url, 4)
+			if p.ExportedSpans() != 0 || p.FailedSpans() != 4 || calls.Load() != 1 {
+				t.Fatalf("HTTP %d exported %d, failed %d after %d requests, want 0, 4 and 1",
+					status, p.ExportedSpans(), p.FailedSpans(), calls.Load())
+			}
+		})
+	}
+}
+
+const (
+	crossTenantRefusal = `{"error":"forbidden: cross-tenant span write rejected (tenant_id='b' not permitted for role 'writer')"}`
+	readOnlyRefusal    = `{"error":"forbidden: role 'reader' lacks write privileges"}`
+	partialRefusal     = `{"ingested":2,"rejected":2,"shards_written":1,"error":"shard 1 HTTP 400: bad"}`
+)
+
+type batchExportResult struct {
+	requests         [][]string // span names of each request
+	failures         [][]string // span names of each OnExportError call
+	exported, failed int64
+}
+
+// exportOneBatch sends spans s0..s<n-1> as one batch and answers every request with reply.
+// Status 0 drops the reply.
+func exportOneBatch(t *testing.T, spans int, reply func(call int, names []string) (int, string)) batchExportResult {
+	t.Helper()
+	var mu sync.Mutex
+	var res batchExportResult
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ Spans []struct{ Name string } }
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		names := make([]string, 0, len(body.Spans))
+		for _, sp := range body.Spans {
+			names = append(names, sp.Name)
+		}
+		mu.Lock()
+		res.requests = append(res.requests, names)
+		call := len(res.requests)
+		mu.Unlock()
+		status, text := reply(call, names)
+		if status == 0 {
+			panic(http.ErrAbortHandler)
+		}
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, text)
+	}))
+	defer srv.Close()
+	cli, err := NewClient(ClientConfig{
+		BaseURL: srv.URL, MaxRetries: 1, BackoffBase: time.Millisecond, BackoffMax: 2 * time.Millisecond,
+		BatchExport: true, BatchSize: spans + 1, MaxQueueSize: spans + 1, BatchFlushInterval: time.Minute,
+		OnExportError: func(batch []map[string]any, _ error) {
+			names := make([]string, 0, len(batch))
+			for _, sp := range batch {
+				names = append(names, fmt.Sprint(sp["name"]))
+			}
+			mu.Lock()
+			res.failures = append(res.failures, names)
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	p := cli.BatchProcessor
+	for i := 0; i < spans; i++ {
+		if !p.Enqueue(map[string]any{"name": fmt.Sprintf("s%d", i)}) {
+			t.Fatal("unexpected drop")
+		}
+	}
+	if err := p.Flush(context.Background()); err != nil {
+		t.Fatalf("batch stayed pending: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	res.exported, res.failed = p.ExportedSpans(), p.FailedSpans()
+	return res
+}
+
+func (r batchExportResult) check(t *testing.T, requests, failures int, exported, failed int64) {
+	t.Helper()
+	reported := map[string]bool{}
+	total := 0
+	for _, names := range r.failures {
+		for _, name := range names {
+			reported[name] = true
+			total++
+		}
+	}
+	if len(r.requests) != requests || len(r.failures) != failures || r.exported != exported || r.failed != failed {
+		t.Fatalf("%d requests, %d callbacks, %d exported, %d failed; want %d, %d, %d, %d",
+			len(r.requests), len(r.failures), r.exported, r.failed, requests, failures, exported, failed)
+	}
+	if int64(total) != failed || int64(len(reported)) != failed {
+		t.Fatalf("callbacks reported %d spans, %d distinct, want %d", total, len(reported), failed)
+	}
+}
+
+func TestPartiallyAcceptedBatchIsNotResent(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status int
+		body   string
+	}{
+		"400":                 {400, partialRefusal},
+		"413":                 {413, partialRefusal},
+		"422":                 {422, partialRefusal},
+		"403_per_span_policy": {403, `{"ingested":2,"shards_written":1,"error":"forbidden: cross-tenant span write rejected"}`},
+		"only_ingested":       {400, `{"ingested":2,"error":"bad"}`},
+		"only_shards_written": {400, `{"shards_written":1,"error":"bad"}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			exportOneBatch(t, 4, func(int, []string) (int, string) { return tc.status, tc.body }).check(t, 1, 1, 0, 4)
+		})
+	}
+	t.Run("after_lost_reply", func(t *testing.T) {
+		// The second request is the client's own retry under the same key.
+		exportOneBatch(t, 4, func(call int, _ []string) (int, string) {
+			if call == 1 {
+				return 0, ""
+			}
+			return 400, partialRefusal
+		}).check(t, 2, 1, 0, 4)
+	})
+	t.Run("half_of_a_split_batch", func(t *testing.T) {
+		res := exportOneBatch(t, 8, func(call int, _ []string) (int, string) {
+			switch call {
+			case 1:
+				return 400, `{"error":"invalid span payload"}`
+			case 2:
+				return 400, partialRefusal
+			}
+			return 200, `{}`
+		})
+		res.check(t, 3, 1, 4, 4)
+		if got := strings.Join(res.failures[0], ","); got != "s0,s1,s2,s3" {
+			t.Fatalf("failed %s, want the partially stored half only", got)
+		}
+	})
+}
+
+func TestMissingWritePrivilegeFailsBatchAfterOneRequest(t *testing.T) {
+	exportOneBatch(t, 64, func(int, []string) (int, string) { return 403, readOnlyRefusal }).check(t, 1, 1, 0, 64)
+
+	t.Run("half_of_a_split_batch", func(t *testing.T) {
+		exportOneBatch(t, 64, func(call int, _ []string) (int, string) {
+			if call == 1 {
+				return 413, `{"error":"payload too large"}`
+			}
+			return 403, readOnlyRefusal
+		}).check(t, 2, 1, 0, 64)
+	})
+}
+
+func TestCrossTenantSpanIsIsolatedFromBatch(t *testing.T) {
+	res := exportOneBatch(t, 8, func(_ int, names []string) (int, string) {
+		for _, name := range names {
+			if name == "s5" {
+				return 403, crossTenantRefusal
+			}
+		}
+		return 200, `{}`
+	})
+	// 8; 0-3; 4-7; 4-5; 4; 5; 6-7
+	res.check(t, 7, 1, 7, 1)
+	if res.failures[0][0] != "s5" {
+		t.Fatalf("failed %v, want s5", res.failures[0])
+	}
+}
+
+func TestMalformedHostFailsBatchAfterOneRequest(t *testing.T) {
+	for _, body := range []string{`{"error":"malformed Host header"}`, "malformed Host header"} {
+		exportOneBatch(t, 64, func(int, []string) (int, string) { return 400, body }).check(t, 1, 1, 0, 64)
+	}
+}
+
+func TestSplittingFullyRejectedBatchIsCapped(t *testing.T) {
+	refuse := func(int, []string) (int, string) { return 400, `{"error":"invalid span payload"}` }
+	// 4 requests reach the first 8 spans, and 14 more refuse each of them. The eighth refusal
+	// reports its span together with the 56 spans that were not tried.
+	res := exportOneBatch(t, 64, refuse)
+	res.check(t, 18, 8, 0, 64)
+	if got := len(res.failures[7]); got != 57 {
+		t.Fatalf("last callback reported %d spans, want 57", got)
+	}
+
+	t.Run("not_after_an_accepted_span", func(t *testing.T) {
+		res := exportOneBatch(t, 32, func(_ int, names []string) (int, string) {
+			if len(names) == 1 && (names[0] == "s0" || names[0] == "s31") {
+				return 200, `{}`
+			}
+			return refuse(0, nil)
+		})
+		res.check(t, 63, 30, 2, 30)
+	})
+	t.Run("request_limit", func(t *testing.T) {
+		for rootSize, limit := range map[int]int{2: 64, 32: 64, 33: 66, 1000: 2000} {
+			split := newSplitTracker(rootSize)
+			split.accepted(1)
+			for i := 1; i < limit; i++ {
+				if split.refused(2) {
+					t.Fatalf("batch of %d stopped after %d requests, want %d", rootSize, i, limit)
+				}
+			}
+			if !split.refused(2) {
+				t.Fatalf("batch of %d did not stop after %d requests", rootSize, limit)
+			}
+		}
+	})
+}
+
+func TestClassifyBatch4xx(t *testing.T) {
+	for _, tc := range []struct {
+		status       int
+		body         string
+		ingested     int64
+		shards       int64
+		requestLevel bool
+	}{
+		{400, partialRefusal, 2, 1, false},
+		{400, `{"ingested":-1,"shards_written":"1","error":"bad"}`, 0, 0, false},
+		{400, `{"ingested":true,"shards_written":null,"error":"bad"}`, 0, 0, false},
+		{400, "", 0, 0, false},
+		{400, `["malformed host"]`, 0, 0, true},
+		{400, `{"message":"Unsupported Media Type"}`, 0, 0, true},
+		{400, `{"error":"invalid span payload","hint":"unauthorized"}`, 0, 0, false},
+		{422, `{"error":"Method not allowed"}`, 0, 0, true},
+		{413, `{"error":"forbidden"}`, 0, 0, false},
+		{403, readOnlyRefusal, 0, 0, true},
+		{403, "", 0, 0, true},
+		{403, crossTenantRefusal, 0, 0, false},
+		{403, `{"error":"forbidden: cross-tenant span write rejected (unknown role 'x')"}`, 0, 0, true},
+		{403, `{"error":"forbidden: cross-tenant span write rejected: invalid trace_id policy"}`, 0, 0, true},
+		{403, `{"error":"forbidden: multi-tenant role 'writer' must specify 'tenant_id' on span write"}`, 0, 0, false},
+		{403, `{"error":"geo_residency_violation: tenant 'b' forbids write to region 'eu'"}`, 0, 0, false},
+	} {
+		ingested, shards, requestLevel := classifyBatch4xx(tc.body, tc.status)
+		if ingested != tc.ingested || shards != tc.shards || requestLevel != tc.requestLevel {
+			t.Errorf("HTTP %d %s: got %d, %d, %v", tc.status, tc.body, ingested, shards, requestLevel)
+		}
+	}
+}
+
+func TestSplittableRejectionStatuses(t *testing.T) {
+	for _, status := range []int{400, 403, 413, 422} {
+		if !isSplittableRejection(&HTTPError{Status: status}) {
+			t.Fatalf("HTTP %d should be splittable", status)
+		}
+		if isSplittableRejection(&AmbiguousWriteError{Status: status, serverReported: true}) {
+			t.Fatalf("HTTP %d server-reported ambiguity must not split", status)
+		}
+	}
+	if isSplittableRejection(&HTTPError{Status: 409}) {
+		t.Fatal("plain 409 must not split")
+	}
+}
+
 func TestServerReportedAmbiguousWriteReturnsAmbiguousWriteError(t *testing.T) {
 	// 1. HTTP 500 with SQLSTATE 40003 / outcome_unknown=true returns AmbiguousWriteError.
 	t.Run("sqlstate_40003_500", func(t *testing.T) {
@@ -2017,7 +2420,6 @@ func TestQuerySQLReadOnlyClassificationAndAmbiguity(t *testing.T) {
 		}
 	}
 }
-
 
 func TestSdkHardening(t *testing.T) {
 	t.Run("B1_IngestSpanNilRejectedLocally", func(t *testing.T) {
@@ -2265,4 +2667,116 @@ func TestSdkHardening(t *testing.T) {
 			t.Fatalf("existing Parquet file must be preserved atomically, got %q err=%v", string(got), err)
 		}
 	})
+}
+
+func TestExportParquetDownloadLongerThanTimeout(t *testing.T) {
+	var requests atomic.Int32
+	body := []byte("first-" + strings.Repeat("chunk-", 9))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		_, _ = io.WriteString(w, "first-")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		for i := 0; i < 9; i++ {
+			time.Sleep(60 * time.Millisecond)
+			_, _ = io.WriteString(w, "chunk-")
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}))
+	cli, err := NewClient(ClientConfig{BaseURL: server.URL, Timeout: 200 * time.Millisecond, BackoffBase: time.Millisecond})
+	if err != nil {
+		server.Close()
+		t.Fatalf("NewClient: %v", err)
+	}
+	outPath := filepath.Join(t.TempDir(), "long.parquet")
+	got, err := cli.ExportParquet(context.Background(), "SELECT 1", outPath)
+	cli.Close()
+	server.Close()
+	if err != nil {
+		t.Fatalf("steady download should succeed: %v", err)
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("steady download sent %d requests, want 1", requests.Load())
+	}
+	if string(got) != string(body) {
+		t.Fatalf("download body = %q, want %q", got, body)
+	}
+	written, err := os.ReadFile(outPath)
+	if err != nil || string(written) != string(body) {
+		t.Fatalf("written body = %q, err=%v, want %q", written, err, body)
+	}
+
+	var stalledRequests atomic.Int32
+	stalled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stalledRequests.Add(1)
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		_, _ = io.WriteString(w, "first-")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	cli, err = NewClient(ClientConfig{BaseURL: stalled.URL, Timeout: 200 * time.Millisecond, BackoffBase: time.Millisecond})
+	if err != nil {
+		stalled.Close()
+		t.Fatalf("NewClient stalled: %v", err)
+	}
+	started := time.Now()
+	_, err = cli.ExportParquet(context.Background(), "SELECT 1", "")
+	elapsed := time.Since(started)
+	cli.Close()
+	stalled.Close()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("stalled download error = %v, want DeadlineExceeded", err)
+	}
+	if stalledRequests.Load() != 1 {
+		t.Fatalf("stalled download sent %d requests, want 1", stalledRequests.Load())
+	}
+	if elapsed < 150*time.Millisecond || elapsed > 2*time.Second {
+		t.Fatalf("stalled download elapsed %s, want about 200ms", elapsed)
+	}
+
+	var canceledRequests atomic.Int32
+	cancelled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		canceledRequests.Add(1)
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		_, _ = io.WriteString(w, "first-")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	cli, err = NewClient(ClientConfig{BaseURL: cancelled.URL, Timeout: 2 * time.Second, BackoffBase: time.Millisecond})
+	if err != nil {
+		cancelled.Close()
+		t.Fatalf("NewClient canceled: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, callErr := cli.ExportParquet(ctx, "SELECT 1", "")
+		done <- callErr
+	}()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	select {
+	case err = <-done:
+	case <-time.After(2 * time.Second):
+		err = fmt.Errorf("canceled download did not return")
+	}
+	cli.Close()
+	cancelled.Close()
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled download error = %v, want context.Canceled", err)
+	}
+	if canceledRequests.Load() != 1 {
+		t.Fatalf("canceled download sent %d requests, want 1", canceledRequests.Load())
+	}
 }

@@ -125,6 +125,37 @@ class TestSandboxK8sManifestsHardening(unittest.TestCase):
             argv_with_tcp = json.loads(out_argv.read_text(encoding="utf-8"))
             self.assertNotIn("--skip-native-tcp", argv_with_tcp)
 
+    def test_sandbox_soak_job_cluster_mode_polls_every_shard_pod(self):
+        def documents(name):
+            text = (REPO_ROOT / "deploy" / "k8s-sandbox" / name).read_text(encoding="utf-8")
+            return [d for d in yaml.safe_load_all(text) if d]
+
+        docs = {d["kind"]: d for d in documents("sandbox-soak-job.yaml")}
+        (container,) = docs["Job"]["spec"]["template"]["spec"]["containers"]
+        (values,) = documents("trajectdb-values-sandbox.yaml")
+
+        def argv(**settings):
+            with tempfile.TemporaryDirectory() as td:
+                stub, out = Path(td) / "harness.py", Path(td) / "argv.json"
+                stub.write_text(f"import json, sys; json.dump(sys.argv[1:], open({str(out)!r}, 'w'))\n", encoding="utf-8")
+                script = container["args"][0].replace("/opt/trajectdb/sandbox/run_full_sandbox_validation.py", str(stub))
+                env = {**os.environ, **docs["ConfigMap"]["data"], "SOAK_MODE": "cluster", **settings}
+                command = [*container["command"], script.replace("/work", f"{td}/work")]
+                subprocess.run(command, env=env, check=True, capture_output=True)
+                return json.loads(out.read_text(encoding="utf-8"))
+
+        args = argv()
+        urls = args[args.index("--cluster-health-url") + 1].split(",")
+        # The coordinator Service would mix several processes and never show a shard.
+        self.assertEqual(urls, [
+            f"http://trajectdb-sandbox-shard-{i}.trajectdb-sandbox-shards.trajectdb-sandbox.svc.cluster.local:8081"
+            for i in range(values["shards"]["replicas"])
+        ])
+        self.assertNotIn("--skip-rss-check", args)
+        self.assertIn("--skip-rss-check", argv(SOAK_SKIP_RSS_CHECK="true"))
+        # The embedded run always measures its own process, and the harness refuses the switch there.
+        self.assertNotIn("--skip-rss-check", argv(SOAK_MODE="embedded", SOAK_SKIP_RSS_CHECK="true"))
+
     def test_k8s_72h_soak_job_traps_term_and_waits_for_python(self):
         docs = list(yaml.safe_load_all((REPO_ROOT / "deploy/chaos/k8s-72h-soak-job.yaml").read_text(encoding="utf-8")))
         job = next(d for d in docs if isinstance(d, dict) and d.get("kind") == "Job")
