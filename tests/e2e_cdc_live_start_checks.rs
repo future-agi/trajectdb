@@ -223,6 +223,8 @@ fn standby_promoted_while_streaming_resumes() {
     fx.sql("INSERT INTO acc VALUES (2, 20)");
     fx.wait_live("acc", "id, v", &["1|10", "2|20"]);
     mirror.stop().unwrap();
+    assert_eq!(fx.checkpoint("s").timeline_id, 2);
+    assert!(fx.checkpoint("s").timeline_from_primary);
     let mirror = fx.mirror(fx.config("s", "p"));
     fx.sql("INSERT INTO acc VALUES (3, 30)");
     fx.wait_live("acc", "id, v", &["1|10", "2|20", "3|30"]);
@@ -260,7 +262,17 @@ fn failover_resumes_only_when_no_applied_wal_was_lost() {
     fx.sql("INSERT INTO acc VALUES (4, 40)");
     fx.wait_live("acc", "id, v", &["1|10", "2|20", "3|30", "4|40"]);
     mirror.stop().unwrap();
+    assert!(fx.checkpoint("s").timeline_from_primary);
+    let major = fx.major();
     fx.stop_server();
+    if major >= 16 {
+        // Restarting against a caught-up standby on the same timeline must not bypass timeline
+        // continuity when later failing over to a lagging promoted server.
+        start_as_standby(&mut fx);
+        fx.mirror(fx.config("s", "p")).stop().unwrap();
+        assert!(!fx.checkpoint("s").timeline_from_primary && fx.checkpoint("s").timeline_id == 2);
+        fx.stop_server();
+    }
     fx.pgdata = standby;
     start_as_standby(&mut fx);
     // The mirror may find the standby before it is promoted. It waits, and still knows afterwards
@@ -269,6 +281,21 @@ fn failover_resumes_only_when_no_applied_wal_was_lost() {
     mirror.wait_reported("waiting until it catches up or is promoted");
     let _ = mirror.stop();
     promote(&fx);
+    let err = Mirror::start(fx.config("s", "p"), fx.sink()).wait_error().to_string();
+    assert!(err.contains("timeline 3") && err.contains("re-bootstrap"), "{err}");
+
+    // Primary and legacy v1.14.2 checkpoints (omitting `timeline_from_primary`) must both fail closed.
+    let mut primary = fx.checkpoint("s");
+    primary.timeline_from_primary = true;
+    primary.save(&fx.checkpoint_path("s"), None, None).unwrap();
+    let err = Mirror::start(fx.config("s", "p"), fx.sink()).wait_error().to_string();
+    assert!(err.contains("timeline 3") && err.contains("re-bootstrap"), "{err}");
+
+    let mut legacy = fx.checkpoint("s");
+    legacy.timeline_from_primary = false;
+    let legacy_json = String::from_utf8(legacy.to_json_bytes()).unwrap();
+    assert!(!legacy_json.contains("timeline_from_primary"), "{legacy_json}");
+    legacy.save(&fx.checkpoint_path("s"), None, None).unwrap();
     let err = Mirror::start(fx.config("s", "p"), fx.sink()).wait_error().to_string();
     assert!(err.contains("timeline 3") && err.contains("re-bootstrap"), "{err}");
 }

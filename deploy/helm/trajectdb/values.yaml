@@ -1,6 +1,6 @@
 image:
   repository: ghcr.io/future-agi/trajectdb
-  tag: "" # Defaults to v<Chart.appVersion> (v1.12.0)
+  tag: "" # Defaults to v<Chart.appVersion> (v1.14.4)
   digest: "" # Recommended for production: pin immutable sha256:...
   pullPolicy: IfNotPresent
 
@@ -172,7 +172,7 @@ shards:
   # Sets TRAJECTDB_RAFT_PRESERVE_DOWNGRADE=1 in every shard container that opens /data. Set it in the same
   # `helm upgrade` that brings the new image, keep it while an in-place rollback must stay possible,
   # then set it back to false. It does not undo a migration or an adoption that already happened.
-  # Any value except true or false fails the render.
+  # Accepts true/1 or false/0/empty (case-insensitive); any other value fails the render.
   preserveDowngrade: false
 
 coordinator:
