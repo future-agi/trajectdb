@@ -63,7 +63,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -4526,8 +4526,8 @@ pub struct PgMirrorCheckpoint {
     /// The mirror wrote this copy as its last one, when it stopped or refused to resume, so it
     /// acknowledged nothing after `confirmed_flush_lsn`. Removed when it resumes.
     pub position_is_final: bool,
-    /// `timeline_id` was read from a primary, which keeps its timeline while a session lasts. A
-    /// standby can move to a new timeline while the mirror streams from it.
+    /// `timeline_id` was observed on a primary (at session start or after an in-session standby
+    /// promotion), which keeps its timeline while the session lasts.
     pub timeline_from_primary: bool,
     /// Partitions of each mirrored partitioned table (`schema.table`) by OID. PostgreSQL sends no
     /// changes for `ATTACH PARTITION` and `DETACH PARTITION`, so the mirror compares this list
@@ -8652,20 +8652,85 @@ fn changed_relations(msg: &PgOutputMessage) -> &[u32] {
     }
 }
 
+/// Parse the 8-hex-digit timeline prefix of a PostgreSQL WAL segment file name
+/// (for example `"000000020000000000000001"` -> `Some(2)`), rejecting timeline 0.
+fn parse_walfile_timeline(walfile: &str) -> Option<u32> {
+    let prefix = walfile.get(..8)?;
+    if !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let tli = u32::from_str_radix(prefix, 16).ok()?;
+    (tli > 0).then_some(tli)
+}
+
+/// Live standby-role and WAL-timeline probe returned in a single SQL round trip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StandbyPromotionProbe {
+    in_recovery: bool,
+    wal_end: Option<u64>,
+    live_timeline: Option<u32>,
+    slot_active: bool,
+}
+
 /// Shared monotonic WAL lag tracker synchronized between `run_replication_loop` and the
 /// background streaming WAL lag sampler thread (`pg_current_wal_lsn()` / `pg_last_wal_replay_lsn()`).
+/// When the session starts on a standby, it also shares the existing SQL connection to detect
+/// an in-session promotion without opening an extra PostgreSQL connection.
 struct StreamingLagTracker {
     confirmed_lsn: AtomicU64,
     server_wal_end: AtomicU64,
     update_mu: Mutex<()>,
+    monitor_standby_promotion: bool,
+    promoted_timeline: AtomicU32,
+    sql_conn: Arc<Mutex<Option<PgWireClient>>>,
 }
 
 impl StreamingLagTracker {
+    #[cfg(test)]
     fn new(confirmed_lsn: u64, initial_wal_end: u64) -> Self {
+        Self::new_with_promotion_probe(confirmed_lsn, initial_wal_end, None, false)
+    }
+
+    fn new_with_promotion_probe(
+        confirmed_lsn: u64,
+        initial_wal_end: u64,
+        sql_conn: Option<PgWireClient>,
+        monitor_standby_promotion: bool,
+    ) -> Self {
         Self {
             confirmed_lsn: AtomicU64::new(confirmed_lsn),
             server_wal_end: AtomicU64::new(initial_wal_end.max(confirmed_lsn)),
             update_mu: Mutex::new(()),
+            monitor_standby_promotion,
+            promoted_timeline: AtomicU32::new(0),
+            sql_conn: Arc::new(Mutex::new(sql_conn)),
+        }
+    }
+
+    fn monitors_standby_promotion(&self) -> bool {
+        self.monitor_standby_promotion
+    }
+
+    fn promoted_timeline(&self) -> u32 {
+        self.promoted_timeline.load(Ordering::Acquire)
+    }
+
+    fn record_promoted_timeline(&self, timeline_id: u32) -> u32 {
+        if timeline_id == 0 {
+            return self.promoted_timeline.load(Ordering::Acquire);
+        }
+        self.promoted_timeline
+            .fetch_max(timeline_id, Ordering::AcqRel)
+            .max(timeline_id)
+    }
+
+    fn terminate_sql_conn(&self) {
+        let mut guard = self
+            .sql_conn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(conn) = guard.take() {
+            conn.terminate();
         }
     }
 
@@ -8704,6 +8769,12 @@ impl StreamingLagTracker {
             .max(eff_confirmed);
         metrics.update_lag(eff_wal_end, eff_confirmed, max_lag_alert);
         (eff_wal_end, eff_confirmed)
+    }
+}
+
+impl Drop for StreamingLagTracker {
+    fn drop(&mut self) {
+        self.terminate_sql_conn();
     }
 }
 
@@ -10514,10 +10585,13 @@ impl PgMirrorRunner {
         // Keep `sql_conn` alive for the streaming WAL lag sampler so `trajectdb_pg_mirror_wal_lag_bytes`
         // and `trajectdb_pg_mirror_lag_alert_active` track PostgreSQL's true server WAL end rather than
         // only the logical walsender's decode position.
+        let monitor_standby_promotion =
+            in_recovery == Some(true) && self.pg_catalog_available.load(Ordering::Acquire);
         let stream_res = self.with_streaming_lag_sampler(
             ck.confirmed_flush_lsn,
             server_xlogpos,
             Some(sql_conn),
+            monitor_standby_promotion,
             shutdown,
             |lag_tracker, eff_shutdown| {
                 self.run_replication_loop(&mut repl_conn, &mut ck, lag_tracker, eff_shutdown)
@@ -10545,6 +10619,217 @@ impl PgMirrorRunner {
             return Ok(None);
         };
         Ok(Some(parse_pg_lsn(lsn_str)?))
+    }
+
+    /// Single-RTT probe used on sessions that started on a standby to check recovery role,
+    /// current/replayed WAL position, live primary timeline (from `pg_walfile_name`), and whether
+    /// this exact backend still holds our active logical replication slot.
+    fn query_standby_promotion_probe_on_conn(
+        conn: &mut PgWireClient,
+        slot_name: &str,
+    ) -> Result<StandbyPromotionProbe> {
+        let escaped_slot = slot_name.replace('\'', "''");
+        let sql = format!(
+            "WITH s AS MATERIALIZED (SELECT pg_is_in_recovery() AS in_recovery) \
+             SELECT s.in_recovery::text, \
+                    CASE WHEN s.in_recovery THEN pg_last_wal_replay_lsn()::text \
+                         ELSE pg_current_wal_lsn()::text END, \
+                    CASE WHEN s.in_recovery THEN '' \
+                         ELSE pg_walfile_name(pg_current_wal_lsn()) END, \
+                    EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = '{escaped_slot}' AND active)::text \
+             FROM s"
+        );
+        let sets = conn.simple_query(&sql)?;
+        let row = sets
+            .first()
+            .and_then(|r| r.rows.first())
+            .ok_or_else(|| {
+                DbError::Storage("PostgreSQL standby promotion probe returned no rows".into())
+            })?;
+        let parse_bool = |idx: usize, field: &str| -> Result<bool> {
+            match row.get(idx).and_then(|v| v.as_deref()) {
+                Some("true") | Some("t") => Ok(true),
+                Some("false") | Some("f") => Ok(false),
+                other => Err(DbError::Storage(format!(
+                    "PostgreSQL standby promotion probe returned invalid {field}: {other:?}"
+                ))),
+            }
+        };
+        let in_recovery = parse_bool(0, "pg_is_in_recovery()")?;
+        let wal_end = match row.get(1).and_then(|v| v.as_deref()) {
+            Some(s) if !s.is_empty() => Some(parse_pg_lsn(s)?),
+            _ => None,
+        };
+        let walfile = row.get(2).and_then(|v| v.as_deref()).unwrap_or("");
+        let live_timeline = if in_recovery {
+            if !walfile.is_empty() {
+                return Err(DbError::Storage(format!(
+                    "PostgreSQL standby promotion probe saw inconsistent recovery state with walfile '{walfile}'"
+                )));
+            }
+            None
+        } else {
+            parse_walfile_timeline(walfile)
+        };
+        let slot_active = parse_bool(3, "slot active flag")?;
+        Ok(StandbyPromotionProbe {
+            in_recovery,
+            wal_end,
+            live_timeline,
+            slot_active,
+        })
+    }
+
+    /// Sample server WAL end for the streaming lag tracker; while monitoring an unpromoted
+    /// standby, also opportunistically latch `promoted_timeline` when the active slot moves to
+    /// a promoted primary.
+    fn sample_wal_end_for_tracker(
+        &self,
+        conn: &mut PgWireClient,
+        tracker: &StreamingLagTracker,
+    ) -> Result<Option<u64>> {
+        if tracker.monitors_standby_promotion() && tracker.promoted_timeline() == 0 {
+            let probe = Self::query_standby_promotion_probe_on_conn(conn, &self.cfg.slot_name)?;
+            if !probe.in_recovery
+                && probe.slot_active
+                && let Some(live_tli) = probe.live_timeline
+            {
+                tracker.record_promoted_timeline(live_tli);
+            }
+            Ok(probe.wal_end)
+        } else {
+            Self::query_server_wal_end_on_conn(conn)
+        }
+    }
+
+    /// Run `op` on the shared SQL connection slot with one reconnect fallback on non-fatal errors.
+    /// Returns `Ok(None)` if `stop` was signaled before a reconnect attempt.
+    fn run_on_pooled_sql_conn<T, F>(
+        &self,
+        slot: &mut Option<PgWireClient>,
+        timeout: Duration,
+        stop: Option<&AtomicBool>,
+        mut op: F,
+    ) -> Result<Option<T>>
+    where
+        F: FnMut(&mut PgWireClient) -> Result<T>,
+    {
+        if let Some(mut c) = slot.take() {
+            match op(&mut c) {
+                Ok(v) => {
+                    *slot = Some(c);
+                    return Ok(Some(v));
+                }
+                Err(e) if is_fatal_cdc_error(&e) => {
+                    c.terminate();
+                    return Err(e);
+                }
+                Err(_) => {
+                    c.terminate();
+                }
+            }
+        }
+        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Ok(None);
+        }
+        let mut fresh = PgWireClient::connect(&self.cfg, false)?;
+        fresh.set_operation_timeout(timeout);
+        let res = op(&mut fresh);
+        if res.is_ok() {
+            *slot = Some(fresh);
+        } else {
+            fresh.terminate();
+        }
+        res.map(Some)
+    }
+
+    /// Opportunistically apply an already-latched in-session promotion without issuing SQL.
+    fn adopt_latched_promotion(ck: &mut PgMirrorCheckpoint, lag_tracker: &StreamingLagTracker) {
+        if ck.timeline_from_primary || !lag_tracker.monitors_standby_promotion() {
+            return;
+        }
+        let promoted = lag_tracker.promoted_timeline();
+        if promoted > 0 && promoted >= ck.timeline_id {
+            ck.timeline_id = ck.timeline_id.max(promoted);
+            ck.timeline_from_primary = true;
+        }
+    }
+
+    /// Confirm the live timeline of a session that started on a standby before advancing and
+    /// saving a checkpoint, so a post-promotion LSN is never persisted under the pre-promotion
+    /// timeline ID.
+    fn refresh_standby_timeline(
+        &self,
+        ck: &mut PgMirrorCheckpoint,
+        lag_tracker: &StreamingLagTracker,
+        target_lsn: u64,
+    ) -> Result<()> {
+        if ck.timeline_from_primary || !lag_tracker.monitors_standby_promotion() {
+            return Ok(());
+        }
+        Self::adopt_latched_promotion(ck, lag_tracker);
+        if ck.timeline_from_primary {
+            return Ok(());
+        }
+
+        let probe_timeout = self.cfg.socket_timeout.min(Duration::from_secs(1));
+        let mut conn_guard = lag_tracker
+            .sql_conn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Self::adopt_latched_promotion(ck, lag_tracker);
+        if ck.timeline_from_primary {
+            return Ok(());
+        }
+
+        let probe_res = self
+            .run_on_pooled_sql_conn(&mut conn_guard, probe_timeout, None, |conn| {
+                Self::query_standby_promotion_probe_on_conn(conn, &self.cfg.slot_name)
+            })
+            .and_then(|opt| {
+                opt.ok_or_else(|| {
+                    DbError::Storage("standby promotion probe cancelled before completion".into())
+                })
+            });
+        drop(conn_guard);
+
+        let probe = probe_res.map_err(|e| {
+            if is_fatal_cdc_error(&e) {
+                e
+            } else {
+                DbError::Storage(format!(
+                    "could not verify live standby timeline before saving checkpoint at {}: {e}",
+                    format_pg_lsn(target_lsn)
+                ))
+            }
+        })?;
+
+        if !probe.in_recovery
+            && probe.slot_active
+            && let Some(live_tli) = probe.live_timeline
+            && live_tli >= ck.timeline_id
+        {
+            let latched = lag_tracker.record_promoted_timeline(live_tli);
+            ck.timeline_id = ck.timeline_id.max(latched);
+            ck.timeline_from_primary = true;
+            return Ok(());
+        }
+        if probe.in_recovery
+            && probe.slot_active
+            && probe.wal_end.is_some_and(|wal_end| target_lsn <= wal_end)
+        {
+            return Ok(());
+        }
+        Err(DbError::Storage(format!(
+            "standby timeline state could not be confirmed before advancing checkpoint to {} (in_recovery={}, slot_active={}, wal_end={}, live_timeline={:?}); retrying",
+            format_pg_lsn(target_lsn),
+            probe.in_recovery,
+            probe.slot_active,
+            probe
+                .wal_end
+                .map_or_else(|| "none".to_string(), format_pg_lsn),
+            probe.live_timeline,
+        )))
     }
 
     /// Query `pg_current_wal_lsn()` on a separate short SQL connection to update WAL lag metrics
@@ -10679,7 +10964,8 @@ impl PgMirrorRunner {
         &self,
         initial_confirmed_lsn: u64,
         floor_wal_end: u64,
-        initial_sql_conn: Option<PgWireClient>,
+        mut initial_sql_conn: Option<PgWireClient>,
+        monitor_standby_promotion: bool,
         shutdown: &AtomicBool,
         f: F,
     ) -> Result<T>
@@ -10689,7 +10975,16 @@ impl PgMirrorRunner {
         let initial_wal_end = initial_confirmed_lsn
             .max(self.metrics.server_wal_end_lsn.load(Ordering::Acquire))
             .max(floor_wal_end);
-        let tracker = StreamingLagTracker::new(initial_confirmed_lsn, initial_wal_end);
+        let sampler_timeout = self.cfg.socket_timeout.min(Duration::from_secs(1));
+        if let Some(c) = initial_sql_conn.as_mut() {
+            c.set_operation_timeout(sampler_timeout);
+        }
+        let tracker = StreamingLagTracker::new_with_promotion_probe(
+            initial_confirmed_lsn,
+            initial_wal_end,
+            initial_sql_conn,
+            monitor_standby_promotion,
+        );
         tracker.record_and_publish(
             &self.metrics,
             initial_wal_end,
@@ -10710,12 +11005,7 @@ impl PgMirrorRunner {
             let hard_err_ref = &hard_abort_err;
             let combined_ref = &combined_shutdown;
             let tracker_ref = &tracker;
-            let sampler_timeout = self.cfg.socket_timeout.min(Duration::from_secs(1));
             let sampler = s.spawn(move || {
-                let mut sql_conn = initial_sql_conn;
-                if let Some(c) = sql_conn.as_mut() {
-                    c.set_operation_timeout(sampler_timeout);
-                }
                 let mut last_sample = Instant::now() - interval;
                 let mut last_warn: Option<(String, Instant)> = None;
                 while !stop_ref.load(Ordering::Acquire) {
@@ -10725,54 +11015,21 @@ impl PgMirrorRunner {
                     }
                     if last_sample.elapsed() >= interval {
                         last_sample = Instant::now();
-                        let sample_res: Result<Option<u64>> = match sql_conn.take() {
-                            Some(mut c) => match Self::query_server_wal_end_on_conn(&mut c) {
-                                Ok(v) => {
-                                    sql_conn = Some(c);
-                                    Ok(v)
-                                }
-                                Err(e) if is_fatal_cdc_error(&e) => {
-                                    c.terminate();
-                                    Err(e)
-                                }
-                                Err(_) => {
-                                    c.terminate();
-                                    if stop_ref.load(Ordering::Acquire) {
-                                        break;
-                                    }
-                                    match PgWireClient::connect(&self.cfg, false) {
-                                        Ok(mut fresh) => {
-                                            fresh.set_operation_timeout(sampler_timeout);
-                                            let r = Self::query_server_wal_end_on_conn(&mut fresh);
-                                            if r.is_ok() {
-                                                sql_conn = Some(fresh);
-                                            } else {
-                                                fresh.terminate();
-                                            }
-                                            r
-                                        }
-                                        Err(ce) => Err(ce),
-                                    }
-                                }
-                            },
-                            None => {
-                                if stop_ref.load(Ordering::Acquire) {
-                                    break;
-                                }
-                                match PgWireClient::connect(&self.cfg, false) {
-                                    Ok(mut fresh) => {
-                                        fresh.set_operation_timeout(sampler_timeout);
-                                        let r = Self::query_server_wal_end_on_conn(&mut fresh);
-                                        if r.is_ok() {
-                                            sql_conn = Some(fresh);
-                                        } else {
-                                            fresh.terminate();
-                                        }
-                                        r
-                                    }
-                                    Err(ce) => Err(ce),
-                                }
+                        let sample_res: Result<Option<u64>> = {
+                            let mut conn_guard = tracker_ref
+                                .sql_conn
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if stop_ref.load(Ordering::Acquire) {
+                                break;
                             }
+                            self.run_on_pooled_sql_conn(
+                                &mut conn_guard,
+                                sampler_timeout,
+                                Some(stop_ref),
+                                |conn| self.sample_wal_end_for_tracker(conn, tracker_ref),
+                            )
+                            .map(Option::flatten)
                         };
                         if stop_ref.load(Ordering::Acquire) {
                             break;
@@ -10819,13 +11076,11 @@ impl PgMirrorRunner {
                     }
                     std::thread::sleep(Duration::from_millis(25));
                 }
-                if let Some(c) = sql_conn {
-                    c.terminate();
-                }
             });
             let res = f(&tracker, &combined_shutdown);
             stop.store(true, Ordering::Release);
             let _ = sampler.join();
+            tracker.terminate_sql_conn();
             res
         });
 
@@ -10903,17 +11158,13 @@ impl PgMirrorRunner {
         // that position back.
         let position = ck.confirmed_flush_lsn.max(ck.applied_end_lsn);
         let problem = match switch_point {
-            Some(lsn) if position <= lsn || !ck.timeline_from_primary => {
+            Some(lsn) if position <= lsn => {
                 eprintln!(
-                    "[WARN] pg-mirror: PostgreSQL moved from timeline {} to {server_timeline} at {}; replication slot '{}' resumes, because {}",
+                    "[WARN] pg-mirror: PostgreSQL moved from timeline {} to {server_timeline} at {}; replication slot '{}' resumes, because the mirror's position {} is before that",
                     ck.timeline_id,
                     format_pg_lsn(lsn),
                     self.cfg.slot_name,
-                    if position <= lsn {
-                        format!("the mirror's position {} is before that", format_pg_lsn(position))
-                    } else {
-                        "the previous session read from a standby, which can change its timeline while it streams (or an earlier version wrote the checkpoint)".to_string()
-                    }
+                    format_pg_lsn(position),
                 );
                 return Ok(());
             }
@@ -15360,10 +15611,23 @@ impl PgMirrorRunner {
                         && streaming_txs.is_empty()
                         && prepared_txs.is_empty();
                     let mut advanced_from_keepalive = false;
-                    if is_idle
+                    let can_advance_keepalive = if is_idle
                         && wal_end > ck.confirmed_flush_lsn
                         && !self.has_replay_gaps(wal_end, ck)?
                     {
+                        match self.refresh_standby_timeline(
+                            ck,
+                            lag_tracker,
+                            wal_end.max(ck.applied_end_lsn),
+                        ) {
+                            Ok(()) => true,
+                            Err(e) if is_fatal_cdc_error(&e) => return Err(e),
+                            Err(_) => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if can_advance_keepalive {
                         ck.confirmed_flush_lsn = wal_end;
                         highest_applied_lsn = highest_applied_lsn.max(wal_end);
                         ck.backfill_snapshots.retain(|_, snap| {
@@ -15409,7 +15673,7 @@ impl PgMirrorRunner {
                         pending_toast_index.clear();
                     }
                     if shutdown.load(Ordering::Acquire) {
-                        self.save_final_checkpoint(ck);
+                        self.save_final_checkpoint(ck, lag_tracker);
                         return Ok(());
                     }
                     return Err(DbError::Http(
@@ -15569,14 +15833,23 @@ impl PgMirrorRunner {
             )?;
             pending_toast_index.clear();
         }
-        self.save_final_checkpoint(ck);
+        self.save_final_checkpoint(ck, lag_tracker);
         let ack_lsn = safe_ack_lsn(ck.confirmed_flush_lsn, hold, last_acked_lsn);
         let _ = repl_conn.send_standby_status_update(ack_lsn, ack_lsn, ack_lsn, false);
         Ok(())
     }
 
     /// Save the checkpoint of a clean stop, locally and in the Object Store.
-    fn save_final_checkpoint(&self, ck: &mut PgMirrorCheckpoint) {
+    fn save_final_checkpoint(
+        &self,
+        ck: &mut PgMirrorCheckpoint,
+        lag_tracker: &StreamingLagTracker,
+    ) {
+        let _ = self.refresh_standby_timeline(
+            ck,
+            lag_tracker,
+            ck.confirmed_flush_lsn.max(ck.applied_end_lsn),
+        );
         ck.position_is_final = true;
         if let Err(e) = self.save_checkpoint_opts(ck, true) {
             self.metrics
@@ -15800,6 +16073,15 @@ impl PgMirrorRunner {
         if pending.is_empty() {
             return Ok(());
         }
+        let target_lsn = pending
+            .iter()
+            .map(|(end_lsn, _, _)| *end_lsn)
+            .max()
+            .unwrap_or(0)
+            .max(*highest_applied_lsn)
+            .max(ck.confirmed_flush_lsn)
+            .max(ck.applied_end_lsn);
+        self.refresh_standby_timeline(ck, lag_tracker, target_lsn)?;
 
         let batches = std::mem::take(pending);
         let mut max_end_lsn = ck.confirmed_flush_lsn;
@@ -15951,6 +16233,7 @@ impl PgMirrorRunner {
         };
         let has_replay_gaps = self.has_replay_gaps(*highest_applied_lsn, ck)?;
         if !has_replay_gaps {
+            Self::adopt_latched_promotion(ck, lag_tracker);
             ck.confirmed_flush_lsn = ck.confirmed_flush_lsn.max(capped_lsn);
             ck.applied_end_lsn = ck.applied_end_lsn.max(*highest_applied_lsn);
             ck.backfill_snapshots
@@ -16034,6 +16317,11 @@ impl PgMirrorRunner {
         toast_cache: &mut ToastRowCache,
         toastable_targets: &HashSet<String>,
     ) -> Result<()> {
+        let target_lsn = end_lsn
+            .max(*highest_applied_lsn)
+            .max(ck.confirmed_flush_lsn)
+            .max(ck.applied_end_lsn);
+        self.refresh_standby_timeline(ck, lag_tracker, target_lsn)?;
         let synced_str = format_unix_ms_iso(commit_ms);
         let version = deterministic_cdc_version(end_lsn);
         let max_chunk_rows = self.cfg.snapshot_batch_rows.max(1);
@@ -16411,6 +16699,7 @@ impl PgMirrorRunner {
         };
         let has_replay_gaps = self.has_replay_gaps(*highest_applied_lsn, ck)?;
         if !has_replay_gaps {
+            Self::adopt_latched_promotion(ck, lag_tracker);
             ck.confirmed_flush_lsn = ck.confirmed_flush_lsn.max(capped_lsn);
             ck.applied_end_lsn = ck.applied_end_lsn.max(*highest_applied_lsn);
             ck.backfill_snapshots
@@ -30530,6 +30819,167 @@ mod tests {
             assert!(matches!(err, DbError::Corruption(_)), "{oid}: {err:?}");
             assert!(err.to_string().contains("public.ev"), "{oid}: {err}");
         }
+    }
+
+    #[test]
+    fn checkpoint_timeline_from_primary_round_trip() {
+        let primary = PgMirrorCheckpoint {
+            timeline_from_primary: true,
+            ..PgMirrorCheckpoint::default()
+        };
+        let primary_json = String::from_utf8(primary.to_json_bytes()).unwrap();
+        assert!(
+            primary_json.contains("\"timeline_from_primary\":true"),
+            "{primary_json}"
+        );
+        assert!(
+            PgMirrorCheckpoint::from_json_bytes(primary_json.as_bytes())
+                .unwrap()
+                .timeline_from_primary
+        );
+
+        let standby = PgMirrorCheckpoint {
+            timeline_from_primary: false,
+            ..PgMirrorCheckpoint::default()
+        };
+        let standby_json = String::from_utf8(standby.to_json_bytes()).unwrap();
+        assert!(
+            !standby_json.contains("timeline_from_primary"),
+            "{standby_json}"
+        );
+        assert!(
+            !PgMirrorCheckpoint::from_json_bytes(standby_json.as_bytes())
+                .unwrap()
+                .timeline_from_primary
+        );
+
+        let explicit_false = primary_json.replace(
+            "\"timeline_from_primary\":true",
+            "\"timeline_from_primary\":false",
+        );
+        assert!(
+            !PgMirrorCheckpoint::from_json_bytes(explicit_false.as_bytes())
+                .unwrap()
+                .timeline_from_primary
+        );
+    }
+
+    #[test]
+    fn parse_walfile_timeline_extracts_valid_hex_prefix_only() {
+        assert_eq!(
+            parse_walfile_timeline("000000020000000000000001"),
+            Some(2)
+        );
+        assert_eq!(
+            parse_walfile_timeline("0000001A0000000000000001"),
+            Some(26)
+        );
+        assert_eq!(parse_walfile_timeline("000000000000000000000001"), None);
+        assert_eq!(parse_walfile_timeline("0000002"), None);
+        assert_eq!(parse_walfile_timeline("ZZZZZZZZ0000000000000001"), None);
+        assert_eq!(parse_walfile_timeline("+00000020000000000000001"), None);
+        assert_eq!(parse_walfile_timeline(""), None);
+    }
+
+    #[test]
+    fn refresh_standby_timeline_tracks_promotion_and_fails_closed_on_ambiguous_probe() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_standby_probe_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            1,
+            "postgres",
+            "u",
+            "p",
+            "slot_probe",
+            "pub_probe",
+            dir.join("ck.pgcd"),
+        );
+        let runner = PgMirrorRunner::new(cfg, Arc::new(DdlRecordingSink::default())).unwrap();
+        let queries = Arc::new(AtomicUsize::new(0));
+        let queries_srv = Arc::clone(&queries);
+        let (client, server) = spawn_mock_pg_sql_client(170_000, move |sql| {
+            assert!(sql.contains("slot_probe"), "{sql}");
+            match queries_srv.fetch_add(1, Ordering::AcqRel) {
+                // 1. Unpromoted standby with WAL replayed through 0/2000.
+                0 => MockSqlReply::Rows(vec![vec![
+                    Some("true".to_string()),
+                    Some("0/2000".to_string()),
+                    Some(String::new()),
+                    Some("true".to_string()),
+                ]]),
+                // 2. Unpromoted standby whose replay LSN lags behind target_lsn 0/2500.
+                1 => MockSqlReply::Rows(vec![vec![
+                    Some("true".to_string()),
+                    Some("0/2000".to_string()),
+                    Some(String::new()),
+                    Some("true".to_string()),
+                ]]),
+                // 3. Different backend behind a load balancer where slot is inactive.
+                2 => MockSqlReply::Rows(vec![vec![
+                    Some("false".to_string()),
+                    Some("0/3000".to_string()),
+                    Some("000000020000000000000001".to_string()),
+                    Some("false".to_string()),
+                ]]),
+                // 4. Promoted primary holding the active slot on timeline 2.
+                _ => MockSqlReply::Rows(vec![vec![
+                    Some("false".to_string()),
+                    Some("0/3000".to_string()),
+                    Some("000000020000000000000001".to_string()),
+                    Some("true".to_string()),
+                ]]),
+            }
+        });
+        let tracker = StreamingLagTracker::new_with_promotion_probe(0x1000, 0x1000, Some(client), true);
+        let mut ck = PgMirrorCheckpoint {
+            timeline_id: 1,
+            timeline_from_primary: false,
+            confirmed_flush_lsn: 0x1000,
+            ..PgMirrorCheckpoint::default()
+        };
+
+        // Case 1: unpromoted standby covering target_lsn stays on timeline 1.
+        runner.refresh_standby_timeline(&mut ck, &tracker, 0x1500).unwrap();
+        assert_eq!(ck.timeline_id, 1);
+        assert!(!ck.timeline_from_primary);
+        assert_eq!(tracker.promoted_timeline(), 0);
+
+        // Case 2: target_lsn > replay LSN fails closed with retryable error without mutating ck.
+        let err = runner
+            .refresh_standby_timeline(&mut ck, &tracker, 0x2500)
+            .unwrap_err();
+        assert!(matches!(err, DbError::Storage(_)), "{err:?}");
+        assert!(!is_fatal_cdc_error(&err), "{err:?}");
+        assert_eq!(ck.timeline_id, 1);
+        assert!(!ck.timeline_from_primary);
+
+        // Case 3: inactive slot on another backend fails closed without mutating ck.
+        let err = runner
+            .refresh_standby_timeline(&mut ck, &tracker, 0x2500)
+            .unwrap_err();
+        assert!(matches!(err, DbError::Storage(_)), "{err:?}");
+        assert!(!is_fatal_cdc_error(&err), "{err:?}");
+        assert_eq!(ck.timeline_id, 1);
+        assert!(!ck.timeline_from_primary);
+
+        // Case 4: promoted active server adopts timeline 2 and latches promotion.
+        runner.refresh_standby_timeline(&mut ck, &tracker, 0x2500).unwrap();
+        assert_eq!(ck.timeline_id, 2);
+        assert!(ck.timeline_from_primary);
+        assert_eq!(tracker.promoted_timeline(), 2);
+        assert_eq!(queries.load(Ordering::Acquire), 4);
+
+        // Case 5: subsequent calls hit fast path with zero additional SQL probes.
+        runner.refresh_standby_timeline(&mut ck, &tracker, 0x3500).unwrap();
+        assert_eq!(queries.load(Ordering::Acquire), 4);
+
+        tracker.terminate_sql_conn();
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A server that answers a COPY with one row after `silence`.

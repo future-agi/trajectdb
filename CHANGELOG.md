@@ -13,11 +13,12 @@ needed when upgrading from 1.14.3. Read "Breaking changes" before you upgrade.
 ### Breaking changes
 
 - **Prepared statements belong to one session:** As in PostgreSQL, a statement from `PREPARE` is visible
-  only in the session that prepared it, over PGwire, ClickHouse TCP and HTTP with `session_id`. A
-  statement prepared without a session can no longer be run by `EXECUTE` from a client that has one.
-  Prepare it in the session that runs it, or run both without a session.
-- **Limits for prepared statements:** At most 512 per session, and as many without a session, 2,048
-  across all sessions of a role, and 4,096 or 32 MiB per database. A Multi-Raft shard at its limit
+  only in the session that prepared it, over PGwire, ClickHouse TCP and single-node HTTP with
+  `session_id` (Multi-Raft HTTP prepared statements remain role-scoped because replicated log entries do
+  not carry a session ID). A statement prepared without a session can no longer be run by `EXECUTE` from
+  a client that has one. Prepare it in the session that runs it, or run both without a session.
+- **Limits for prepared statements:** At most 512 per session, and as many without a session, 2,048 or
+  8 MiB across all sessions of a role, and 4,096 or 32 MiB per database. A Multi-Raft shard at its limit
   refuses `DEALLOCATE ALL`; deallocate by name instead.
 - **Limits for text patterns:** `LIKE` and `ILIKE` refuse a compiled pattern above 256 KiB. Plain
   prefix, suffix and substring patterns are exempt. `FUZZY_SEARCH` refuses a query word above 262,144
@@ -81,8 +82,10 @@ Custom tables:
 Cluster:
 
 - **Audit before replication:** The shard leader writes a `mutation.intent` record before a delete,
-  update, purge, drop or migration enters the Raft log. The statement fails with SQLSTATE `58030` when
-  the audit ledger cannot be written. Migration intents have fixed names without a version.
+  update, purge, drop or migration enters the Raft log. Under the default fail-closed policy
+  (`--audit-on-failure fail-operation`), the statement fails with SQLSTATE `58030` when the audit ledger
+  cannot be written; under `--audit-on-failure continue`, the write proceeds and is reported as unaudited
+  by `GET /api/v1/audit/reconcile`. Migration intents have fixed names without a version.
 - **After an uncertain log write,** a shard with one replica has no leader until you restart it. With
   several replicas another one takes over, and the old leader is not ready until it applies a later
   entry.
